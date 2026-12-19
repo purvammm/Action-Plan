@@ -27,10 +27,18 @@ EXPORT_TABLES = ["employers", "sources", "jobs", "contacts", "contact_jobs", "fa
 REDACT_CONTACT_FIELDS = ("name", "label", "email", "email_key", "profile_url", "affiliation_evidence")
 
 
-def export_backup(db: Database, path: Path, include_evidence: bool = True) -> dict:
-    data = {"format": BACKUP_FORMAT, "version": BACKUP_VERSION, "created_at": clock.now_iso(),
+def export_backup(db: Database, path: Path, include_evidence: bool = True, compact: bool = False) -> dict:
+    """compact=True keeps only openings in your five tracks that are not mismatches (descriptions trimmed)."""
+    data = {"format": BACKUP_FORMAT, "version": BACKUP_VERSION, "created_at": clock.now_iso(), "compact": compact,
             "notes": "Approvals, send permissions, credentials and keys are never included.", "tables": {}}
     for t in EXPORT_TABLES:
+        if t == "jobs" and compact:
+            rows = db.all("SELECT * FROM jobs WHERE (track IN ('software','qa','support','data','training') AND eligibility<>'mismatch') "
+                          "OR id IN (SELECT job_id FROM contact_jobs) OR id IN (SELECT job_id FROM drafts WHERE job_id IS NOT NULL)")
+            for r in rows:
+                r["description"] = (r.get("description") or "")[:4000]
+            data["tables"][t] = rows
+            continue
         data["tables"][t] = db.all(f"SELECT * FROM {t}")
     if include_evidence:
         # Evidence is exported for reference only; its seals cannot be re-used on another install's keys.

@@ -178,14 +178,18 @@ class DiscoveryRunner:
         try:
             res = adapter.fetch(self.fetcher, s["locator"], max_bytes=self.feed_max)
             if s["kind"] == "smartrecruiters":
-                for job in res.jobs:
-                    track, _ = classify.classify_track(job.title, "")
-                    if track in RELEVANT_FOR_DETAIL and not classify._SENIOR_TITLE.search(job.title):
-                        try:
-                            text, _url = adapter.fetch_detail(self.fetcher, s["locator"], job.external_id, self.page_max)
-                            job.description = (job.description + "\n" + text).strip()
-                        except FetchError:
-                            pass
+                # Full text needs one request per posting: fetch only relevant, junior-looking titles, target
+                # markets and newest first, with a hard cap per source.
+                targets = set(geo.TIER1) | set(geo.TIER2)
+                wanted = [j for j in res.jobs if classify.classify_track(j.title, "")[0] in RELEVANT_FOR_DETAIL
+                          and not classify._SENIOR_TITLE.search(j.title)]
+                wanted.sort(key=lambda j: (0 if set(j.country_codes) & targets else 1, -(int(j.posted_at[:10].replace("-", "")) if j.posted_at else 0)))
+                for job in wanted[: int(self.settings.get("max_detail_fetches", 40))]:
+                    try:
+                        text, _url = adapter.fetch_detail(self.fetcher, s["locator"], job.external_id, self.page_max)
+                        job.description = (job.description + "\n" + text).strip()
+                    except FetchError:
+                        pass
             return res, None
         except FetchError as exc:
             return None, exc
@@ -236,7 +240,8 @@ class DiscoveryRunner:
                 stats[state] = stats.get(state, 0) + 1
                 job = c.execute("SELECT * FROM jobs WHERE id=?", (jid,)).fetchone()
                 basis = rec.evidence_basis()
-                if state == "unchanged":
+                rules_changed = int(s.get("rules_version") or 0) != cx.RULES_VERSION
+                if state == "unchanged" and not rules_changed:
                     store.record_evidence_presence(c, res.fetched_url, basis, job_id=jid)
                     continue
                 if state == "changed":
@@ -252,9 +257,9 @@ class DiscoveryRunner:
             interval = MIN_INTERVAL.get(s["kind"], timedelta(hours=6))
             c.execute("UPDATE sources SET last_checked_at=?, last_success_at=?, last_status='ok', last_http=?, "
                       "consecutive_failures=0, verified=1, content_hash=?, next_allowed_at=?, yield_jobs=?, "
-                      "yield_emails=yield_emails+?, elapsed_ms_total=elapsed_ms_total+? WHERE id=?",
+                      "yield_emails=yield_emails+?, elapsed_ms_total=elapsed_ms_total+?, rules_version=? WHERE id=?",
                       (now, now, res.http_status, res.raw_sha256, clock.iso(clock.now() + interval), len(seen),
-                       stats["emails_sealed"], res.elapsed_ms, s["id"]))
+                       stats["emails_sealed"], res.elapsed_ms, cx.RULES_VERSION, s["id"]))
             c.execute("DELETE FROM retry_queue WHERE source_id=?", (s["id"],))
             if employer:
                 c.execute("UPDATE employers SET last_success_at=?, last_error=NULL WHERE id=?", (now, employer["id"]))
@@ -322,6 +327,7 @@ class DiscoveryRunner:
                               person_name=pname, person_title=ptitle)
             if found.state == "blocked":
                 stats["excluded_addresses"] += 1
+                store.demote_blocked(c, found.address, "; ".join(found.reasons[-1:]) or found.purpose, job["id"])
                 continue
             relation = "named_for_vacancy" if ctx_kind == "feed_contact" or found.purpose == "role_enquiry" else \
                 ("talent_inbox" if found.kind == "inbox" else "recruiter_function")
@@ -338,6 +344,65 @@ class DiscoveryRunner:
                                      employer_name=employer_name, source_url=rec.url, relation="named_for_vacancy")
             stats["named_no_email"] += 1
         return stats
+
+    # ------------------------------------------------------------------------------- re-assessment
+    def reassess_stored(self) -> dict:
+        """Apply the current rules to stored addresses using the stored posting text. This can only withhold
+        (block or demote to needs_review); any upgrade waits for the next fresh retrieval."""
+        out = {"checked": 0, "removed_or_blocked": 0, "demoted": 0, "unchanged": 0}
+        rows = self.db.all("SELECT c.*, e.name AS emp_name, e.official_domain, e.alias_domains, e.partner_domains, "
+                           "e.portal_only_evidence AS emp_portal FROM contacts c JOIN employers e ON e.id=c.employer_id "
+                           "WHERE c.email IS NOT NULL AND c.email_evidence_id IS NOT NULL AND c.route_state IN ('published','confirmed')")
+        with self.db.tx() as c:
+            for ct in rows:
+                ev = c.execute("SELECT * FROM evidence WHERE id=?", (ct["email_evidence_id"],)).fetchone()
+                if not ev:
+                    continue
+                links = c.execute("SELECT j.id, j.description, j.portal_only_evidence FROM contact_jobs cj JOIN jobs j ON j.id=cj.job_id "
+                                  "WHERE cj.contact_id=?", (ct["id"],)).fetchall()
+                domains = {d for d in [ct["official_domain"]] + jloads(ct["alias_domains"], []) if d}
+                verdicts = []
+                if ev["method"] == "feed_field":
+                    occ = {"address": ct["email"], "method": "feed_field", "start": 0, "end": 0, "excerpt": ev["excerpt"]}
+                    f = cx.assess(occ, text=ev["excerpt"], employer_domains=domains,
+                                  partner_domains=set(jloads(ct["partner_domains"], [])), employer_name=ct["emp_name"],
+                                  context_kind="feed_contact", posting_portal_only=ct["emp_portal"],
+                                  person_name=ct["name"], person_title=ct["title"])
+                    verdicts = [(links[0]["id"] if links else None, f)]
+                for j in links if ev["method"] != "feed_field" else []:
+                    text = j["description"] or ""
+                    found_now = cx.find_addresses(text, None, self.allow_reserved)
+                    occ = next((o for o in found_now if o["address"] == ct["email"]), None)
+                    if not occ:
+                        if ct["email"] in text and any(o["address"] in ct["email"] for o in found_now):
+                            c.execute("UPDATE contacts SET route_state='needs_review', missing_evidence=?, updated_at=? WHERE id=?",
+                                      (jdumps(["the stored address looks mis-parsed from run-together text; re-check the source"]),
+                                       clock.now_iso(), ct["id"]))
+                            out["demoted"] += 1
+                        continue
+                    f = cx.assess(occ, text=text, employer_domains=domains, partner_domains=set(jloads(ct["partner_domains"], [])),
+                                  employer_name=ct["emp_name"], context_kind="job_posting",
+                                  posting_portal_only=j["portal_only_evidence"] or ct["emp_portal"])
+                    verdicts.append((j["id"], f))
+                if not verdicts:
+                    continue
+                out["checked"] += 1
+                for jid, f in verdicts:
+                    if f.state == "blocked":
+                        store.demote_blocked(c, ct["email"], "; ".join(f.reasons[-1:]) or f.purpose, jid)
+                if not c.execute("SELECT 1 FROM contacts WHERE id=?", (ct["id"],)).fetchone() or \
+                        c.execute("SELECT route_state FROM contacts WHERE id=?", (ct["id"],)).fetchone()["route_state"] == "blocked":
+                    out["removed_or_blocked"] += 1
+                    continue
+                remaining = [f for jid, f in verdicts if f.state != "blocked"]
+                if remaining and all(f.state == "needs_review" for f in remaining):
+                    c.execute("UPDATE contacts SET route_state='needs_review', route_reasons=?, missing_evidence=?, updated_at=? WHERE id=?",
+                              (jdumps(remaining[0].reasons), jdumps(remaining[0].missing), clock.now_iso(), ct["id"]))
+                    out["demoted"] += 1
+                else:
+                    out["unchanged"] += 1
+        self.db.audit("discovery", "contacts.reassessed", None, None, out)
+        return out
 
     # ------------------------------------------------------------------------------- pages (path B + inbox)
     def fetch_page(self, url: str, allowed_domains: set[str] | None = None):

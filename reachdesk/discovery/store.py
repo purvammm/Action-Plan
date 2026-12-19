@@ -29,7 +29,12 @@ def host_domain(url: str | None) -> str | None:
         return None
     ats_hosts = ("greenhouse.io", "lever.co", "ashbyhq.com", "smartrecruiters.com", "arbetsformedlingen.se",
                  "remotive.com", "arbeitnow.com", "workable.com", "teamtailor.com", "recruitee.com", "personio.de",
-                 "linkedin.com", "myworkdayjobs.com", "icims.com", "jobvite.com", "bamboohr.com", "breezy.hr")
+                 "linkedin.com", "myworkdayjobs.com", "icims.com", "jobvite.com", "bamboohr.com", "breezy.hr",
+                 "varbi.com", "reachmee.com", "jobylon.com", "hr-manager.net", "workbuster.se", "emploid.com",
+                 "talentech.com", "jobbsafari.se", "recman.no", "successfactors.com", "taleo.net", "oraclecloud.com",
+                 "zohorecruit.com", "freshteam.com", "keka.com", "darwinbox.in", "naukri.com", "indeed.com",
+                 "glassdoor.com", "stepstone.de", "xing.com", "join.com", "softgarden.io", "rippling.com",
+                 "dover.com", "wellfound.com", "ycombinator.com", "notion.site", "google.com", "forms.gle")
     if any(host == h or host.endswith("." + h) for h in ats_hosts):
         return None
     return registrable(host)
@@ -92,10 +97,15 @@ def _dedup_key(employer_id: str, rec: JobRecord) -> str:
 
 
 def upsert_job(conn: sqlite3.Connection, *, employer_id: str, source_id: str, source_kind: str, rec: JobRecord,
-               origin: str = "feed") -> tuple[str, str, dict]:
+               origin: str = "feed", reclassify: bool = False) -> tuple[str, str, dict]:
     """Insert or update a job. Returns (job_id, record_state, info)."""
     jid = stable_id("job", source_kind, employer_id, rec.external_id)
     now = clock.now_iso()
+    prior = conn.execute("SELECT content_hash, status, locations FROM jobs WHERE id=?", (jid,)).fetchone()
+    if prior and prior["status"] == "open" and prior["content_hash"] == rec.content_hash() and not reclassify:
+        # Unchanged posting: no need to re-run classification (fast incremental refresh).
+        conn.execute("UPDATE jobs SET last_seen_at=?, record_state='unchanged', source_id=? WHERE id=?", (now, source_id, jid))
+        return jid, "unchanged", {"class": None, "parsed": jloads(prior["locations"], [])}
     if not rec.requisition_id:
         m = REQ_RX.search(rec.description or "")
         if m:
@@ -163,6 +173,32 @@ def upsert_job(conn: sqlite3.Connection, *, employer_id: str, source_id: str, so
                      f"{', last_changed_at=?' if state == 'changed' else ''} WHERE id=?",
                      list(fields.values()) + [now, state] + ([now] if state == "changed" else []) + [jid])
     return jid, state, {"class": jc, "parsed": parsed}
+
+
+def reclassify_all(conn: sqlite3.Connection) -> dict:
+    """Recompute track, seniority, eligibility and flags for stored jobs after the rules change (no network)."""
+    out = {"jobs": 0, "changed_track": 0, "changed_eligibility": 0}
+    rows = conn.execute("SELECT j.*, s.kind AS src_kind FROM jobs j LEFT JOIN sources s ON s.id=j.source_id "
+                        "WHERE j.origin<>'exploratory'").fetchall()
+    for j in rows:
+        parsed = jloads(j["locations"], [])
+        explicit = j["remote_scope"] if j.get("src_kind") == "remotive" else None
+        jc = classify.classify_job(j["title"], j["description"] or "", parsed, workplace=j["workplace"],
+                                   explicit_remote_scope=explicit)
+        flags = jc.flags + classify.location_flags(parsed, j["workplace"])
+        if jc.injection_evidence:
+            flags.append({"flag": "contains_instructions", "evidence": jc.injection_evidence})
+        out["jobs"] += 1
+        out["changed_track"] += int(jc.track != j["track"])
+        out["changed_eligibility"] += int(jc.eligibility != j["eligibility"])
+        conn.execute("UPDATE jobs SET track=?, track_scores=?, seniority=?, years_required=?, grad_window=?, sponsorship=?, "
+                     "sponsorship_evidence=?, relocation=?, relocation_evidence=?, flags=?, languages_required=?, eligibility=?, "
+                     "eligibility_reasons=?, stretch=?, remote_scope=? WHERE id=?",
+                     (jc.track, jdumps(jc.track_scores), jc.seniority, jc.years_required,
+                      jdumps(jc.grad_window) if jc.grad_window else None, jc.sponsorship, jc.sponsorship_evidence,
+                      jc.relocation, jc.relocation_evidence, jdumps(flags), jdumps(jc.languages_required), jc.eligibility,
+                      jdumps(jc.eligibility_reasons), 1 if jc.eligibility == "stretch" else 0, jc.remote_scope, j["id"]))
+    return out
 
 
 def close_missing(conn: sqlite3.Connection, source_id: str, seen_ids: set[str]) -> int:
@@ -256,6 +292,27 @@ def store_found_address(conn: sqlite3.Connection, keys: KeyStore, *, employer_id
                      "ON CONFLICT(contact_id, job_id) DO UPDATE SET relation=excluded.relation, evidence_id=excluded.evidence_id",
                      (cid, job_id, relation, ev["id"]))
     return {"stored": True, "contact_id": cid, "evidence_id": ev["id"], "new": existing is None}
+
+
+def demote_blocked(conn: sqlite3.Connection, address: str, reason: str, job_id: str | None) -> str | None:
+    """The current rules exclude this address in this posting (privacy, accommodation, fraud, agency, union...).
+    Drop its link to this posting. If no posting still supports it and it was never used, remove it entirely;
+    a used contact is kept but blocked. Links from postings that publish it for candidate questions survive."""
+    row = conn.execute("SELECT id, last_contacted_at FROM contacts WHERE email_key=?", (address_key(address),)).fetchone()
+    if not row:
+        return None
+    if job_id:
+        conn.execute("DELETE FROM contact_jobs WHERE contact_id=? AND job_id=?", (row["id"], job_id))
+    if conn.execute("SELECT 1 FROM contact_jobs WHERE contact_id=? LIMIT 1", (row["id"],)).fetchone():
+        return "kept"
+    used = row["last_contacted_at"] or conn.execute("SELECT 1 FROM batch_items WHERE contact_id=? LIMIT 1", (row["id"],)).fetchone()
+    if used:
+        conn.execute("UPDATE contacts SET route_state='blocked', route_reasons=?, updated_at=? WHERE id=?",
+                     (jdumps([f"excluded by current rules: {reason}"]), clock.now_iso(), row["id"]))
+        return "blocked"
+    conn.execute("DELETE FROM contacts WHERE id=?", (row["id"],))
+    conn.execute("DELETE FROM evidence WHERE address_key=?", (address_key(address),))
+    return "removed"
 
 
 def store_named_person(conn: sqlite3.Connection, *, employer_id: str, job_id: str | None, name: str, title: str | None,

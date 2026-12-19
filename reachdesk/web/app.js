@@ -1,5 +1,10 @@
 "use strict";
 // ReachDesk UI. Everything is rendered with DOM APIs and textContent; source HTML is never rendered.
+// append/replaceChildren would turn null into the text "null"; drop empty values instead.
+for (const name of ["append", "replaceChildren"]) {
+  const orig = Element.prototype[name];
+  Element.prototype[name] = function (...kids) { return orig.apply(this, kids.flat(Infinity).filter(k => k !== null && k !== undefined && k !== false)); };
+}
 const S = { csrf: null, view: "today", sel: new Set(), focus: 0, tz: "Asia/Kolkata", jobsFilter: {}, peopleFilter: {} };
 const VIEWS = [["today", "Today"], ["discover", "Discover"], ["people", "People"], ["drafts", "Draft studio"],
   ["review", "Review & schedule"], ["conversations", "Conversations"], ["results", "Results"], ["settings", "Settings"]];
@@ -80,6 +85,7 @@ async function boot() {
   const nav = document.getElementById("nav");
   VIEWS.forEach(([id, label]) => nav.append(h("button", { type: "button", "data-v": id, onclick: () => go(id) }, label)));
   const hash = location.hash.replace("#", ""); go(VIEWS.some(v => v[0] === hash) ? hash : "today");
+  window.addEventListener("hashchange", () => { const v = location.hash.replace("#", ""); if (v !== S.view && VIEWS.some(x => x[0] === v)) go(v); });
   refreshStatus(); setInterval(refreshStatus, 20000);
 }
 async function go(v) {
@@ -260,6 +266,8 @@ async function openJob(id) {
       h("button", { onclick: () => act(() => api(`/api/jobs/${id}/flag`, { action: "applied" }), "Marked as applied (you submitted it)") }, "I applied"),
       h("button", { onclick: async () => { const r = await act(() => api(`/api/jobs/${id}/flag`, { action: "more_like_this" })); S.jobsFilter = { track: r.filter.track, market: r.filter.market }; closeDrawer(); go("discover"); } }, "More like this"),
       h("button", { class: "danger", onclick: () => act(() => api(`/api/jobs/${id}/flag`, { action: "exclude" }), "Job excluded") }, "Exclude job"),
+      h("button", { onclick: () => act(() => api(`/api/employers/${j.employer_id}/flag`, { action: "pause", reason: "paused by you" }), "Outreach to this company paused") }, "Pause company"),
+      h("button", { onclick: () => act(() => api(`/api/employers/${j.employer_id}/flag`, { action: "unpause" }), "Company resumed") }, "Resume company"),
       h("button", { class: "danger", onclick: () => act(() => api(`/api/employers/${j.employer_id}/flag`, { action: "exclude", reason: "excluded by you" }), "Company excluded and added to do-not-contact") }, "Exclude company")),
     h("h3", null, "People connected to this job"),
     j.contacts.length ? table([["Who", r => r.name || r.label], ["Title", r => r.title || r.function || "—"], ["Route", r => stateChip(r.route_state)], ["Relation", r => r.relation]], j.contacts, r => openPerson(r.id)) : h("p", { class: "muted" }, "No contact route found. Use the official application link."),
@@ -314,7 +322,8 @@ async function openPerson(id) {
       outcome),
     h("h3", null, "Where the address came from (sealed by the discovery service)"),
     c.evidence.length ? c.evidence.map(ev => h("div", { class: "card small" },
-      h("div", null, ext(ev.source_url, ev.source_url)), h("div", { class: "muted" }, `${ev.method} · retrieved ${fmt(ev.retrieved_at)} · purpose ${ev.context_purpose} · ${ev.sealed_by}`),
+      h("div", null, ext(ev.source_url, ev.source_url), ev.is_current ? chip("bound to this contact", "ok") : null, ev.postings > 1 ? chip(`found in ${ev.postings} postings`) : null),
+      h("div", { class: "muted" }, `${ev.method} · retrieved ${fmt(ev.retrieved_at)} · purpose ${ev.context_purpose} · ${ev.sealed_by}`),
       h("pre", { class: "text" }, ev.excerpt), h("div", null, "Recent source checks: ", ev.checks.map(k => chip(`${k.present ? "present" : "REMOVED"} ${fmt(k.checked_at)}`, k.present ? "ok" : "bad"))))) : h("p", { class: "muted" }, "No sealed retrieval. This contact cannot be emailed."),
     h("h3", null, "Jobs"), table([["Job", r => r.title], ["Status", r => r.status], ["Relation", r => r.relation], ["Eligibility", r => eligChip(r.eligibility)]], c.jobs, r => openJob(r.id)),
     h("h3", null, "Timeline"), timeline(c.timeline)));

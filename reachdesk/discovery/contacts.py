@@ -17,6 +17,9 @@ from ..net.html_extract import decode_mailto
 from ..util.text import fold
 from . import classify
 
+# Bump when purpose/eligibility rules change: the next refresh re-assesses addresses on unchanged postings.
+RULES_VERSION = 5
+
 EMAIL_RX = re.compile(
     r"(?<![A-Za-z0-9._%+\-@])([A-Za-z0-9](?:[A-Za-z0-9._%+\-]{0,62}[A-Za-z0-9])?@"
     r"[A-Za-z0-9](?:[A-Za-z0-9\-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9\-]{0,61}[A-Za-z0-9])?)+)"
@@ -47,7 +50,8 @@ _EXCLUDED_LOCAL = {
     "phishing": "fraud", "accessibility": "accommodation", "accommodation": "accommodation",
     "accommodations": "accommodation", "reasonableaccommodation": "accommodation", "ada": "accommodation",
     "disability": "accommodation", "eeo": "accommodation", "benefits": "hr-ops", "payroll": "hr-ops",
-    "registrator": "registry", "diarium": "registry", "kansliet": "registry",
+    "registrator": "registry", "diarium": "registry", "kansliet": "registry", "agency": "agency", "agencies": "agency",
+    "agency-partnerships": "agency", "vendor-management": "agency", "staffing": "agency", "fraudalert": "fraud",
 }
 _CANDIDATE_LOCAL = re.compile(
     r"^(careers?|jobs?|recruit(?:ing|ment|er|ers)?|talent(?:acquisition)?|ta|hr|hiring|apply|applications?|cv|"
@@ -57,31 +61,59 @@ _CANDIDATE_LOCAL = re.compile(
     re.I)
 _GENERIC_LOCAL = re.compile(r"^(info|hello|contact|office|mail|team|enquiries|inquiries|kontakt|hej|hi|general)$", re.I)
 
+# Only explicit invitations count. Generic words such as "recruiting" never make an address a role contact.
 _ROLE_CTX = re.compile(
-    r"(questions? (?:about|regarding|on) (?:this|the) (?:role|position|job|vacancy|opening|opportunity|recruitment)|"
-    r"(?:any|for|if you have(?: any)?) questions|reach out|contact (?:person|us)|for more information|"
-    r"hiring manager|recruiter|recruiting|talent acquisition|kontaktperson|frågor om tjänsten|upplysningar|"
-    r"för mer information|ansprechpartner|fragen zur stelle|bei fragen|контактное лицо|по вопросам|"
-    r"rekryterande chef|hr[- ]specialist|hr[- ]partner|rekryterare|talent partner|people partner)", re.I)
+    r"(questions? (?:about|regarding|on|concerning|related to) (?:this|the) (?:role|position|job|vacancy|opening|opportunity)|"
+    r"quer(?:y|ies) (?:about|regarding) (?:this|the) (?:role|position|job)|(?:any|if you have(?: any)?|for(?: any)?|specific|have) questions|"
+    r"(?:send|direct|email|e-mail) (?:your |any )?questions to|"
+    r"(?:contact|reach out to|reach|email|e-mail|connect with|write to|speak (?:to|with)) (?:our|the|your) "
+    r"(?:recruiter|hiring manager|recruiting partner|talent (?:acquisition )?partner|hiring team|recruitment team|recruiting team)|"
+    r"(?:recruiter|hiring manager|recruiting contact|point of contact|contact person) (?:for this (?:role|position|job|vacancy) )?is\b|"
+    r"your recruiter (?:is|will be)|recruiter:|hiring manager:|contact person:|"
+    r"frågor om tjänsten|frågor kring tjänsten|vid frågor|har du frågor|är du välkommen att kontakta|välkommen att kontakta|"
+    r"kontaktuppgifter|kontaktperson|rekryterande chef|upplysningar om tjänsten|"
+    r"fragen zur stelle|bei fragen|ansprechpartner(?:in)?|контактное лицо|по вопросам вакансии)", re.I)
+_PLACEHOLDER_LOCAL = re.compile(r"^(namn\.efternamn|fornamn\.efternamn|förnamn\.efternamn|firstname\.lastname|first\.last|"
+                                r"name\.surname|vorname\.nachname|fornavn\.etternavn|etunimi\.sukunimi|imya\.familiya|"
+                                r"your\.name|yourname|name|test|example|sample|xxx+)$", re.I)
+_UNION_LOCAL = re.compile(r"^(st|saco|sacos|saco-s|unionen|seko|ofr|vision|kommunal|ledarna|ssr|facket|fackliga?)"
+                          r"([._\-][a-z0-9.\-]*)?$", re.I)
+_STRONG_ROLE = re.compile(
+    r"(questions? (?:about|regarding|on|concerning|related to) (?:this|the) (?:role|position|job|vacancy|opening|opportunity)|"
+    r"quer(?:y|ies) (?:about|regarding) (?:this|the) (?:role|position|job)|recruiter for this|the recruiter for|"
+    r"hiring manager for|your recruiter|specific questions|frågor om tjänsten|frågor kring tjänsten|fragen zur stelle)", re.I)
 _APPLY_CTX = re.compile(
     r"(send (?:us )?(?:your|an?) (?:cv|resume|résumé|application|portfolio)|e-?mail (?:us )?(?:your )?(?:cv|resume|résumé)|"
     r"apply (?:by|via|through) e-?mail|applications? (?:can|should|may) be (?:sent|submitted|e-?mailed) to|"
     r"skicka (?:din|in din) ansökan|ansökan (?:skickas|mejlas) till|bewerbung (?:an|per e-?mail|bitte an)|"
     r"(?:присылайте|направляйте|отправляйте) резюме|резюме (?:присылайте|направляйте|отправляйте)|"
-    r"interested candidates|open application|spontaneous application|speculative application|join our team)", re.I)
+    r"interested candidates|open application|spontaneous application|speculative application|send (?:us )?your cv)", re.I)
 _CANDIDATE_CTX = re.compile(r"(candidates?|applicants?|job ?seekers?|careers?|vacanc|recruit|hiring|jobs?\b|"
                             r"soksande|sökande|bewerber|соискател|кандидат)", re.I)
 _EXCLUDE_CTX = {
-    "privacy": re.compile(r"(privacy|personal data|gdpr|data protection|dpo\b|personuppgift|datenschutz)", re.I),
-    "accommodation": re.compile(r"(accommodation|accessibility|disabilit|reasonable adjustment|assistive)", re.I),
-    "fraud": re.compile(r"(fraud|scam|phishing|impersonat|fake (?:job|offer|recruiter)|bedrägeri)", re.I),
+    "privacy": re.compile(r"(privacy|personal data|personal information|your (?:personal )?(?:information|data)|gdpr|"
+                          r"data protection|dpo\b|personuppgift|datenschutz|delete (?:all )?(?:such |your )?(?:information|data)|"
+                          r"do not want us to contact you|withdraw (?:your )?consent|data subject|retention)", re.I),
+    "accommodation": re.compile(r"(accommodation|accessib|disabilit|reasonable adjustment|assistive|"
+                                r"alternative (?:method|way|means) (?:for|of|to) appl|unable to (?:access|use) (?:this|the|our)|"
+                                r"special assistance|need (?:any )?(?:assistance|support) (?:with|during) (?:the|your) application)", re.I),
+    "fraud": re.compile(r"(fraud|scam|phishing|impersonat|fake (?:job|offer|recruiter|interview)|bedrägeri|something seems off|"
+                        r"unexpected third[- ]party|will never ask|suspicious|verify (?:that )?(?:a |the )?(?:communication|recruiter|message|email))", re.I),
+    "agency": re.compile(r"(recruit(?:ing|ment) agenc|staffing (?:agency|firm|partner)|agency partner|agencies|headhunter|"
+                         r"third[- ]party recruiter|vendor|rekryteringsföretag|bemanningsföretag)", re.I),
+    "legal": re.compile(r"(채용\s*서류\s*반환|채용서류|document return|return of (?:the )?(?:application |hiring )?documents|"
+                        r"hiring documents|fair hiring procedure|fair chance|hiring practices|your rights|whistleblow|"
+                        r"ethics hotline|equal employment opportunity|eeo is the law|pay transparency|background check|"
+                        r"use of ai|ai tools? in our (?:recruiting|hiring)|automated decision|opt[- ]?out|"
+                        r"approached by (?:someone|anyone)|on our behalf|confirm (?:it(?:'|’)s|it is|that it is) legitimate)", re.I),
     "press": re.compile(r"(press (?:inquiries|enquiries|contact)|media (?:inquiries|enquiries|contact)|journalist)", re.I),
     "security": re.compile(r"(security (?:issue|vulnerabilit|report|disclosure)|responsible disclosure|bug bounty)", re.I),
     "sales": re.compile(r"(sales (?:inquiries|enquiries|team)|request a demo|pricing|become a partner|reseller)", re.I),
     "support": re.compile(r"(customer support|technical support for (?:our )?customers|help with your (?:account|order))", re.I),
     "union": re.compile(r"(facklig|fackförbund|fackliga|union representative|saco[- ]?s?\b|\bunionen\b|\bseko\b|"
-                        r"\bofr\b|akademikerförbundet|sveriges ingenjörer|\bvision\b|\bledarna\b|\bkommunal\b|"
-                        r"\bst\b(?=\s*$|\s*[,)])|betriebsrat|профсоюз)", re.I),
+                        r"\bofr\b|akademikerförbundet|sveriges ingenjörer|sveriges lärare|lärarförbundet|lärarnas riksförbund|"
+                        r"lokalt ombud|huvudskyddsombud|skyddsombud|\bvision\b|\bledarna\b|\bkommunal\b|\bssr\b|"
+                        r"\bst\b(?=\s*$|\s*[,):])|betriebsrat|personalrat|профсоюз)", re.I),
 }
 _NAME_BEFORE = re.compile(
     r"([A-ZÀ-ÖØ-ÞÅÄÖ][a-zà-öø-ÿåäö'’\-]+(?:\s+(?:van|von|de|der|den|da|di|du|la|le|af|al|bin|el)?\s*"
@@ -109,6 +141,15 @@ class FoundAddress:
     domain_match: str = "none"
 
 
+_LEGAL_SUFFIX = {"ab", "publ", "ltd", "limited", "gmbh", "inc", "llc", "plc", "as", "asa", "oy", "oyj", "bv", "nv", "sa",
+                 "srl", "spa", "pvt", "private", "co", "corp", "corporation", "group", "holding", "holdings", "sverige",
+                 "sweden", "india", "i", "the", "and", "of", "aps", "kg", "ag", "se", "pte", "sdn", "bhd"}
+
+
+def _name_tokens(name: str) -> list[str]:
+    return [t for t in re.findall(r"[a-z0-9]+", fold(name)) if t not in _LEGAL_SUFFIX]
+
+
 def registrable(domain: str) -> str:
     d = domain.lower().strip(".")
     parts = d.split(".")
@@ -132,14 +173,19 @@ def domain_relation(address_domain: str, employer_domains: set[str], partner_dom
         return "partner", f"address domain {address_domain} is a documented recruiting partner"
     if address_domain.lower() in FREEMAIL:
         return "freemail", "personal/free mailbox domain (not a work address)"
+    label = reg.split(".")[0]
+    for er in emp_regs:
+        if len(label) >= 5 and er.split(".")[0] == label:
+            return "name_match", f"domain {reg} is the employer's name under another country domain ({er}); confirm it"
     if employer_name and not emp_regs:
-        tokens = [t for t in re.findall(r"[a-z0-9]{4,}", fold(employer_name))
-                  if t not in {"group", "sverige", "sweden", "india", "private", "limited", "technologies",
-                               "technology", "solutions", "services", "consulting", "systems", "software",
-                               "global", "international", "holding", "holdings", "company", "the", "and"}]
-        label = reg.split(".")[0]
-        if any(t in label or label in t for t in tokens if len(label) >= 3):
+        generic = {"group", "private", "limited", "technologies", "technology", "solutions", "services", "consulting",
+                   "systems", "software", "global", "international", "company"}
+        tokens = [t for t in _name_tokens(employer_name) if len(t) >= 4 and t not in generic]
+        if any(t in label or (label in t and len(label) >= 4) for t in tokens):
             return "name_match", f"domain {reg} matches the employer name (no official domain on record yet)"
+        initials = "".join(t[0] for t in _name_tokens(employer_name) if len(t) > 2)
+        if len(initials) >= 2 and label == initials:
+            return "name_match", f"domain {reg} matches the employer's initials (no official domain on record yet)"
     return "mismatch", f"address domain {address_domain} is not a recorded employer or partner domain"
 
 
@@ -162,11 +208,26 @@ def valid_address(addr: str, allow_reserved: bool = False) -> bool:
     return True
 
 
+def _unglue(addr: str) -> str:
+    """Repair addresses glued to neighbouring words when a page lost its line breaks:
+    'name@example.seFacklig' -> 'name@example.se'; 'ExempelssonTesta.Exempelsson@x.test' -> 'Testa.Exempelsson@x.test'."""
+    local, dom = addr.rsplit("@", 1)
+    labels = dom.split(".")
+    m = re.match(r"^([a-z]{2,6})([A-Z][A-Za-z]*)$", labels[-1])
+    if m:
+        labels[-1] = m.group(1)
+        dom = ".".join(labels)
+    g = re.match(r"^([A-ZÅÄÖÉ][a-zåäöé]+)([A-ZÅÄÖÉ][a-zåäöé]+[._][A-Za-zÅÄÖåäöé]+)$", local)
+    if g and fold(g.group(1)) == fold(re.split(r"[._]", g.group(2))[-1]):
+        local = g.group(2)
+    return f"{local}@{dom}"
+
+
 def find_addresses(text: str, mailtos: list[dict] | None = None, allow_reserved: bool = False) -> list[dict]:
     """Return candidate occurrences: {address, method, start, end, excerpt, anchor_text}."""
     found: dict[str, dict] = {}
     for m in EMAIL_RX.finditer(text or ""):
-        addr = m.group(1).rstrip(".")
+        addr = _unglue(m.group(1).rstrip("."))
         if not valid_address(addr, allow_reserved):
             continue
         if addr not in found:
@@ -280,11 +341,33 @@ def assess(occ: dict, *, text: str, employer_domains: set[str], partner_domains:
     lw = local.lower()
     excluded_by_local = _EXCLUDED_LOCAL.get(lw) or next((v for k, v in _EXCLUDED_LOCAL.items()
                                                          if re.fullmatch(re.escape(k) + r"[._\-]?[a-z]{0,8}", lw)), None)
+    if _PLACEHOLDER_LOCAL.match(fold(lw)) or len(lw) < 2:
+        excluded_by_local = "placeholder"
+    if _UNION_LOCAL.match(fold(lw)):
+        excluded_by_local = "union_representative"
+    if text and context_kind != "feed_contact":
+        sent_u = _sentence_around(text, occ["start"], occ["end"])
+        before = text[max(0, occ["start"] - 90): occ["start"]]
+        if _EXCLUDE_CTX["union"].search(sent_u.replace(addr, " ")) or _EXCLUDE_CTX["union"].search(before):
+            if not _STRONG_ROLE.search(sent_u.replace(addr, " ")):
+                excluded_by_local = "union_representative"
+    # Purpose is judged on the address's own sentence plus the one before it (e.g. "Questions? Email x@y").
+    if text and context_kind != "feed_contact":
+        sent = _sentence_around(text, occ["start"], occ["end"])
+        s_start = text.find(sent) if sent else occ["start"]
+        prev = text[max(0, s_start - 220): s_start]
+    else:
+        sent, prev = occ["excerpt"], ""
+    # Only a role-specific invitation in the same sentence outweighs a privacy/legal/fraud/accommodation context.
+    own_invitation = bool(_STRONG_ROLE.search(sent.replace(addr, " ")) or _APPLY_CTX.search(sent.replace(addr, " ")))
     for name, rx in _EXCLUDE_CTX.items():
         if name == "union":
             continue
-        if rx.search(near) and not _ROLE_CTX.search(near):
+        if rx.search(sent) and not own_invitation:
             excluded_by_local = excluded_by_local or name
+        elif rx.search(prev[-160:]) and not own_invitation and name in ("accommodation", "privacy", "fraud", "legal", "agency"):
+            excluded_by_local = excluded_by_local or name
+    window = prev + " " + sent
     if excluded_by_local:
         fa.state, fa.purpose = "blocked", f"excluded:{excluded_by_local}"
         fa.reasons = reasons + [f"mailbox is for {excluded_by_local}, not candidate enquiries"]
@@ -303,6 +386,8 @@ def assess(occ: dict, *, text: str, employer_domains: set[str], partner_domains:
             fa.person_name = m.group(1).strip()
             if m.group(2):
                 fa.person_title = m.group(2).strip()
+    if fa.person_title and len(fa.person_title.strip()) < 3:
+        fa.person_title = None  # fragments such as "e" from "e-post"
     if fa.person_name and _name_matches_local(fa.person_name, local):
         fa.kind = "person"
         reasons.append("name next to the address matches the mailbox")
@@ -328,6 +413,7 @@ def assess(occ: dict, *, text: str, employer_domains: set[str], partner_domains:
         fa.reasons = reasons + ["listed as a union representative, not a contact for role enquiries"]
         return fa
 
+    window = window.replace(addr, " ")  # the mailbox name itself ("careers@") is not evidence of purpose
     role_ctx = _ROLE_CTX.search(window)
     apply_ctx = _APPLY_CTX.search(window)
     cand_ctx = _CANDIDATE_CTX.search(window)
@@ -346,9 +432,12 @@ def assess(occ: dict, *, text: str, employer_domains: set[str], partner_domains:
     elif role_ctx:
         fa.purpose = "candidate_enquiries"
         reasons.append(f"context invites questions: “{classify.snippet(window, role_ctx, 50)}”")
-    elif candidate_local and (cand_ctx or context_kind in ("job_posting", "careers_page")):
+    elif candidate_local and cand_ctx:
         fa.purpose = "candidate_enquiries"
-        reasons.append("recruiting mailbox on a careers context")
+        reasons.append(f"recruiting mailbox in a candidate context: “{classify.snippet(window, cand_ctx, 50)}”")
+    elif candidate_local:
+        fa.purpose = "unclear"
+        missing.append("text saying this recruiting mailbox is for candidate questions")
     elif generic_local:
         fa.purpose = "general"
         missing.append("evidence that this general inbox is intended for candidates")

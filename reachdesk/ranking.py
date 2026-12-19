@@ -7,6 +7,9 @@ from .util import clock
 from .util.text import fold, jloads
 
 DEFAULT_WEIGHTS = {"fit": 30, "freshness": 20, "person": 20, "geo": 15, "provenance": 15}
+SOFTWARE_SUBJECT = (r"(?<![a-z])(java|sql|python|javascript|typescript|spring|angular|react|api|apis|database|software|"
+                    r"programming|coding|developer|web application|saas|cloud|data analytics|etl|jdbc|backend|front[- ]?end|"
+                    r"full[- ]?stack|selenium|postman|automation testing|it support|application support)(?![a-z])")
 RELATION_POINTS = {"named_for_vacancy": 1.0, "hiring_manager": 0.85, "recruiter_function": 0.75, "team_peer": 0.55,
                    "talent_inbox": 0.45, None: 0.0}
 PURPOSE_POINTS = {"role_enquiry": 1.0, "applications": 0.8, "candidate_enquiries": 0.75, "professional_contact": 0.55}
@@ -18,6 +21,10 @@ def fit_score(job: dict, fact_keywords: set[str]) -> tuple[float, str]:
     hits = [k for k in fact_keywords if k and re.search(r"(?<![a-z])" + re.escape(k) + r"(?![a-z])", text)]
     title_hits = [k for k in hits if re.search(r"(?<![a-z])" + re.escape(k) + r"(?![a-z])", title)]
     base = min(1.0, 0.25 + 0.08 * len(hits) + 0.12 * len(title_hits))
+    # Training, QA and support roles only fit when the subject matter is software (not e.g. telecom cabling).
+    if job.get("track") in ("training", "qa", "support") and not re.search(SOFTWARE_SUBJECT, text):
+        base *= 0.35
+        hits = hits + ["(subject matter is not software)"]
     sen = job.get("seniority")
     if sen in ("junior", "entry"):
         base = min(1.0, base + 0.2)

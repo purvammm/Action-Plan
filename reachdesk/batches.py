@@ -254,7 +254,8 @@ def view(db: Database, batch_id: str) -> dict:
     n = b["item_count"]
     return {"batch": {**b, "exclusions": jloads(b["exclusions"], []), "summary": jloads(b["summary"], {})},
             "items": out_items,
-            "action_label": f"Approve and schedule these {n} email{'s' if n != 1 else ''}" if b["state"] == "frozen" else None,
+            "action_label": ((f"Approve and schedule these {n} emails" if n != 1 else "Approve and schedule this 1 email")
+                             if b["state"] == "frozen" else None),
             "notes": ["Approving schedules exactly these items. Nothing else can be added to this batch.",
                       "Editing any draft later cancels its pending item and returns it to review.",
                       "A message already handed to Gmail cannot be recalled by ReachDesk.",

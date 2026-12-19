@@ -1,0 +1,48 @@
+"""Employer career pages for path B (employers first). These are candidates: each is fetched only if robots.txt
+allows it, only a few relevant same-site links are followed, and every result (or failure) is recorded.
+Focus: Gujarat (Ahmedabad, Gandhinagar, Vadodara) and Indian technical-training providers."""
+
+INDIA_PAGES = [
+    # name, domain, careers URL, sector
+    ("Simform", "simform.com", "https://www.simform.com/careers/", "IT services"),
+    ("TatvaSoft", "tatvasoft.com", "https://www.tatvasoft.com/careers", "IT services"),
+    ("Bacancy Technology", "bacancytechnology.com", "https://www.bacancytechnology.com/careers", "IT services"),
+    ("Radixweb", "radixweb.com", "https://radixweb.com/careers", "IT services"),
+    ("Azilen Technologies", "azilen.com", "https://www.azilen.com/careers/", "product engineering"),
+    ("eInfochips", "einfochips.com", "https://www.einfochips.com/careers/", "engineering services"),
+    ("Crest Data", "crestdata.ai", "https://www.crestdata.ai/careers", "data"),
+    ("OpenXcell", "openxcell.com", "https://www.openxcell.com/careers/", "IT services"),
+    ("MindInventory", "mindinventory.com", "https://www.mindinventory.com/careers.php", "IT services"),
+    ("Rapidops", "rapidops.com", "https://www.rapidops.com/careers/", "product engineering"),
+    ("Hidden Brains", "hiddenbrains.com", "https://www.hiddenbrains.com/careers.html", "IT services"),
+    ("Motadata", "motadata.com", "https://www.motadata.com/careers/", "IT operations software"),
+    ("Cygnet Infotech", "cygnet.one", "https://www.cygnet.one/careers/", "IT services"),
+    ("Inexture Solutions", "inexture.com", "https://www.inexture.com/careers/", "IT services"),
+    ("Space-O Technologies", "spaceotechnologies.com", "https://www.spaceotechnologies.com/careers/", "IT services"),
+    ("Agile Infoways", "agileinfoways.com", "https://www.agileinfoways.com/careers/", "IT services"),
+    ("Intuz", "intuz.com", "https://www.intuz.com/careers", "IT services"),
+    ("Prismetric", "prismetric.com", "https://www.prismetric.com/careers/", "IT services"),
+    ("Excellent Webworld", "excellentwebworld.com", "https://www.excellentwebworld.com/careers/", "IT services"),
+    ("Concetto Labs", "concettolabs.com", "https://www.concettolabs.com/careers", "IT services"),
+    ("Sigma Solve", "sigmasolve.com", "https://www.sigmasolve.com/careers/", "IT services"),
+    ("Infibeam Avenues", "ia.ooo", "https://www.ia.ooo/careers", "fintech"),
+    ("Gateway Group", "gatewaygroup.com", "https://www.gatewaygroup.com/careers/", "IT services"),
+    ("Zymr", "zymr.com", "https://www.zymr.com/careers", "product engineering"),
+    ("Kevit Technologies", "kevit.io", "https://www.kevit.io/careers", "IT services"),
+    ("Ace Infoway", "aceinfoway.com", "https://www.aceinfoway.com/careers", "IT services"),
+    ("Synoverge", "synoverge.com", "https://www.synoverge.com/careers/", "IT services"),
+    ("iFlair Web Technologies", "iflair.com", "https://www.iflair.com/careers/", "IT services"),
+    ("Moweb Technologies", "moweb.com", "https://www.moweb.com/careers", "IT services"),
+    ("Brainvire", "brainvire.com", "https://www.brainvire.com/careers/", "IT services"),
+    # Technical training providers (training track)
+    ("TOPS Technologies", "tops-int.com", "https://www.tops-int.com/careers", "IT training"),
+    ("SEED Infotech", "seedinfotech.com", "https://www.seedinfotech.com/careers", "IT training"),
+    ("QSpiders", "qspiders.com", "https://qspiders.com/careers", "IT training"),
+    ("Coding Ninjas", "codingninjas.com", "https://www.codingninjas.com/careers", "edtech"),
+    ("GeeksforGeeks", "geeksforgeeks.org", "https://www.geeksforgeeks.org/careers/", "edtech"),
+    ("Edureka", "edureka.co", "https://www.edureka.co/careers", "edtech"),
+    ("Imarticus Learning", "imarticus.org", "https://imarticus.org/careers/", "edtech"),
+    ("NIIT", "niit.com", "https://www.niit.com/careers", "IT training"),
+    ("Ethnus", "ethnus.com", "https://www.ethnus.com/careers", "IT training"),
+    ("Besant Technologies", "besanttechnologies.com", "https://www.besanttechnologies.com/careers", "IT training"),
+]

@@ -80,6 +80,17 @@ def cmd_discover_url(args) -> int:
     return 0
 
 
+def cmd_reassess(args) -> int:
+    ctx = _ctx("discovery", args)
+    from .discovery import store
+    from .discovery.runner import DiscoveryRunner
+
+    with ctx.db.tx() as c:
+        jobs = store.reclassify_all(c)
+    print(json.dumps({"jobs": jobs, "contacts": DiscoveryRunner(ctx.db, ctx.keys).reassess_stored()}, indent=1))
+    return 0
+
+
 def cmd_verify_registry(args) -> int:
     """Probe every board token once (cheap list calls) and record success or the exact error."""
     ctx = _ctx("discovery", args)
@@ -158,6 +169,10 @@ def cmd_sender(args) -> int:
             if args.session_only:
                 client = Path(args.client_file or (ctx.paths.secrets / "google_oauth_client.json"))
                 creds, acct = gmail_auth.run_oauth(client)
+                previous = ctx.db.get_control("gmail_account")
+                if previous and previous["value"] and previous["value"] != acct["email"]:
+                    invalidate_pending_live(ctx.db, f"session account {acct['email']} replaced {previous['value']}")
+                ctx.db.set_control("gmail_account", acct["email"], "session-only connection (tokens in memory)", "sender")
             else:
                 creds, acct = gmail_auth.load_credentials()
             if not creds:
@@ -271,6 +286,8 @@ def main(argv: list[str] | None = None) -> int:
     s = sub.add_parser("tasks", help="process queued page tasks (pasted links, employer crawls)")
     s.add_argument("--limit", type=int, default=20)
     s.set_defaults(fn=cmd_tasks)
+    s = sub.add_parser("reassess", help="apply the current contact rules to stored addresses (can only withhold)")
+    s.set_defaults(fn=cmd_reassess)
     s = sub.add_parser("verify-registry", help="probe all job-board tokens and record results")
     s.set_defaults(fn=cmd_verify_registry)
     s = sub.add_parser("drafts", help="prepare drafts for review (one best route per employer)")

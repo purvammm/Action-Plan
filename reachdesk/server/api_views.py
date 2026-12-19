@@ -296,8 +296,18 @@ def register(app) -> None:
             raise err(404, "not found")
         for k in ("route_reasons", "missing_evidence", "confidence_reasons"):
             c[k] = jloads(c[k], [])
-        c["evidence"] = db.all("SELECT id, address, source_url, retrieved_at, method, excerpt, context_purpose, seal_alg, seal_key_id "
-                               "FROM evidence WHERE address_key=? ORDER BY retrieved_at", (c.get("email_key") or "-",))
+        rows = db.all("SELECT id, address, source_url, retrieved_at, method, excerpt, context_purpose, seal_alg, seal_key_id, job_id "
+                      "FROM evidence WHERE address_key=? ORDER BY retrieved_at", (c.get("email_key") or "-",))
+        grouped: dict = {}
+        for ev in rows:
+            key = (ev["source_url"], ev["excerpt"])
+            if key in grouped:
+                grouped[key]["postings"] += 1
+                continue
+            ev["postings"] = 1
+            ev["is_current"] = ev["id"] == c.get("email_evidence_id")
+            grouped[key] = ev
+        c["evidence"] = sorted(grouped.values(), key=lambda e: (not e["is_current"], e["retrieved_at"]))
         for ev in c["evidence"]:
             ev["checks"] = db.all("SELECT checked_at, present, source_status, note FROM evidence_checks WHERE evidence_id=? "
                                   "ORDER BY id DESC LIMIT 5", (ev["id"],))

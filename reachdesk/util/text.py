@@ -39,7 +39,10 @@ def normalize_space(text: str) -> str:
 
 def fold(text: str) -> str:
     """Lowercase + strip accents, for keyword matching only (never for stored addresses)."""
-    nfkd = unicodedata.normalize("NFKD", text or "")
+    text = text or ""
+    if text.isascii():
+        return text.lower()
+    nfkd = unicodedata.normalize("NFKD", text)
     return "".join(c for c in nfkd if not unicodedata.combining(c)).lower()
 
 

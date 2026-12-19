@@ -67,11 +67,19 @@ _TRACK_TERMS: dict[str, list[tuple[str, float]]] = {
     ],
 }
 
+_NON_SOFTWARE_SUBJECT = re.compile(
+    r"\b(telecom|low voltage|electrical|electrician|hvac|welding|nursing|nurse|medical|clinical|automotive|construction|"
+    r"fiber|fibre|cabling|forklift|safety|driving|culinary|cosmetology|plumbing|mechanic|aviation|pharma|gmp|"
+    r"food|manufacturing|laboratory|lab technician|beauty|fitness|yoga|swim|preschool|förskol\w*|"
+    r"barnskötare|sjuksköt\w*|undersköt\w*|lastbil\w*|svets\w*|elektriker|bygg\w*|vvs|kock)\b", re.I)
+_SOFTWARE_WORDS = re.compile(r"\b(software|java|sql|python|api|web|cloud|data|it|developer|programming|automation|"
+                             r"selenium|application|saas|digital|mjukvar\w*|system\w*)\b", re.I)
+_SALES_SUPPORT = re.compile(r"(säljare|sales|account manager|account executive|telemarketing|reservdel|butik|retail|kassa)", re.I)
 _SENIOR_TITLE = re.compile(
     r"\b(senior|sr\.?|lead|principal|staff|head of|director|vp\b|vice president|chief|architect|manager|"
     r"expert|specialist iii|engineer iii|engineer iv|level [3-9]|l[4-9]\b|iii\b|iv\b|teamlead|team lead|"
-    r"tech lead|seniorr?|erfaren)\b", re.I)
-_MID_TITLE = re.compile(r"\b(ii\b|engineer 2|level 2|sde[- ]?2|sde ii|mid[- ]?level|intermediate)\b", re.I)
+    r"tech lead|seniorr?|erfaren|nivå [45]|level [45])\b", re.I)
+_MID_TITLE = re.compile(r"\b(ii\b|engineer 2|level 2|sde[- ]?2|sde ii|mid[- ]?level|intermediate|nivå 3)\b", re.I)
 _JUNIOR_TITLE = re.compile(
     r"\b(junior|jr\.?|graduate|grad\b|entry[- ]level|associate|trainee|apprentice|fresher|new grad|early career|"
     r"early talent|campus|engineer i\b|sde[- ]?1|sde i\b|level 1|nyutexaminerad|berufseinsteiger|absolvent|"
@@ -233,19 +241,33 @@ def detect_language(text: str) -> str:
     return best
 
 
+_TRACK_RX = {tr: [(re.compile(p, re.I), w) for p, w in terms] for tr, terms in _TRACK_TERMS.items()}
+_TRACK_ANY = {tr: re.compile("|".join(f"(?:{p})" for p, _w in terms), re.I) for tr, terms in _TRACK_TERMS.items()}
+
+
 def classify_track(title: str, description: str) -> tuple[str, dict]:
     t = fold(title)
     d = fold(description[:6000]) if description else ""
     scores: dict[str, float] = {}
-    for track, terms in _TRACK_TERMS.items():
+    for track, terms in _TRACK_RX.items():
         s = 0.0
-        for pattern, w in terms:
-            if re.search(pattern, t, re.I):
+        for rx, w in terms:
+            if rx.search(t):
                 s += w * 2.0
-            if d and re.search(pattern, d, re.I):
-                s += w * 0.35
+        if d:
+            # One pass over the description per track; each pattern counts once.
+            hits = {m.group(0) for m in _TRACK_ANY[track].finditer(d)}
+            if hits:
+                for rx, w in terms:
+                    if any(rx.fullmatch(h) or rx.search(h) for h in hits):
+                        s += w * 0.35
         scores[track] = round(s, 2)
     if _CALL_CENTRE.search(t) or (scores["support"] > 0 and _CALL_CENTRE.search(d) and scores["support"] < 8):
+        scores["support"] = 0.0
+    # Subject-matter vetoes: a "technical instructor" for telecom cabling or a pharma "QA" role is not these tracks.
+    if _NON_SOFTWARE_SUBJECT.search(t) and not _SOFTWARE_WORDS.search(t):
+        scores["training"] = scores["qa"] = 0.0
+    if _SALES_SUPPORT.search(t):
         scores["support"] = 0.0
     best = max(scores, key=scores.get)
     if scores[best] < 3.0:
@@ -437,6 +459,7 @@ def languages_required(text: str) -> list[dict]:
 
 def detect_flags(text: str) -> list[dict]:
     out = []
+    text = (text or "")[:15000]
     for name, rx in _FLAG_PATTERNS.items():
         m = rx.search(text or "")
         if m:
@@ -467,7 +490,8 @@ USER_LANGS = {"en", "hi", "gu"}
 def classify_job(title: str, description: str, locations: list[dict], *, workplace: str | None = None,
                  explicit_remote_scope: str | None = None) -> JobClass:
     jc = JobClass()
-    text = f"{title}\n{description or ''}"
+    description = (description or "")[:20000]  # long boilerplate tails add cost, not signal
+    text = f"{title}\n{description}"
     jc.track, jc.track_scores = classify_track(title, description or "")
     jc.seniority, jc.years_required, jc.stretch, sen_reasons = classify_seniority(title, description or "")
     jc.grad_window, enrolled = graduation_window(text)

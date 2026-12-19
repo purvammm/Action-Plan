@@ -50,6 +50,7 @@ TRACK_INTENT = {
     "data": "I'm looking to move into hands-on data work.",
     "training": None,
 }
+TAUGHT = {"Java", "Spring Boot", "SQL", "JDBC", "Angular"}  # from facts f_teach_* and f_sql
 TRACK_NOUN = {"software": "developer", "qa": "QA and testing", "support": "technical support", "data": "data and analytics",
               "training": "technical training"}
 
@@ -323,6 +324,15 @@ def compose(*, contact: dict, job: dict | None, employer: dict, facts: list[dict
             listing_note = f"The listing mentions {detail['phrase']}."
             evidence.append({"claim": detail["phrase"], "kind": "job_detail", "source": job.get("canonical_url"),
                              "excerpt": detail["excerpt"]})
+        elif [s for s in skills if s in TAUGHT]:
+            # Works for local-language ads too: tool names are the same in every language. Only tools the
+            # fact bank says you teach are named, so the clause stays true.
+            taught = [s for s in skills if s in TAUGHT][:3]
+            listing_note = f"The listing mentions {_join(taught)}, which I work with in the labs I teach."
+            evidence.append({"claim": f"listing mentions {_join(taught)}", "kind": "job_detail",
+                             "source": job.get("canonical_url"), "excerpt": ", ".join(skills)})
+            evidence.append({"claim": "which I work with in the labs I teach", "kind": "fact",
+                             "source": "facts f_teach_java / f_teach_jdbc / f_teach_spring / f_sql"})
 
     # ---- intent
     intent = None
@@ -484,9 +494,22 @@ def _two_areas(description: str) -> bool:
     return len(lines) >= 2
 
 
+def short_title(t: str, limit: int = 48) -> str:
+    if len(t) <= limit:
+        return t
+    head = t[:limit]
+    for sep in [" – ", " - ", " | ", ", ", " (", " to ", " for ", " till ", " with ", " in ", " på "]:
+        i = head.find(sep) if sep.strip() in ("to", "for", "till", "with", "in", "på") else head.rfind(sep)
+        if i >= 8:
+            return head[:i].strip(" -,(")
+    return head[: head.rfind(" ")].strip(" -,(") if " " in head else head
+
+
 def build_subject(purpose: str, *, title: str, team: str | None, req: str | None, city: str | None, track: str,
                   employer: str, fn: str) -> str:
-    t = title[:48].strip()
+    t = short_title(title.strip())
+    if req and (not re.search(r"\d", req) or fold(req) in fold(title)):
+        req = None  # a "reference" without digits is usually the title repeated
     if purpose == "exploratory":
         s = f"Question about {TRACK_NOUN.get(track, 'junior')} roles at {employer}"
     elif purpose == "practical":
