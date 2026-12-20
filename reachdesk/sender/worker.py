@@ -276,12 +276,12 @@ class SenderWorker:
             c.execute("UPDATE approvals SET consumed_at=?, consumed_by=? WHERE id=? AND consumed_at IS NULL",
                       (clock.now_iso(), self.worker_id, appr["id"]))
             c.execute("INSERT INTO send_attempts(send_key, item_id, approval_id, worker_id, mode, transport, to_addr, "
-                      "from_addr, employer_id, contact_id, state, checks, claimed_at, dispatched_at) "
-                      "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                      "from_addr, employer_id, contact_id, state, checks, claimed_at, dispatched_at, raw_sha256, raw_size) "
+                      "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                       (attempt_key, item_id, appr["id"], self.worker_id, mode, transport.name, payload["to_addr"],
                        payload["from_addr"], it["employer_id"], it["contact_id"], "dispatching",
                        json.dumps({"approval": "valid", "evidence": "valid", "gates": "passed", "message": "inspected"}),
-                       clock.now_iso(), clock.now_iso()))
+                       clock.now_iso(), clock.now_iso(), sha256_hex(raw), len(raw)))
             self.db.audit("sender", "item.dispatching", "batch_item", item_id, {"mode": mode, "transport": transport.name}, conn=c)
         # Hand-off. Anything that escapes here leaves the attempt 'dispatching' → recover() marks it unknown.
         try:

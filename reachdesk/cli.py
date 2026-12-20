@@ -140,6 +140,8 @@ def cmd_find(args) -> int:
         ps = PeopleSearch(ctx.db, ctx.keys, allow_reserved=bool(os.environ.get("REACHDESK_ALLOW_RESERVED")))
     if args.resume:
         rid = args.resume
+        # Resuming is the one explicit way to clear a pause; starting a process never does it by itself.
+        ctx.db.execute("UPDATE runs SET pause_requested=0 WHERE id=? AND kind='people'", (rid,))
     elif args.run_id:
         rid = args.run_id
     else:
@@ -435,5 +437,8 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--off", action="store_true")
     s.add_argument("--reason")
     s.set_defaults(fn=cmd_pause)
+    from .cloud.cli import register as register_cloud
+
+    register_cloud(sub)
     args = p.parse_args(argv)
     return args.fn(args)

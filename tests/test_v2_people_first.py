@@ -702,7 +702,7 @@ def test_migration_from_a_v1_database_keeps_people_and_removes_fake_jobs(tmp_pat
     raw.commit()
     raw.close()
     db = Database(paths.db)
-    assert db.migrate() == 3
+    assert db.migrate() == 4                     # 003 (people first) and 004 (cloud) applied in order
     assert db.last_migration_backup and db.last_migration_backup.exists()
     assert db.scalar("SELECT COUNT(*) FROM jobs") == 0
     assert db.one("SELECT job_id, mode FROM drafts WHERE id='dr_a'") == {"job_id": None, "mode": "people"}

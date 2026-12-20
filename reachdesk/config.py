@@ -20,7 +20,7 @@ GMAIL_SEND_SCOPE = "https://www.googleapis.com/auth/gmail.send"
 IDENTITY_SCOPES = ["openid", "https://www.googleapis.com/auth/userinfo.email"]
 ALL_OAUTH_SCOPES = [GMAIL_SEND_SCOPE, *IDENTITY_SCOPES]
 
-USER_AGENT = "ReachDesk/0.2 (private job-search tool; respects robots.txt and documented API terms)"
+USER_AGENT = "ReachDesk/0.3 (private job-search tool; respects robots.txt and documented API terms)"
 
 
 @dataclass(frozen=True)

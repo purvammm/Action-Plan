@@ -196,6 +196,12 @@ def merge_into(c, src_id: str, dst_id: str) -> None:
     c.execute("UPDATE candidate_addresses SET contact_id=? WHERE contact_id=?", (dst_id, src_id))
     c.execute("UPDATE contact_jobs SET contact_id=? WHERE contact_id=? AND job_id NOT IN "
               "(SELECT job_id FROM contact_jobs WHERE contact_id=?)", (dst_id, src_id, dst_id))
+    # Earlier runs that linked the duplicate now point at the surviving record (a person counts once).
+    c.execute("INSERT OR IGNORE INTO run_people(run_id, contact_id, relation, at) SELECT run_id, ?, relation, at "
+              "FROM run_people WHERE contact_id=?", (dst_id, src_id))
+    c.execute("DELETE FROM run_people WHERE contact_id=?", (src_id,))
+    c.execute("INSERT INTO merge_log(at, src_contact_id, dst_contact_id, src_name, reason) VALUES(?,?,?,?,?)",
+              (clock.now_iso(), src_id, dst_id, src.get("name"), "same name as a contact with a sealed address"))
     c.execute("DELETE FROM contacts WHERE id=?", (src_id,))
 
 

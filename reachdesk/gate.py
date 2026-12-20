@@ -152,6 +152,14 @@ def history_failures(conn, contact: dict, employer_id: str | None, purpose: str,
             (employer_id, *SENT_STATES, since, contact["id"])).fetchone()["n"]
         if recent:
             out.append(fail("employer_cooldown", f"another contact at this employer was emailed in the last {cooldown_days} days"))
+        else:
+            # History imported from another ReachDesk (your laptop) counts too; it can only make this stricter.
+            imported = conn.execute("SELECT COUNT(*) AS n FROM imported_history WHERE employer_id=? AND mode='live' AND "
+                                    "state IN ('accepted','unknown','unknown_check_sent','dispatching') AND at >= ? AND "
+                                    "COALESCE(contact_id, '') <> ?", (employer_id, since, contact["id"])).fetchone()["n"]
+            if imported:
+                out.append(fail("employer_cooldown", f"someone at this employer was emailed from your laptop in the last "
+                                                     f"{cooldown_days} days (imported history)"))
     q = (f"SELECT id, to_addr, employer_id FROM batch_items WHERE state IN ({','.join('?'*len(ACTIVE_ITEM_STATES))}) "
          "AND (contact_id=? OR employer_id=?)")
     for r in conn.execute(q, (*ACTIVE_ITEM_STATES, contact["id"], employer_id or "-")).fetchall():

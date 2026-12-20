@@ -43,6 +43,8 @@ class ApiError(Exception):
 
 
 class App:
+    mode = "local"
+
     def __init__(self, ctx, port: int):
         self.ctx = ctx
         self.db = ctx.db
@@ -53,7 +55,20 @@ class App:
         self.lock = threading.Lock()
         self.children: dict[str, subprocess.Popen] = {}
         self.routes: list[tuple[str, re.Pattern, callable, dict | None]] = []
+        self.register_routes()
+
+    def register_routes(self) -> None:
+        """Earlier registrations win, so cloud mode can put its own versions of a few routes first."""
+        from . import extra_views
+
+        extra_views.register(self)
         api_views.register(self)
+
+    def on_run_queued(self, run_id: str) -> None:
+        """Desktop app: start the queued people search now unless one is already running (the background loop
+        starts the next one when it finishes). Cloud mode overrides this: its discovery service picks runs up."""
+        if not self.child_status("find").get("running"):
+            self.spawn("find", ["find", "--run-id", run_id])
 
     # ------------------------------------------------------------------ routing helpers
     def route(self, method: str, pattern: str, schema: dict | None = None):

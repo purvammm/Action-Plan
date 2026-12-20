@@ -898,15 +898,28 @@ def register(app) -> None:
 
 
 def background_loop(app) -> None:
-    """Optional local refresh while the app is open (Settings → discovery.auto_refresh_hours; 0 = off)."""
+    """Desktop app only (cloud mode runs the same tick from a systemd timer and a separate discovery service).
+
+    Every minute: turn due saved searches into queued runs (schedules.tick), start the oldest queued people search
+    when none is running, and give runs whose process died back to the queue. Vacancy feeds refresh only if job
+    search is on and auto_refresh_hours is set: Find people never depends on job search."""
+    from ..cloud import schedules
+    from ..util.logs import log
+
     while True:
         try:
+            schedules.tick(app.db)
+            if not app.child_status("find").get("running"):
+                nxt = app.db.one("SELECT id FROM runs WHERE kind='people' AND status='queued' AND pause_requested=0 "
+                                 "AND cancel_requested=0 AND schedule_id IS NOT NULL ORDER BY queued_at LIMIT 1")
+                if nxt:
+                    app.spawn("find", ["find", "--run-id", nxt["id"]])
             hours = float((app.db.get_setting("discovery") or {}).get("auto_refresh_hours") or 0)
             if hours > 0 and (app.db.get_setting("job_search") or {}).get("enabled"):
                 last = app.db.one("SELECT started_at FROM runs WHERE kind='refresh' ORDER BY started_at DESC LIMIT 1")
                 due = not last or clock.now() - clock.parse_iso(last["started_at"]) > timedelta(hours=hours)
                 if due and not app.child_status("discovery").get("running"):
                     app.spawn("discovery", ["discover", "--tasks"])
-        except Exception:
-            pass
-        time.sleep(300)
+        except Exception as exc:  # pragma: no cover - the loop must keep running
+            log.error("background loop: %s", exc)
+        time.sleep(60)
