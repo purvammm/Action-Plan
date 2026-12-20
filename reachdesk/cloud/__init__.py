@@ -11,8 +11,11 @@ Nothing here relaxes the desktop rules: approvals, seals, the gate and the sende
 """
 from __future__ import annotations
 
-# A worker must renew its lease on a run within this many seconds or another worker may take the run over.
-RUN_LEASE_SECONDS = 300
+import os
+
+# A worker must renew its lease on a run within this many seconds or another worker may take the run over
+# (the timer then returns the run to the queue). Lower only for crash tests.
+RUN_LEASE_SECONDS = int(os.environ.get("REACHDESK_RUN_LEASE_SECONDS") or 300)
 # How long one worker spends on one run before giving other queued searches a turn.
 SLICE_TASKS = 40
 SLICE_SECONDS = 90.0

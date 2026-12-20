@@ -78,6 +78,8 @@ class DiscoveryWorker:
                              os.getpid(), row["id"], row["fencing"], clock.iso(now)))
             if cur.rowcount != 1:
                 return None
+            # Tasks still marked 'running' belonged to the previous owner, whose lease is gone: they run again.
+            c.execute("UPDATE search_tasks SET state='queued', claimed_by=NULL WHERE run_id=? AND state='running'", (row["id"],))
         return row["id"], Lease(self.instance, fencing)
 
     def _release(self, run_id: str, lease: Lease, status: str) -> None:

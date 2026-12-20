@@ -168,6 +168,10 @@ class SafeFetcher:
         self.ssl_context = ssl_context or ssl.create_default_context()
         # `transport` lets tests inject canned responses: callable(method, url, headers) -> Response-like tuple
         self.transport = transport
+        # Usage accounting for the cost model: bytes received (after decompression) and requests made, all hops.
+        self.bytes_received = 0
+        self.requests_made = 0
+        self._count_lock = threading.Lock()
 
     def get(self, url: str, *, max_bytes: int = 2_000_000, accept: str = "*/*", headers: dict | None = None,
             allowed_hosts: set[str] | None = None) -> Response:
@@ -191,6 +195,9 @@ class SafeFetcher:
                     req_headers[k] = v
             self.pacer.wait(host)
             status, resp_headers, body = self._request(scheme, host, port, normalized, req_headers, max_bytes)
+            with self._count_lock:
+                self.requests_made += 1
+                self.bytes_received += len(body or b"")
             if status in _REDIRECT_CODES:
                 loc = resp_headers.get("location")
                 if not loc:

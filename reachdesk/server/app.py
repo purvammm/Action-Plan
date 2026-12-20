@@ -31,9 +31,12 @@ from . import api_views
 
 MAX_BODY = 8_000_000
 STATIC = {"/": ("index.html", "text/html; charset=utf-8"), "/app.js": ("app.js", "text/javascript; charset=utf-8"),
-          "/app.css": ("app.css", "text/css; charset=utf-8")}
+          "/app.css": ("app.css", "text/css; charset=utf-8"),
+          "/manifest.webmanifest": ("manifest.webmanifest", "application/manifest+json"),
+          "/icons/icon-180.png": ("icons/icon-180.png", "image/png"), "/icons/icon-192.png": ("icons/icon-192.png", "image/png"),
+          "/icons/icon-512.png": ("icons/icon-512.png", "image/png"), "/icons/icon.svg": ("icons/icon.svg", "image/svg+xml")}
 CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; "
-       "font-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+       "manifest-src 'self'; font-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
 
 
 class ApiError(Exception):
@@ -279,6 +282,9 @@ def make_handler(app: App):
 
         def _dispatch(self, method: str, parts):
             sess = self._session()
+            if method == "GET" and parts.path == "/api/auth/status":
+                self._json(200, {"mode": "local", "signed_in": bool(sess)})
+                return
             if not sess:
                 self._json(401, {"error": "not signed in"})
                 return

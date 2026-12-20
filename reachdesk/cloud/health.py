@@ -46,7 +46,8 @@ def sqlite_status(version: str | None = None) -> dict:
     fixed = t >= SQLITE_FIXED or (t[:2] in SQLITE_BACKPORTS and t[2] >= SQLITE_BACKPORTS[t[:2]])
     return {"version": v, "wal_reset_fixed": fixed,
             "note": ("includes the WAL-reset fix" if fixed else
-                     "older than 3.51.3 without the documented backport: upgrade Python/SQLite (see docs/CLOUD.md)")}
+                     f"SQLite {v} predates the WAL-reset fix (3.51.3, or the 3.50.7 and 3.44.6 backports). Use the "
+                     "bundled Python the installer sets up (docs/CLOUD.md).")}
 
 
 def _age(iso: str | None) -> float | None:

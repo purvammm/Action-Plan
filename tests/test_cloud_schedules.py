@@ -170,6 +170,25 @@ def test_lease_fencing_stops_a_worker_that_lost_its_run(env):
     assert env.db.one("SELECT status FROM runs WHERE id=?", (rid,))["status"] == "finished"
 
 
+def test_a_takeover_reruns_the_task_a_killed_worker_left_running(env):
+    """Found by the real-process proof run: a worker killed mid-fetch leaves its task 'running'. The next owner
+    must run it again instead of declaring the run finished."""
+    params = setup(env)
+    schedules.create(env.db, params, repeat=False, run_now=True)
+    dead = worker(env, instance="killed")
+    rid, lease = dead.claim()
+    assert dead.search.run_slice(rid, max_tasks=1, lease=lease) == "more"
+    t = env.db.one("SELECT id FROM search_tasks WHERE run_id=? AND state='queued' ORDER BY stage, created_at LIMIT 1", (rid,))
+    env.db.execute("UPDATE search_tasks SET state='running', claimed_by='killed' WHERE id=?", (t["id"],))
+    env.clock.advance(minutes=10)                         # its lease expired; the timer has not reconciled yet
+    drain(env, worker(env, instance="restarted"))
+    run = env.db.one("SELECT status FROM runs WHERE id=?", (rid,))
+    left = env.db.scalar("SELECT COUNT(*) FROM search_tasks WHERE run_id=? AND state IN ('queued','running')", (rid,))
+    assert run["status"] == "finished" and left == 0
+    assert env.db.one("SELECT state FROM search_tasks WHERE id=?", (t["id"],))["state"] in ("done", "skipped")
+    assert len(lotus_people(env)) == 5
+
+
 def test_repeated_runs_rotate_through_companies(env):
     params = setup(env, companies_per_run=2, recheck_hours=24.0)
     params["views"] = ["india", "overseas", "remote"]

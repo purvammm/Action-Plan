@@ -369,6 +369,7 @@ class PeopleSearch:
         self.lease = lease
         budget = {"tasks": max_tasks if max_tasks is not None else 10 ** 9,
                   "deadline": time.monotonic() + max_seconds if max_seconds else None}
+        self._meter = (time.monotonic(), getattr(self.fetcher, "bytes_received", 0), getattr(self.fetcher, "requests_made", 0))
         try:
             while True:
                 ctl = self._control(run_id)
@@ -377,6 +378,12 @@ class PeopleSearch:
                 self._maybe_plan_stage2(run_id, p)
                 stage = self._next_stage(run_id)
                 if stage is None:
+                    # Nothing of ours is in flight here, so a task still marked 'running' was left by a stopped process.
+                    with self._tx() as c:
+                        orphans = c.execute("UPDATE search_tasks SET state='queued', claimed_by=NULL WHERE run_id=? AND "
+                                            "state='running'", (run_id,)).rowcount
+                    if orphans:
+                        continue
                     waiting = self.db.one("SELECT COUNT(*) AS n, MIN(next_at) AS nxt FROM search_tasks WHERE run_id=? AND "
                                           "state='queued'", (run_id,))
                     if waiting and waiting["n"]:
@@ -388,6 +395,18 @@ class PeopleSearch:
                     return r
         finally:
             self.lease = None
+            self._record_usage(run_id)
+
+    def _record_usage(self, run_id: str) -> None:
+        """Add bytes, requests and worker time since the last record (after every task, so a crash loses little)."""
+        m = getattr(self, "_meter", None)
+        if not m:
+            return
+        now_b, now_r = getattr(self.fetcher, "bytes_received", 0), getattr(self.fetcher, "requests_made", 0)
+        t = time.monotonic()
+        self.db.execute("UPDATE runs SET fetch_bytes=fetch_bytes+?, fetch_requests=fetch_requests+?, busy_seconds=busy_seconds+? "
+                        "WHERE id=?", (now_b - m[1], now_r - m[2], round(t - m[0], 3), run_id))
+        self._meter = (t, now_b, now_r)
 
     def _maybe_plan_stage2(self, run_id: str, p: dict) -> None:
         live = self.db.one("SELECT SUM(CASE WHEN state IN ('queued','running') AND (next_at IS NULL OR next_at <= ?) "
@@ -509,6 +528,7 @@ class PeopleSearch:
     def _heartbeat(self, run_id: str) -> None:
         from ..cloud import RUN_LEASE_SECONDS
 
+        self._record_usage(run_id)
         now = clock.now()
         if self.lease is None:   # desktop and command-line runs: a heartbeat lets a stopped process be noticed
             self.db.execute("UPDATE runs SET heartbeat_at=? WHERE id=?", (clock.iso(now), run_id))
@@ -1210,7 +1230,10 @@ class PeopleSearch:
                 blocked.append(f"crawl {r['target'][:60]}: robots.txt disallowed every page")
         fresh = self.fresh_skipped(run_id, p) if status != "cancelled" else 0
         merged = self.db.scalar("SELECT COUNT(*) FROM merge_log WHERE run_id=?", (run_id,)) or 0
+        cost = self.db.one("SELECT fetch_bytes, fetch_requests, busy_seconds FROM runs WHERE id=?", (run_id,)) or {}
         detail = {"new_people": totals.get("new_people", 0), "refreshed_people": totals.get("refreshed_people", 0),
+                  "bytes_downloaded": cost.get("fetch_bytes", 0), "requests": cost.get("fetch_requests", 0),
+                  "worker_seconds": cost.get("busy_seconds", 0),
                   "companies_checked": fetched, "fresh_skipped": fresh, "duplicates_merged": merged,
                   "blocked": blocked[:5], "blocked_count": len(blocked), "quota": quota[:5], "quota_count": len(quota),
                   "failed": failed[:5], "failed_count": len(failed)}

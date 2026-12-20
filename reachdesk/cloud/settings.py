@@ -107,6 +107,7 @@ def keystore(cfg: CloudConfig, role: str):
     from ..security.keys import KeyStore
 
     private = {}
-    if cfg.key_dir is not None and role in ("discovery", "approval"):
-        private[role] = cfg.key_dir
+    if role in ("discovery", "approval"):
+        # The installer's layout: <keys>/public, <keys>/discovery (rd-disc only), <keys>/approval (rd-web only).
+        private[role] = cfg.key_dir or (Path(cfg.keys_public).parent / role)
     return KeyStore(cfg.keys_public, use_keyring=False, private_dirs=private, manage_dir=False)

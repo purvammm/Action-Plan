@@ -5,11 +5,26 @@ for (const name of ["append", "replaceChildren"]) {
   const orig = Element.prototype[name];
   Element.prototype[name] = function (...kids) { return orig.apply(this, kids.flat(Infinity).filter(k => k !== null && k !== undefined && k !== false)); };
 }
-const S = { csrf: null, view: "find", sel: new Set(), focus: 0, tz: "Asia/Kolkata", jobsFilter: {}, peopleFilter: {},
-  findFilter: { view: "", page: 1 }, findSel: new Set(), remoteFilter: { page: 1 }, findForm: null };
-const VIEWS = [["find", "Find people"], ["remote", "Remote from India"], ["today", "Today"], ["people", "People"],
-  ["drafts", "Draft studio"], ["review", "Review & schedule"], ["conversations", "Conversations"], ["results", "Results"],
-  ["jobs", "Job search (optional)"], ["settings", "Settings"]];
+const S = { csrf: null, view: "home", sel: new Set(), focus: 0, tz: "Asia/Kolkata", jobsFilter: {}, peopleFilter: {},
+  findFilter: { view: "", page: 1 }, findSel: new Set(), remoteFilter: { page: 1 }, findForm: null, mode: "local",
+  win: { window: "since_last_visit" }, historyFilter: { page: 1 }, offline: false, lastSync: null };
+const VIEWS = [["home", "Home"], ["find", "Find people"], ["searches", "Saved searches"], ["review", "Review & schedule"],
+  ["history", "Sent history"], ["conversations", "Conversations"], ["people", "People"], ["drafts", "Draft studio"],
+  ["remote", "Remote from India"], ["results", "Results"], ["today", "Sending today"], ["jobs", "Job search (optional)"],
+  ["settings", "Settings"]];
+// Phone tab bar: the four things you do most, plus everything else under More.
+const TABS = [["home", "Home", "M3 11l9-7 9 7v9a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"],
+  ["find", "Find", "M11 4a7 7 0 1 1 0 14 7 7 0 0 1 0-14zm9 16l-4.3-4.3"],
+  ["review", "Review", "M4 5h16v11H7l-3 3zM8 9h8M8 12h5"],
+  ["history", "Sent", "M3 12l18-8-7 18-3-7-8-3z"],
+  ["more", "More", "M5 12h.01M12 12h.01M19 12h.01"]];
+const ICON_PLANE = "M3 12l18-8-7 18-3-7-8-3z";
+function svgIcon(d, stroke) {
+  const ns = "http://www.w3.org/2000/svg", svg = document.createElementNS(ns, "svg"), path = document.createElementNS(ns, "path");
+  svg.setAttribute("viewBox", "0 0 24 24"); svg.setAttribute("fill", "none"); svg.setAttribute("stroke", stroke || "currentColor");
+  svg.setAttribute("stroke-width", "2"); svg.setAttribute("stroke-linecap", "round"); svg.setAttribute("stroke-linejoin", "round");
+  path.setAttribute("d", d); svg.appendChild(path); return svg;
+}
 const TRACKS = ["software", "qa", "support", "data", "training"];
 const TRACK_LABEL = { software: "Software", qa: "QA & testing", support: "Tech support", data: "Data & analytics", training: "Training" };
 const LABELS = { india_supported: "India explicitly supported", worldwide: "Worldwide stated", india_unclear: "India eligibility unclear", india_excluded: "India excluded" };
@@ -44,22 +59,44 @@ const fmt = (iso) => { if (!iso) return "—"; try { return new Date(iso).toLoca
 const stateChip = (s) => chip(s, { published: "ok", confirmed: "ok", needs_review: "warn", no_email: "", blocked: "bad" }[s] || "");
 const eligChip = (s) => chip(s, { eligible: "ok", stretch: "warn", uncertain: "warn", mismatch: "bad" }[s] || "");
 
-async function api(path, body) {
+async function api(path, body, retried) {
   const opt = body === undefined ? { credentials: "same-origin" } : {
     method: "POST", credentials: "same-origin",
-    headers: { "Content-Type": "application/json", "X-ReachDesk-CSRF": S.csrf }, body: JSON.stringify(body)
+    headers: { "Content-Type": "application/json", "X-ReachDesk-CSRF": S.csrf || "" }, body: JSON.stringify(body)
   };
-  const r = await fetch(path, opt);
+  let r;
+  try { r = await fetch(path, opt); } catch (e) {
+    markOffline();
+    throw new Error(body === undefined ? "No connection: showing what was loaded before." : "No connection: nothing was changed on the server. Try again when you are online.");
+  }
+  markOnline();
   const data = await r.json().catch(() => ({}));
+  // Cloud mode: a sensitive action needs a fresh passkey check, or the session ended. Ask, then retry once,
+  // without leaving the page, so your place in a review list is kept.
+  if (r.status === 401 && S.mode === "cloud" && !retried) {
+    if (data.reauth) { await reauthFlow(); return api(path, body, true); }
+    if (data.signin) { await signinOverlay(); return api(path, body, true); }
+  }
   if (!r.ok) throw new Error(data.error || ("HTTP " + r.status));
   return data;
 }
+function markOffline() {
+  if (S.offline) return; S.offline = true;
+  const m = document.getElementById("main"); const b = h("div", { class: "stale", id: "staleBanner" },
+    "Offline. What you see may be out of date" + (S.lastSync ? ` (last updated ${fmt(S.lastSync)})` : "") + ". Approvals and pauses need a connection.");
+  m.prepend(b);
+}
+function markOnline() { S.lastSync = new Date().toISOString(); if (!S.offline) return; S.offline = false; const b = document.getElementById("staleBanner"); if (b) b.remove(); }
 function toast(msg) {
   const t = document.getElementById("toast"); t.textContent = msg; t.className = "toast show";
   clearTimeout(toast._t); toast._t = setTimeout(() => { t.className = "toast"; }, 4200);
 }
-async function act(fn, okMsg) {
+async function act(fn, okMsg, btn) {
+  // One tap = one request: the button is disabled until the server answers (no double approvals or pauses).
+  const b = btn || (document.activeElement && document.activeElement.tagName === "BUTTON" ? document.activeElement : null);
+  if (b) { if (b.dataset.busy) return; b.dataset.busy = "1"; b.disabled = true; b.classList.add("busy"); }
   try { const r = await fn(); if (okMsg) toast(okMsg); return r; } catch (e) { toast("⚠ " + e.message); throw e; }
+  finally { if (b) { delete b.dataset.busy; b.disabled = false; b.classList.remove("busy"); } }
 }
 function openDrawer(node) {
   const d = document.getElementById("drawer"), b = document.getElementById("drawerBody");
@@ -85,21 +122,50 @@ function select(options, value, onchange) {
 
 // ------------------------------------------------------------------------------------------- shell
 async function boot() {
-  const s = await api("/api/session"); S.csrf = s.csrf; S.tz = s.user_timezone || "Asia/Kolkata";
+  const logo = document.getElementById("logo"); if (logo && !logo.firstChild) logo.append(svgIcon(ICON_PLANE, "#fff"));
+  // Ask first whether we are signed in (this never fails with 401), then load the session.
+  const st = await rawGet("/api/auth/status").catch(() => null);
+  if (st && typeof st.owner === "boolean" && !st.signed_in) { S.mode = "cloud"; await signinScreen(st); return boot(); }
+  if (st && st.mode === "local" && !st.signed_in) throw new Error("not signed in");
+  const s = await rawGet("/api/session").catch(() => null);
+  if (!s) throw new Error("not signed in");
+  S.csrf = s.csrf; S.tz = s.user_timezone || "Asia/Kolkata"; S.mode = s.mode || "local"; S.session = s;
   document.getElementById("drawerClose").addEventListener("click", closeDrawer);
-  document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeDrawer(); });
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape") { closeDrawer(); closeModal(); } });
   document.getElementById("pauseBtn").addEventListener("click", togglePause);
   const nav = document.getElementById("nav");
   VIEWS.forEach(([id, label]) => nav.append(h("button", { type: "button", "data-v": id, onclick: () => go(id) }, label)));
-  const raw = location.hash.replace("#", ""); const hash = raw === "discover" ? "jobs" : raw; go(VIEWS.some(v => v[0] === hash) ? hash : "find");
+  const tb = document.getElementById("tabbar");
+  TABS.forEach(([id, label, d]) => tb.append(h("button", { type: "button", "data-t": id, onclick: () => id === "more" ? moreSheet() : go(id) }, svgIcon(d), label)));
+  const raw = location.hash.replace("#", ""); const hash = raw === "discover" ? "jobs" : raw;
+  go(VIEWS.some(v => v[0] === hash) ? hash : (sessionStorage.getItem("rd_view") || "home"));
   window.addEventListener("hashchange", () => { const v = location.hash.replace("#", ""); if (v !== S.view && VIEWS.some(x => x[0] === v)) go(v); });
-  refreshStatus(); setInterval(refreshStatus, 20000);
+  // Refresh when you come back to the app (the phone may have slept), never on a timer that could hide changes.
+  document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") { refreshStatus(); if (["home", "searches"].includes(S.view)) go(S.view, true); } });
+  window.addEventListener("online", () => { refreshStatus(); });
+  refreshStatus(); setInterval(refreshStatus, 30000);
 }
-async function go(v) {
-  S.view = v; location.hash = v;
+async function rawGet(path) {
+  const r = await fetch(path, { credentials: "same-origin" });
+  if (!r.ok) return null;
+  return r.json();
+}
+function moreSheet() {
+  const body = h("div", null, h("h2", null, "More"), h("div", { class: "list" },
+    VIEWS.filter(([id]) => !["home", "find", "review", "history"].includes(id)).map(([id, label]) =>
+      h("button", { class: "li", type: "button", onclick: () => { closeModal(); go(id); } }, h("span", { class: "grow title" }, label), "›"))),
+    h("div", { class: "row mt" }, h("button", { onclick: closeModal }, "Close")));
+  openModal(body);
+}
+function openModal(node) { const m = document.getElementById("modal"); document.getElementById("modalBody").replaceChildren(node); m.classList.add("open"); }
+function closeModal() { document.getElementById("modal").classList.remove("open"); }
+async function go(v, quiet) {
+  S.view = v; location.hash = v; try { sessionStorage.setItem("rd_view", v); } catch (e) { /* private mode */ }
   document.querySelectorAll("#nav button").forEach(b => b.classList.toggle("active", b.dataset.v === v));
-  const main = document.getElementById("main"); main.replaceChildren(h("p", { class: "muted" }, "Loading…"));
-  try { main.replaceChildren(await RENDER[v]()); } catch (e) { main.replaceChildren(h("p", { class: "card alert" }, "Could not load: " + e.message)); }
+  document.querySelectorAll("#tabbar button").forEach(b => b.classList.toggle("active", b.dataset.t === v || (b.dataset.t === "more" && !TABS.some(t => t[0] === v))));
+  const main = document.getElementById("main"); if (!quiet) main.replaceChildren(h("p", { class: "muted" }, "Loading…"));
+  try { main.replaceChildren(await RENDER[v]()); if (S.offline) { S.offline = false; markOffline(); } }
+  catch (e) { if (!quiet) main.replaceChildren(h("p", { class: "card alert" }, "Could not load: " + e.message)); }
   // Move focus for keyboard and screen-reader users without letting the browser scroll the heading
   // under the sticky navigation bar.
   main.focus({ preventScroll: true }); window.scrollTo(0, 0);
@@ -110,9 +176,9 @@ async function refreshStatus() {
     const t = await api("/api/today"); STATUS = t;
     const st = document.getElementById("status");
     st.replaceChildren(
-      h("span", { class: "pill " + (t.gmail.live_mode ? "live" : "") }, t.gmail.live_mode ? "LIVE mode" : "Simulation mode"),
+      h("span", { class: "pill " + (t.gmail.live_mode ? "live" : "") }, t.gmail.live_mode ? "LIVE mode" : "Simulation"),
       h("span", { class: "pill" }, "Gmail: " + (t.gmail.account || "not connected")),
-      h("span", { class: "pill " + (t.scheduler.running ? "ok" : "warn") }, t.scheduler.running ? `Sender running (${t.scheduler.mode})` : "Sender stopped"),
+      h("span", { class: "pill " + (t.scheduler.running ? "ok" : "warn") }, t.scheduler.running ? `Sender on (${t.scheduler.mode})` : "Sender stopped"),
       t.scheduler.next_due_at ? h("span", { class: "pill" }, "Next due " + fmt(t.scheduler.next_due_at)) : null,
       t.unknown ? h("span", { class: "pill warn" }, t.unknown + " unknown — check Sent") : null);
     const pb = document.getElementById("pauseBtn");
@@ -124,7 +190,8 @@ async function togglePause() {
   const paused = STATUS && STATUS.pause.paused;
   if (!paused || confirm("Resume sending? Items still need valid windows and every check again.")) {
     await act(() => api("/api/controls/pause", { on: !paused, reason: paused ? "resumed by you" : "paused by you" }),
-      paused ? "Sending resumed" : "All sending paused. Messages already handed to Gmail cannot be recalled.");
+      paused ? "Sending resumed (confirmed by the server)" : "All sending paused (confirmed by the server). Messages already handed to Gmail cannot be recalled.",
+      document.getElementById("pauseBtn"));
     refreshStatus();
   }
 }
@@ -197,18 +264,29 @@ RENDER.find = async () => {
     ...["hunter", "apollo_search", "apollo_enrich", "snov", "search_api"].map(id => [id, `${(conn[id] || {}).label || id} — ${(conn[id] || {}).detail || ""}`, (conn[id] || {}).terms])];
   const domains = h("textarea", { class: "short", placeholder: "Optional: company domains or URLs, one per line (bulk input). Leave empty to search directories and the registry." });
   const run = sum.run;
+  const interval = select([["360", "every 6 hours"], ["180", "every 3 hours"], ["720", "every 12 hours"], ["1440", "once a day"], ["60", "every hour"]], "360", () => {});
+  const sname = h("input", { placeholder: "Name (optional)", size: 22, "aria-label": "Name this search" });
+  const params = () => ({ fields: [...F.fields], roles: [...F.roles], countries: [...F.countries], views: [...F.views], contact_types: [...F.types],
+    sources: [...F.sources].filter(usable), force: F.force, domains: domains.value.split("\n").map(x => x.trim()).filter(Boolean) });
+  const save = async (repeat, btn) => {
+    if (F.include_jobs) {   // job listings are a separate, optional feature: a one-off run, never a schedule
+      await act(() => api("/api/find/run", { ...params(), include_jobs: true }), "Search with job listings started. Nothing is drafted or sent.", btn);
+      return setTimeout(() => go("find"), 1200);
+    }
+    await act(() => api("/api/schedules", { params: params(), name: sname.value || null, repeat, interval_minutes: parseInt(interval.value, 10), run_now: true }),
+      repeat ? "Saved. It runs now on the server and then on schedule. You can close this page." : "Running once on the server. You can close this page.", btn);
+    go("searches");
+  };
   const runBox = h("div", { class: "card" },
     h("div", { class: "row" },
-      h("button", { class: "primary", onclick: async () => {
-        const body = { fields: [...F.fields], roles: [...F.roles], countries: [...F.countries], views: [...F.views], contact_types: [...F.types],
-          sources: [...F.sources].filter(usable), include_jobs: F.include_jobs, force: F.force,
-          domains: domains.value.split("\n").map(x => x.trim()).filter(Boolean) };
-        const r = await act(() => api("/api/find/run", body), "People search started in its own process. Nothing is drafted or sent.");
-        setTimeout(() => go("find"), 1500); } }, "Run search"),
+      h("button", { class: "primary", onclick: (e) => save(false, e.currentTarget) }, "Run once"),
+      h("button", { class: "primary", onclick: (e) => save(true, e.currentTarget) }, "Run now and repeat"), interval, sname),
+    h("p", { class: "muted small" }, "Searches run on the server, not in this page: close it whenever you like. New people always wait for your review; a search never drafts, approves or sends."),
+    h("div", { class: "row" },
       run && run.status === "running" ? h("button", { onclick: () => act(() => api("/api/find/pause", { run_id: run.id }), "Pause requested").then(() => setTimeout(() => go("find"), 1200)) }, "Pause") : null,
       run && ["paused", "partial"].includes(run.status) ? h("button", { onclick: () => act(() => api("/api/find/resume", { run_id: run.id }), "Resumed").then(() => setTimeout(() => go("find"), 1200)) }, "Resume") : null,
       h("label", { class: "small" }, h("input", { type: "checkbox", checked: F.force, onchange: (e) => { F.force = e.target.checked; } }), " re-check companies checked recently"),
-      h("label", { class: "small", title: o.job_search_enabled ? "" : "Turn on job search first (Job search page)" }, h("input", { type: "checkbox", disabled: !o.job_search_enabled, checked: F.include_jobs, onchange: (e) => { F.include_jobs = e.target.checked; } }), " also search job listings (optional, off by default)")),
+      S.mode === "cloud" ? null : h("label", { class: "small", title: o.job_search_enabled ? "" : "Turn on job search first (Job search page)" }, h("input", { type: "checkbox", disabled: !o.job_search_enabled, checked: F.include_jobs, onchange: (e) => { F.include_jobs = e.target.checked; } }), " also search job listings (optional, off by default)")),
     run ? h("div", { class: "small" }, `Last search: ${run.status} · started ${fmt(run.started_at)}${run.finished_at ? " · finished " + fmt(run.finished_at) : ""}. ${run.report || ""}`) : h("div", { class: "muted small" }, "No search yet."),
     sum.child && sum.child.running ? h("div", { class: "small" }, "The search is running now. This page does not refresh by itself: reopen Find people to see progress.") : null,
     sum.tasks.length ? h("details", null, h("summary", null, "Task progress"), table([["Task", x => x.kind], ["State", x => x.state], ["Count", x => String(x.n)]], sum.tasks)) : null);
@@ -789,6 +867,7 @@ RENDER.settings = async () => {
       h("label", { class: "small" }, h("input", { type: "checkbox", checked: !!p.user_confirmed_at, onchange: (e) => act(() => api(`/api/policies/${p.region}/confirm`, { confirmed: e.target.checked }), "Saved") }), " I have read this note and the linked sources"))));
   // connection
   const gs = await api("/api/gmail/status");
+  if (S.mode === "cloud") { const bk = await api("/api/backups"); box.insertBefore(cloudSettings(gs, bk), box.children[1] || null); } else
   box.append(h("h2", null, "Gmail connection and live mode"),
     h("div", { class: "card" }, h("div", null, "Account: " + (gs.account || "not connected")), h("div", { class: "small" }, "Scopes: " + (gs.scopes.join(", ") || "none")),
       h("div", { class: "small" }, "OS credential store available: " + (gs.secure_store ? "yes" : "NO — persistent sending stays disabled")),
@@ -828,4 +907,367 @@ function fileB64(file) {
   return new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(String(r.result).split(",")[1] || ""); r.onerror = rej; r.readAsDataURL(file); });
 }
 
-boot().catch(e => { document.getElementById("main").replaceChildren(h("p", { class: "card alert" }, "Not signed in. Open ReachDesk with the sign-in link printed by the launcher. (" + e.message + ")")); });
+
+// ================================================================================================ sign-in (cloud)
+// Passkeys: the browser and the phone do the cryptography; this page only moves base64url values around.
+const b64uToBuf = (str) => { let t = String(str).replace(/-/g, "+").replace(/_/g, "/"); while (t.length % 4) t += "=";
+  const bin = atob(t), out = new Uint8Array(bin.length); for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i); return out.buffer; };
+const bufToB64u = (buf) => { const b = new Uint8Array(buf); let t = ""; for (let i = 0; i < b.length; i++) t += String.fromCharCode(b[i]);
+  return btoa(t).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, ""); };
+function credJSON(c) {
+  const r = c.response, out = { id: c.id, rawId: bufToB64u(c.rawId), type: c.type, authenticatorAttachment: c.authenticatorAttachment || null,
+    clientExtensionResults: c.getClientExtensionResults ? c.getClientExtensionResults() : {}, response: { clientDataJSON: bufToB64u(r.clientDataJSON) } };
+  if (r.attestationObject) { out.response.attestationObject = bufToB64u(r.attestationObject); out.response.transports = r.getTransports ? r.getTransports() : []; }
+  if (r.authenticatorData) { out.response.authenticatorData = bufToB64u(r.authenticatorData); out.response.signature = bufToB64u(r.signature);
+    out.response.userHandle = r.userHandle ? bufToB64u(r.userHandle) : null; }
+  return out;
+}
+async function passkeyCreate(o) {
+  const pk = { ...o, challenge: b64uToBuf(o.challenge), user: { ...o.user, id: b64uToBuf(o.user.id) },
+    excludeCredentials: (o.excludeCredentials || []).map(c => ({ ...c, id: b64uToBuf(c.id) })) };
+  return credJSON(await navigator.credentials.create({ publicKey: pk }));
+}
+async function passkeyGet(o) {
+  const pk = { ...o, challenge: b64uToBuf(o.challenge), allowCredentials: (o.allowCredentials || []).map(c => ({ ...c, id: b64uToBuf(c.id) })) };
+  return credJSON(await navigator.credentials.get({ publicKey: pk }));
+}
+async function authPost(path, body) {
+  const r = await fetch(path, { method: "POST", credentials: "same-origin", headers: { "Content-Type": "application/json", "X-ReachDesk-CSRF": S.csrf || "" }, body: JSON.stringify(body || {}) });
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(data.error || ("HTTP " + r.status));
+  return data;
+}
+function authCard(...kids) {
+  return h("div", { class: "auth-wrap" }, h("div", { class: "auth-card" }, h("div", { class: "mark" }, svgIcon(ICON_PLANE, "#fff")), ...kids));
+}
+function showRecoveryCodes(codes, done) {
+  const text = codes.join("\n");
+  const file = () => { const a = document.createElement("a"); a.href = URL.createObjectURL(new Blob(["ReachDesk recovery codes (each works once)\n\n" + text + "\n"], { type: "text/plain" }));
+    a.download = "reachdesk-recovery-codes.txt"; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 2000); };
+  return authCard(h("h1", null, "Save your recovery codes"),
+    h("p", { class: "muted" }, "If you lose this phone, each code signs you in once so you can add a new passkey. They are shown only now."),
+    h("div", { class: "codes" }, codes.map(c => h("div", { class: "code" }, c))),
+    h("div", { class: "stack" }, h("button", { onclick: file }, "Save as a file (Files app)"),
+      h("button", { onclick: () => navigator.clipboard && navigator.clipboard.writeText(text).then(() => toast("Copied")) }, "Copy"),
+      h("button", { class: "primary", onclick: done }, "I saved them")));
+}
+// Shown instead of the app when nobody is signed in. Resolves once a session cookie is set.
+function signinScreen(st) {
+  return new Promise((resolve) => {
+    const root = document.getElementById("app"); const keep = root.cloneNode(true);
+    const done = () => { root.replaceWith(keep); resolve(); };
+    const trusted = h("input", { type: "checkbox" });
+    const msg = h("p", { class: "small", role: "alert" });
+    const fail = (e) => { msg.textContent = e && e.name === "NotAllowedError" ? "Cancelled. Try again when ready." : ("⚠ " + (e.message || e)); };
+    const signIn = async (btn) => { msg.textContent = ""; btn.disabled = true;
+      try { const b = await authPost("/api/auth/login/begin"); const cred = await passkeyGet(b.options);
+        await authPost("/api/auth/login/finish", { credential: cred, trusted: trusted.checked, label: navigator.platform || "" }); done(); }
+      catch (e) { fail(e); } finally { btn.disabled = false; } };
+    const recovery = () => { const code = h("input", { placeholder: "XXXX-XXXX-XXXX", autocomplete: "one-time-code" });
+      root.replaceChildren(authCard(h("h1", null, "Use a recovery code"), h("p", { class: "muted" }, "Signs you in for one hour so you can add a new passkey (Settings → Sign-in)."),
+        h("div", { class: "stack" }, code, h("button", { class: "primary", onclick: async () => { try { await authPost("/api/auth/recovery", { code: code.value }); done(); } catch (e) { fail(e); } } }, "Sign in"),
+          h("button", { class: "ghost", onclick: () => location.reload() }, "Back")), msg)); };
+    const enroll = () => { const code = h("input", { placeholder: "Enrollment code from the server console", autocomplete: "one-time-code" });
+      root.replaceChildren(authCard(h("h1", null, "Set up this ReachDesk"),
+        h("p", { class: "muted" }, "Enter the one-time code from the server console (reachdesk-admin enroll-code), then create a passkey on this phone. Face ID or Touch ID protects it; nothing to remember."),
+        h("div", { class: "stack" }, code, h("label", { class: "small" }, trusted, " This is my own phone: keep me signed in for 30 days"),
+          h("button", { class: "primary", onclick: async (e) => { const btn = e.currentTarget; btn.disabled = true; msg.textContent = "";
+            try { const b = await authPost("/api/auth/enroll/begin", { code: code.value }); const cred = await passkeyCreate(b.options);
+              const r = await authPost("/api/auth/enroll/finish", { credential: cred, label: "first passkey", trusted: trusted.checked });
+              if (r.recovery_codes) root.replaceChildren(showRecoveryCodes(r.recovery_codes, done)); else done(); }
+            catch (err) { fail(err); } finally { btn.disabled = false; } } }, "Create passkey"),
+          st.owner ? h("button", { class: "ghost", onclick: () => location.reload() }, "Back") : null), msg)); };
+    if (!st.owner) return enroll();
+    root.replaceChildren(authCard(h("h1", null, "ReachDesk"), h("p", { class: "muted" }, "Private. Sign in with your passkey."),
+      h("div", { class: "stack" }, h("button", { class: "primary", onclick: (e) => signIn(e.currentTarget) }, "Sign in with passkey"),
+        h("label", { class: "small" }, trusted, " This is my own device: keep me signed in for 30 days"),
+        h("button", { class: "ghost", onclick: recovery }, "Use a recovery code"), h("button", { class: "ghost", onclick: enroll }, "Use an enrollment code")),
+      msg, h("p", { class: "fine" }, "On a computer, choose the option to use a phone and scan the code with your iPhone. On a shared computer, leave the box unticked: the session ends after 30 minutes without use.")));
+  });
+}
+// Session ended while using the app: sign in again in a dialog, keeping the page and your place.
+function signinOverlay() {
+  return new Promise((resolve, reject) => {
+    const msg = h("p", { class: "small" });
+    openModal(h("div", null, h("h2", null, "Signed out"), h("p", { class: "muted small" }, "Your session ended. Sign in again to continue where you were."),
+      h("div", { class: "row" }, h("button", { class: "primary", onclick: async (e) => { const btn = e.currentTarget; btn.disabled = true;
+        try { const b = await authPost("/api/auth/login/begin"); const cred = await passkeyGet(b.options);
+          await authPost("/api/auth/login/finish", { credential: cred }); const s = await rawGet("/api/session"); S.csrf = s.csrf; closeModal(); resolve(); }
+        catch (err) { msg.textContent = "⚠ " + (err.message || err); btn.disabled = false; } } }, "Sign in with passkey"),
+        h("button", { onclick: () => { closeModal(); reject(new Error("not signed in")); } }, "Cancel")), msg));
+  });
+}
+// A sensitive action needs a passkey check within the last few minutes.
+function reauthFlow() {
+  return new Promise((resolve, reject) => {
+    const msg = h("p", { class: "small" });
+    openModal(h("div", null, h("h2", null, "Confirm it's you"), h("p", { class: "muted small" }, "Approvals, live mode, exports, restores, Gmail and settings changes need a fresh passkey check. Pausing never does."),
+      h("div", { class: "row" }, h("button", { class: "primary", onclick: async (e) => { const btn = e.currentTarget; btn.disabled = true;
+        try { const b = await authPost("/api/auth/reauth/begin"); const cred = await passkeyGet(b.options); await authPost("/api/auth/reauth/finish", { credential: cred }); closeModal(); resolve(); }
+        catch (err) { msg.textContent = "⚠ " + (err.message || err); btn.disabled = false; } } }, "Continue with passkey"),
+        h("button", { onclick: () => { closeModal(); reject(new Error("not confirmed")); } }, "Cancel")), msg));
+  });
+}
+
+// ================================================================================================ home
+const OUTCOME = { new_people: ["New people found", "ok"], nothing_new: ["Nothing new", ""], fresh: ["Still within the freshness interval", ""],
+  source_blocked: ["Source blocked", "bad"], quota_exhausted: ["Provider credits used up", "warn"], failed: ["Failed", "bad"], cancelled: ["Cancelled", ""], paused: ["Paused", "warn"] };
+const outcomeChip = (o) => { const x = OUTCOME[o] || [o || "running", "warn"]; return h("span", { class: "badge " + x[1] }, x[0]); };
+const WINDOWS = [["since_last_visit", "Since last visit"], ["today", "Today"], ["7d", "7 days"], ["all", "All time"], ["custom", "Dates…"]];
+function tile(n, label, metric, cls) {
+  return h("button", { class: "tile " + (n ? (cls || "") : "zero"), type: "button", onclick: () => openRecords(metric, label) },
+    h("span", { class: "n" }, String(n ?? 0)), h("span", { class: "l" }, label));
+}
+async function openRecords(metric, label) {
+  const w = S.win;
+  const d = await api("/api/activity/records?" + qs({ metric, window: w.window, from: w.from, to: w.to }));
+  const rows = d.rows || [];
+  const line = (r) => {
+    if (d.kind === "people" || d.kind === "held") return h("div", { class: "li", onclick: () => openPerson(r.contact_id) }, h("div", { class: "grow" }, h("div", { class: "title" }, r.name || "—"),
+      h("div", { class: "muted small" }, [r.title, r.company, r.country].filter(Boolean).join(" · ")), d.kind === "held" ? h("div", { class: "small" }, (r.reasons || []).map(x => chip(x, "warn"))) : null),
+      r.email_class ? classChip(r.email_class) : null);
+    if (d.kind === "items") return h("div", { class: "li", onclick: () => openHistoryItem(r.item_id) }, h("div", { class: "grow" }, h("div", { class: "title" }, r.subject),
+      h("div", { class: "muted small" }, `${r.person || ""} · ${r.company || ""} · ${r.mode} · ${fmt(r.dispatched_at || r.updated_at)}`)), stateBadge(r.state));
+    if (d.kind === "runs") return h("div", { class: "li", onclick: () => openRun(r.id) }, h("div", { class: "grow" }, h("div", { class: "title" }, r.schedule || "One-off search"),
+      h("div", { class: "muted small" }, `${fmt(r.finished_at || r.queued_at)} · ${(r.outcome_detail || {}).new_people || 0} new`)), outcomeChip(r.outcome));
+    if (d.kind === "companies") return h("div", { class: "li" }, h("div", { class: "grow" }, h("div", { class: "title" }, r.company), h("div", { class: "muted small" }, `${r.official_domain || ""} · checked ${fmt(r.at)}`)));
+    return h("div", { class: "li", onclick: r.contact_id ? () => openPerson(r.contact_id) : null }, h("div", { class: "grow" },
+      h("div", { class: "title" }, r.name || r.address || r.src_name || r.kind || "—"),
+      h("div", { class: "muted small" }, [r.company, r.address, r.source_kind, r.kind, r.detail && String(r.detail).slice(0, 80), fmt(r.at)].filter(Boolean).join(" · "))));
+  };
+  openDrawer(h("div", null, h("h2", null, label), h("p", { class: "muted small" }, `${d.window.label} · ${rows.length} shown`),
+    rows.length ? h("div", { class: "list" }, rows.map(line)) : h("p", { class: "muted" }, "Nothing in this period.")));
+}
+const STATE_LABEL = { accepted: ["Accepted", "ok"], unknown_check_sent: ["Unknown — check Sent", "warn"], failed_not_sent: ["Failed (not sent)", "bad"],
+  withheld: ["Skipped (held back)", "warn"], cancelled: ["Cancelled", ""], expired: ["Expired", ""], missed_needs_review: ["Missed window", "warn"],
+  scheduled: ["Scheduled", ""], pending_approval: ["Awaiting approval", ""], dispatching: ["Sending", "warn"], not_sent_confirmed: ["Not sent", ""] };
+const stateBadge = (st) => { const x = STATE_LABEL[st] || [st, ""]; return h("span", { class: "badge " + x[1] }, x[0]); };
+
+function tileGroup(title, note, tiles, emptyText) {
+  const allZero = tiles.every(t => t.classList.contains("zero"));
+  const grid = h("div", { class: "tiles" }, tiles);
+  const head = h("div", { class: "section-title" }, h("h2", null, title), h("span", { class: "muted small" }, note));
+  if (!allZero) return h("div", null, head, grid);
+  const more = h("button", { class: "ghost small", onclick: () => { more.replaceWith(grid); } }, "Show the counts");
+  return h("div", null, head, h("div", { class: "card flat row" }, h("span", { class: "muted grow" }, emptyText), more));
+}
+function setupCard(a) {
+  const st = a.setup || {};
+  const steps = [
+    [st.saved_searches > 0, "Save a search with “Run now and repeat”", () => go("find")],
+    [!!st.reviewed_people, "Look at the people it found and decide who to write to", () => go("find")],
+    [S.mode !== "cloud" || st.recovery_key, "Create your backup recovery key (Settings → Backups)", () => go("settings")],
+    [!!st.gmail_connected, "Optional, later: connect Gmail (send-only) for live sending", () => go("settings")]];
+  if (steps.slice(0, 3).every(x => x[0])) return null;
+  return h("div", { class: "card mt" }, h("h3", null, "Getting started"),
+    h("div", { class: "list" }, steps.map(([done, text, fn]) => h("button", { class: "li", type: "button", onclick: fn },
+      h("span", { class: "dot " + (done ? "ok" : "") }), h("span", { class: "grow", style: null }, text), done ? h("span", { class: "badge ok" }, "done") : "›"))));
+}
+
+RENDER.home = async () => {
+  const w = S.win;
+  const a = await api("/api/activity?" + qs({ window: w.window, from: w.from, to: w.to }));
+  const hl = a.health, d = a.discovery, n = a.now, sd = a.sending;
+  const segs = h("div", { class: "seg", role: "tablist" }, WINDOWS.map(([id, label]) => h("button", { class: w.window === id ? "on" : "", type: "button", onclick: () => {
+    if (id === "custom") { const f = prompt("From date (YYYY-MM-DD)", new Date().toISOString().slice(0, 10)); if (!f) return; const t = prompt("To date (YYYY-MM-DD)", f) || f; S.win = { window: "custom", from: f, to: t }; }
+    else S.win = { window: id }; go("home"); } }, label)));
+  const svc = (name, label) => { const x = hl.services[name] || {}; const cls = x.status === "ok" ? "ok" : (x.status === "never" ? "" : "bad");
+    return h("div", { class: "svc" }, h("span", { class: "dot " + cls }), h("div", null, h("div", { class: "small", style: null }, label), h("div", { class: "muted small" }, x.status === "ok" ? `beat ${fmt(x.heartbeat_at)}` : (x.heartbeat_at ? `offline since ${fmt(x.heartbeat_at)}` : "not started")))); };
+  const disc = hl.discovery;
+  const warnings = (hl.warnings || []).concat((a.attention || []).map(x => ({ message: x.text, metric: x.metric })));
+  const last = disc.last_completed, nxt = disc.next_run;
+  return h("div", null,
+    h("section", { class: "hero" }, h("h1", null, a.window.label === "since your last visit" ? "Since your last visit" : a.window.label.replace(/^./, c => c.toUpperCase())),
+      h("div", { class: "sub" }, `${d.new_people} new ${d.new_people === 1 ? "person" : "people"} · ${d.companies_checked} companies checked · ${sd.gmail_accepted + sd.simulated} sent`, a.checkpoint ? ` · last visit ${fmt(a.checkpoint)}` : ""),
+      h("div", { class: "cta" }, h("button", { class: "primary", onclick: () => go("find") }, "Find people"),
+        h("button", { onclick: () => go("searches") }, "Saved searches"),
+        w.window === "since_last_visit" && a.checkpoint !== a.generated_at ? h("button", { onclick: async (e) => { await act(() => api("/api/activity/ack", { until: a.generated_at }), "Marked as seen: the next summary starts from now", e.currentTarget); go("home"); } }, "Mark as seen") : null)),
+    h("div", { class: "mt" }, segs),
+    setupCard(a),
+    warnings.length ? h("div", { class: "attention mt" }, warnings.map(x => h("div", { class: "item " + (["worker_offline", "sender_offline", "storage", "disk_low", "restore_lockdown"].includes(x.code) ? "bad" : ""),
+      onclick: x.metric ? () => openRecords(x.metric, x.message) : null }, h("span", { class: "dot " + (x.code === "discovery_paused" ? "" : "warn") }), h("span", null, x.message)))) : null,
+    tileGroup("Find people", last ? `last search ${fmt(last.finished_at)}` : "no search finished yet",
+      [tile(d.new_people, "new people", "new_people", "ok"), tile(d.distinct_people, "people found or re-checked (each once)", "distinct_people"),
+        tile(d.refreshed_people, "people re-checked", "refreshed_people"), tile(d.companies_checked, "companies checked", "companies_checked"),
+        tile(d.people_with_work_emails, "with a work email", "people_with_work_emails"), tile(d.distinct_addresses, "distinct addresses", "distinct_addresses"),
+        tile(d.duplicates_merged, "duplicates merged", "duplicates_merged"), tile(d.source_hits, "source hits (not people)", "source_hits"), tile(d.runs, "search runs", "runs")],
+      "No searches finished in this period."),
+    tileGroup("Waiting for you", "right now",
+      [tile(n.pending_decisions, "need your decision", "pending_decisions", "warn"), tile(n.eligible_recipients, "ready to draft", "eligible_recipients", "ok"),
+        tile(n.held, "held back (with reason)", "held"), tile(n.drafts_in_review, "drafts to review", "drafts_in_review"),
+        tile(n.approvals_pending, "frozen, awaiting approval", "approvals_pending"), tile(n.scheduled, "approved and scheduled", "scheduled")],
+      "Nothing is waiting for you."),
+    tileGroup("Sending", "accepted by Gmail is not delivered",
+      [tile(sd.simulated, "simulated", "simulated"), tile(sd.gmail_accepted, "accepted by Gmail", "gmail_accepted", "ok"),
+        tile(sd.uncertain, "unknown — check Sent", "uncertain", "warn"), tile(sd.failed, "failed (not sent)", "failed", "bad"), tile(sd.skipped, "skipped (held back)", "skipped"),
+        tile(sd.missed, "missed window", "missed", "warn"), tile(sd.cancelled, "cancelled", "cancelled"), tile(sd.expired, "expired", "expired"),
+        tile(sd.bounced, "bounces you recorded", "bounced", "bad"), tile(sd.replies, "replies you recorded", "replies", "ok")],
+      "Nothing was sent or attempted in this period."),
+    h("div", { class: "section-title" }, h("h2", null, "Server"), h("span", { class: "muted small" }, `checked ${fmt(hl.computed_at)}`)),
+    h("div", { class: "health" }, svc("discovery", "People search worker"), svc("sender", "Sender"), svc("tick", "Schedule timer"), svc("backup", "Backups"), svc("web", "Web")),
+    h("div", { class: "grid mt" },
+      h("div", { class: "card" }, h("h3", null, "Next search"), nxt ? h("div", null, nxt.name, h("div", { class: "muted small" }, fmt(nxt.next_due_at))) : h("div", { class: "muted" }, "No repeating search. Use “Run now and repeat”."),
+        disc.queue_age_seconds ? h("div", { class: "small mt" }, `Oldest waiting run: ${Math.round(disc.queue_age_seconds / 60)} min`) : null),
+      h("div", { class: "card" }, h("h3", null, "Backups"), hl.backup.last_ok_at ? h("div", null, `Last verified ${fmt(hl.backup.last_ok_at)}`, h("div", { class: "muted small" }, hl.backup.uploaded_at ? "Copy stored off this server" : "Only on this server so far")) : h("div", { class: "muted" }, "None yet (Settings → Backups)")),
+      h("div", { class: "card" }, h("h3", null, "Sending"), h("div", null, hl.sending.paused ? `Paused: ${hl.sending.pause_reason || ""}` : "Not paused"), h("div", { class: "muted small" }, hl.sending.live_mode ? "Live mode ON" : "Simulation only"),
+        hl.sending.next_due_at ? h("div", { class: "muted small" }, "Next due " + fmt(hl.sending.next_due_at)) : null)),
+    a.runs.length ? h("div", null, h("div", { class: "section-title" }, h("h2", null, "Search runs in this period")),
+      h("div", { class: "list" }, a.runs.map(r => h("div", { class: "li", onclick: () => openRun(r.id) }, h("div", { class: "grow" }, h("div", { class: "title" }, r.schedule || "One-off search"),
+        h("div", { class: "muted small" }, `${r.status} · ${fmt(r.finished_at || r.queued_at)} · ${(r.outcome_detail || {}).new_people || 0} new, ${(r.outcome_detail || {}).refreshed_people || 0} re-checked`)),
+        r.status === "finished" || r.status === "partial" ? outcomeChip(r.outcome) : h("span", { class: "badge warn" }, r.status))))) : null,
+    h("ul", { class: "muted small mt" }, a.notes.map(x => h("li", null, x))));
+};
+
+async function openRun(id) {
+  const r = await api("/api/runs/" + id);
+  const det = r.outcome_detail || {};
+  const people = r.people || [];
+  openDrawer(h("div", null, h("h2", null, r.schedule || "One-off search"), h("div", { class: "row" }, outcomeChip(r.outcome), h("span", { class: "muted small" }, `${r.status} · queued ${fmt(r.queued_at)} · finished ${fmt(r.finished_at)}`)),
+    h("div", { class: "kv mt" }, h("div", null, "New people"), h("div", null, String(det.new_people ?? "—")), h("div", null, "Re-checked"), h("div", null, String(det.refreshed_people ?? "—")),
+      h("div", null, "Companies checked"), h("div", null, String(det.companies_checked ?? "—")), h("div", null, "Skipped (fresh)"), h("div", null, String(det.fresh_skipped ?? "—")),
+      h("div", null, "Duplicates merged"), h("div", null, String(det.duplicates_merged ?? "—")), h("div", null, "Filters used"), h("div", { class: "small" }, `views ${(r.params.views || []).join(", ")} · countries ${(r.params.countries || []).join(", ") || "all"} · search v${r.params.search_version || 1}`)),
+    (det.blocked || []).length ? h("div", { class: "card alert" }, h("h3", null, "Blocked sources"), h("ul", { class: "small" }, det.blocked.map(x => h("li", null, x)))) : null,
+    (det.quota || []).length ? h("div", { class: "card" }, h("h3", null, "Provider limits"), h("ul", { class: "small" }, det.quota.map(x => h("li", null, x)))) : null,
+    (r.problems || []).length ? h("details", null, h("summary", null, `Failed tasks (${r.problems.length})`), h("ul", { class: "small" }, r.problems.map(x => h("li", null, `${x.kind} ${x.target}: ${(x.result || {}).error || ""}`)))) : null,
+    h("h3", { class: "mt" }, `People in this run (${people.length})`),
+    people.length ? h("div", { class: "list" }, people.map(x => h("div", { class: "li", onclick: () => openPerson(x.contact_id) }, h("div", { class: "grow" }, h("div", { class: "title" }, x.name), h("div", { class: "muted small" }, `${x.title || ""} · ${x.company}`)),
+      h("span", { class: "badge " + (x.relation === "new" ? "ok" : "") }, x.relation === "new" ? "new" : "re-checked")))) : h("p", { class: "muted" }, "Nobody yet.")));
+}
+
+// ================================================================================================ saved searches
+RENDER.searches = async () => {
+  const d = await api("/api/schedules");
+  const rows = d.rows;
+  const act2 = (id, a, msg) => (e) => act(() => api(`/api/schedules/${id}/${a}`, {}), msg, e.currentTarget).then(() => go("searches"));
+  return h("div", null, h("h1", null, "Saved searches"),
+    h("p", { class: "lead" }, "Each saved search runs on the server at its interval, even with every browser closed. Missed runs (the server was off) are folded into one catch-up run. New people always wait for your review."),
+    h("div", { class: "row" }, h("button", { class: "primary", onclick: () => go("find") }, "New search"),
+      h("button", { class: d.discovery_paused ? "primary" : "", onclick: (e) => act(() => api("/api/controls/pause_discovery", { on: !d.discovery_paused }), d.discovery_paused ? "Searches resumed" : "All searches paused (sending is separate)", e.currentTarget).then(() => go("searches")) },
+        d.discovery_paused ? "Resume all searches" : "Pause all searches")),
+    rows.length ? h("div", { class: "list mt" }, rows.map(s => {
+      const ar = s.active_run, lr = s.last_result || {};
+      return h("div", { class: "card" },
+        h("div", { class: "row" }, h("h3", { class: "grow", style: null }, s.name), h("span", { class: "badge " + (s.state === "active" ? "ok" : (s.state === "paused" ? "warn" : "")) }, s.state),
+          s.repeat ? h("span", { class: "badge" }, `every ${s.interval_minutes >= 60 ? (s.interval_minutes / 60) + " h" : s.interval_minutes + " min"}`) : h("span", { class: "badge" }, "once")),
+        h("div", { class: "muted small" }, `views ${s.params.views.join(", ")} · countries ${s.params.countries.join(", ") || "all"} · up to ${s.params.limits.companies_per_run || "all"} companies per run`),
+        h("div", { class: "small mt" }, ar ? `Now: ${ar.status}${ar.progress.total ? ` (${ar.progress.done}/${ar.progress.total} tasks)` : ""}` : (s.repeat && s.state === "active" ? `Next run ${fmt(s.next_due_at)}${s.overdue ? " (overdue: is the server running?)" : ""}` : "No run waiting"),
+          lr.outcome ? h("span", null, " · last: ", outcomeChip(lr.outcome), ` ${lr.new_people || 0} new`) : null,
+          s.stop_after_current ? h("span", { class: "badge warn" }, "stops after this run") : null, s.paused_reason ? h("span", { class: "muted" }, ` (${s.paused_reason})`) : null),
+        h("div", { class: "row mt" }, h("button", { class: "primary", onclick: act2(s.id, "run_now", "Queued on the server") }, ar ? "Running…" : "Run now"),
+          s.state === "active" ? h("button", { onclick: act2(s.id, "pause", "Paused") }, "Pause") : h("button", { onclick: act2(s.id, "resume", "Resumed") }, "Resume"),
+          ar && !s.stop_after_current ? h("button", { onclick: act2(s.id, "stop_after", "Will stop after this run") }, "Stop after this run") : null,
+          h("button", { class: "danger", onclick: (e) => confirm("Cancel this saved search? A run in progress stops at its next step; past runs stay in history.") && act2(s.id, "cancel", "Cancelled")(e) }, "Cancel"),
+          s.recent_runs.length ? h("button", { class: "ghost", onclick: () => openRun(s.recent_runs[0].id) }, "Last run ›") : null));
+    })) : h("div", { class: "card mt" }, h("p", null, "No saved searches yet."), h("button", { class: "primary", onclick: () => go("find") }, "Find people")));
+};
+
+// ================================================================================================ sent history
+RENDER.history = async () => {
+  const f = S.historyFilter;
+  const d = await api("/api/history?" + qs(f));
+  const set = (k) => (v) => { S.historyFilter[k] = v; S.historyFilter.page = 1; go("history"); };
+  const q = h("input", { placeholder: "Search person, company, address or subject", value: f.q || "", class: "wide", onkeydown: (e) => { if (e.key === "Enter") set("q")(e.target.value); } });
+  return h("div", null, h("h1", null, "Sent history"), h("p", { class: "lead" }, d.note),
+    h("div", { class: "row" }, q),
+    h("details", { open: Object.keys(f).some(k => !["page", "q"].includes(k) && f[k]) ? true : null }, h("summary", null, "Filters"),
+    h("div", { class: "row mt" }, select([["", "any result"], ...Object.entries(STATE_LABEL).map(([k, v]) => [k, v[0]])], f.state, set("state")),
+      select([["", "simulation and live"], ["simulation", "simulation"], ["live", "live (Gmail)"]], f.mode, set("mode")),
+      h("input", { placeholder: "company", size: 12, value: f.company || "", onkeydown: (e) => { if (e.key === "Enter") set("company")(e.target.value); } }),
+      h("input", { placeholder: "role", size: 12, value: f.role || "", onkeydown: (e) => { if (e.key === "Enter") set("role")(e.target.value); } }),
+      h("input", { placeholder: "country (IN)", size: 8, value: f.country || "", onkeydown: (e) => { if (e.key === "Enter") set("country")(e.target.value.toUpperCase()); } }),
+      h("input", { type: "date", value: f.from ? f.from.slice(0, 10) : "", "aria-label": "from", onchange: (e) => set("from")(e.target.value ? e.target.value + "T00:00:00Z" : "") }),
+      h("input", { type: "date", value: f.to ? f.to.slice(0, 10) : "", "aria-label": "to", onchange: (e) => set("to")(e.target.value ? e.target.value + "T23:59:59Z" : "") }),
+      h("button", { onclick: () => { S.historyFilter = { page: 1 }; go("history"); } }, "Clear"))),
+    h("p", { class: "muted small mt" }, `${d.total} message(s) · page ${d.page} of ${d.pages || 1}`,
+      d.page > 1 ? h("button", { onclick: () => { S.historyFilter.page = d.page - 1; go("history"); } }, "‹ Prev") : null,
+      d.page < d.pages ? h("button", { onclick: () => { S.historyFilter.page = d.page + 1; go("history"); } }, "Next ›") : null),
+    d.rows.length ? h("div", { class: "list" }, d.rows.map(r => h("div", { class: "li", onclick: () => openHistoryItem(r.item_id) },
+      h("div", { class: "grow" }, h("div", { class: "title" }, r.subject), h("div", { class: "muted small" }, `To ${r.person || r.to_addr} · ${r.company || ""}${r.role ? " · " + r.role : ""}`),
+        h("div", { class: "muted small" }, `${r.mode === "live" ? "Gmail" : "Simulation"} · ${r.dispatched_at ? "handed over " + fmt(r.dispatched_at) : "window " + fmt(r.window_start_utc)}`)),
+      stateBadge(r.state)))) : h("p", { class: "muted" }, "No messages match."),
+    (d.imported || []).length ? h("div", null, h("h2", null, `Imported from your laptop (${d.imported.length})`), h("div", { class: "list" }, d.imported.map(r => h("div", { class: "li" },
+      h("div", { class: "grow" }, h("div", { class: "title" }, r.subject || "(subject not in the export)"), h("div", { class: "muted small" }, `${r.to_addr || ""} · ${r.mode || ""} · ${fmt(r.at)}`)), stateBadge(r.state))))) : null);
+};
+async function openHistoryItem(id) {
+  const r = await api("/api/history/" + id);
+  openDrawer(h("div", null, h("h2", null, r.subject), h("div", { class: "row" }, stateBadge(r.state), h("span", { class: "muted small" }, r.mode === "live" ? "Live (Gmail)" : "Simulation (nothing delivered)")),
+    h("div", { class: "kv mt" }, h("div", null, "To"), h("div", null, h("b", null, r.to_addr), ` (${r.person || ""}, ${r.company || ""})`), h("div", null, "From (account)"), h("div", null, r.from_addr),
+      h("div", null, "Approved"), h("div", null, fmt(r.approved_at)), h("div", null, "Window (you)"), h("div", null, `${r.window_start_utc_ist || ""} → ${r.window_end_utc_ist || ""}`),
+      h("div", null, "Window (them)"), h("div", null, `${r.window_start_utc_recipient || ""} → ${r.window_end_utc_recipient || ""} · ${r.tz_basis || ""}`),
+      h("div", null, "Handed to transport"), h("div", null, r.dispatched_at ? `${r.dispatched_at_ist} (${r.dispatched_at_recipient} for them)` : "not yet / never"),
+      h("div", null, "Result"), h("div", null, `${(STATE_LABEL[r.state] || [r.state])[0]}${r.state_reason ? " — " + r.state_reason : ""}`),
+      h("div", null, "Gmail message id"), h("div", { class: "small" }, r.provider_message_id || "—"),
+      h("div", null, "Final bytes"), h("div", { class: "small" }, r.raw_sha256 ? `sha256 ${r.raw_sha256.slice(0, 16)}… · ${r.raw_size} bytes · inspected before hand-off` : "—"),
+      h("div", null, "Attachment"), h("div", { class: "small" }, r.attachment_name ? `${r.attachment_name} · sha256 ${String(r.attachment_sha256).slice(0, 16)}… · ${r.attachment_size} bytes` : "none"),
+      h("div", null, "Address source"), h("div", null, ext(r.source_url, "sealed source"))),
+    h("h3", { class: "mt" }, "Approved message (exactly as sent)"), h("div", { class: "mail" }, `Subject: ${r.subject}\n\n${r.body}`),
+    h("div", { class: "row mt" }, h("button", { onclick: () => openPerson(r.contact_id) }, "Open person and timeline"),
+      r.state === "unknown_check_sent" ? ext("https://mail.google.com/mail/u/0/#search/" + encodeURIComponent(`in:sent to:${r.to_addr}`), "Search Gmail Sent") : null),
+    r.timeline.length ? h("details", null, h("summary", null, "Audit trail"), h("ul", { class: "small" }, r.timeline.map(x => h("li", null, `${fmt(x.at)} · ${x.actor} · ${x.action}`)))) : null));
+}
+
+// ================================================================================================ cloud settings
+function cloudSettings(gs, bk) {
+  const box = h("div");
+  if (S.mode !== "cloud") return box;
+  const signin = h("div", { class: "card" }, h("h3", null, "Sign-in and devices"), h("p", { class: "muted small" }, "Loading…"));
+  api("/api/auth/devices").then(dv => {
+    signin.replaceChildren(h("h3", null, "Sign-in and devices"),
+      h("div", { class: "list" }, dv.passkeys.map(p => h("div", { class: "li" }, h("div", { class: "grow" }, h("div", { class: "title" }, p.label || "passkey"),
+        h("div", { class: "muted small" }, `added ${fmt(p.created_at)} · last used ${fmt(p.last_used_at)}${p.backed_up ? " · synced" : ""}`)),
+        dv.passkeys.length > 1 ? h("button", { class: "danger", onclick: (e) => confirm("Remove this passkey?") && act(() => api("/api/auth/passkeys/revoke", { id: p.id }), "Removed", e.currentTarget).then(() => go("settings")) }, "Remove") : null))),
+      h("p", { class: "small mt" }, `${dv.sessions.length} signed-in session(s) · ${dv.recovery_codes_left} recovery code(s) left`),
+      h("div", { class: "row" }, h("button", { onclick: async (e) => { const b = await act(() => api("/api/auth/passkeys/add/begin", {}), null, e.currentTarget); const cred = await passkeyCreate(b.options);
+          await act(() => api("/api/auth/passkeys/add/finish", { credential: cred, label: "another device" }), "Passkey added"); go("settings"); } }, "Add a passkey"),
+        h("button", { onclick: async (e) => { const r = await act(() => api("/api/auth/recovery_codes", {}), null, e.currentTarget); openModal(h("div", null, h("h2", null, "New recovery codes"), h("p", { class: "muted small" }, "The old ones stop working. Save these now."), h("div", { class: "codes" }, r.recovery_codes.map(c => h("div", { class: "code" }, c))), h("div", { class: "row mt" }, h("button", { class: "primary", onclick: closeModal }, "I saved them")))); } }, "New recovery codes"),
+        h("button", { onclick: () => api("/api/auth/logout", {}).then(() => location.reload()) }, "Sign out"),
+        h("button", { class: "danger", onclick: () => confirm("Sign out on every device?") && api("/api/auth/logout_all", {}).then(() => location.reload()) }, "Sign out everywhere")));
+  }).catch(() => {});
+  const pending = gs.pending;
+  const gmail = h("div", { class: "card" }, h("h3", null, "Gmail (send-only)"),
+    h("div", null, "Account: ", h("b", null, gs.account || "not connected"), gs.health ? h("span", null, " ", chip(gs.health, gs.health === "ok" ? "ok" : "warn")) : null),
+    h("div", { class: "muted small" }, `Last authorized ${fmt(gs.last_authorized_at)} · server switch ${gs.enabled_on_server ? "ON" : "OFF (REACHDESK_GMAIL_ENABLED=0)"}${gs.expected_account ? " · expected account " + gs.expected_account : ""}`),
+    gs.health_detail ? h("div", { class: "small" }, gs.health_detail) : null,
+    pending ? h("div", { class: "card alert mt" }, h("div", null, `A connection for ${pending.email} is waiting for your confirmation.`),
+      h("div", { class: "row mt" }, h("button", { class: "primary", onclick: (e) => act(() => api("/api/gmail/confirm", { confirm: true }), "Connected", e.currentTarget).then(() => go("settings")) }, "Confirm"),
+        h("button", { onclick: (e) => act(() => api("/api/gmail/confirm", { confirm: false }), "Discarded", e.currentTarget).then(() => go("settings")) }, "Discard"))) : null,
+    h("ul", { class: "small muted" }, gs.explain.map(x => h("li", null, x)), h("li", null, `Callback URL for your Google client: ${gs.redirect_uri}`)),
+    h("div", { class: "row" }, h("button", { class: "primary", disabled: !gs.enabled_on_server, onclick: async (e) => { const r = await act(() => api("/api/gmail/connect", {}), null, e.currentTarget); location.href = r.url; } }, gs.account ? "Reconnect" : "Connect Gmail"),
+      h("button", { disabled: !gs.account, onclick: (e) => act(() => api("/api/gmail/check", {}), "Checking within a minute", e.currentTarget) }, "Check connection"),
+      h("button", { onclick: (e) => confirm("Disconnect Gmail? Pending live items are cancelled.") && act(() => api("/api/gmail/disconnect", {}), "Disconnected", e.currentTarget).then(() => go("settings")) }, "Disconnect"),
+      h("button", { class: "danger", onclick: (e) => confirm("Revoke ReachDesk's Google access?") && act(() => api("/api/gmail/revoke", {}), "Revoking", e.currentTarget).then(() => go("settings")) }, "Revoke")),
+    h("div", { class: "row mt" }, h("label", null, h("input", { type: "checkbox", checked: gs.live_mode, onchange: (e) => act(() => api("/api/controls/live_mode", { on: e.target.checked }), e.target.checked ? "Live mode ON. Existing simulation approvals stay simulations." : "Live mode off").catch(() => go("settings")) }), " Live mode")));
+  const keyBtn = h("button", { onclick: async (e) => { if (bk.recovery_key_id && !confirm("Replace the recovery key? Older archives will need the old key.")) return;
+    const r = await act(() => api("/api/backups/recovery_key", { replace: !!bk.recovery_key_id }), null, e.currentTarget);
+    openModal(h("div", null, h("h2", null, "Your backup recovery key"), h("p", { class: "muted small" }, r.note), h("div", { class: "code" }, r.recovery_key),
+      h("div", { class: "row mt" }, h("button", { onclick: () => { const a = document.createElement("a"); a.href = URL.createObjectURL(new Blob([`ReachDesk backup recovery key (key id ${r.key_id})\n\n${r.recovery_key}\n`], { type: "text/plain" })); a.download = "reachdesk-recovery-key.txt"; a.click(); } }, "Save as a file"),
+        h("button", { class: "primary", onclick: () => { closeModal(); go("settings"); } }, "I saved it")))); } }, bk.recovery_key_id ? "Replace recovery key" : "Create recovery key");
+  const backups = h("div", { class: "card" }, h("h3", null, "Backups"),
+    bk.lockdown ? h("div", { class: "card alert" }, h("b", null, `Restored from the backup of ${fmt(bk.lockdown.backup_created_at)} (${bk.lockdown.gap_hours} h earlier).`),
+      h("ol", { class: "small" }, bk.lockdown.steps.map(x => h("li", null, x))),
+      (() => { const a = h("input", { type: "checkbox" }), b2 = h("input", { type: "checkbox" }); return h("div", null, h("label", { class: "small chk" }, a, " I checked Gmail Sent after that time and recorded what was sent"),
+        h("label", { class: "small chk" }, b2, " I recorded replies, opt-outs and bounces since then"),
+        h("button", { class: "primary", onclick: (e) => act(() => api("/api/restore_lockdown/lift", { checked_sent_folder: a.checked, recorded_newer_outcomes: b2.checked }), "Review recorded", e.currentTarget).then(() => go("settings")) }, "Finish the post-restore review")); })()) : null,
+    h("p", { class: "muted small" }, `Recovery key: ${bk.recovery_key_id ? "set (id " + bk.recovery_key_id + ")" : "not set yet"} · off-server copy: ${bk.upload_configured ? "configured" : "not configured"}`),
+    h("div", { class: "row" }, keyBtn, h("button", { disabled: !bk.recovery_key_id, onclick: (e) => act(() => api("/api/backups/now", {}), "Backup requested", e.currentTarget) }, "Back up now"),
+      h("button", { onclick: async (e) => { const r = await act(() => api("/api/backup", {}), null, e.currentTarget); location.href = r.download; } }, "Download readable export (JSON)")),
+    bk.archives.length ? h("div", { class: "list mt" }, bk.archives.slice(0, 5).map(a => h("div", { class: "li" }, h("div", { class: "grow" }, h("div", { class: "title small" }, a.name), h("div", { class: "muted small" }, `${Math.round(a.bytes / 1024)} KB · encrypted`)),
+      h("a", { href: a.download }, "Download")))) : h("p", { class: "muted small" }, "No archive yet."),
+    h("ul", { class: "small muted" }, Object.entries(bk.kinds).map(([k, v]) => h("li", null, h("b", null, k), ": ", v))));
+  const impFile = h("input", { type: "file", accept: ".sqlite3,.db,.json" }), impOut = h("div");
+  const imp = h("div", { class: "card" }, h("h3", null, "Import from your laptop (optional)"),
+    h("p", { class: "muted small" }, "On the laptop: Pause all sending, stop ReachDesk, then pick ~/.reachdesk/db/reachdesk.sqlite3 (or a safe export). You see a dry run first."),
+    h("div", { class: "row" }, impFile, h("button", { onclick: async (e) => { const f = impFile.files[0]; if (!f) return; const b64 = await fileB64(f);
+      const r = await act(() => api("/api/import_laptop/inspect", { filename: f.name, data_b64: b64 }), null, e.currentTarget);
+      impOut.replaceChildren(h("div", { class: "card flat mt" }, h("b", null, "Dry run"), h("pre", { class: "text small" }, JSON.stringify({ would_add: r.would_add, would_merge: r.would_merge, conflicts: r.conflicts.slice(0, 10), warnings: r.warnings }, null, 1)),
+        h("ul", { class: "small muted" }, r.never_imported.map(x => h("li", null, x))),
+        h("button", { class: "primary", onclick: (ev) => act(() => api("/api/import_laptop/apply", { token: r.token }), "Imported. Sending is paused for your review.", ev.currentTarget).then(out => impOut.replaceChildren(h("pre", { class: "text small" }, JSON.stringify(out, null, 1)))) }, "Import now"))); } }, "Dry run")), impOut);
+  const install = h("div", { class: "card" }, h("h3", null, "Add to your iPhone Home Screen (optional)"),
+    h("ol", { class: "small" }, h("li", null, "Open this page in Safari."), h("li", null, "Tap the Share button, then “Add to Home Screen”."), h("li", null, "Open ReachDesk from the new icon and sign in with your passkey.")),
+    h("p", { class: "muted small" }, "Nothing private is stored for offline use: the app always asks the server, and approvals or pauses need a connection. Alerts stay inside the app."));
+  box.append(h("h2", null, "Cloud"), h("div", { class: "split3" }, signin, gmail), h("div", { class: "split3 mt" }, backups, imp), h("div", { class: "mt" }, install));
+  return box;
+}
+
+boot().catch(e => { document.getElementById("main").replaceChildren(h("p", { class: "card alert" }, S.mode === "cloud" ? "Could not start: " + e.message :
+  "Not signed in. Open ReachDesk with the sign-in link printed by the launcher (or run ./reachdesk.sh open). (" + e.message + ")")); });

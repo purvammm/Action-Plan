@@ -59,6 +59,10 @@ ALTER TABLE runs ADD COLUMN next_eligible_at TEXT;
 ALTER TABLE runs ADD COLUMN cancel_requested INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE runs ADD COLUMN outcome TEXT;
 ALTER TABLE runs ADD COLUMN outcome_detail TEXT;
+-- What a run cost: bytes downloaded, HTTP requests made and seconds the worker spent on it.
+ALTER TABLE runs ADD COLUMN fetch_bytes INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE runs ADD COLUMN fetch_requests INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE runs ADD COLUMN busy_seconds REAL NOT NULL DEFAULT 0;
 CREATE INDEX ix_runs_queue ON runs(kind, status, pause_requested, next_eligible_at);
 CREATE INDEX ix_runs_schedule ON runs(schedule_id, status);
 

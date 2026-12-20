@@ -98,6 +98,14 @@ def register(app) -> None:
         except ValueError as exc:
             raise err(400, str(exc))
         out["health"] = health.snapshot(db, app.ctx.paths.home, getattr(app, "gmail_enabled", None))
+        cfg = getattr(app, "cfg", None)
+        from pathlib import Path
+
+        out["setup"] = {"saved_searches": db.scalar("SELECT COUNT(*) FROM search_schedules WHERE state<>'cancelled'"),
+                        "reviewed_people": db.scalar("SELECT COUNT(*) FROM contacts WHERE purpose_approved=1") or
+                        db.scalar("SELECT COUNT(*) FROM drafts"),
+                        "recovery_key": bool(cfg and Path(cfg.backup_recipient).exists()),
+                        "gmail_connected": bool((db.get_control("gmail_account") or {}).get("value"))}
         return out
 
     @R("POST", r"/api/activity/ack", {"until": ("str", True)})
