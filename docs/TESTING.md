@@ -1,9 +1,9 @@
 # Testing record
 
-Run: `./.venv/bin/python -m pytest -q` (offline, 103 tests) or `REACHDESK_LIVE=1 ./.venv/bin/python -m pytest -q`
+Run: `./.venv/bin/python -m pytest -q` (offline, 107 tests) or `REACHDESK_LIVE=1 ./.venv/bin/python -m pytest -q`
 (adds 7 read-only calls to public job APIs).
 
-**Result on 19 Dec 2026 (Linux, Python 3.11.15): 110 passed, 0 failed** (including the 7 live tests). A clean
+**Result on 20 Dec 2026 (Linux, Python 3.11.15): 114 passed, 0 failed** (including the 7 live tests). A clean
 install through `install.sh` on Python 3.12.13 ran the batch, rejection and security files: 34 passed.
 
 All offline tests use fictional employers and people under the reserved `.example` domain, a controlled clock and
@@ -29,7 +29,7 @@ privacy, fraud, agency, legal/AI-opt-out and document-return notices excluded; e
 union and placeholder mailboxes excluded; run-together addresses repaired; domain relations), `test_security.py`
 (22: SSRF guards for local/private/metadata addresses, DNS to private IPs, redirects, decompression bombs; key
 roles; Gmail/OAuth disabled in tests; CSV formula protection; UI never uses `innerHTML`; local service requires the
-session, checks Host/Origin/Sec-Fetch-Site/CSRF and rejects unknown fields), `test_optional_services.py` (3).
+session, checks Host/Origin/Sec-Fetch-Site/CSRF and rejects unknown fields), `test_optional_services.py` (3), `test_launch.py` (4: demo re-run and reset, refusal to reset a non-demo folder, `open` when the app is not running, Windows launcher line endings and encoding).
 
 ## Live discovery pass (actual, not demo)
 
@@ -66,7 +66,8 @@ preview, freeze screen, person drawer and draft editor opened; the approve butto
   transport is exercised through a fake live transport; the real one needs your desktop OAuth client.
 * OS credential stores (macOS Keychain, Windows Credential Manager): the build machine has none, so key files with
   mode 0600 were used and persistent Gmail storage correctly refused.
-* Windows installer and launcher (`install.ps1`, `reachdesk.bat`) and the macOS `.command` launcher were written but
-  not executed.
+* Windows: `install.ps1` was executed end to end under PowerShell 7.7.1 on Linux (fresh install, re-run, and the
+  missing-Python message). Windows PowerShell 5.1, `reachdesk.bat` and the macOS `.command` launcher were not
+  executed; the batch file is checked for CRLF line endings and plain ASCII.
 * Safari on iPhone and a private tunnel (Tailscale/SSH).
 * Optional paid services against real endpoints (Hunter, model provider, Brave Search): tested with fake HTTP only.

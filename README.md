@@ -11,9 +11,18 @@ Built for Purvam Prajapati from the ReachDesk brief (19 December 2026).
 ## Quick start
 
 ```bash
-./install.sh            # macOS/Linux  (Windows: powershell -ExecutionPolicy Bypass -File .\install.ps1)
+./install.sh            # macOS/Linux
 ./reachdesk.sh demo     # safe demo: fictional employers, fake transport, separate data folder
 ./reachdesk.sh          # your real desk on http://127.0.0.1:8765 (one-time sign-in link is printed)
+./reachdesk.sh open     # reopen the running app in your browser
+```
+
+Windows (PowerShell, from the ReachDesk folder; step by step in [docs/WINDOWS.md](docs/WINDOWS.md)):
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\install.ps1
+.\reachdesk.bat demo
+.\reachdesk.bat
 ```
 
 Then: **Discover → Run now**, **Review & schedule → Prepare drafts**, review, **Freeze**, and approve a
@@ -44,6 +53,7 @@ A message already handed to Gmail cannot be recalled by ReachDesk.
 
 ## Documents
 
+* [docs/WINDOWS.md](docs/WINDOWS.md) — step-by-step Windows install and daily use
 * [docs/GUIDE.md](docs/GUIDE.md) — install, dry run, Gmail connection, first live batch, pause, revoke, restore
 * [docs/GMAIL_SETUP.md](docs/GMAIL_SETUP.md) — creating your own Google OAuth desktop client (gmail.send only)
 * [docs/SOURCES.md](docs/SOURCES.md) — what each source provides, terms, limits, verified prices, first-run yield

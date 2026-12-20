@@ -157,6 +157,10 @@ class DiscoveryRunner:
                     totals["ok"] += 1
                 else:
                     totals["failed"] += 1
+                done = totals["ok"] + totals["failed"]
+                log.info("[%d/%d] %s:%s %s", done, len(sources), s["kind"], s["locator"],
+                         f"ok, {stats.get('jobs_seen', 0)} openings, {stats.get('emails_sealed', 0)} addresses"
+                         if error is None else f"failed ({str(error)[:80]})")
         with self.db.conn() as c:
             store.mark_stale(c, int(self.db.get_setting("evidence_max_age_days") or 30))
         self.record_coverage(run_id)
@@ -507,7 +511,9 @@ class DiscoveryRunner:
 
     def process_fetch_tasks(self, limit: int = 20) -> list[dict]:
         out = []
-        for t in self.db.all("SELECT * FROM fetch_tasks WHERE state='queued' ORDER BY created_at LIMIT ?", (limit,)):
+        tasks = self.db.all("SELECT * FROM fetch_tasks WHERE state='queued' ORDER BY created_at LIMIT ?", (limit,))
+        for i, t in enumerate(tasks, start=1):
+            log.info("[page %d/%d] %s", i, len(tasks), t["url"][:90])
             self.db.execute("UPDATE fetch_tasks SET state='running' WHERE id=?", (t["id"],))
             try:
                 res = self.process_page(t["url"], employer_id=t["employer_id"], requested_by=t["requested_by"],

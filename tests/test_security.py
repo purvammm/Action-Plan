@@ -121,6 +121,10 @@ def _login(app, port):
     assert "HttpOnly" in hdr["Set-Cookie"] and "SameSite=Strict" in hdr["Set-Cookie"]
     st2, _, _ = _req(port, "GET", f"/login?t={token}")
     assert st2 == 403                                   # one-time link
+    # A fresh, unused link replaces it in run/login-url.txt (used by `reachdesk open`).
+    fresh = (app.ctx.paths.runtime / "login-url.txt").read_text(encoding="utf-8").strip().split("t=", 1)[1]
+    assert fresh != token
+    assert _req(port, "GET", f"/login?t={fresh}")[0] == 303
     st, _, body = _req(port, "GET", "/api/session", {"Cookie": cookie})
     return cookie, json.loads(body)["csrf"]
 

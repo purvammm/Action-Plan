@@ -81,6 +81,9 @@ class App:
                 return {"started": False, "message": f"{name} already running", "pid": proc.pid}
             env = dict(os.environ)
             env["REACHDESK_HOME"] = str(self.ctx.paths.home)
+            # Child output goes to a log file; force UTF-8 so Windows code pages cannot break printing.
+            env["PYTHONUTF8"] = "1"
+            env["PYTHONIOENCODING"] = "utf-8"
             log_path = self.ctx.paths.logs / f"{name}.out"
             fh = open(log_path, "ab")
             proc = subprocess.Popen([sys.executable, "-m", "reachdesk", "--home", str(self.ctx.paths.home), *args],
@@ -220,10 +223,13 @@ def make_handler(app: App):
                     if ok:
                         app.login_tokens.discard(t)
                 if not ok:
-                    self._text(403, "This sign-in link was already used or is invalid. Restart ReachDesk to get a new link.")
+                    self._text(403, "This sign-in link was already used or is invalid. Run 'reachdesk open' "
+                                    "(Windows: reachdesk.bat open) for a fresh link, or restart ReachDesk.")
                     return
                 sid = secrets.token_urlsafe(32)
                 app.sessions[sid] = {"csrf": secrets.token_urlsafe(24), "created": clock.now_iso()}
+                # Each link works once; keep a fresh unused one in run/login-url.txt for `reachdesk open`.
+                app.new_login_token()
                 self.send_response(303)
                 self.send_header("Set-Cookie", f"rd_session={sid}; HttpOnly; SameSite=Strict; Path=/")
                 self.send_header("Location", "/")
@@ -232,8 +238,8 @@ def make_handler(app: App):
                 return
             if parts.path in STATIC:
                 if not self._session():
-                    self._text(401, "Open ReachDesk with the sign-in link printed by the launcher "
-                                    "(also saved in your ReachDesk data folder: run/login-url.txt).")
+                    self._text(401, "Not signed in. Run 'reachdesk open' (Windows: reachdesk.bat open) to open a "
+                                    "fresh sign-in link, or use the link printed when ReachDesk started.")
                     return
                 name, ctype = STATIC[parts.path]
                 data = (config.WEB_DIR / name).read_bytes()

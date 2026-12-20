@@ -9,10 +9,45 @@ from pathlib import Path
 from . import config
 
 
-def run_demo(home: Path) -> dict:
+def _is_prepared_demo(db_file: Path) -> bool:
+    import sqlite3
+
+    try:
+        con = sqlite3.connect(str(db_file))
+        try:
+            row = con.execute("SELECT value FROM meta WHERE key='demo_prepared'").fetchone()
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return False
+    return bool(row and row[0] == "1")
+
+
+def _force_remove(func, path, _exc_info):
+    os.chmod(path, 0o700)   # frozen attachment copies are read-only
+    func(path)
+
+
+def run_demo(home: Path, reset: bool = False) -> dict:
     home = Path(home).resolve()
     if home == config.default_home():
         raise SystemExit("The demo needs its own folder; it will not touch your real ReachDesk data.")
+    open_ui = f"python -m reachdesk --home \"{home}\" serve --no-sender"
+    db_file = home / "db" / "reachdesk.sqlite3"
+    if db_file.exists():
+        prepared = _is_prepared_demo(db_file)
+        if not prepared:
+            raise SystemExit(f"{home} holds a ReachDesk database that is not a demo; choose another folder.")
+        if not reset:
+            return {"demo_home": str(home), "open_ui": open_ui,
+                    "note": "Demo already prepared; showing it again. Use 'demo --reset' to rebuild it."}
+        import shutil
+        import sys
+
+        if sys.version_info >= (3, 12):
+            shutil.rmtree(home, onexc=lambda func, path, _exc: _force_remove(func, path, None))
+        else:
+            shutil.rmtree(home, onerror=_force_remove)
     os.environ["REACHDESK_TEST_MODE"] = "1"   # disables Gmail and OAuth in this process
     from .util import clock
 
@@ -53,6 +88,7 @@ def run_demo(home: Path) -> dict:
     worker.release()
     first = view["items"][0]
     services.record_outcome(db, first["contact_id"], "replied", "Demo: the recruiter replied asking for a CV")
+    db.execute("INSERT INTO meta(key, value) VALUES('demo_prepared', '1') ON CONFLICT(key) DO UPDATE SET value='1'")
     return {
         "demo_home": str(home),
         "discovery": totals,
@@ -62,6 +98,6 @@ def run_demo(home: Path) -> dict:
         "simulated_sends": len(dispatched),
         "sim_outbox": db.scalar("SELECT COUNT(*) FROM sim_outbox"),
         "example_email": {"to": first["to_addr"], "subject": first["subject"], "body": first["body"]},
-        "open_ui": f"python -m reachdesk --home \"{home}\" serve --no-sender",
+        "open_ui": open_ui,
         "note": "Fictional data only. The fake transport records a hash of each message; nothing left this computer.",
     }

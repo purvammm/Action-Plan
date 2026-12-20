@@ -26,7 +26,7 @@ OUTCOME_KINDS = {"replied", "interested", "referral", "interview", "declined", "
 # ------------------------------------------------------------------------------------------- bootstrap
 def bootstrap(db: Database, *, seed_registry: bool = True) -> dict:
     now = clock.now_iso()
-    out = {"facts": 0, "markets": 0, "policies": 0, "employers": 0, "sources": 0, "suppressions": 0}
+    out = {"facts": 0, "markets": 0, "policies": 0, "employers": 0, "sources": 0, "suppressions": 0, "page_tasks": 0}
     with db.tx() as c:
         for f in FACTS:
             fid, cat, label, claim, evidence, depth, tracks, kws, may, status = f
@@ -81,6 +81,17 @@ def bootstrap(db: Database, *, seed_registry: bool = True) -> dict:
                 store.upsert_source(c, kind="arbeitnow", locator=page, employer_id=None, url=None, market="DE",
                                     permission="allowed_with_terms", note="Arbeitnow free API: link back, do not abuse")
                 out["sources"] += 1
+            # Employer-first path: Gujarat/Indian career pages, checked once by the next `discover --tasks`.
+            from .data.india_pages_seed import INDIA_PAGES
+
+            for name, dom, url, sector in INDIA_PAGES:
+                eid = store.find_or_create_employer(c, name=name, domain=dom, hq_country="IN", careers_url=url,
+                                                    sector=sector, origin="path_b")
+                if not c.execute("SELECT 1 FROM fetch_tasks WHERE url=?", (url,)).fetchone():
+                    c.execute("INSERT INTO fetch_tasks(id, kind, url, employer_id, requested_by, created_at) "
+                              "VALUES(?,?,?,?,?,?)", (random_id("task"), "employer_crawl", url, eid,
+                                                      "starter registry: India employer pages", now))
+                    out["page_tasks"] += 1
     for k, v in [("schema_ready", "1")]:
         db.execute("INSERT INTO meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO NOTHING", (k, v))
     return out

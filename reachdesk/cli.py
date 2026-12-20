@@ -54,7 +54,7 @@ def cmd_discover(args) -> int:
         rid = runner.create_run("refresh", {k: v for k, v in params.items() if v})
     totals = runner.run(rid)
     if args.tasks:
-        runner.process_fetch_tasks()
+        runner.process_fetch_tasks(limit=200)
     print(json.dumps({"run_id": rid, **totals}, indent=1))
     print(ctx.db.scalar("SELECT report FROM runs WHERE id=?", (rid,)))
     return 0
@@ -212,8 +212,31 @@ def cmd_demo(args) -> int:
     from .demo import run_demo
 
     home = Path(args.home).expanduser().resolve() if args.home else (config.default_home().parent / ".reachdesk-demo")
-    out = run_demo(home)
+    out = run_demo(home, reset=args.reset)
     print(json.dumps(out, indent=1, default=str))
+    return 0
+
+
+def cmd_open(args) -> int:
+    """Open a fresh one-time sign-in link for the running app in your browser."""
+    import socket
+    import webbrowser
+    from urllib.parse import urlsplit
+
+    paths = config.get_paths(Path(args.home).expanduser().resolve() if args.home else None)
+    link_file = paths.runtime / "login-url.txt"
+    if not link_file.exists():
+        print("No sign-in link yet. Start ReachDesk first (Windows: reachdesk.bat, macOS/Linux: ./reachdesk.sh).")
+        return 1
+    url = link_file.read_text(encoding="utf-8").strip()
+    port = urlsplit(url).port or 8765
+    try:
+        socket.create_connection(("127.0.0.1", port), timeout=2).close()
+    except OSError:
+        print(f"ReachDesk is not running on port {port}. Start it first (Windows: reachdesk.bat).")
+        return 1
+    print("Opening ReachDesk in your browser with a fresh one-time sign-in link.")
+    webbrowser.open(url)
     return 0
 
 
@@ -259,6 +282,12 @@ def cmd_pause(args) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    # Never crash on a character the console or a redirected file cannot encode (Windows code pages).
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(errors="backslashreplace")
+        except (AttributeError, ValueError):
+            pass
     p = argparse.ArgumentParser(prog="reachdesk", description=f"ReachDesk {__version__}: private job outreach desk")
     p.add_argument("--home", help="data directory (default ~/.reachdesk or $REACHDESK_HOME)")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -302,7 +331,10 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--interval", type=float, default=20.0)
     s.set_defaults(fn=cmd_sender)
     s = sub.add_parser("demo", help="isolated demo with fictional data and the fake transport")
+    s.add_argument("--reset", action="store_true", help="delete and rebuild the demo folder")
     s.set_defaults(fn=cmd_demo)
+    s = sub.add_parser("open", help="open the running app in your browser with a fresh sign-in link")
+    s.set_defaults(fn=cmd_open)
     s = sub.add_parser("backup", help="write a versioned JSON backup (no approvals, no credentials)")
     s.add_argument("--out")
     s.set_defaults(fn=cmd_backup)

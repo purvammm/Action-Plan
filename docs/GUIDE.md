@@ -8,7 +8,7 @@ and restore. Everything runs on your laptop. Nothing is sent until you complete 
 You need Python 3.10 or newer and Chrome or Edge.
 
 * macOS / Linux: `./install.sh`
-* Windows: `powershell -ExecutionPolicy Bypass -File .\install.ps1`
+* Windows: `powershell -ExecutionPolicy Bypass -File .\install.ps1` (step by step: [WINDOWS.md](WINDOWS.md))
 
 The installer creates `.venv`, installs pinned dependencies (`requirements.txt`) and runs `reachdesk setup`, which
 creates your private data folder (`~/.reachdesk`, or `REACHDESK_HOME`), the SQLite database, two signing keys and
@@ -21,8 +21,8 @@ transport, opens on port 8766).
 
 `./reachdesk.sh` (macOS: double-click `ReachDesk.command`; Windows: `reachdesk.bat`).
 
-* The terminal prints a **one-time sign-in link** (`http://127.0.0.1:8765/login?t=…`) and opens it. If the tab is
-  closed, restart the app for a new link; the current one is also saved in `~/.reachdesk/run/login-url.txt`.
+* The terminal prints a **one-time sign-in link** (`http://127.0.0.1:8765/login?t=…`) and opens it. If you close
+  the browser, run `./reachdesk.sh open` (Windows: `.\reachdesk.bat open`) to open a fresh one-time link.
 * The service listens on `127.0.0.1` only. It checks the Host and Origin headers, needs the session cookie, and
   every change needs a CSRF token.
 * A **simulation sender** starts with it. The header always shows the mode, the Gmail state, whether the sender
@@ -51,6 +51,9 @@ settings are stored, never the sample text. *Learn from my approved edits* is of
   and seals the ones it stores. Privacy, accommodation, fraud-report, agency, union, legal, sales, press and
   support mailboxes are dropped;
 * records a coverage row for every market and track, including zeros, plus failures and suggested searches.
+
+The starter registry also queues 40 Indian employer career pages (mostly Gujarat) for the employer-first path;
+they are checked by the first run. Progress is written to `~/.reachdesk/logs/discovery.log`.
 
 Refresh is incremental: unchanged postings are skipped, a posting missing from a complete successful fetch becomes
 *closed*, and a temporary outage marks jobs *inaccessible* instead of closing them. Pause and resume a run from the
