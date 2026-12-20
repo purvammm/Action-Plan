@@ -26,23 +26,35 @@ HUNTER_BODY = {"data": {"domain": "acme.example", "emails": [
 def test_enrichment_off_by_default_and_budgeted(env):
     h = optional.HunterDomainSearch(env.db, http=fake_http(body=HUNTER_BODY), api_key="dummy")
     with pytest.raises(optional.ServiceDisabled):
-        h.run("acme.example", confirm=True)
+        h.fetch("acme.example", confirm=True)
     env.db.set_setting("enrichment", {"hunter": {"enabled": True, "budget_credits": 0, "used_credits": 0}})
     with pytest.raises(optional.BudgetExceeded):
-        h.run("acme.example", confirm=True)
+        h.fetch("acme.example", confirm=True)
     env.db.set_setting("enrichment", {"hunter": {"enabled": True, "budget_credits": 1, "used_credits": 0}})
     with pytest.raises(optional.ServiceDisabled):
-        h.run("acme.example", confirm=False)                 # every call needs confirmation
+        h.fetch("acme.example", confirm=False)               # every call needs confirmation
     http = fake_http(body=HUNTER_BODY, headers={"x-credits-used": "1"})
     h = optional.HunterDomainSearch(env.db, http=http, api_key="dummy")
-    out = h.run("acme.example", confirm=True)
-    assert out["kept"] == 1 and out["dropped_without_sources"] == 1
+    res = h.fetch("acme.example", confirm=True)
     assert "dummy" not in http.calls[0]["url"]              # key in a header, never in the URL
-    assert env.db.one("SELECT * FROM contacts WHERE email='talent@acme.example'") is None   # lead only
-    assert env.db.scalar("SELECT COUNT(*) FROM leads_inbox WHERE kind='enrichment_candidate'") == 1
-    assert env.db.scalar("SELECT COUNT(*) FROM fetch_tasks WHERE url='https://acme.example/careers'") == 1
+    classes = {r["value"]: r["class"] for r in res.records}
+    assert classes == {"talent@acme.example": "provider_reported", "guess.person@acme.example": "unsupported"}
+    # Stored through the people store: the found address is a provider record, not a published one.
+    from reachdesk.people import store as pstore
+    with env.db.tx() as c:
+        c.execute("INSERT INTO employers(id, name, official_domain, domain_status, origin, created_at, updated_at) "
+                  "VALUES('emp_acme','Acme','acme.example','verified','test','x','x')")
+        emp = c.execute("SELECT * FROM employers WHERE id='emp_acme'").fetchone()
+        for r in res.records:
+            pstore.store_provider_address(c, env.keys, emp, provider="hunter", address=r["value"], address_class=r["class"],
+                                          record=r, raw_text=res.raw, endpoint=res.endpoint, name=None, title=None,
+                                          confidence=r.get("confidence"), kind="inbox", sources=r.get("sources"))
+    ct = env.db.one("SELECT * FROM contacts WHERE email='talent@acme.example'")
+    assert ct["email_class"] == "provider_reported" and ct["route_state"] == "confirmed" and not ct["purpose_approved"]
+    assert env.db.one("SELECT 1 AS x FROM contacts WHERE email='guess.person@acme.example'") is None
+    assert env.db.one("SELECT class FROM candidate_addresses WHERE address='guess.person@acme.example'")["class"] == "unsupported"
     with pytest.raises(optional.BudgetExceeded):
-        h.run("acme.example", confirm=True)                  # hard budget of 1 credit reached
+        h.fetch("acme.example", confirm=True)                # hard budget of 1 credit reached
 
 
 def test_model_adapter_minimal_context_and_no_recipient_control(env):

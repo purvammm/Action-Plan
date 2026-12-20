@@ -1,4 +1,7 @@
-"""G. Writing checks and draft examples across all five tracks."""
+"""G. Writing checks and draft examples across all five fields."""
+import json
+import re
+
 from reachdesk import services
 from reachdesk.drafting import quality
 
@@ -39,20 +42,22 @@ def test_generic_text_and_attachments(env):
     assert "placeholder" in codes(_q(env, "Hi {first},\n\nQuestion about [COMPANY]?\n\nThanks"))
 
 
-def test_draft_examples_across_five_tracks(env, capsys):
+def test_draft_examples_across_five_fields(env, capsys):
+    """One clean v2 enquiry per field: short, one question, no backstory, no vacancy needed."""
     env.discover()
     drafts = env.drafts()
-    by_track = {}
+    by_field = {}
     for d in drafts:
-        tr = env.db.one("SELECT track FROM jobs WHERE id=?", (d["job_id"],))["track"]
-        by_track.setdefault(tr, []).append(d)
-    assert set(by_track) >= {"software", "qa", "support", "data", "training"}
+        field = json.loads(d["target_role"])["field"]
+        by_field.setdefault(field, []).append(d)
+    assert set(by_field) >= {"software", "qa", "support", "data", "training"}
     print()
     for tr in ("software", "qa", "support", "data", "training"):
-        d = services.get_draft(env.db, by_track[tr][0]["id"])
+        d = services.get_draft(env.db, by_field[tr][0]["id"])
         blocks = [i for i in d["quality"]["issues"] if i["severity"] == "block"]
         assert not blocks, blocks
-        assert 40 <= d["quality"]["word_count"] <= 110
+        assert d["job_id"] is None
+        assert 12 <= d["quality"]["word_count"] <= 60 and d["quality"]["sentences"] <= 3
         assert d["body"].count("?") == 1
-        assert any(e["kind"] in ("job_detail",) for e in d["evidence_panel"]) or "opening" in d["body"]
+        assert not re.search(r"teach|trainer at|faculty|TCS|experience|transition|advice|referral", d["body"], re.I)
         print(f"--- {tr.upper()} | {d['subject']}\n{d['body']}\n")

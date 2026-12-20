@@ -31,9 +31,12 @@ from . import api_views
 
 MAX_BODY = 8_000_000
 STATIC = {"/": ("index.html", "text/html; charset=utf-8"), "/app.js": ("app.js", "text/javascript; charset=utf-8"),
-          "/app.css": ("app.css", "text/css; charset=utf-8")}
+          "/app.css": ("app.css", "text/css; charset=utf-8"),
+          "/manifest.webmanifest": ("manifest.webmanifest", "application/manifest+json"),
+          "/icons/icon-180.png": ("icons/icon-180.png", "image/png"), "/icons/icon-192.png": ("icons/icon-192.png", "image/png"),
+          "/icons/icon-512.png": ("icons/icon-512.png", "image/png"), "/icons/icon.svg": ("icons/icon.svg", "image/svg+xml")}
 CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; "
-       "font-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+       "manifest-src 'self'; font-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
 
 
 class ApiError(Exception):
@@ -43,6 +46,8 @@ class ApiError(Exception):
 
 
 class App:
+    mode = "local"
+
     def __init__(self, ctx, port: int):
         self.ctx = ctx
         self.db = ctx.db
@@ -53,7 +58,20 @@ class App:
         self.lock = threading.Lock()
         self.children: dict[str, subprocess.Popen] = {}
         self.routes: list[tuple[str, re.Pattern, callable, dict | None]] = []
+        self.register_routes()
+
+    def register_routes(self) -> None:
+        """Earlier registrations win, so cloud mode can put its own versions of a few routes first."""
+        from . import extra_views
+
+        extra_views.register(self)
         api_views.register(self)
+
+    def on_run_queued(self, run_id: str) -> None:
+        """Desktop app: start the queued people search now unless one is already running (the background loop
+        starts the next one when it finishes). Cloud mode overrides this: its discovery service picks runs up."""
+        if not self.child_status("find").get("running"):
+            self.spawn("find", ["find", "--run-id", run_id])
 
     # ------------------------------------------------------------------ routing helpers
     def route(self, method: str, pattern: str, schema: dict | None = None):
@@ -264,6 +282,9 @@ def make_handler(app: App):
 
         def _dispatch(self, method: str, parts):
             sess = self._session()
+            if method == "GET" and parts.path == "/api/auth/status":
+                self._json(200, {"mode": "local", "signed_in": bool(sess)})
+                return
             if not sess:
                 self._json(401, {"error": "not signed in"})
                 return

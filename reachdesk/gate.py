@@ -46,13 +46,21 @@ def suppression_failures(conn, address: str, employer: dict | None) -> list[dict
     return out
 
 
-def contact_failures(contact: dict | None, address: str, evidence_id: str) -> list[dict]:
+def contact_failures(contact: dict | None, address: str, evidence_id: str,
+                     allow_provider_reported: bool = False) -> list[dict]:
     if not contact:
         return [fail("contact_missing", "contact record not found")]
     out = []
     if contact.get("status") in CONTACT_STOP_STATUSES:
         out.append(fail("contact_stopped", f"contact status is '{contact['status']}'"))
     state = contact.get("route_state")
+    cls = contact.get("email_class") or "published"
+    if cls in ("inferred", "unavailable", "blocked"):
+        out.append(fail("address_class", f"address is '{cls}'; only published (or allowed provider-reported) "
+                                         "addresses can be sent to"))
+    elif cls == "provider_reported" and not allow_provider_reported:
+        out.append(fail("provider_not_allowed", "provider-reported address: Settings do not allow sending to "
+                                                "provider-reported addresses"))
     if state == "published":
         pass
     elif state == "confirmed" and contact.get("purpose_approved"):
@@ -93,6 +101,14 @@ def evidence_failures(conn, keys: KeyStore, evidence_id: str, address: str, empl
     return out
 
 
+def view_failures(employer: dict | None, view: str | None) -> list[dict]:
+    """A confirmed geographic mismatch keeps a company out of the Remote-from-India campaign (it stays visible)."""
+    if view == "remote" and employer and employer.get("remote_label") == "india_excluded":
+        return [fail("geo_mismatch", "this employer's remote roles exclude India: " +
+                     (employer.get("remote_label_basis") or "")[:160])]
+    return []
+
+
 def job_employer_failures(conn, job: dict | None, employer: dict | None, purpose: str) -> list[dict]:
     out = []
     if employer:
@@ -100,6 +116,8 @@ def job_employer_failures(conn, job: dict | None, employer: dict | None, purpose
             out.append(fail("employer_excluded", employer.get("exclude_reason") or "employer excluded"))
         if employer.get("portal_only"):
             out.append(fail("portal_only", f"employer asks for portal-only contact: {(employer.get('portal_only_evidence') or '')[:120]}"))
+        if employer.get("no_contact_evidence"):
+            out.append(fail("no_contact", f"employer asks not to be contacted this way: {employer['no_contact_evidence'][:120]}"))
         p = conn.execute("SELECT reason FROM company_pauses WHERE employer_id=?", (employer["id"],)).fetchone()
         if p:
             out.append(fail("company_paused", f"company outreach paused: {p['reason']}"))
@@ -134,6 +152,14 @@ def history_failures(conn, contact: dict, employer_id: str | None, purpose: str,
             (employer_id, *SENT_STATES, since, contact["id"])).fetchone()["n"]
         if recent:
             out.append(fail("employer_cooldown", f"another contact at this employer was emailed in the last {cooldown_days} days"))
+        else:
+            # History imported from another ReachDesk (your laptop) counts too; it can only make this stricter.
+            imported = conn.execute("SELECT COUNT(*) AS n FROM imported_history WHERE employer_id=? AND mode='live' AND "
+                                    "state IN ('accepted','unknown','unknown_check_sent','dispatching') AND at >= ? AND "
+                                    "COALESCE(contact_id, '') <> ?", (employer_id, since, contact["id"])).fetchone()["n"]
+            if imported:
+                out.append(fail("employer_cooldown", f"someone at this employer was emailed from your laptop in the last "
+                                                     f"{cooldown_days} days (imported history)"))
     q = (f"SELECT id, to_addr, employer_id FROM batch_items WHERE state IN ({','.join('?'*len(ACTIVE_ITEM_STATES))}) "
          "AND (contact_id=? OR employer_id=?)")
     for r in conn.execute(q, (*ACTIVE_ITEM_STATES, contact["id"], employer_id or "-")).fetchall():

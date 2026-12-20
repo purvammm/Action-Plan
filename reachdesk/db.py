@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import os
 import sqlite3
 import threading
 from pathlib import Path
@@ -15,7 +16,13 @@ from . import config
 from .util import clock
 from .util.logs import redact
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 4
+# Upper bound for the -wal file after a checkpoint (SQLite truncates it to this size).
+WAL_SIZE_LIMIT = 64 * 1024 * 1024
+
+
+class StorageError(RuntimeError):
+    """The database is missing, unreadable or not the one this install expects. Never papered over."""
 
 
 def _dict_factory(cursor: sqlite3.Cursor, row: tuple) -> dict:
@@ -23,10 +30,15 @@ def _dict_factory(cursor: sqlite3.Cursor, row: tuple) -> dict:
 
 
 class Database:
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, create: bool = True):
         self.path = Path(path)
+        if not create and not self.path.exists():
+            # Cloud mode: a missing database means the data volume is missing or wrong. Creating a fresh one would
+            # silently hide every saved search, suppression and send record, so refuse instead.
+            raise StorageError(f"database {self.path} does not exist; refusing to create a new one")
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._local = threading.local()
+        self.last_migration_backup: Path | None = None
 
     # -- connections -------------------------------------------------------------------------
     def connect(self) -> sqlite3.Connection:
@@ -36,7 +48,28 @@ class Database:
         conn.execute("PRAGMA journal_mode = WAL")
         conn.execute("PRAGMA synchronous = NORMAL")
         conn.execute("PRAGMA busy_timeout = 30000")
+        conn.execute(f"PRAGMA journal_size_limit = {WAL_SIZE_LIMIT}")
         return conn
+
+    def checkpoint(self, mode: str = "PASSIVE") -> dict:
+        """Copy WAL content back into the database. PASSIVE never blocks writers; TRUNCATE also shrinks the file."""
+        if mode not in ("PASSIVE", "FULL", "RESTART", "TRUNCATE"):
+            raise ValueError(mode)
+        with self.conn() as c:
+            row = c.execute(f"PRAGMA wal_checkpoint({mode})").fetchone()
+        vals = list(row.values()) if row else [None, None, None]
+        return {"busy": vals[0], "wal_pages": vals[1], "checkpointed": vals[2]}
+
+    def wal_bytes(self) -> int:
+        w = self.path.with_name(self.path.name + "-wal")
+        return w.stat().st_size if w.exists() else 0
+
+    def schema_version(self) -> int:
+        try:
+            row = self.one("SELECT value FROM meta WHERE key='schema_version'")
+        except sqlite3.Error:
+            return 0
+        return int(row["value"]) if row else 0
 
     @contextlib.contextmanager
     def conn(self) -> Iterator[sqlite3.Connection]:
@@ -83,12 +116,33 @@ class Database:
             return cur.rowcount
 
     # -- migrations ----------------------------------------------------------------------------
+    def backup_file(self, label: str) -> Path:
+        """Consistent copy of the live database (WAL-safe) into <home>/backups. Used before migrations."""
+        dest_dir = self.path.parent.parent / "backups"
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        dest = dest_dir / f"{label}-{clock.now().strftime('%Y%m%d-%H%M%S')}.sqlite3"
+        src = sqlite3.connect(str(self.path))
+        try:
+            dst = sqlite3.connect(str(dest))
+            try:
+                src.backup(dst)
+            finally:
+                dst.close()
+        finally:
+            src.close()
+        return dest
+
     def migrate(self) -> int:
-        with self.conn() as c:
+        with _migration_lock(self.path), self.conn() as c:
             c.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
             row = c.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
             current = int(row["value"]) if row else 0
             files = sorted(config.MIGRATIONS_DIR.glob("*.sql"))
+            pending = [f for f in files if int(f.name.split("_", 1)[0]) > current]
+            if pending and current > 0:
+                # Existing data: keep a restorable copy of the database as it was before this upgrade.
+                first = int(pending[0].name.split("_", 1)[0])
+                self.last_migration_backup = self.backup_file(f"pre-migration-{first:03d}")
             for f in files:
                 num = int(f.name.split("_", 1)[0])
                 if num <= current:
@@ -158,8 +212,35 @@ class Database:
             self.execute(sql, params)
 
 
-def open_db(paths: config.Paths | None = None, db_path: Path | None = None) -> Database:
+@contextlib.contextmanager
+def _migration_lock(db_path: Path):
+    """Serialise migrations across processes (two services starting at once must not both apply 004)."""
+    try:
+        import fcntl
+    except ImportError:  # Windows: one local process migrates before it starts the others
+        yield
+        return
+    lock = Path(str(db_path) + ".migrate.lock")
+    fd = os.open(str(lock), os.O_RDWR | os.O_CREAT, 0o660)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+
+def open_db(paths: config.Paths | None = None, db_path: Path | None = None, *, create: bool = True,
+            migrate: bool = True) -> Database:
+    """Open (and by default migrate) the database. Cloud services pass create=False, migrate=False: only the
+    upgrade step migrates, and a service refuses to run on a schema it was not built for."""
     p = db_path or (paths or config.get_paths()).db
-    db = Database(p)
-    db.migrate()
+    db = Database(p, create=create)
+    if migrate:
+        db.migrate()
+    else:
+        have = db.schema_version()
+        if have != SCHEMA_VERSION:
+            raise StorageError(f"database schema is version {have}, this code needs {SCHEMA_VERSION}; "
+                               "run the upgrade step (reachdesk cloud migrate) first")
     return db

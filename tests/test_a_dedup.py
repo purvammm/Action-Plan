@@ -49,19 +49,30 @@ def test_shared_inbox_gets_at_most_one_message(env):
     assert len(p["included"]) == 1
 
 
-def test_closed_job_stops_pending_send(env):
+def test_closed_job_stops_only_the_draft_about_that_job(env):
+    """A vacancy-specific draft (optional job search) is withheld when its own vacancy closes. The vacancy is
+    unrelated to a people-first enquiry to the same person, which still goes out unchanged."""
     env.discover()
-    d = next(x for x in env.drafts() if "deccansoft" in (env.db.one("SELECT email FROM contacts WHERE id=?", (x["contact_id"],))["email"]))
-    env.freeze_approve([d["id"]])
-    # Feed changes: the job disappears from a complete, successful fetch -> closed.
+    services.prepare_review_drafts(env.db, max_new=100, mode="job")
+    contact = env.contact_by_email("ravi.iyer@deccansoft.example")
+    job_draft = env.db.one("SELECT * FROM drafts WHERE contact_id=? AND job_id IS NOT NULL", (contact["id"],))
+    assert job_draft and job_draft["mode"] == "job"
+    env.freeze_approve([job_draft["id"]])
     env.overrides["https://api.lever.co/v0/postings/deccansoft?mode=json&skip=0&limit=100"] = (200, [])
     env.discover()
-    job = env.db.one("SELECT status FROM jobs WHERE id=?", (d["job_id"],))
-    assert job["status"] == "closed"
+    assert env.db.one("SELECT status FROM jobs WHERE id=?", (job_draft["job_id"],))["status"] == "closed"
     sent = env.run_sender(env.worker(), 600)
     assert not [r for r in sent if r["status"] == "accepted"]
-    item = env.db.one("SELECT * FROM batch_items WHERE draft_id=?", (d["id"],))
+    item = env.db.one("SELECT * FROM batch_items WHERE draft_id=?", (job_draft["id"],))
     assert item["state"] == "withheld" and "job_closed" in item["state_reason"]
+    # The contact and its history survive the closed vacancy; a people-first enquiry has no job to depend on.
+    assert env.db.one("SELECT status, route_state FROM contacts WHERE id=?", (contact["id"],))["route_state"] == "published"
+    people = services.generate_draft(env.db, contact["id"])
+    assert people["job_id"] is None and people["mode"] == "people"
+    assert env.db.scalar("SELECT COUNT(*) FROM send_attempts") == 0   # withheld before any hand-off
+    env.freeze_approve([people["id"]])
+    sent = env.run_sender(env.worker(), 60 * 24 * 3)
+    assert [r for r in sent if r["status"] == "accepted"]
 
 
 def test_temporary_outage_does_not_close_jobs(env):

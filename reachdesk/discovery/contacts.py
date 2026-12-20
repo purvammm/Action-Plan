@@ -265,6 +265,23 @@ def _sentence_around(text: str, start: int, end: int) -> str:
     return text[s:e]
 
 
+_NAV_WORDS = re.compile(r"\b(home|about|team|careers?|jobs|contact|privacy|cookies?|terms|legal|blog|pricing|login|"
+                        r"log in|sign in|sign up|products?|services|solutions|docs|support|faq|imprint|impressum|"
+                        r"press|news|security|status|partners|customers|resources)\b", re.I)
+
+
+def _strip_nav(text: str) -> str:
+    """Drop menu and footer lines ("Home About Careers Privacy") so a privacy or legal link in navigation is not
+    mistaken for a privacy notice next to an address."""
+    keep = []
+    for line in (text or "").split("\n"):
+        words = line.split()
+        if 2 <= len(words) <= 16 and not re.search(r"[.!?:;,@]", line) and len(_NAV_WORDS.findall(line)) >= 2:
+            continue
+        keep.append(line)
+    return "\n".join(keep)
+
+
 def _local(addr: str) -> str:
     return addr.split("@", 1)[0]
 
@@ -355,7 +372,7 @@ def assess(occ: dict, *, text: str, employer_domains: set[str], partner_domains:
     if text and context_kind != "feed_contact":
         sent = _sentence_around(text, occ["start"], occ["end"])
         s_start = text.find(sent) if sent else occ["start"]
-        prev = text[max(0, s_start - 220): s_start]
+        prev = _strip_nav(text[max(0, s_start - 220): s_start])
     else:
         sent, prev = occ["excerpt"], ""
     # Only a role-specific invitation in the same sentence outweighs a privacy/legal/fraud/accommodation context.

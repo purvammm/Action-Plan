@@ -27,13 +27,20 @@ def cmd_setup(args) -> int:
 
     print(json.dumps({"home": str(ctx.paths.home), "database": str(ctx.paths.db), "bootstrap": out,
                       "signing_keys": "ready", "os_credential_store": secure_store_available()}, indent=1))
+    if ctx.db.last_migration_backup:
+        print(f"\nDatabase upgraded; the previous version was saved to {ctx.db.last_migration_backup}")
     print("\nNext: python -m reachdesk serve   (opens the local app; simulation mode, Gmail disconnected)")
     return 0
 
 
 def cmd_serve(args) -> int:
     ctx = _ctx("server", args)
+    from . import services
     from .server.app import run_server
+
+    services.upgrade_v2(ctx.db)
+    if ctx.db.last_migration_backup:
+        print(f"Database upgraded; the previous version was saved to {ctx.db.last_migration_backup}")
 
     return run_server(ctx, port=args.port, open_browser=not args.no_browser, start_sender=not args.no_sender)
 
@@ -42,7 +49,16 @@ def cmd_discover(args) -> int:
     ctx = _ctx("discovery", args)
     from .discovery.runner import DiscoveryRunner
 
-    runner = DiscoveryRunner(ctx.db, ctx.keys, allow_reserved=bool(os.environ.get("REACHDESK_ALLOW_RESERVED")))
+    if not (ctx.db.get_setting("job_search") or {}).get("enabled"):
+        print("Note: job search (vacancy feeds) is optional and off in Settings. Running it because you asked on "
+              "the command line. Find people does not need it: python -m reachdesk find", file=sys.stderr)
+
+    from .demo import demo_fetcher, is_demo_home
+
+    if is_demo_home(ctx.paths.home):
+        runner = DiscoveryRunner(ctx.db, ctx.keys, demo_fetcher(), allow_reserved=True)
+    else:
+        runner = DiscoveryRunner(ctx.db, ctx.keys, allow_reserved=bool(os.environ.get("REACHDESK_ALLOW_RESERVED")))
     if args.resume:
         rid = args.resume
     elif args.run_id:
@@ -104,11 +120,63 @@ def cmd_verify_registry(args) -> int:
     return 0
 
 
+def _csv(v: str | None) -> list[str]:
+    return [x.strip() for x in (v or "").split(",") if x.strip()]
+
+
+def cmd_find(args) -> int:
+    """Find people (default discovery). Runs in the discovery role; never drafts, freezes or sends."""
+    ctx = _ctx("discovery", args)
+    from . import services
+    from .people.search import PeopleSearch
+
+    from .demo import demo_fetcher, is_demo_home
+
+    services.upgrade_v2(ctx.db)
+    if is_demo_home(ctx.paths.home):
+        # The demo folder only ever talks to the fictional .example web.
+        ps = PeopleSearch(ctx.db, ctx.keys, demo_fetcher(), allow_reserved=True)
+    else:
+        ps = PeopleSearch(ctx.db, ctx.keys, allow_reserved=bool(os.environ.get("REACHDESK_ALLOW_RESERVED")))
+    if args.resume:
+        rid = args.resume
+        # Resuming is the one explicit way to clear a pause; starting a process never does it by itself.
+        ctx.db.execute("UPDATE runs SET pause_requested=0 WHERE id=? AND kind='people'", (rid,))
+    elif args.run_id:
+        rid = args.run_id
+    else:
+        domains = _csv(args.domains)
+        if args.domains_file:
+            domains += [l.strip() for l in Path(args.domains_file).read_text(encoding="utf-8").splitlines() if l.strip()]
+        params = {"fields": _csv(args.fields), "roles": _csv(args.roles), "countries": _csv(args.countries),
+                  "views": _csv(args.views), "contact_types": _csv(args.types), "sources": _csv(args.sources),
+                  "include_jobs": args.include_jobs, "domains": domains, "force": args.force,
+                  "max_companies": args.max_companies or 0, "directory_urls": _csv(args.directories)}
+        if args.list_id:
+            params["list_id"] = args.list_id
+        _sid, rid = ps.create({k: v for k, v in params.items() if v not in (None, [], "")})
+    totals = ps.run(rid)
+    services.refresh_relevance(ctx.db, ps.params(rid).get("roles"), ps.params(rid).get("contact_types"),
+                               ps.params(rid).get("views"), ps.params(rid).get("countries"))
+    print(json.dumps({"run_id": rid, **{k: v for k, v in totals.items() if k != "tasks"}}, indent=1, default=str))
+    print(ctx.db.scalar("SELECT report FROM runs WHERE id=?", (rid,)))
+    return 0
+
+
+def cmd_connectors(args) -> int:
+    ctx = _ctx("cli", args)
+    from .connectors import status_all
+
+    for c in status_all(ctx.db):
+        print(f"{c['label']:62s} {c['kind']:8s} {c['status']:16s} {c['detail']}")
+    return 0
+
+
 def cmd_drafts(args) -> int:
     ctx = _ctx("server", args)
     from . import services
 
-    n = services.prepare_review_drafts(ctx.db, max_new=args.max)
+    n = services.prepare_review_drafts(ctx.db, max_new=args.max, mode="job" if args.jobs else "people")
     q = services.review_queue(ctx.db)
     print(json.dumps({"drafts_created": n, "in_review": q["total_in_review"], "queue_track_counts": q["track_counts"],
                       "gaps": q["gaps"]}, indent=1))
@@ -299,7 +367,27 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--no-browser", action="store_true")
     s.add_argument("--no-sender", action="store_true", help="do not start the simulation sender worker")
     s.set_defaults(fn=cmd_serve)
-    s = sub.add_parser("discover", help="run discovery (job feeds, contacts, coverage)")
+    s = sub.add_parser("find", help="find people (default discovery: companies, then people; vacancies optional)")
+    s.add_argument("--fields", help="comma list: software,qa,support,data,training (default all)")
+    s.add_argument("--roles", help="comma list of target role ids, e.g. java_developer,qa_engineer")
+    s.add_argument("--countries", help="comma list of country codes (default all)")
+    s.add_argument("--views", help="comma list: india,overseas,remote (default all three)")
+    s.add_argument("--types", help="comma list of contact types (default all), e.g. recruiter,engineering_manager")
+    s.add_argument("--sources", help="comma list: remoteintech,himalayas,directory_pages,websites,registry,"
+                                     "hunter,apollo_search,apollo_enrich,snov,search_api,job_feeds")
+    s.add_argument("--domains", help="comma list of company domains")
+    s.add_argument("--domains-file", help="file with one domain per line")
+    s.add_argument("--directories", help="comma list of directory page URLs")
+    s.add_argument("--list-id", help="a saved company list id")
+    s.add_argument("--include-jobs", action="store_true", help="also run the optional vacancy feeds")
+    s.add_argument("--force", action="store_true", help="re-check companies checked recently")
+    s.add_argument("--max-companies", type=int, help="stop after this many companies (0 = no limit)")
+    s.add_argument("--resume", help="resume a paused people search run id")
+    s.add_argument("--run-id", help="run a queued people search run id")
+    s.set_defaults(fn=cmd_find)
+    s = sub.add_parser("connectors", help="show every source connector and its status")
+    s.set_defaults(fn=cmd_connectors)
+    s = sub.add_parser("discover", help="optional job search: vacancy feeds, contacts named in them, coverage")
     s.add_argument("--kinds", help="comma list: greenhouse,lever,ashby,smartrecruiters,jobtech,remotive,arbeitnow")
     s.add_argument("--markets", help="comma list of market codes")
     s.add_argument("--force", action="store_true", help="ignore per-source pacing")
@@ -319,8 +407,9 @@ def main(argv: list[str] | None = None) -> int:
     s.set_defaults(fn=cmd_reassess)
     s = sub.add_parser("verify-registry", help="probe all job-board tokens and record results")
     s.set_defaults(fn=cmd_verify_registry)
-    s = sub.add_parser("drafts", help="prepare drafts for review (one best route per employer)")
+    s = sub.add_parser("drafts", help="prepare drafts for review (best person per employer; no vacancy needed)")
     s.add_argument("--max", type=int, default=60)
+    s.add_argument("--jobs", action="store_true", help="vacancy-specific drafts from the optional job search")
     s.set_defaults(fn=cmd_drafts)
     s = sub.add_parser("sender", help="the dedicated sender (simulation by default)")
     s.add_argument("action", choices=["run", "status", "connect", "disconnect", "revoke"])
@@ -348,5 +437,8 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--off", action="store_true")
     s.add_argument("--reason")
     s.set_defaults(fn=cmd_pause)
+    from .cloud.cli import register as register_cloud
+
+    register_cloud(sub)
     args = p.parse_args(argv)
     return args.fn(args)

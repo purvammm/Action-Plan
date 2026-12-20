@@ -7,6 +7,8 @@
 * The sender worker loads only the PUBLIC keys. It can verify both proofs but cannot mint either.
 * Private keys are stored in the OS credential store when one is available; otherwise in a 0600 key file
   in a separate directory. Each process declares its role and may only load the private key for that role.
+* Cloud mode puts each private key in its own directory owned by that service's Unix user (`private_dirs`),
+  so the operating system enforces the same separation: the web user cannot read the discovery key at all.
 """
 from __future__ import annotations
 
@@ -69,14 +71,18 @@ class KeyStore:
 
     KEYRING_SERVICE = "ReachDesk-signing"
 
-    def __init__(self, keys_dir: Path, use_keyring: bool | None = None):
+    def __init__(self, keys_dir: Path, use_keyring: bool | None = None,
+                 private_dirs: dict[str, Path] | None = None, manage_dir: bool = True):
         self.keys_dir = Path(keys_dir)
-        self.keys_dir.mkdir(parents=True, exist_ok=True)
-        if os.name == "posix":
-            try:
-                os.chmod(self.keys_dir, stat.S_IRWXU)
-            except OSError:
-                pass
+        self.private_dirs = {role: Path(d) for role, d in (private_dirs or {}).items()}
+        if manage_dir and not self.private_dirs:
+            # Desktop layout: public and private key files share one private directory.
+            self.keys_dir.mkdir(parents=True, exist_ok=True)
+            if os.name == "posix":
+                try:
+                    os.chmod(self.keys_dir, stat.S_IRWXU)
+                except OSError:
+                    pass
         if use_keyring is None:
             use_keyring = os.environ.get("REACHDESK_TEST_MODE") != "1" and _keyring_usable()
         self.use_keyring = use_keyring
@@ -88,7 +94,7 @@ class KeyStore:
         return self.keys_dir / f"{role}.pub"
 
     def _priv_path(self, role: str) -> Path:
-        return self.keys_dir / f"{role}.key"
+        return self.private_dirs.get(role, self.keys_dir) / f"{role}.key"
 
     # -- creation ----------------------------------------------------------------------------------
     def ensure_keys(self) -> dict:
@@ -115,10 +121,12 @@ class KeyStore:
                         stored = False
                 if not stored:
                     p = self._priv_path(role)
+                    p.parent.mkdir(parents=True, exist_ok=True)
                     fd = os.open(str(p), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
                     with os.fdopen(fd, "w", encoding="ascii") as fh:
                         fh.write(_b64(raw_priv))
                     out[role] = "created (key file, mode 0600)"
+                self.keys_dir.mkdir(parents=True, exist_ok=True)
                 self._pub_path(role).write_text(_b64(pub_raw), encoding="ascii")
         return out
 

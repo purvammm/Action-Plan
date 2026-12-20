@@ -1,7 +1,10 @@
 # Connect your personal Gmail (send-only)
 
-ReachDesk uses the official Gmail API with Google OAuth for desktop apps: system browser, loopback redirect on
-`127.0.0.1`, state validation and PKCE (handled by `google-auth-oauthlib`). It requests:
+Gmail is optional: everything else, including simulated sending, works without it. The laptop app and the cloud
+server connect differently; the cloud steps are in [On the cloud server](#on-the-cloud-server-030) below.
+
+On the laptop, ReachDesk uses the official Gmail API with Google OAuth for desktop apps: system browser, loopback
+redirect on `127.0.0.1`, state validation and PKCE (handled by `google-auth-oauthlib`). It requests:
 
 | Scope | Why |
 |---|---|
@@ -60,3 +63,45 @@ Connecting does **not** turn on live mode and does not convert any simulation ap
 Google's `gmail.send` permission lets the holder send to anyone. ReachDesk restricts recipients in its own sender
 code (sealed evidence + signed single-use approvals + final message inspection). A stolen token or a compromised
 computer is outside that protection; keep the laptop locked and revoke if in doubt.
+
+## On the cloud server (0.3.0)
+
+On the server, Gmail is **off** until you switch it on (`REACHDESK_GMAIL_ENABLED=0` in `/etc/reachdesk/reachdesk.env`).
+The sender service runs its own small authorization endpoint behind Caddy at `/oauth/gmail/start` and
+`/oauth/gmail/callback`. It uses PKCE (S256), a nonce and a single-use state that expires after 10 minutes, asks for
+offline access with the same three scopes, checks the granted scopes and the account (and, if you set
+`REACHDESK_OWNER_GMAIL`, that it is that account), and stores the refresh token encrypted (AES-GCM): the key is on
+the boot disk in a folder only the sender's user can open, the ciphertext on the data volume. The web service never
+sees the token, the backups never contain it, and a restore always starts disconnected.
+
+1. **A new Google Cloud project in Personal mode.** Google's Personal mode limits the app to the Google Account that
+   created it, needs no verification, shows no "unverified app" screen and does not have the 7-day token expiry of
+   Testing apps. It is a one-time choice for a new project; an existing project cannot be switched
+   ([Google: app audience](https://support.google.com/cloud/answer/15549945), checked 20 Dec 2026).
+2. Enable the **Gmail API** in that project.
+3. **A Web application client** (not Desktop): Clients → Create client → *Web application*, and under *Authorized
+   redirect URIs* add exactly `https://NAME.duckdns.org/oauth/gmail/callback` (your address; Google requires HTTPS and a
+   real domain name, not an IP address, which is why the server needs the Duck DNS name). If Personal mode's one-page
+   setup made a Desktop client, create the Web application client as well in the same project. Not verified here:
+   whether every Personal-mode project offers the Web application type. If yours does not, use an *External* app in
+   *Testing* with yourself as test user instead; it works the same, but Google ends the token after 7 days, so the
+   dashboard will ask you to reconnect weekly.
+4. Download the client JSON, upload it to Cloud Shell (menu → *Upload*), copy it to the VM and install it:
+   ```
+   scp -i ~/.ssh/reachdesk client_secret_*.json ubuntu@PUBLIC_IP:
+   sudo reachdesk-admin gmail-client ~/client_secret_....json
+   ```
+   It checks that it is a Web application client with the right redirect URI, installs it as
+   `/etc/reachdesk/secrets/sender/google_oauth_client.json` (readable only by the sender) and reminds you to delete the
+   uploaded copies.
+5. Switch it on: in `/etc/reachdesk/reachdesk.env` set `REACHDESK_GMAIL_ENABLED=1` and
+   `REACHDESK_OWNER_GMAIL=you@gmail.com`, then `sudo systemctl restart reachdesk.target`.
+6. Connect: Settings → Gmail → *Connect* (asks for Face ID first) → Google's page → allow. You come back to ReachDesk
+   with the account shown. If you started from the Home Screen app, iOS may finish in Safari instead; then open the app
+   again and confirm the waiting connection there (it is not used until you confirm).
+
+Connecting does not turn on live mode. Live mode, and every batch, still need your explicit approval. Disconnect and
+Revoke work as on the laptop (Settings → Gmail). Google's Standard Tier for the Gmail API has no charge and needs no
+billing account; ReachDesk's few sends a day are far inside it
+([Google: usage tiers](https://developers.google.com/workspace/guides/quota-usage-tiers)).
+

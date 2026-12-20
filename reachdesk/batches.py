@@ -74,14 +74,17 @@ def item_failures(db: Database, keys: KeyStore, c, ctx: dict, mode: str, sender_
         return out
     addr = contact["email"]
     out += gate.suppression_failures(c, addr, employer)
-    out += gate.contact_failures(contact, addr, contact["email_evidence_id"])
+    out += gate.contact_failures(contact, addr, contact["email_evidence_id"],
+                                 allow_provider_reported=bool(settings.get("allow_provider_reported")))
     out += gate.evidence_failures(c, keys, contact["email_evidence_id"], addr, contact.get("employer_id"),
                                   int(settings.get("evidence_max_age_days", 30)))
     out += gate.job_employer_failures(c, job, employer, d["purpose"])
+    out += gate.view_failures(employer, d.get("view"))
     out += gate.history_failures(c, contact, contact.get("employer_id"), d["purpose"],
                                  int(settings.get("employer_cooldown_days", 14)), exclude_item=exclude_item,
                                  follow_ups_enabled=bool(settings.get("follow_ups_enabled")))
-    q = jloads(d["quality"], {})
+    # The writing rules are re-checked on the exact text now, so an older draft cannot skip a newer rule.
+    q = quality.recheck_row(c, d, contact, employer, job)
     for issue in q.get("issues", []):
         if issue.get("severity") == "block":
             out.append(gate.fail("quality_" + issue["code"], issue["message"]))
@@ -94,7 +97,7 @@ def item_failures(db: Database, keys: KeyStore, c, ctx: dict, mode: str, sender_
         elif not r["previewed_at"]:
             out.append(gate.fail("attachment_not_previewed", "preview the résumé before including it"))
     if mode == "live":
-        country = (job or {}).get("primary_country") or contact.get("country")
+        country = (job or {}).get("primary_country") or contact.get("country") or (employer or {}).get("hq_country")
         out += gate.live_failures(c, db, country=country, sender_account=sender_account)
     return out
 
@@ -132,10 +135,11 @@ def plan(db: Database, keys: KeyStore, draft_ids: list[str], mode: str, override
                 continue
             seen_addr.add(contact["email_key"])
             seen_emp.add(contact.get("employer_id"))
-            tz, basis, certain = resolve_tz(contact, job, settings.get("user_timezone", "Asia/Kolkata"))
+            tz, basis, certain = resolve_tz(contact, job, settings.get("user_timezone", "Asia/Kolkata"), employer)
             earliest = clock.parse_iso(overrides.get(did)) if overrides.get(did) else None
             slot = planner.place(employer_id=contact.get("employer_id"), tz=tz, tz_basis=basis, tz_certain=certain,
-                                 country=(job or {}).get("primary_country") or contact.get("country"), earliest=earliest)
+                                 country=(job or {}).get("primary_country") or contact.get("country") or
+                                 (employer or {}).get("hq_country"), earliest=earliest)
             if slot is None:
                 excluded.append({"draft_id": did, "contact": contact.get("label"), "employer": employer.get("name"),
                                  "reasons": [gate.fail("no_slot", "no slot within 21 days under your ceilings and cooldowns")]})
@@ -195,7 +199,9 @@ def freeze(db: Database, keys: KeyStore, paths, draft_ids: list[str], mode: str,
             frozen_dir.mkdir(parents=True, exist_ok=True)
             att_path = str(frozen_dir / f"{seq:03d}-{r['sha256'][:12]}.pdf")
             shutil.copyfile(r["stored_path"], att_path)
-            os.chmod(att_path, 0o400)
+            # Read-only. Group-readable because on a server the sender runs as another user in the same group
+            # (the folder itself stays private to that group; on a laptop it is private to you).
+            os.chmod(att_path, 0o440)
             att_name, att_sha, att_size = r["filename"], r["sha256"], len(data)
         item = {
             "id": random_id("item"), "batch_id": bid, "seq": seq, "draft_id": d["id"], "draft_version": d["version"],
@@ -211,6 +217,9 @@ def freeze(db: Database, keys: KeyStore, paths, draft_ids: list[str], mode: str,
             "state": "pending_approval", "updated_at": clock.now_iso(),
         }
         item["item_hash"] = item_hash(item)
+        # Labels for results and the geographic gate. `view` is also bound in the signed approval.
+        item["subject_style"] = d.get("subject_style")
+        item["view"] = d.get("view")
         items.append(item)
     batch = {"id": bid, "mode": mode, "sender_account": p["sender_account"], "state": "frozen",
              "item_count": len(items), "created_at": clock.now_iso(), "approve_by": approve_by,
@@ -243,7 +252,8 @@ def view(db: Database, batch_id: str) -> dict:
         out_items.append({**{k: it[k] for k in ("id", "seq", "draft_id", "contact_id", "to_addr", "contact_name",
                                                  "employer_name", "job_title", "source_url", "subject", "body",
                                                  "attachment_name", "attachment_sha256", "recipient_tz", "tz_basis",
-                                                 "state", "state_reason", "purpose", "from_addr")},
+                                                 "state", "state_reason", "purpose", "from_addr", "view",
+                                                 "subject_style")},
                           "links": jloads(it["links"], []),
                           "scheduled_user_local": s.astimezone(utz).strftime("%a %d %b %H:%M %Z"),
                           "scheduled_recipient_local": s.astimezone(rtz).strftime("%a %d %b %H:%M %Z"),

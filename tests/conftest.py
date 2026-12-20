@@ -37,6 +37,7 @@ class Env:
         self.keys.ensure_keys()
         services.bootstrap(self.db, seed_registry=False)
         self.overrides: dict = {}
+        self.people_overrides: dict = {}
         self.fetcher = SafeFetcher(transport=fixture_transport(self.overrides), pacer=HostPacer(0))
         self.runner = DiscoveryRunner(self.db, self.keys, self.fetcher, allow_reserved=True)
 
@@ -44,6 +45,25 @@ class Env:
         register_fixture_sources(self.db)
         rid = self.runner.create_run("refresh", {"force": force})
         return self.runner.run(rid)
+
+    # -- people-first (v2) -----------------------------------------------------------------------
+    def people_search(self, params: dict | None = None, *, http=None, fetch_calls: list | None = None,
+                      register: bool = True, run: bool = True):
+        """Run Find people against the fictional people web (and the job fixtures for anything else)."""
+        from reachdesk.demo_people import people_transport, register_people_fixtures
+        from reachdesk.people.search import PeopleSearch
+
+        if register:
+            register_people_fixtures(self.db)
+        fetcher = SafeFetcher(transport=people_transport(fixture_transport(self.overrides), self.people_overrides,
+                                                         fetch_calls), pacer=HostPacer(0))
+        ps = PeopleSearch(self.db, self.keys, fetcher, http=http, allow_reserved=True, max_workers=2,
+                          sleep=lambda s: None)
+        base = {"countries": ["IN", "SE", "PT", "SG", "CA", "US"], "views": ["india", "overseas", "remote"]}
+        sid, rid = ps.create({**base, **(params or {})})
+        out = ps.run(rid) if run else None
+        services.refresh_relevance(self.db)
+        return ps, rid, out
 
     def drafts(self) -> list[dict]:
         services.prepare_review_drafts(self.db, max_new=100)

@@ -3,7 +3,7 @@ rem ReachDesk launcher for Windows.
 rem   reachdesk.bat            start your desk (http://127.0.0.1:8765) and the simulation sender
 rem   reachdesk.bat demo       fictional demo in %USERPROFILE%\.reachdesk-demo (http://127.0.0.1:8766)
 rem   reachdesk.bat open       reopen the running app in your browser
-rem   reachdesk.bat COMMAND    any other command: discover, pause, backup, sender status, report ...
+rem   reachdesk.bat COMMAND    any other command: find, connectors, pause, backup, sender status, report ...
 setlocal
 cd /d "%~dp0"
 if not exist ".venv\Scripts\python.exe" (

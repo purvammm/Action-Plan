@@ -3,7 +3,7 @@
 #   ./reachdesk.sh              start the local app (127.0.0.1 only) and the simulation sender
 #   ./reachdesk.sh demo         isolated demo with fictional data (add --reset to rebuild it)
 #   ./reachdesk.sh open         reopen the running app in your browser
-#   ./reachdesk.sh <command>    any CLI command, e.g. discover, pause, backup, sender status
+#   ./reachdesk.sh <command>    any CLI command, e.g. find, connectors, pause, backup, sender status
 set -euo pipefail
 cd "$(dirname "$0")"
 if [ ! -x .venv/bin/python ]; then echo "Run ./install.sh first."; exit 1; fi

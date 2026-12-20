@@ -1,0 +1,147 @@
+#!/usr/bin/env bash
+# reachdesk-admin: console commands for the ReachDesk server. Each runs as the service user it belongs to, so files
+# keep the right owner. Installed as /usr/local/sbin/reachdesk-admin.   Help: sudo reachdesk-admin help
+set -euo pipefail
+SELF=$(readlink -f "${BASH_SOURCE[0]}")
+# shellcheck source=deploy/lib.sh
+. "$(dirname "$SELF")/lib.sh"
+[[ $EUID -eq 0 ]] || exec sudo -- "$SELF" "$@"
+
+usage() {
+  cat <<'EOF'
+sudo reachdesk-admin COMMAND
+
+Everyday
+  status                 services, timers and the health summary
+  logs [SERVICE]         recent log lines (web, discovery, sender, tick, backup, duckdns; or caddy)
+  enroll-code            one-time code to add a passkey (first phone, new phone, lost phone)
+  sessions [--revoke-all]  list sign-in sessions, or sign out everywhere
+  stop-sending [--resume] [--reason TEXT]   emergency stop that works even if the web page does not
+  smoke                  post-install checks, including who can read which secret
+
+Backups and moving
+  backup [--kind pre-upgrade] [--no-upload]   write an encrypted archive now
+  backup-key [--replace] create the recovery key (shown once: store it off this server)
+  backup-upload-url      store the Object Storage upload link (asks for it; it is never shown again)
+  restore FILE [--key-file KEYFILE] [--replace]   restore an archive (asks for the recovery key), in lockdown
+  import-laptop FILE [--apply]   dry run (default) or apply an import of laptop history
+
+Setup and upgrades
+  gmail-client FILE      install the Google 'Web application' OAuth client JSON for the sender
+  duckdns-token          store or replace the Duck DNS token
+  upgrade [REF]          upgrade to the latest commit of the branch (or REF), with automatic rollback
+  rollback               go back to the release that ran before the last upgrade
+  doctor | check | migrate | fix-permissions | init
+EOF
+}
+
+cmd=${1:-help}
+if [[ $# -gt 0 ]]; then shift; fi
+case $cmd in
+  help|-h|--help) usage ;;
+  status)
+    systemctl --no-pager list-units 'reachdesk*' caddy.service --all || true
+    systemctl --no-pager list-timers 'reachdesk*' || true
+    rd_as rd-web doctor | "$PYBIN" /dev/fd/3 3<<'PY'
+import json, sys
+d = json.load(sys.stdin)
+for name, s in d["services"].items():
+    print(f"  {name:10s} {s['status']:6s} last heartbeat {s['heartbeat_at'] or 'never'}")
+b = d["backup"]
+print(f"  backups    last verified {b['last_ok_at'] or 'never'}; off-VM copy {b['uploaded_at'] or 'none'}")
+for w in d["warnings"]:
+    print("  NOTE", w["message"])
+PY
+    ;;
+  logs)
+    svc=${1:-web}
+    if [[ $svc == caddy ]]; then journalctl -u caddy -n 200 --no-pager; else journalctl -u "reachdesk-$svc" -n 200 --no-pager; fi ;;
+  enroll-code|sessions|stop-sending|doctor|check)
+    rd_as rd-web "$cmd" "$@" ;;
+  migrate)
+    rd_as rd-web migrate "$@"
+    fix_perms ;;
+  backup|backup-key)
+    rd_as rd-backup "$cmd" "$@" ;;
+  smoke)
+    rd_root smoke ;;
+  fix-permissions)
+    fix_perms
+    echo "Ownership and modes reset." ;;
+  init)
+    [[ ! -f $HOME_DIR/db/reachdesk.sqlite3 ]] || die "a database already exists; init only runs on an empty volume"
+    rd_root init "$@"
+    fix_perms ;;
+  restore)
+    [[ $# -ge 1 && -f $1 ]] || die "usage: sudo reachdesk-admin restore /path/to/reachdesk-dr-....rdbk [--key-file FILE] [--replace]"
+    if [[ " $* " != *" --key-file "* && -z ${REACHDESK_RECOVERY_KEY:-} ]]; then
+      read -r -s -p "Recovery key (RDRK1-...; typing is hidden): " REACHDESK_RECOVERY_KEY
+      echo
+      export REACHDESK_RECOVERY_KEY
+    fi
+    systemctl stop reachdesk.target 2>/dev/null || true
+    rd_root restore "$@"
+    unset REACHDESK_RECOVERY_KEY
+    fix_perms
+    systemctl enable reachdesk.target >/dev/null
+    systemctl start reachdesk.target
+    systemctl restart caddy || true
+    load_env
+    wait_web || die "the web service did not come back (sudo reachdesk-admin logs web)"
+    rd_root smoke || true
+    echo
+    echo "Restored in lockdown. Sign in with your passkey (same web address) and follow the steps on the dashboard."
+    echo "New web address? Run: sudo reachdesk-admin enroll-code" ;;
+  import-laptop)
+    [[ $# -ge 1 && -f $1 ]] || die "usage: sudo reachdesk-admin import-laptop FILE.json [--apply]"
+    src=$1
+    shift
+    tmp=$HOME_DIR/run/import-$$.json
+    install -m 0640 -o root -g "$GROUP" "$src" "$tmp"
+    trap 'rm -f "$tmp"' EXIT
+    rd_as rd-web import-laptop "$tmp" "$@" ;;
+  gmail-client)
+    [[ $# -eq 1 && -f $1 ]] || die "usage: sudo reachdesk-admin gmail-client client_secret_....json"
+    load_env
+    "$PYBIN" - "$1" "$REACHDESK_PUBLIC_ORIGIN/oauth/gmail/callback" <<'PY'
+import json, sys
+try:
+    web = json.load(open(sys.argv[1], encoding="utf-8")).get("web")
+except ValueError:
+    sys.exit("That file is not JSON. Download the client JSON from Google Cloud again.")
+if not web or not web.get("client_id") or not web.get("client_secret"):
+    sys.exit("This is not a 'Web application' client (no 'web' section). Create a Web application OAuth client.")
+if sys.argv[2] not in (web.get("redirect_uris") or []):
+    sys.exit(f"Add exactly {sys.argv[2]} under 'Authorized redirect URIs', save, and download the JSON again.")
+print(f"Client {web['client_id'][:16]}... has the right redirect URI.")
+PY
+    install -m 0600 -o rd-send -g rd-send "$1" "$ETC/secrets/sender/google_oauth_client.json"
+    echo "Installed for the sender only. Delete the downloaded copy (rm '$1')."
+    echo "To switch Gmail on: set REACHDESK_GMAIL_ENABLED=1 and REACHDESK_OWNER_GMAIL=you@gmail.com in $ETC/reachdesk.env,"
+    echo "then: sudo systemctl restart reachdesk.target. Live sending still needs your approval in the app." ;;
+  backup-upload-url)
+    read -r -s -p "Paste the pre-authenticated request URL (it ends with /o/; typing is hidden): " url
+    echo
+    [[ $url =~ ^https://[^[:space:]]+/$ ]] || die "the link must start with https:// and end with / (a bucket-level request ending in /o/)"
+    umask 0077
+    printf '%s\n' "$url" > "$ETC/secrets/backup/upload-url"
+    chown rd-backup:rd-backup "$ETC/secrets/backup/upload-url"
+    chmod 0600 "$ETC/secrets/backup/upload-url"
+    echo "Saved (readable by the backup service only). Test it now: sudo reachdesk-admin backup" ;;
+  duckdns-token)
+    read -r -s -p "Duck DNS token (typing is hidden): " token
+    echo
+    [[ $token =~ ^[0-9a-f-]{36}$ ]] || die "that does not look like a Duck DNS token"
+    umask 0077
+    mkdir -p "$ETC/secrets/duckdns"
+    printf '%s' "$token" > "$ETC/secrets/duckdns/token"
+    chmod 0600 "$ETC/secrets/duckdns/token"
+    if [[ -f $ETC/duckdns.env ]]; then systemctl start reachdesk-duckdns.service && echo "Duck DNS updated."; fi ;;
+  upgrade)
+    exec "$PREFIX/current/deploy/upgrade.sh" "$@" ;;
+  rollback)
+    exec "$PREFIX/current/deploy/rollback.sh" "$@" ;;
+  *)
+    usage
+    die "unknown command: $cmd" ;;
+esac
