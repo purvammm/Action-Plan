@@ -1,18 +1,37 @@
 # ReachDesk
 
-A private job-outreach desk that runs on your own laptop. It finds openings and hiring contacts across five tracks
-(software, QA, technical support, data, technical training) and many countries, records where every work address
-came from, drafts short emails in your voice, and sends only the exact emails you approved, one at a time, inside
-the time window you approved. It starts in **simulation mode with Gmail disconnected** and never sends anything
-until you connect Gmail, switch on live mode and approve a new live batch.
+A private job-search desk that runs on your own laptop. It finds companies and the people in them (recruiters,
+talent acquisition, HR, hiring and engineering managers, team leads, heads of department, founders, CTOs,
+developers and other staff), finds their published work addresses, and writes a short enquiry asking whether they
+have any current or upcoming openings in your field. **No vacancy is needed.** It sends only the exact emails you
+approved, one at a time, inside the time window you approved. It starts in **simulation mode with Gmail
+disconnected** and never sends anything until you connect Gmail, switch on live mode and approve a new live batch.
 
-Built for Purvam Prajapati from the ReachDesk brief (19 December 2026).
+Version 0.2.0 (people first). Built for Purvam Prajapati from the ReachDesk briefs of 19 and 20 December 2026.
+Upgrading from 0.1.0: [docs/MIGRATION.md](docs/MIGRATION.md).
+
+## What it does
+
+* **Find people** (the default screen): pick fields, target roles, countries and contact types, or leave a group
+  on *All*. ReachDesk starts from companies and teams (directories, your company lists, bulk domains, the
+  registry), crawls each company's own pages within robots.txt and pacing limits, and records every person with
+  name, title, company, country, team, work address (if published), source, date checked, confidence,
+  restrictions and last contact. Companies with no openings stay visible.
+* **Three views that can run together:** *India*, *Overseas* (relocation; sponsorship confirmed, unknown or
+  restricted) and *Remote from India*. Remote companies get one of four labels from their strongest evidence:
+  *India explicitly supported*, *Worldwide stated*, *India eligibility unclear* or *India excluded*. "Remote",
+  "APAC" or a single listing is never treated as proof.
+* **Short enquiries:** two or three sentences, one question about current or upcoming openings, a résumé offer,
+  three subject options with one recommended. No backstory, no current role, no requests for advice, meetings or
+  referrals. Details: [docs/WRITING.md](docs/WRITING.md).
+* **Job search** is a separate, optional feature (off by default). People searches never need it, and a vacancy
+  closing never removes a person or a conversation.
 
 ## Quick start
 
 ```bash
 ./install.sh            # macOS/Linux
-./reachdesk.sh demo     # safe demo: fictional employers, fake transport, separate data folder
+./reachdesk.sh demo     # safe demo: fictional companies, fake transport, separate data folder
 ./reachdesk.sh          # your real desk on http://127.0.0.1:8765 (one-time sign-in link is printed)
 ./reachdesk.sh open     # reopen the running app in your browser
 ```
@@ -25,7 +44,8 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 .\reachdesk.bat
 ```
 
-Then: **Discover → Run now**, **Review & schedule → Prepare drafts**, review, **Freeze**, and approve a
+Then: **Find people → Run search**, open a person and decide *This approach suits their role* where asked, select
+people → **Draft enquiries for selected**, then **Review & schedule**: review, **Freeze**, and approve a
 *simulation* batch to see the whole path with nothing delivered. The plain-language guide is
 [docs/GUIDE.md](docs/GUIDE.md).
 
@@ -33,15 +53,17 @@ Then: **Discover → Run now**, **Review & schedule → Prepare drafts**, review
 
 | Step | Who | What it can do |
 |---|---|---|
-| Discovery worker | separate process, holds the **discovery** signing key | fetches permitted public sources, seals each exact address it found together with the source URL, time and excerpt |
+| Discovery worker (people search and job search) | separate process, holds the **discovery** signing key | fetches permitted public sources, seals each exact address it found together with the source URL, time and excerpt |
 | Local web service | holds the **approval** signing key, never Gmail credentials | shows evidence, drafts, freezes a fixed batch, signs one single-use approval per item when you click "Approve and schedule these N emails" |
 | Sender worker | separate process, holds Gmail credentials, only **public** keys | takes an approved item id, verifies both signatures, re-runs every check, builds a fresh plain-text message, inspects the bytes (one To, no Cc/Bcc/Reply-To, no extra headers, no unapproved attachment), then calls `users.messages.send` |
 
-A typed, pasted, imported or AI-written address has no discovery seal, so it can never be sent. A new discovery,
-an edited draft or a blocked item never fills a free slot. Google's `gmail.send` permission does not limit who you
-can email; ReachDesk's sender enforces it in code. A stolen token or a compromised computer is outside that
-guarantee: disconnect or revoke at any time (Settings, `./reachdesk.sh sender revoke`, or your Google account
-permissions page). Details: [docs/SECURITY.md](docs/SECURITY.md).
+Only *published* addresses (and *provider-reported* ones, if you allow them and approve the person) can be sent
+to. *Inferred* and unsupported addresses are shown with their label and never used. A typed, pasted, imported or
+AI-written address has no discovery seal, so it can never be sent. Broad discovery never creates a batch; a new
+discovery, an edited draft or a blocked item never fills a free slot. Google's `gmail.send` permission does not
+limit who you can email; ReachDesk's sender enforces it in code. A stolen token or a compromised computer is
+outside that guarantee: disconnect or revoke at any time (Settings, `./reachdesk.sh sender revoke`, or your Google
+account permissions page). Details: [docs/SECURITY.md](docs/SECURITY.md).
 
 ## Stop all sending
 
@@ -53,24 +75,30 @@ A message already handed to Gmail cannot be recalled by ReachDesk.
 
 ## Documents
 
-* [docs/WINDOWS.md](docs/WINDOWS.md) — step-by-step Windows install and daily use
-* [docs/GUIDE.md](docs/GUIDE.md) — install, dry run, Gmail connection, first live batch, pause, revoke, restore
-* [docs/GMAIL_SETUP.md](docs/GMAIL_SETUP.md) — creating your own Google OAuth desktop client (gmail.send only)
-* [docs/SOURCES.md](docs/SOURCES.md) — what each source provides, terms, limits, verified prices, first-run yield
-* [docs/SECURITY.md](docs/SECURITY.md) — threat model, controls and their limits
-* [docs/TESTING.md](docs/TESTING.md) — acceptance tests A–I with actual results
-* [docs/CONTINUATION.md](docs/CONTINUATION.md) — handoff note for another developer or AI agent
+* [docs/GUIDE.md](docs/GUIDE.md): Find people, Remote from India, drafts, dry run, Gmail, pause, revoke, restore
+* [docs/WRITING.md](docs/WRITING.md): the enquiry rules, the four styles and subject lines
+* [docs/SOURCES.md](docs/SOURCES.md): every connector, its terms, limits, cost and status
+* [docs/MIGRATION.md](docs/MIGRATION.md): upgrading a 0.1.0 data folder, and rolling back
+* [docs/WINDOWS.md](docs/WINDOWS.md): step-by-step Windows install and daily use
+* [docs/GMAIL_SETUP.md](docs/GMAIL_SETUP.md): creating your own Google OAuth desktop client (gmail.send only)
+* [docs/SECURITY.md](docs/SECURITY.md): threat model, controls and their limits
+* [docs/TESTING.md](docs/TESTING.md): acceptance tests with actual results
+* [docs/CONTINUATION.md](docs/CONTINUATION.md): handoff note for another developer or AI agent
 
 ## Layout
 
 ```
 reachdesk/            application package (Python 3.10+, SQLite, stdlib HTTP server, vanilla JS UI)
-  discovery/          feeds (Greenhouse, Lever, Ashby, SmartRecruiters, JobTech, Remotive, Arbeitnow), pages, contact rules
-  drafting/           local evidence-based drafting, voice inference, quality checks
+  people/             Find people: search runs and tasks, company crawl, person extraction, roles, eligibility, ranking
+  connectors/         Remote In Tech, Himalayas public API, directory pages; connector status
+  discovery/          optional job search (Greenhouse, Lever, Ashby, SmartRecruiters, JobTech, Remotive, Arbeitnow),
+                      page parsing and address-purpose rules shared with Find people
+  drafting/           the enquiry writer (enquiry.py), quality checks, voice
   sender/             message builder + inspector, fake and Gmail transports, OAuth, worker
   security/           Ed25519 keys, sealed evidence, signed approvals
   server/, web/       loopback-only local service and UI
-  migrations/         SQLite schema
+  migrations/         SQLite schema (003_people_first.sql is the v2 upgrade)
+  optional.py         Hunter, Apollo, Snov.io, Brave Search and the model adapter (all off, zero budget)
 tests/                acceptance tests (fictional data under reserved .example domains)
 scripts/              starter report generator
 ```

@@ -57,7 +57,7 @@ Running it again is safe.
 ```
 
 Your browser opens `http://127.0.0.1:8766` with invented companies (`.example` addresses) and a fake transport, so
-nothing can be sent. Look at *Today*, *People*, *Review & schedule* and *Results*. To stop: click the PowerShell
+nothing can be sent. Look at *Find people*, *Remote from India*, *Review & schedule* and *Results*. To stop: click the PowerShell
 window, press **Ctrl+C**, then **Y**. `.\reachdesk.bat demo --reset` rebuilds the demo from scratch.
 
 ## 5. Start your desk
@@ -74,21 +74,24 @@ Next time you can also double-click `reachdesk.bat` in the `ReachDesk` folder.
 
 ## 6. First session
 
-1. **Settings → Profile fact bank.** Correct anything wrong. Switch **May appear in emails** on only for facts you
-   are happy to see in an email. Click **I have reviewed these facts**.
-2. **Discover → Run now** (leave every box unticked). The first run checks about 266 job sources and 40 Indian
-   employer career pages and takes roughly 20–30 minutes in the background. To watch it, open a second
-   PowerShell window:
+1. **Settings.** Check *Target roles* (add custom roles if you like) and *Voice* (greeting, sign-off, signature).
+   Leave the paid connectors off.
+2. **Find people.** Tick fields, contact types, views and countries, or leave a group on *All*, then
+   **Run search**. The search runs in the background; reopen *Find people* to see progress, or watch the log in a
+   second PowerShell window:
 
    ```powershell
    Get-Content "$env:USERPROFILE\.reachdesk\logs\discovery.log" -Tail 5 -Wait -Encoding UTF8
    ```
 
-   (Ctrl+C stops watching, not discovery.) Refresh the Discover page when it finishes.
-3. **Review & schedule → Prepare drafts.** Open a draft (**Open**), read it and edit if you like.
-4. Tick the rows you want (keyboard: `j`/`k` move, `x` selects, `o` opens) → **Preview schedule** →
-   **Freeze selected for approval** → read every message → tick *I have read every message* →
-   **Approve and schedule these N emails**.
+   (Ctrl+C stops watching, not the search.)
+3. Click a person to see the sources. Where the drawer asks, click **This approach suits their role** only for
+   people a short enquiry suits.
+4. Tick people with a usable address → **Draft enquiries for selected**. Open a draft (**Open**), read it and edit
+   if you like.
+5. **Review & schedule:** tick the rows you want (keyboard: `j`/`k` move, `x` selects, `o` opens) →
+   **Preview schedule** → **Freeze selected for approval** → read every message → tick *I have read every
+   message* → **Approve and schedule these N emails**.
 
 In simulation mode the fake transport stores only a fingerprint of each message. *Results* counts these as
 *accepted simulated*; nothing leaves your computer.
@@ -133,14 +136,16 @@ failed*, click **Connect Gmail** again.
 | Pause all sending | the red **Pause all sending** button, or `.\reachdesk.bat pause` (`.\reachdesk.bat pause --off` resumes) |
 | Disconnect / revoke Gmail | Settings → Gmail connection, or https://myaccount.google.com/permissions |
 | Back up | Settings → **Write backup** (saved in `%USERPROFILE%\.reachdesk\backups`) |
-| Refresh discovery | Discover → **Run now**, or `.\reachdesk.bat discover --tasks` |
+| Find people again | Find people → **Run search**, or `.\reachdesk.bat find` |
+| Optional job search | Job search (optional) → turn it on → **Run job search**, or `.\reachdesk.bat discover --tasks` |
 
-**Automatic daily discovery (optional):** Task Scheduler → *Create Basic Task* → Daily, 07:30 → *Start a program*:
-Program `C:\Users\<you>\ReachDesk\reachdesk.bat`, Arguments `discover --tasks`, Start in
-`C:\Users\<you>\ReachDesk`.
+**Automatic daily search (optional):** Task Scheduler → *Create Basic Task* → Daily, 07:30 → *Start a program*:
+Program `C:\Users\<you>\ReachDesk\reachdesk.bat`, Arguments `find`, Start in `C:\Users\<you>\ReachDesk`.
+Companies checked in the last 14 days are skipped, so a daily run only reads what is new or due.
 
 **Updating ReachDesk:** your data lives in `.reachdesk`, separate from the code. Rename the old code folder
-(`Rename-Item $env:USERPROFILE\ReachDesk ReachDesk-old`) and repeat steps 2 and 3.
+(`Rename-Item $env:USERPROFILE\ReachDesk ReachDesk-old`) and repeat steps 2 and 3. Upgrading from 0.1.0 copies
+your database first; see [MIGRATION.md](MIGRATION.md) for what changes and how to roll back.
 
 ## If something goes wrong
 

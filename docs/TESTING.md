@@ -1,73 +1,120 @@
 # Testing record
 
-Run: `./.venv/bin/python -m pytest -q` (offline, 107 tests) or `REACHDESK_LIVE=1 ./.venv/bin/python -m pytest -q`
-(adds 7 read-only calls to public job APIs).
+Run: `./.venv/bin/python -m pytest -q` (offline) or `REACHDESK_LIVE=1 ./.venv/bin/python -m pytest -q` (adds 9
+read-only calls to public sources).
 
-**Result on 20 Dec 2026 (Linux, Python 3.11.15): 114 passed, 0 failed** (including the 7 live tests). A clean
-install through `install.sh` on Python 3.12.13 ran the batch, rejection and security files: 34 passed.
+**Result on 20 Dec 2026 (Linux, Python 3.11.15), version 0.2.0:**
 
-All offline tests use fictional employers and people under the reserved `.example` domain, a controlled clock and
-the fake transport. `REACHDESK_TEST_MODE=1` disables the Gmail transport and OAuth entirely, so a real email is
-impossible during tests.
+* offline: **136 passed, 9 skipped** (the skipped ones are the live tests);
+* with `REACHDESK_LIVE=1`: **145 passed, 0 failed**.
 
-## Acceptance tests from the brief
+0.1.0 had 107 offline tests; 0.2.0 adds 28 people-first tests in `tests/test_v2_people_first.py` and one launch
+test for the starter report. All offline tests use fictional companies and people under the reserved `.example`
+domain, a controlled clock and the fake transport. `REACHDESK_TEST_MODE=1` disables the Gmail transport, OAuth and
+the HTTP client for paid services, so a real email or a paid call is impossible during tests.
 
-| Brief | File | What is checked | Result |
-|---|---|---|---|
-| A | `test_a_dedup.py` | same feeds imported twice do not change any count; one job posted in Bengaluru and Pune is one opening with both locations; one recruiter linked to 3+ roles is one contact and one draft; a shared inbox linked to 3 jobs gets one draft; a closed job and a source that removed the address both withhold an approved item; an outage marks jobs *inaccessible* (not closed) and queues a retry | 7 passed |
-| B | `test_b_batch.py` | 12 approved items, then one new discovery, one opt-out and one edited draft: exactly 10 simulated sends to the 10 unchanged approved addresses, 0 replacements, 2 withheld; the comparison of approved vs sent addresses is printed | passed |
-| C | `test_c_rejections.py` | a typed address (API rejects unknown fields), a CSV-inserted contact, a forged discovery record (bad seal), a swapped database address (trigger blocks it; bypassing the trigger breaks the signed approval), a swapped contact address, a newly generated message, modified résumé bytes, hidden Bcc, two To headers, a recipient list, Reply-To, a header newline, an instruction in a job description to forward the résumé, and a changed address at the same company | 11 passed |
-| D | `test_d_failures.py` | copied approval, double-clicked approval (one grant), wrong digest/count, two concurrent workers (one send), crash after hand-off (held as unknown, never resent), timeout after possible acceptance (held, reconciled, no retry), expired freeze and expired grant, disconnected Gmail, wrong sender (all pending live items invalidated), simulation never becomes live, fake live path sends exactly the approved item, stale approval, pause just before dispatch (approval not consumed, sends once after resume), restore from an old backup (no restarted campaign, newer suppression kept) | 13 passed |
-| E | `test_e_schedule.py` | India→Stockholm across the 28 Mar 2027 DST change (09:30 CET = 08:30 UTC Friday, 09:30 CEST = 07:30 UTC Monday, window ends 15:30/14:30 UTC); UAE works Fridays, Saudi weekend skips to Sunday; unknown location flagged; sleeping laptop: no burst, spacing ≥ 7 min; missed window returns to review; overlapping batches stay within daily/hourly ceilings; employer cooldown; daily ceiling | 8 passed |
-| F | `test_f_outcomes.py` | no reply data stays unknown; a recorded reply cancels pending items and pauses the company; opt-out survives rediscovery; two bounces pause all sending; portal-only employer and no-email routes go to official application; unconfirmed sponsorship produces a question and a visa claim is blocked; follow-up off by default and needs a new approval; drafts make no delivery, inbox, application, attachment, visa, years or certification claims | 8 passed |
-| G | `test_g_writing.py` | exaggerated and stale claims, fabricated familiarity, wrong and other names, other employers, generic text, clichés, attachment claims, false `Re:`, placeholders; one clean draft per track printed for all five tracks | 4 passed |
-| H | `test_h_load.py` | 10,000 synthetic contacts, 4,000 jobs, 2,000 employers: insert 0.20 s, search 7 ms, review queue + coverage 7 ms | passed |
-| I | `test_i_live_sources.py` | live, read-only: Greenhouse `gitlab` 228 jobs (146 ms), Lever `palantir` 315 (565 ms), Ashby `ashby` 60 (116 ms), SmartRecruiters `Endava` 171 (987 ms), JobTech "junior utvecklare" 48 (1,667 ms); unknown Greenhouse and Lever boards return 404 and are reported | 7 passed |
+## The brief's section 6 ("Prove it")
 
-Other files: `test_contact_rules.py` (25: purpose rules built from patterns seen in real postings: accommodation,
-privacy, fraud, agency, legal/AI-opt-out and document-return notices excluded; explicit invitations published;
-union and placeholder mailboxes excluded; run-together addresses repaired; domain relations), `test_security.py`
-(22: SSRF guards for local/private/metadata addresses, DNS to private IPs, redirects, decompression bombs; key
-roles; Gmail/OAuth disabled in tests; CSV formula protection; UI never uses `innerHTML`; local service requires the
-session, checks Host/Origin/Sec-Fetch-Site/CSRF and rejects unknown fields), `test_optional_services.py` (3), `test_launch.py` (4: demo re-run and reset, refusal to reset a non-demo folder, `open` when the app is not running, Windows launcher line endings and encoding).
+All in `tests/test_v2_people_first.py` unless another file is named. Every one passed.
 
-## Live discovery pass (actual, not demo)
+| Requirement | Test | What it checks |
+|---|---|---|
+| Job connectors disabled, empty jobs table | `test_search_across_countries_with_job_connectors_off_and_no_jobs`, `test_no_fake_jobs_from_pages` | job search is off; a full people search stores no vacancy, calls no job board and invents no job; addresses found on pages have no job attached |
+| Multi-country search including overseas remote teams | `test_search_across_countries_…` | one search over IN, SE, PT, SG, CA and US finds people in India and Sweden and remote teams (Orbit Remote, Kestrel Cloud) |
+| A company with no openings and more than three relevant people | `test_search_across_countries_…` | Sabarmati Systems says "We have no open positions right now"; 6 relevant people found: Kavya Desai (CTO), Rohan Shah (engineering manager), Meera Joshi (team lead), Imran Patel (recruiter), Nisha Iyer (HR), Vikram Rao (developer) |
+| Manager found → email sourced → enquiry → approved → simulated, with no job record | `test_manager_found_email_sourced_enquiry_written_and_simulated_without_a_job` | Rohan Shah's address is sealed from the team page; freezing fails until you decide the purpose; the enquiry matches the brief's manager example; one simulated send with `job_id` empty and zero jobs in the database; the sent draft cannot be edited or rejected afterwards |
+| India-supported, unclear and country-restricted remote teams | `test_remote_labels_supported_worldwide_unclear_and_excluded`, `test_eligibility_never_trusts_remote_apac_or_one_listing`, `test_locations_recorded_separately` | Kestrel Cloud *supported* (its own page outranks an APAC directory tag), Orbit Remote *worldwide*, Driftwood Data and Quiet Corp *unclear*, Maple Ledger ("must be based in the United States or Canada") and Prairie Pay *excluded*; "remote", "APAC" and one listing never prove support; HQ, team, recipient and permitted locations are stored separately; excluded companies get no Remote from India draft |
+| Duplicates | `test_duplicates_across_sources_roles_and_runs` | the same person from a page, Hunter and Apollo (obfuscated surname) and from a second run is one contact with several sources |
+| Missing emails | `test_missing_work_email_keeps_person_with_best_official_route` | people with no address stay visible with the best official route (here the company's recruiting inbox) and cannot be drafted |
+| Exhausted credits | `test_exhausted_provider_credits_leave_free_discovery_working`, `test_a_failed_connector_shows_its_status_and_the_rest_keeps_working` | Hunter answering 429 is marked *quota exhausted*, its remaining tasks are skipped and the free crawl still finds people; a failed Remote In Tech download shows *failed* with the HTTP status and recovers on the next search |
+| An opt-out | `test_opt_out_survives_rediscovery_and_person_stays_visible` | after "stop contacting", a forced re-search keeps the person visible as do-not-contact and no batch can include them |
+| An edited message after approval | `test_edited_message_after_approval_is_not_sent` | of two approved items, the one edited afterwards is cancelled; only the unchanged one is sent |
+| Four styles, short, no backstory | `test_four_styles_match_the_brief_and_stay_short`, `test_every_generation_path_follows_the_rules`, `test_quality_blocks_unsupported_claims_and_placeholders` | recruiter, manager, remote and peer enquiries match the brief's examples word for word with three subject options; regeneration, alternative wording, follow-ups and the model adapter prompt follow the same rules; backstory, asks, invented vacancies, clickbait and placeholders are blocked |
 
-Private data folder, 19 Dec 2026 15:00–15:22 UTC, plus an employer-page crawl 15:27–15:31 UTC:
+Other people-first tests: broad discovery never creates batches, approvals or sends; an unrelated vacancy closing
+leaves people and conversations intact; ranking gives zero points for a vacancy; actual roles from titles and no
+hiring authority inferred from seniority; no cap on names per company; pause, resume and incremental refresh;
+robots.txt respected; a "do not contact our employees" statement blocks the company; Hunter and Apollo search, and
+Snov.io, Apollo enrichment and Brave Search with fixtures (keys never in URLs, reveal flags always false, personal
+and off-domain addresses dropped, SMTP-unknown kept as unsupported, on-site results re-checked and off-site results
+left unfetched, usage recorded per provider); an imported CSV row cannot authorise a send; search queries never
+contain "jobs", "vacancies" or "hiring"; a 0.1.0 database migrates with its placeholder jobs removed and a complete
+pre-migration copy.
 
-| Measure | Count |
+Printed by the tests (fictional data):
+
+```
+SIMULATED (no job record): To rohan.shah@sabarmati.example
+Subject: Is your Java team hiring?
+
+Hi Rohan,
+
+I'd love to join your Java team at Sabarmati Systems. Do you have any openings now or coming up soon?
+
+I'd be happy to send over my résumé.
+
+Thanks,
+Purvam Prajapati
+```
+
+## The 0.1.0 acceptance tests (A–I)
+
+All still pass. They cover deduplication (A), the fixed batch with a new discovery, an opt-out and an edit (B),
+rejected recipients and forged evidence (C), failure handling (D), scheduling and time zones (E), outcomes (F),
+writing (G), load (H) and live sources (I), plus contact rules (25), security (22), optional services (3) and the
+launcher (5). Four were rewritten because 0.2.0 changes what they assert:
+
+* `test_a_dedup.py`: a closed vacancy now withholds only the draft about that vacancy; a people-first enquiry to the
+  same person still goes out.
+* `test_f_outcomes.py`: an overseas enquiry asks the one openings question and never mentions sponsorship (0.1.0
+  asked about work permits).
+* `test_g_writing.py`: one clean enquiry per field, 12–60 words, at most three sentences, no backstory and no job.
+* `test_optional_services.py`: Hunter results become provider-reported or unsupported candidates instead of leads.
+
+## Live checks (real sources, not test data)
+
+Read-only, on 20 Dec 2026 with `REACHDESK_LIVE=1`. Only aggregate counts were printed; nothing was stored.
+
+| Source | Result |
 |---|---|
-| Sources checked / worked / failed | 266 / 183 / 83 (failures are mostly unknown board tokens, each recorded with its HTTP status) |
-| Distinct employers with openings | 864 |
-| Distinct open openings | 20,473 |
-| In the five tracks | 4,608 |
-| Credible (eligible 204, stretch 60, uncertain 1,305) | 1,569 |
-| Named people / team inboxes | 380 / 37 |
-| Distinct sealed work addresses | 349 |
-| Published for candidate questions or applications | 213 |
-| Needs review | 136 |
-| Named, no public address (manual route) | 68 |
-| Drafts prepared for review | 38 |
-| Approved / sent / Gmail connected | 0 / 0 / never |
+| Remote In Tech archive (`codeload.github.com/remoteintech/remote-jobs`) | 877 company profiles. Region tags: worldwide 397, americas 184, other 145, europe 84, americas-europe 42, asia-pacific 25. Remote policies: fully-remote 397, remote-friendly 252, hybrid 136, remote-first 92 |
+| Himalayas public API (`q=java developer`, `country=IN`, page 1) | 20 listings from 12 companies; 19 name India in their location restrictions, 1 lists none. From listings alone every company stays *India eligibility unclear*, as designed |
+| Job-board APIs (optional job search) | Greenhouse `gitlab` 228 jobs, Lever `palantir` 315, Ashby `ashby` 60, SmartRecruiters `Endava` 171, JobTech "junior utvecklare" 48; unknown Greenhouse and Lever boards return 404 and are reported |
 
-Simulated counts (demo and tests) are separate: the demo dispatches 10 fictional simulated sends; Results labels
-them `accepted_simulated`.
+Earlier the same day `himalayas.app/companies` answered HTTP 403 with a bot challenge, which is why the company
+directory is linked rather than fetched. No paid provider was called: there are no keys and the budgets are zero.
+
+## Demo (fictional data)
+
+`./reachdesk.sh demo --reset`: 8 companies in scope, 23 people, 27 pages fetched, 0 failures, 7 purpose decisions
+made on your behalf, 6 drafts, one batch of 6 approved, 6 simulated sends, 0 vacancies in the database.
+
+## Upgrade and rollback on a 0.1.0 folder
+
+A 0.1.0 demo folder was built with the 0.1.0 code (schema 2; 24 jobs, 18 contacts, 6 drafts in review, 10 sent).
+`reachdesk setup` from 0.2.0 saved `backups/pre-migration-003-20261220-152222.sqlite3`, migrated to schema 3,
+classified 18 contacts and re-checked the 6 drafts in review: all 6 were blocked by the 0.2.0 writing rules (they
+described your teaching work). `report` and `connectors` worked on the upgraded folder. Copying the pre-migration
+file back and deleting the `-wal`/`-shm` files brought back schema 2 with the original drafts, and the 0.1.0 code
+ran `report` on it.
 
 ## UI check
 
-Headless Chromium against the running app (demo data): every view rendered at 1366×900 and three views at 390×844
-(iPhone width) with no console errors and no horizontal overflow; keyboard `j`/`x` selected two rows; the schedule
-preview, freeze screen, person drawer and draft editor opened; the approve button stayed disabled until the
-"I have read every message" box was ticked and read "Approve and schedule these 2 emails".
+Headless Chromium (Playwright) against the demo app: every view at 1366×900 and 390×844 (iPhone width) with no
+console errors, no horizontal overflow and no heading hidden under the navigation. The app opens on Find people with
+separate counts (companies 10, people 20, team inboxes 3, work emails 19, eligible recipients 10, needing your
+decision 7, drafts 6, approvals 6, replies 1, useful replies 1, vacancies 0) and 23 rows. The person drawer shows
+sources, "Hiring authority: not stated (never inferred from seniority)" and the company controls. Remote from India
+shows supported 2, worldwide 1, unclear 2, excluded 3. A sent draft opens read-only. Results shows outcomes by
+subject style. Screenshots were taken of each of these views.
 
 ## Not tested here
 
 * A real Gmail send and the real OAuth consent flow (no Google account was connected, by design). The Gmail
-  transport is exercised through a fake live transport; the real one needs your desktop OAuth client.
+  transport is exercised through a fake live transport.
+* Hunter, Apollo, Snov.io, Brave Search and the model adapter against their real endpoints: fixtures only.
 * OS credential stores (macOS Keychain, Windows Credential Manager): the build machine has none, so key files with
   mode 0600 were used and persistent Gmail storage correctly refused.
-* Windows: `install.ps1` was executed end to end under PowerShell 7.7.1 on Linux (fresh install, re-run, and the
-  missing-Python message). Windows PowerShell 5.1, `reachdesk.bat` and the macOS `.command` launcher were not
-  executed; the batch file is checked for CRLF line endings and plain ASCII.
+* Windows: `install.ps1` was executed under PowerShell 7.7.1 on Linux. Windows PowerShell 5.1, `reachdesk.bat` and
+  the macOS `.command` launcher were not executed; the batch file is checked for CRLF line endings and plain ASCII.
 * Safari on iPhone and a private tunnel (Tailscale/SSH).
-* Optional paid services against real endpoints (Hunter, model provider, Brave Search): tested with fake HTTP only.
