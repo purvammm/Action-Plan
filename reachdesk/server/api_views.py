@@ -21,7 +21,9 @@ SETTINGS_EDITABLE = {"daily_cap": int, "hourly_cap": int, "min_spacing_minutes":
                      "evidence_max_age_days": int, "retention_days": dict, "review_queue_size": int,
                      "review_per_track": int, "signature_full": str, "signature_short": str, "discovery": dict,
                      "freeze_ttl_minutes": int, "approval_max_days": int, "model_adapter": dict, "enrichment": dict,
-                     "search_api": dict}
+                     "search_api": dict, "allow_provider_reported": bool, "connectors": dict, "job_search": dict,
+                     "people_search": dict, "person_weights": dict, "source_line_regions": list}
+MERGED_SETTINGS = ("model_adapter", "enrichment", "search_api", "connectors", "job_search", "people_search")
 
 
 def register(app) -> None:
@@ -57,7 +59,9 @@ def register(app) -> None:
             a["counts"] = {r["state"]: r["n"] for r in db.all("SELECT state, COUNT(*) AS n FROM batch_items WHERE batch_id=? GROUP BY state", (a["id"],))}
         unknown = db.scalar("SELECT COUNT(*) FROM batch_items WHERE state='unknown_check_sent'")
         missed = db.scalar("SELECT COUNT(*) FROM batch_items WHERE state='missed_needs_review'")
-        last_run = db.one("SELECT id, status, started_at, finished_at, report FROM runs ORDER BY started_at DESC LIMIT 1")
+        last_run = db.one("SELECT id, kind, status, started_at, finished_at, report FROM runs ORDER BY started_at DESC LIMIT 1")
+        if not (db.get_setting("job_search") or {}).get("enabled"):
+            expiring = []
         acct = (db.get_control("gmail_account") or {}).get("value")
         live = (db.get_control("live_mode") or {}).get("value") == "1"
         if paused:
@@ -68,10 +72,12 @@ def register(app) -> None:
             nxt = "Record what happened with recent replies."
         elif rq["queue"]:
             nxt = f"Review {len(rq['queue'])} prepared drafts in Review & schedule."
-        elif not last_run:
-            nxt = "Run discovery (Discover → Run now)."
+        elif not db.one("SELECT 1 AS x FROM runs WHERE kind='people'"):
+            nxt = "Find people (Find people → Run search)."
+        elif db.scalar("SELECT COUNT(*) FROM contacts WHERE route_state='confirmed' AND purpose_approved=0 AND status='active'"):
+            nxt = "Decide which found work addresses suit an enquiry (Find people → needs your decision)."
         else:
-            nxt = "Prepare drafts from eligible contacts (Review → Prepare drafts)."
+            nxt = "Prepare drafts from eligible people (Find people → select → Draft enquiries)."
         return {"review": rq, "replies": replies, "expiring": expiring, "active_batches": active,
                 "scheduler": {"running": alive, "holder": (lease or {}).get("holder"), "mode": (lease or {}).get("mode"),
                               "heartbeat_at": (lease or {}).get("heartbeat_at"), "next_due_item": (lease or {}).get("next_due_item"),
@@ -94,6 +100,9 @@ def register(app) -> None:
 
     @R("POST", r"/api/discover/run", {"kinds": "list[str]", "markets": "list[str]", "force": "bool", "max_sources": "int"})
     def run_discovery(sess, m, q, b):
+        if not (db.get_setting("job_search") or {}).get("enabled"):
+            raise err(400, "Job search is optional and off. Turn it on in Job search (or Settings) to use vacancy feeds; "
+                           "Find people works without it.")
         args = ["discover", "--tasks"]
         if b.get("kinds"):
             args += ["--kinds", ",".join(k for k in b["kinds"] if k.isalnum())]
@@ -118,7 +127,7 @@ def register(app) -> None:
     @R("POST", r"/api/leads", {"kind": ("str", True), "text": ("str", True)})
     def add_leads(sess, m, q, b):
         kind = b["kind"]
-        made = {"urls": 0, "rejected": [], "jd": 0}
+        made = {"urls": 0, "rejected": [], "jd": 0, "directory": 0}
         if kind == "urls":
             for line in b["text"].split("\n")[:300]:
                 u = line.strip()
@@ -134,13 +143,24 @@ def register(app) -> None:
                 made["urls"] += 1
             if made["urls"]:
                 app.spawn("discovery-tasks", ["tasks"])
+        elif kind == "directory":
+            from ..discovery import store as dstore
+            u = b["text"].strip()
+            try:
+                _s, _h, _p, norm = validate_url(u)
+            except Exception as exc:
+                raise err(400, f"not a usable URL: {exc}")
+            with db.tx() as c:
+                dstore.upsert_source(c, kind="directory_page", locator=norm, employer_id=None, url=norm, market=None,
+                                     note="directory page you added (robots.txt checked when read)")
+            made["directory"] = 1
         elif kind == "jd":
             db.execute("INSERT INTO leads_inbox(id, kind, payload, state, note, created_at) VALUES(?,?,?,?,?,?)",
                        (random_id("lead"), "job_description", jdumps({"text": b["text"][:20000]}), "new",
                         "pasted text: addresses in it are not usable until found on a permitted source", clock.now_iso()))
             made["jd"] = 1
         else:
-            raise err(400, "kind must be 'urls' or 'jd'")
+            raise err(400, "kind must be 'urls', 'directory' or 'jd'")
         return made
 
     @R("POST", r"/api/employers/add", {"name": ("str", True), "domain": "str", "careers_url": "str", "country": "str",
@@ -315,6 +335,10 @@ def register(app) -> None:
         c["jobs"] = db.all("SELECT j.id, j.title, j.status, j.track, j.eligibility, cj.relation FROM contact_jobs cj JOIN jobs j "
                            "ON j.id=cj.job_id WHERE cj.contact_id=?", (m["id"],))
         c["timeline"] = services.conversations(db, m["id"])
+        detail = services.person_detail(db, m["id"])
+        for k in ("sources", "candidates", "best_route", "address_label", "relevance_breakdown", "fields", "remote_label",
+                  "remote_label_basis", "team_locations", "careers_url", "hq_country"):
+            c[k] = detail.get(k)
         c["suppressed"] = bool(c.get("email") and db.one("SELECT 1 AS x FROM suppressions WHERE kind='address' AND value=?",
                                                          (c["email_key"],)))
         return c
@@ -353,12 +377,121 @@ def register(app) -> None:
         db.audit("user", f"contact.{a}", "contact", m["id"], None)
         return {"ok": True}
 
+    # ----------------------------------------------------------------------------- find people (v2 default)
+    @R("GET", r"/api/find/options")
+    def find_options(sess, m, q, b):
+        from ..connectors import status_all
+        from ..data.roles_seed import CONTACT_TYPES, FIELDS, SELECTABLE_TYPES
+
+        markets = db.all("SELECT code, name, tier, enabled FROM markets WHERE code<>'WW' ORDER BY tier, name")
+        return {"fields": [{"id": k, "label": v["label"]} for k, v in FIELDS.items()],
+                "roles": services.roles_catalogue(db), "contact_types": [{"id": t, "label": CONTACT_TYPES[t][0],
+                                                                         "audience": CONTACT_TYPES[t][1]} for t in SELECTABLE_TYPES],
+                "views": [{"id": "india", "label": "India"}, {"id": "overseas", "label": "Overseas (relocation)"},
+                          {"id": "remote", "label": "Remote from India"}],
+                "countries": [{"code": mk["code"], "name": mk["name"], "tier": mk["tier"], "enabled": mk["enabled"]}
+                              for mk in markets],
+                "all_countries": [{"code": c, "name": geo.country_name(c)} for c in sorted(geo.COUNTRIES)],
+                "connectors": status_all(db), "lists": services.company_lists(db),
+                "job_search_enabled": bool((db.get_setting("job_search") or {}).get("enabled")),
+                "allow_provider_reported": bool(db.get_setting("allow_provider_reported"))}
+
+    @R("POST", r"/api/find/run", {"fields": "list[str]", "roles": "list[str]", "countries": "list[str]", "views": "list[str]",
+                                  "contact_types": "list[str]", "sources": "list[str]", "include_jobs": "bool",
+                                  "domains": "list[str]", "list_id": "str", "employer_ids": "list[str]",
+                                  "directory_urls": "list[str]", "force": "bool", "caps": "dict", "max_companies": "int",
+                                  "name": "str"})
+    def find_run(sess, m, q, b):
+        from ..people.search import PeopleSearch, SearchError
+
+        if b.get("include_jobs") and not (db.get_setting("job_search") or {}).get("enabled"):
+            raise err(400, "Job search is off; turn it on first or leave 'also search job listings' unticked")
+        running = app.child_status("find")
+        if running.get("running"):
+            raise err(409, "a people search is already running; pause it or wait")
+        try:
+            _sid, rid = PeopleSearch(db, keys).create(b)
+        except SearchError as exc:
+            raise err(400, str(exc))
+        out = app.spawn("find", ["find", "--run-id", rid])
+        return {"run_id": rid, **out, "note": "The search runs in the discovery process. Nothing is drafted or sent."}
+
+    @R("POST", r"/api/find/pause", {"run_id": ("str", True)})
+    def find_pause(sess, m, q, b):
+        db.execute("UPDATE runs SET pause_requested=1 WHERE id=? AND kind='people'", (b["run_id"],))
+        return {"pause_requested": True, "note": "Tasks already fetching finish; the rest wait for resume."}
+
+    @R("POST", r"/api/find/resume", {"run_id": ("str", True)})
+    def find_resume(sess, m, q, b):
+        run = db.one("SELECT status FROM runs WHERE id=? AND kind='people'", (b["run_id"],))
+        if not run:
+            raise err(404, "unknown people search")
+        db.execute("UPDATE runs SET pause_requested=0 WHERE id=?", (b["run_id"],))
+        db.execute("UPDATE search_tasks SET state='queued' WHERE run_id=? AND state='running'", (b["run_id"],))
+        return app.spawn("find", ["find", "--resume", b["run_id"]])
+
+    @R("GET", r"/api/find/summary")
+    def find_summary(sess, m, q, b):
+        out = services.find_summary(db, q.get("run_id"))
+        out["child"] = app.child_status("find")
+        return out
+
+    @R("GET", r"/api/find/people")
+    def find_people(sess, m, q, b):
+        return services.people_rows(db, q)
+
+    @R("POST", r"/api/find/draft", {"contact_ids": ("list[str]", True), "view": "str", "role_id": "str"})
+    def find_draft(sess, m, q, b):
+        if not b["contact_ids"] or len(b["contact_ids"]) > 300:
+            raise err(400, "select between 1 and 300 people")
+        if b.get("view") not in (None, "india", "overseas", "remote"):
+            raise err(400, "unknown view")
+        made = services.prepare_review_drafts(db, max_new=len(b["contact_ids"]), contact_ids=b["contact_ids"],
+                                              view=b.get("view"), role_ids=[b["role_id"]] if b.get("role_id") else None)
+        return {"created": made, "note": "Drafts are in Review & schedule. Nothing was frozen, approved or sent."}
+
+    @R("GET", r"/api/remote")
+    def remote(sess, m, q, b):
+        return services.remote_rows(db, q)
+
+    @R("POST", r"/api/employers/(?P<id>[\w\-]+)/remote_label", {"label": "str", "reason": "str"})
+    def remote_label(sess, m, q, b):
+        return services.set_remote_override(db, m["id"], b.get("label") or None, b.get("reason") or "")
+
+    @R("POST", r"/api/companies/bulk", {"text": ("str", True), "list_name": "str", "country": "str"})
+    def companies_bulk(sess, m, q, b):
+        cc = (b.get("country") or "").upper() or None
+        if cc and cc not in geo.COUNTRIES:
+            raise err(400, "unknown country code")
+        return services.add_companies(db, b["text"], b.get("list_name"), cc)
+
+    @R("GET", r"/api/lists")
+    def lists(sess, m, q, b):
+        return {"rows": services.company_lists(db)}
+
+    @R("POST", r"/api/people/import", {"filename": ("str", True), "data_b64": ("str", True), "source": "str"})
+    def people_import(sess, m, q, b):
+        raw = base64.b64decode(b["data_b64"], validate=True)
+        return portability.import_people_csv(db, raw, b["filename"], b.get("source") or "csv")
+
+    @R("GET", r"/api/connectors")
+    def connectors(sess, m, q, b):
+        from ..connectors import status_all
+
+        return {"rows": status_all(db), "spending_limit_usd": db.get_setting("spending_limit_usd") or 0}
+
+    @R("POST", r"/api/roles", {"title": ("str", True), "field": "str", "skills": "list[str]"})
+    def add_role(sess, m, q, b):
+        return services.add_custom_role(db, b["title"], b.get("field") or "software", b.get("skills"))
+
     # ----------------------------------------------------------------------------- drafts / review
     @R("GET", r"/api/drafts")
     def drafts(sess, m, q, b):
         state = q.get("state", "review")
-        rows = db.all("SELECT d.id, d.subject, d.state, d.purpose, d.score, d.quality, d.updated_at, d.version, c.label AS contact, "
-                      "c.name, e.name AS employer, j.title AS job_title, j.track FROM drafts d JOIN contacts c ON c.id=d.contact_id "
+        rows = db.all("SELECT d.id, d.subject, d.state, d.purpose, d.score, d.quality, d.updated_at, d.version, d.view, d.style, "
+                      "d.subject_style, d.mode, json_extract(d.target_role, '$.title') AS role, "
+                      "json_extract(d.target_role, '$.field') AS track, c.label AS contact, c.name, c.contact_type, "
+                      "e.name AS employer, e.remote_label, j.title AS job_title FROM drafts d JOIN contacts c ON c.id=d.contact_id "
                       "JOIN employers e ON e.id=d.employer_id LEFT JOIN jobs j ON j.id=d.job_id WHERE d.state=? "
                       "ORDER BY d.score DESC LIMIT 500", (state,))
         for r in rows:
@@ -368,9 +501,12 @@ def register(app) -> None:
             r.pop("quality")
         return {"rows": rows}
 
-    @R("POST", r"/api/drafts/prepare", {"max": "int"})
+    @R("POST", r"/api/drafts/prepare", {"max": "int", "mode": "str"})
     def prepare(sess, m, q, b):
-        return {"created": services.prepare_review_drafts(db, max_new=min(int(b.get("max") or 60), 300))}
+        mode = b.get("mode") or "people"
+        if mode not in ("people", "job"):
+            raise err(400, "mode must be people or job")
+        return {"created": services.prepare_review_drafts(db, max_new=min(int(b.get("max") or 60), 300), mode=mode)}
 
     @R("GET", r"/api/drafts/(?P<id>[\w\-]+)")
     def draft(sess, m, q, b):
@@ -382,21 +518,28 @@ def register(app) -> None:
         return services.edit_draft(db, m["id"], subject=b["subject"], body=b["body"],
                                    attachment_resume_id=b.get("attachment_resume_id"))
 
-    @R("POST", r"/api/drafts/(?P<id>[\w\-]+)/regenerate", {"variant": "str", "purpose": "str"})
+    @R("POST", r"/api/drafts/(?P<id>[\w\-]+)/regenerate", {"variant": "str", "style": "str", "role_id": "str",
+                                                          "view": "str", "subject_index": "int", "include_resume": "bool"})
     def draft_regen(sess, m, q, b):
         d = db.one("SELECT * FROM drafts WHERE id=?", (m["id"],))
         if not d:
             raise err(404, "not found")
         variant = b.get("variant")
-        if variant not in (None, "concise", "shorter", "warmer", "direct"):
+        if variant not in (None, "standard", "alternative", "no_resume"):
             raise err(400, "unknown variant")
-        purpose = b.get("purpose")
-        if purpose not in (None, "fit", "eligibility", "recruiter_question", "practical", "training", "application_route",
-                           "exploratory"):
-            raise err(400, "unknown purpose")
-        if d["user_edited"] and not q.get("discard_edits"):
-            pass  # edits are kept in history; regenerating creates a new version
-        return services.generate_draft(db, d["contact_id"], d["job_id"], purpose=purpose, variant=variant)
+        if b.get("style") not in (None, "recruiter", "manager", "peer", "remote", "inbox"):
+            raise err(400, "unknown style")
+        if b.get("view") not in (None, "india", "overseas", "remote"):
+            raise err(400, "unknown view")
+        if d["purpose"] == "follow_up":
+            raise err(400, "follow-ups are written once; edit the text instead")
+        return services.generate_draft(db, d["contact_id"], d["job_id"], variant=variant, style=b.get("style"),
+                                       role_id=b.get("role_id"), view=b.get("view"), subject_index=b.get("subject_index"),
+                                       include_resume=b.get("include_resume"))
+
+    @R("POST", r"/api/drafts/(?P<id>[\w\-]+)/subject", {"index": ("int", True)})
+    def draft_subject(sess, m, q, b):
+        return services.choose_subject(db, m["id"], b["index"])
 
     @R("POST", r"/api/drafts/(?P<id>[\w\-]+)/reject", {})
     def draft_reject(sess, m, q, b):
@@ -549,6 +692,8 @@ def register(app) -> None:
             raise err(400, "expected an object")
         if typ is str and (not isinstance(v, str) or len(v) > 200):
             raise err(400, "expected short text")
+        if typ is list and (not isinstance(v, list) or len(v) > 20 or not all(isinstance(x, str) and len(x) < 20 for x in v)):
+            raise err(400, "expected a short list of text")
         if k == "daily_cap" and v > 200:
             raise err(400, "daily ceiling above 200 is not allowed")
         if k == "hourly_cap" and v > 30:
@@ -556,12 +701,25 @@ def register(app) -> None:
         if k == "user_timezone":
             from zoneinfo import ZoneInfo
             ZoneInfo(v)
-        if k in ("model_adapter", "enrichment", "search_api"):
-            v = {**db.get_setting(k), **v}
+        if k in MERGED_SETTINGS:
+            from ..config import merged_setting
+
+            cur = merged_setting(db, k)
+            for kk, vv in v.items():
+                cur[kk] = {**cur[kk], **vv} if isinstance(vv, dict) and isinstance(cur.get(kk), dict) else vv
+            v = cur
             if k == "enrichment":
                 h = v.get("hunter", {})
                 if h.get("enabled") and float(h.get("budget_credits") or 0) <= 0:
                     raise err(400, "set a hard credit budget above zero before enabling; nothing is bought for you")
+            if k == "connectors":
+                for cid in ("apollo_search", "apollo_enrich", "snov"):
+                    c = v.get(cid, {})
+                    if c.get("enabled") and float(c.get("budget_requests", c.get("budget_credits")) or 0) <= 0:
+                        raise err(400, f"set a budget above zero before enabling {cid}; nothing is bought for you")
+        if k == "person_weights" and (set(v) - {"role", "team", "market", "evidence", "route"} or
+                                      any(not isinstance(x, int) or x < 0 for x in v.values())):
+            raise err(400, "person weights are role, team, market, evidence and route (non-negative integers)")
         db.set_setting(k, v)
         return {"ok": True, "key": k}
 
@@ -744,7 +902,7 @@ def background_loop(app) -> None:
     while True:
         try:
             hours = float((app.db.get_setting("discovery") or {}).get("auto_refresh_hours") or 0)
-            if hours > 0:
+            if hours > 0 and (app.db.get_setting("job_search") or {}).get("enabled"):
                 last = app.db.one("SELECT started_at FROM runs WHERE kind='refresh' ORDER BY started_at DESC LIMIT 1")
                 due = not last or clock.now() - clock.parse_iso(last["started_at"]) > timedelta(hours=hours)
                 if due and not app.child_status("discovery").get("running"):

@@ -401,3 +401,78 @@ def store_resume(db: Database, resumes_dir: Path, raw: bytes, filename: str, lab
     db.execute("INSERT OR IGNORE INTO resumes(id, label, track, filename, sha256, size, stored_path, created_at) VALUES(?,?,?,?,?,?,?,?)",
                (rid, label[:80], track, safe, sha, len(raw), str(dest), clock.now_iso()))
     return db.one("SELECT * FROM resumes WHERE id=?", (rid,))
+
+
+# ------------------------------------------------------------------------------------------- people exports
+_PEOPLE_COLS = {
+    "first": ["first name", "first_name", "firstname", "given name"],
+    "last": ["last name", "last_name", "lastname", "surname", "family name"],
+    "name": ["name", "full name", "full_name", "person", "contact name"],
+    "email": ["email", "e-mail", "email address", "work email", "emails"],
+    "title": ["position", "title", "job title", "job_title", "role", "headline"],
+    "company": ["company", "company name", "company_name", "organization", "organisation", "employer", "account name"],
+    "domain": ["domain", "company domain", "website", "company url", "company website", "company_website", "url"],
+    "country": ["country", "location", "person location", "city"],
+    "linkedin": ["linkedin", "linkedin url", "linkedin_url", "person linkedin url", "profile url", "source page"],
+}
+
+
+def import_people_csv(db: Database, raw: bytes, filename: str, source: str = "csv") -> dict:
+    """Import a permitted people export (Snov.io, Hunter or Apollo CSV, or your own list). People and companies
+    become leads; any address in a row is kept as an 'unsupported' candidate. An imported row alone can never
+    authorise a send: only an address ReachDesk retrieves itself and seals can be approved."""
+    from .discovery.contacts import registrable
+    from .people import store as pstore
+
+    text = raw.decode("utf-8-sig", errors="replace")
+    reader = csv.DictReader(io.StringIO(text))
+    cols = {(c or "").strip().lower(): c for c in (reader.fieldnames or [])}
+    pick = {k: next((cols[a] for a in aliases if a in cols), None) for k, aliases in _PEOPLE_COLS.items()}
+    if not (pick["name"] or pick["first"]) or not (pick["company"] or pick["domain"]):
+        raise ValueError("the file needs a name column and a company or domain column")
+    stats = {"rows": 0, "people": 0, "companies": 0, "address_leads": 0, "skipped": 0}
+    src = re.sub(r"[^a-z0-9_]+", "", source.lower())[:20] or "csv"
+    now = clock.now_iso()
+    with db.tx() as c:
+        for row in reader:
+            stats["rows"] += 1
+            if stats["rows"] > 20000:
+                break
+            get = lambda k: (row.get(pick[k]) or "").strip() if pick[k] else ""  # noqa: E731
+            name = get("name") or " ".join(x for x in [get("first"), get("last")] if x)
+            company = get("company")
+            dom_raw = get("domain").lower()
+            dom = re.sub(r"^https?://", "", dom_raw).split("/", 1)[0].removeprefix("www.") if dom_raw else ""
+            dom = registrable(dom) if re.fullmatch(r"[a-z0-9.\-]+\.[a-z]{2,}", dom or "") else None
+            if not name or not (company or dom):
+                stats["skipped"] += 1
+                continue
+            emp = None
+            if dom:
+                emp = c.execute("SELECT * FROM employers WHERE official_domain=? OR candidate_domain=?", (dom, dom)).fetchone()
+            if emp is None and company:
+                emp = c.execute("SELECT * FROM employers WHERE lower(name)=lower(?)", (company,)).fetchone()
+            if emp is None:
+                eid = stable_id("emp", dom or fold(company))
+                if not c.execute("SELECT 1 FROM employers WHERE id=?", (eid,)).fetchone():
+                    c.execute("INSERT INTO employers(id, name, candidate_domain, domain_status, domain_evidence, origin, "
+                              "created_at, updated_at) VALUES(?,?,?,?,?,?,?,?)",
+                              (eid, (company or dom)[:120], dom, "candidate" if dom else "needs_domain",
+                               f"from imported file {filename[:60]}", f"import:{src}", now, now))
+                    stats["companies"] += 1
+                emp = c.execute("SELECT * FROM employers WHERE id=?", (eid,)).fetchone()
+            cid, created = pstore.upsert_person(c, emp, name=name[:80], title=get("title")[:120] or None,
+                                                source_kind=f"import:{src}", source_ref=f"{filename[:80]}#row{stats['rows']}",
+                                                excerpt=None, location=get("country")[:60] or None)
+            stats["people"] += 1 if created else 0
+            addr = get("email").split(",")[0].strip()
+            if addr and "@" in addr:
+                c.execute("INSERT OR IGNORE INTO candidate_addresses(id, contact_id, employer_id, address, address_key, class,"
+                          " provider, sources, retrieved_at, note) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                          (random_id("cand"), cid, emp["id"], addr[:200], addr.lower()[:200], "unsupported", f"import:{src}",
+                           "[]", now, "imported row; cannot authorise a send"))
+                stats["address_leads"] += 1
+        c.execute("INSERT INTO import_log(id, kind, filename, created_at, summary) VALUES(?,?,?,?,?)",
+                  (random_id("imp"), f"people:{src}", filename[:120], now, jdumps(stats)))
+    db.audit("user", "import.people", None, None, stats)
+    return stats

@@ -15,7 +15,7 @@ from . import config
 from .util import clock
 from .util.logs import redact
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 3
 
 
 def _dict_factory(cursor: sqlite3.Cursor, row: tuple) -> dict:
@@ -27,6 +27,7 @@ class Database:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._local = threading.local()
+        self.last_migration_backup: Path | None = None
 
     # -- connections -------------------------------------------------------------------------
     def connect(self) -> sqlite3.Connection:
@@ -83,12 +84,33 @@ class Database:
             return cur.rowcount
 
     # -- migrations ----------------------------------------------------------------------------
+    def backup_file(self, label: str) -> Path:
+        """Consistent copy of the live database (WAL-safe) into <home>/backups. Used before migrations."""
+        dest_dir = self.path.parent.parent / "backups"
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        dest = dest_dir / f"{label}-{clock.now().strftime('%Y%m%d-%H%M%S')}.sqlite3"
+        src = sqlite3.connect(str(self.path))
+        try:
+            dst = sqlite3.connect(str(dest))
+            try:
+                src.backup(dst)
+            finally:
+                dst.close()
+        finally:
+            src.close()
+        return dest
+
     def migrate(self) -> int:
         with self.conn() as c:
             c.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
             row = c.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
             current = int(row["value"]) if row else 0
             files = sorted(config.MIGRATIONS_DIR.glob("*.sql"))
+            pending = [f for f in files if int(f.name.split("_", 1)[0]) > current]
+            if pending and current > 0:
+                # Existing data: keep a restorable copy of the database as it was before this upgrade.
+                first = int(pending[0].name.split("_", 1)[0])
+                self.last_migration_backup = self.backup_file(f"pre-migration-{first:03d}")
             for f in files:
                 num = int(f.name.split("_", 1)[0])
                 if num <= current:

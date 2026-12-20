@@ -144,6 +144,7 @@ def approval_payload(item: dict, batch: dict, approval_id: str, nonce: str, expi
         "window_start_utc": item["window_start_utc"],
         "window_end_utc": item["window_end_utc"],
         "item_hash": item["item_hash"],
+        "view": item.get("view"),
         "created_at": clock.now_iso(),
         "expires_at": expires_at,
     }

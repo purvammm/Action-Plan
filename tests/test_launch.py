@@ -15,11 +15,12 @@ def test_demo_rerun_and_reset(tmp_path):
     home = tmp_path / "demo"
     try:
         first = run_demo(home)
-        assert first["simulated_sends"] == 10
+        assert first["simulated_sends"] == first["batch"]["items"] >= 5
+        assert first["jobs_in_database"] == 0                    # the demo is people-first: no vacancies at all
         again = run_demo(home)
         assert "already prepared" in again["note"]
         rebuilt = run_demo(home, reset=True)
-        assert rebuilt["simulated_sends"] == 10
+        assert rebuilt["simulated_sends"] == first["simulated_sends"]
     finally:
         clock.set_clock(clock.SystemClock())
 

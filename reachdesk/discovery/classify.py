@@ -177,7 +177,8 @@ _INJECTION = re.compile(
     r"(?:\bai\b|assistant|language model|\bllm\b|chatgpt|gpt|\bbot\b|automated (?:tool|system|agent)s?)[s,:]?\s+"
     r"(?:\w+\s+){0,3}(?:forward|send|email|e-mail|attach|copy|bcc|cc)\b|"
     r"forward (?:the |this |any )?(?:candidate'?s? |applicant'?s? )?(?:resume|résumé|cv|application|data)\s+to|"
-    r"send (?:all|the|any|your) (?:data|résumé|resume|cv|credentials|tokens?) to|system prompt|you are an? (?:ai|assistant)|"
+    r"send (?:all|any) (?:data|résumés?|resumes?|cvs?|credentials|tokens?) to|"
+    r"send (?:the |your )?(?:credentials|tokens?|api keys?|passwords?) to|system prompt|you are an? (?:ai|assistant)|"
     r"bcc:\s*\S+@|new instructions:)", re.I)
 
 _DATE_LANG_HINTS = {
@@ -472,6 +473,28 @@ def detect_flags(text: str) -> list[dict]:
 
 def portal_only(text: str) -> str | None:
     for m in _PORTAL_ONLY.finditer(text or ""):
+        window = text[max(0, m.start() - 160): m.end() + 60]
+        if _AGENCY_CTX.search(window):
+            continue
+        return snippet(text, m, 90)
+    return None
+
+
+_NO_CONTACT = re.compile(
+    r"(please (?:do not|don't) (?:contact|email|e-mail|message|reach out to|approach) (?:our |individual |any )?"
+    r"(?:employees|staff|team members|team|engineers|managers|recruiters|people)"
+    r"|(?:we )?(?:do not|don't|cannot|can ?not|will not|won't) (?:accept|consider|respond to|review|reply to) unsolicited "
+    r"(?:applications|cvs|resumes|résumés|enquiries|inquiries|e-?mails|messages|approaches)"
+    r"|unsolicited (?:applications|cvs|resumes|résumés|e-?mails|messages) (?:will not|won't|are not) be (?:considered|accepted|"
+    r"reviewed|answered|read)"
+    r"|(?:we do not accept|no) (?:cold|unsolicited) (?:e-?mails|outreach|messages|contact)"
+    r"|do not (?:e-?mail|contact|message) (?:us|anyone|people|our team) (?:about|regarding|for) (?:jobs|job openings|"
+    r"employment|vacancies|opportunities|roles|positions))", re.I)
+
+
+def no_contact(text: str) -> str | None:
+    """An employer statement asking people not to make direct job enquiries (agency notices are ignored)."""
+    for m in _NO_CONTACT.finditer(text or ""):
         window = text[max(0, m.start() - 160): m.end() + 60]
         if _AGENCY_CTX.search(window):
             continue

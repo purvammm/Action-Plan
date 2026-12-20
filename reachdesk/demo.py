@@ -1,5 +1,9 @@
-"""Isolated demo: fictional employers under reserved .example domains, the fake transport and a controlled clock.
-It refuses to run in your real data folder and can never send real mail."""
+"""Isolated demo: fictional companies and people under reserved .example domains, the fake transport and a
+controlled clock. It refuses to run in your real data folder and can never send real mail.
+
+The demo follows the v2 flow: Find people (no vacancies), decide which work addresses suit an enquiry, draft,
+freeze, approve and simulate. Searches you start from the demo UI also use the fictional web.
+"""
 from __future__ import annotations
 
 import os
@@ -21,6 +25,18 @@ def _is_prepared_demo(db_file: Path) -> bool:
     except sqlite3.Error:
         return False
     return bool(row and row[0] == "1")
+
+
+def is_demo_home(home: Path) -> bool:
+    return _is_prepared_demo(Path(home) / "db" / "reachdesk.sqlite3")
+
+
+def demo_fetcher():
+    from .demo_data import fixture_transport
+    from .demo_people import people_transport
+    from .net.fetch import HostPacer, SafeFetcher
+
+    return SafeFetcher(transport=people_transport(fixture_transport()), pacer=HostPacer(0))
 
 
 def _force_remove(func, path, _exc_info):
@@ -55,9 +71,8 @@ def run_demo(home: Path, reset: bool = False) -> dict:
     clock.set_clock(fc)
     from . import batches, services
     from .db import open_db
-    from .demo_data import fixture_transport, register_fixture_sources
-    from .discovery.runner import DiscoveryRunner
-    from .net.fetch import HostPacer, SafeFetcher
+    from .demo_people import register_people_fixtures
+    from .people.search import PeopleSearch
     from .security.keys import KeyStore, set_process_role
     from .sender.transports import FakeTransport
     from .sender.worker import SenderWorker
@@ -69,10 +84,22 @@ def run_demo(home: Path, reset: bool = False) -> dict:
     keys.ensure_keys()
     services.bootstrap(db, seed_registry=False)
     db.set_setting("user_name", "Purvam Prajapati (DEMO DATA)")
-    register_fixture_sources(db)
-    runner = DiscoveryRunner(db, keys, SafeFetcher(transport=fixture_transport(), pacer=HostPacer(0)), allow_reserved=True)
-    rid = runner.create_run("refresh", {"force": True})
-    totals = runner.run(rid)
+    db.execute("INSERT INTO meta(key, value) VALUES('demo_prepared', '1') ON CONFLICT(key) DO UPDATE SET value='1'")
+    register_people_fixtures(db)
+    ps = PeopleSearch(db, keys, demo_fetcher(), allow_reserved=True, max_workers=2)
+    _sid, rid = ps.create({"countries": [], "views": ["india", "overseas", "remote"]})
+    totals = ps.run(rid)
+    services.refresh_relevance(db)
+    # Your decision, per person: these work addresses were published on team pages; the demo approves the purpose
+    # for the most relevant manager or recruiter at each company, as you would after reading the evidence.
+    approved = []
+    for emp in db.all("SELECT id FROM employers WHERE excluded=0"):
+        row = db.one("SELECT id FROM contacts WHERE employer_id=? AND route_state='confirmed' AND email_class='published' "
+                     "AND status='active' AND contact_type IN ('engineering_manager','recruiter','talent_acquisition',"
+                     "'team_lead','head_of_department','cto') ORDER BY relevance DESC LIMIT 1", (emp["id"],))
+        if row:
+            db.execute("UPDATE contacts SET purpose_approved=1 WHERE id=?", (row["id"],))
+            approved.append(row["id"])
     made = services.prepare_review_drafts(db)
     queue = services.review_queue(db)
     ids = [d["id"] for d in queue["queue"]][:10]
@@ -87,17 +114,19 @@ def run_demo(home: Path, reset: bool = False) -> dict:
                 dispatched.append(r["item_id"])
     worker.release()
     first = view["items"][0]
-    services.record_outcome(db, first["contact_id"], "replied", "Demo: the recruiter replied asking for a CV")
-    db.execute("INSERT INTO meta(key, value) VALUES('demo_prepared', '1') ON CONFLICT(key) DO UPDATE SET value='1'")
+    services.record_outcome(db, first["contact_id"], "resume_requested", "Demo: they asked for a résumé")
     return {
         "demo_home": str(home),
-        "discovery": totals,
+        "people_search": {k: v for k, v in totals.items() if k != "tasks"},
+        "purpose_decisions": len(approved),
         "drafts_prepared": made,
+        "jobs_in_database": db.scalar("SELECT COUNT(*) FROM jobs"),
         "batch": {"id": view["batch"]["id"], "items": view["batch"]["item_count"],
                   "excluded": len(view["batch"]["exclusions"]), "approvals": approval["approvals_created"]},
         "simulated_sends": len(dispatched),
         "sim_outbox": db.scalar("SELECT COUNT(*) FROM sim_outbox"),
         "example_email": {"to": first["to_addr"], "subject": first["subject"], "body": first["body"]},
         "open_ui": open_ui,
-        "note": "Fictional data only. The fake transport records a hash of each message; nothing left this computer.",
+        "note": "Fictional data only. No vacancies were used. The fake transport records a hash of each message; "
+                "nothing left this computer.",
     }

@@ -20,7 +20,7 @@ GMAIL_SEND_SCOPE = "https://www.googleapis.com/auth/gmail.send"
 IDENTITY_SCOPES = ["openid", "https://www.googleapis.com/auth/userinfo.email"]
 ALL_OAUTH_SCOPES = [GMAIL_SEND_SCOPE, *IDENTITY_SCOPES]
 
-USER_AGENT = "ReachDesk/0.1 (private job-search tool; respects robots.txt and documented API terms)"
+USER_AGENT = "ReachDesk/0.2 (private job-search tool; respects robots.txt and documented API terms)"
 
 
 @dataclass(frozen=True)
@@ -111,24 +111,63 @@ DEFAULT_SETTINGS: dict = {
     "freeze_ttl_minutes": 45,
     "approval_max_days": 10,
     "evidence_max_age_days": 30,
-    # Ranking weights (sum 100), editable.
+    # Job-search ranking weights (sum 100), editable. Used only by the optional job search.
     "score_weights": {"fit": 30, "freshness": 20, "person": 20, "geo": 15, "provenance": 15},
+    # People ranking weights (sum 100). No component rewards a vacancy.
+    "person_weights": {"role": 30, "team": 20, "market": 20, "evidence": 15, "route": 15},
     "review_queue_size": 10,
     "review_per_track": 2,
     # Drafting.
     "follow_ups_enabled": False,
     "learn_from_edits": False,
-    "draft_word_range": [55, 110],
-    # Optional paid / external services: all disabled, zero budget.
+    "draft_word_range": [15, 60],
+    # Named people in these regions get one short clause saying where their address was found.
+    "source_line_regions": ["EU_EEA", "GB"],
+    # Provider-reported addresses (Hunter "found", Apollo "verified") stay out of the send queue unless this is on
+    # AND you approve each person. Inferred addresses are never sendable.
+    "allow_provider_reported": False,
+    # Optional paid / external services: all disabled, zero budget, zero spending limit.
+    "spending_limit_usd": 0,
     "model_adapter": {"enabled": False, "provider": "none", "endpoint": "", "model": "", "budget_usd": 0.0,
-                      "share_fields": ["job_title", "employer_name", "approved_fact_text", "draft_text"]},
+                      "share_fields": ["target_role", "employer_name", "first_name", "draft_text"]},
     "enrichment": {"hunter": {"enabled": False, "budget_credits": 0, "used_credits": 0}},
     "search_api": {"enabled": False, "provider": "none", "budget_queries": 0},
+    "connectors": {
+        "remoteintech": {"enabled": True},
+        "himalayas": {"enabled": True, "max_pages": 3},
+        "websites": {"enabled": True},
+        "directory_pages": {"enabled": True},
+        "apollo_search": {"enabled": False, "budget_requests": 0},
+        "apollo_enrich": {"enabled": False, "budget_credits": 0},
+        "snov": {"enabled": False, "budget_credits": 0},
+    },
+    # Vacancy feeds are a separate, optional feature. People searches never use them unless you ask.
+    "job_search": {"enabled": False},
     # Privacy.
     "retention_days": {"closed_jobs": 180, "inactive_contacts": 365, "logs": 30},
     "profile_confirmed_at": None,
     # Discovery.
     "discovery": {"max_concurrency": 4, "per_host_interval_s": 1.5, "page_max_bytes": 2_000_000,
                   "feed_max_bytes": 25_000_000, "auto_refresh_hours": 0, "contact_pages_per_employer": 4},
+    # People search: limits are per company page budgets and politeness, never a cap on people found.
+    "people_search": {"pages_per_company": 12, "link_depth": 2, "recheck_days": 14, "max_companies_per_run": 0,
+                      "task_retry_limit": 4},
     "tracks": ["software", "qa", "support", "data", "training"],
+    "custom_roles": [],
 }
+
+
+def merged_setting(db, key: str) -> dict:
+    """A dict setting with defaults filled in, so new keys appear for databases saved by an older version."""
+    import json as _json
+
+    base = _json.loads(_json.dumps(DEFAULT_SETTINGS.get(key) or {}))
+    cur = db.get_setting(key) or {}
+    if isinstance(base, dict) and isinstance(cur, dict):
+        for k, v in cur.items():
+            if isinstance(v, dict) and isinstance(base.get(k), dict):
+                base[k] = {**base[k], **v}
+            else:
+                base[k] = v
+        return base
+    return cur

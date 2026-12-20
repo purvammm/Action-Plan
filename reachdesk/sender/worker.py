@@ -29,7 +29,7 @@ TERMINAL_WITHHOLD = {"approval_invalid", "approval_mismatch", "approval_expired"
                      "suppressed", "contact_stopped", "route_not_eligible", "portal_only", "job_closed",
                      "employer_excluded", "eligibility_mismatch", "attachment_changed", "wrong_sender",
                      "source_changed", "evidence_stale", "already_contacted", "job_excluded", "batch_cancelled",
-                     "evidence_employer"}
+                     "evidence_employer", "geo_mismatch", "no_contact", "provider_not_allowed", "address_class"}
 
 
 class SenderWorker:
@@ -175,6 +175,8 @@ class SenderWorker:
             mism.append("subject/body")
         if payload.get("mode") != batch["mode"] or payload.get("freeze_digest") != batch["freeze_digest"]:
             mism.append("batch binding")
+        if "view" in payload and payload.get("view") != it.get("view"):
+            mism.append("view")
         if mism:
             return self._withhold(item_id, "approval_mismatch", "approval does not match item: " + ", ".join(mism))
         mode = payload["mode"]
@@ -185,7 +187,9 @@ class SenderWorker:
             job = c.execute("SELECT * FROM jobs WHERE id=?", (it["job_id"],)).fetchone() if it["job_id"] else None
             fails = []
             fails += gate.suppression_failures(c, payload["to_addr"], employer)
-            fails += gate.contact_failures(contact, payload["to_addr"], payload["evidence_id"])
+            fails += gate.contact_failures(contact, payload["to_addr"], payload["evidence_id"],
+                                           allow_provider_reported=bool(settings.get("allow_provider_reported")))
+            fails += gate.view_failures(employer, payload.get("view", it.get("view")))
             fails += gate.evidence_failures(c, self.keys, payload["evidence_id"], payload["to_addr"], it["employer_id"],
                                             int(settings.get("evidence_max_age_days", 30)),
                                             expected_seal_sha=payload["evidence_seal_sha256"])
@@ -197,7 +201,8 @@ class SenderWorker:
                                                            follow_ups_enabled=bool(settings.get("follow_ups_enabled")))
                           if f["code"] != "active_elsewhere"]
             if mode == "live":
-                country = (job or {}).get("primary_country") or (contact or {}).get("country")
+                country = (job or {}).get("primary_country") or (contact or {}).get("country") or \
+                    (employer or {}).get("hq_country")
                 fails += gate.live_failures(c, self.db, country=country, sender_account=payload["from_addr"])
             cap = self._caps(c, settings, now)
         transient = [f for f in fails if f["code"] in ("company_paused", "job_unverified", "live_mode_off",

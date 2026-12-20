@@ -67,14 +67,16 @@ def test_portal_only_and_no_email_routes(env):
         assert named["manual_route_url"]
 
 
-def test_unconfirmed_sponsorship_draft_asks_and_never_claims(env):
+def test_overseas_enquiry_is_simple_and_never_claims_sponsorship(env):
+    """v2: an overseas (relocation) enquiry asks the one simple openings question, names the location from
+    evidence, and never claims or asks about sponsorship. A visa claim added by hand is blocked."""
     env.discover()
     d = _draft(env, "elin.berg@northwind.example")
-    assert d["purpose"] == "eligibility"
-    assert "work permit" in d["body"] and "relocation support" in d["body"]
-    assert not re.search(r"you (sponsor|offer visa)", d["body"], re.I)
+    assert d["purpose"] == "enquiry" and d["view"] == "overseas"
+    assert "Stockholm" in d["body"] and d["body"].count("?") == 1
+    assert not re.search(r"sponsor|visa|work permit|relocat", d["body"], re.I)
     bad = services.edit_draft(env.db, d["id"], subject=d["subject"], body=d["body"].replace(
-        "Before I apply", "Since you offer visa sponsorship, before I apply"))
+        "I'd be happy", "Since you offer visa sponsorship, I'd be happy"))
     assert any(i["code"] == "visa_claim" for i in bad["quality"]["issues"])
 
 

@@ -420,15 +420,18 @@ class DiscoveryRunner:
 
     def process_page(self, url: str, *, employer_id: str | None = None, requested_by: str = "user",
                      follow_links: int = 0) -> dict:
-        """Fetch a permitted page and record jobs (JSON-LD) and published addresses found on it."""
+        """Fetch a permitted page (and up to `follow_links` relevant same-site pages) and record the people,
+        published addresses and employer statements on them. No vacancy is needed and none is invented."""
+        from ..people.crawl import CrawlResult, apply_crawl
+        from ..people import store as pstore
+
         out = {"url": url, "pages": 0, "jobs": 0, "emails_sealed": 0, "excluded_addresses": 0, "errors": [],
-               "addresses": []}
+               "people": 0, "addresses": []}
         try:
             page = self.fetch_page(url)
         except (FetchError, BlockedDestination) as exc:
             out["errors"].append(str(exc))
             return out
-        out["pages"] = 1
         pages = [page]
         with self.db.tx() as c:
             employer = c.execute("SELECT * FROM employers WHERE id=?", (employer_id,)).fetchone() if employer_id else None
@@ -438,76 +441,41 @@ class DiscoveryRunner:
                 employer_id = store.find_or_create_employer(c, name=name, domain=dom, careers_url=page.final_url,
                                                             origin="page")
                 employer = c.execute("SELECT * FROM employers WHERE id=?", (employer_id,)).fetchone()
+            if employer.get("official_domain") and employer.get("domain_status") in (None, "unknown", "candidate"):
+                c.execute("UPDATE employers SET domain_status='verified', domain_evidence=COALESCE(domain_evidence, ?) "
+                          "WHERE id=?", (f"page you added: {page.final_url}", employer_id))
+                employer = c.execute("SELECT * FROM employers WHERE id=?", (employer_id,)).fetchone()
         domains = {d for d in [employer.get("official_domain")] + jloads(employer.get("alias_domains"), []) if d}
         if follow_links and domains:
-            for link in relevant_links(page, domains, follow_links):
+            from .adapters.pages import people_links
+
+            for link in people_links(page, domains, follow_links, {page.final_url.rstrip("/")}):
                 try:
                     pages.append(self.fetch_page(link))
-                    out["pages"] += 1
                 except (FetchError, BlockedDestination) as exc:
                     out["errors"].append(f"{link}: {exc}")
-        src_id = None
+        res = CrawlResult(employer_id=employer_id, pages=pages)
+        job_search = bool((self.db.get_setting("job_search") or {}).get("enabled"))
         with self.db.tx() as c:
             src_id = store.upsert_source(c, kind="page", locator=url, employer_id=employer_id, url=url, market=None,
                                          note="permitted employer page (robots.txt checked)")
-            for pg in pages:
-                portal = classify.portal_only(pg.text)
-                if portal and pg.page_kind in ("careers_page", "job_posting"):
-                    c.execute("UPDATE employers SET portal_only=1, portal_only_evidence=? WHERE id=?",
-                              (f"{portal} (source: {pg.final_url})", employer_id))
-                    c.execute("UPDATE contacts SET route_state='blocked', route_reasons=? WHERE employer_id=? "
-                              "AND route_state IN ('published','confirmed','needs_review')",
-                              (jdumps([f"employer now asks for portal-only contact: {portal[:120]}"]), employer_id))
-                for rec in pg.jobs:
-                    jid, state, _ = store.upsert_job(c, employer_id=employer_id, source_id=src_id, source_kind="page",
-                                                     rec=rec, origin="page")
-                    out["jobs"] += 1
-                store.record_evidence_presence(c, pg.final_url, pg.text + "\n" + "\n".join(
-                    " ".join(cx.decode_mailto(m.get("raw", ""))) for m in pg.mailtos))
-                basis = pg.text + "\n" + "\n".join(" ".join(cx.decode_mailto(m.get("raw", ""))) for m in pg.mailtos)
-                job_id = None
-                if pg.jobs:
-                    job_id = stable_id("job", "page", employer_id, pg.jobs[0].external_id)
-                for occ in cx.find_addresses(pg.text, pg.mailtos, self.allow_reserved):
-                    found = cx.assess(occ, text=pg.text, employer_domains=domains,
-                                      partner_domains=set(jloads(employer.get("partner_domains"), [])),
-                                      employer_name=employer["name"], context_kind=pg.page_kind,
-                                      posting_portal_only=portal)
-                    out["addresses"].append({"address": found.address, "state": found.state, "purpose": found.purpose,
-                                             "reasons": found.reasons, "missing": found.missing})
-                    if found.state == "blocked":
-                        out["excluded_addresses"] += 1
-                        continue
-                    target_job = job_id
-                    if target_job is None and found.purpose in ("candidate_enquiries", "applications", "role_enquiry"):
-                        target_job = self._exploratory_job(c, employer_id, employer["name"], pg)
-                    res = store.store_found_address(c, self.keys, employer_id=employer_id,
-                                                    employer_domain=next(iter(domains)) if domains else None,
-                                                    job_id=target_job, found=found, source_id=src_id,
-                                                    source_url=pg.final_url, basis_text=basis,
-                                                    content_sha256=pg.raw_sha256,
-                                                    relation="talent_inbox" if found.kind == "inbox" else "team_peer",
-                                                    country=employer.get("hq_country"))
-                    if res.get("stored"):
-                        out["emails_sealed"] += 1
+            stats = apply_crawl(c, self.keys, employer, res, allow_reserved=self.allow_reserved, store_jobs=job_search)
             c.execute("UPDATE sources SET last_checked_at=?, last_success_at=?, last_status='ok', verified=1, "
-                      "yield_emails=yield_emails+? WHERE id=?", (clock.now_iso(), clock.now_iso(), out["emails_sealed"], src_id))
+                      "yield_emails=yield_emails+? WHERE id=?", (clock.now_iso(), clock.now_iso(), stats["addresses_sealed"],
+                                                                 src_id))
+            pstore.best_routes(c, employer_id)
+            for ct in c.execute("SELECT DISTINCT c.email, c.route_state, c.permitted_purpose, c.route_reasons, "
+                                "c.missing_evidence FROM contacts c JOIN contact_sources s ON s.contact_id=c.id "
+                                "WHERE s.source_ref IN (%s) AND c.email IS NOT NULL" % ",".join("?" * len(pages)),
+                                [pg.final_url for pg in pages]).fetchall():
+                out["addresses"].append({"address": ct["email"], "state": ct["route_state"],
+                                         "purpose": ct["permitted_purpose"], "reasons": jloads(ct["route_reasons"], []),
+                                         "missing": jloads(ct["missing_evidence"], [])})
+        out.update(pages=len(pages), emails_sealed=stats["addresses_sealed"], excluded_addresses=stats["addresses_excluded"],
+                   people=stats["people_new"] + stats["people_seen"], jobs=sum(len(pg.jobs) for pg in pages) if job_search else 0)
         self.db.audit("discovery", "page.processed", "source", src_id,
-                      {"url": url, "requested_by": requested_by, "emails": out["emails_sealed"]})
+                      {"url": url, "requested_by": requested_by, "emails": out["emails_sealed"], "people": out["people"]})
         return out
-
-    def _exploratory_job(self, c, employer_id: str, employer_name: str, page) -> str:
-        track, _ = classify.classify_track(page.title, page.text)
-        jid = stable_id("job", "exploratory", employer_id, page.final_url)
-        now = clock.now_iso()
-        c.execute(
-            "INSERT OR IGNORE INTO jobs(id, employer_id, title, canonical_url, apply_url, description, first_seen_at,"
-            " last_seen_at, status, record_state, track, eligibility, eligibility_reasons, origin, exploratory, locations,"
-            " countries) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (jid, employer_id, f"Exploratory enquiry at {employer_name} (no vacancy implied)", page.final_url,
-             page.final_url, page.text[:4000], now, now, "open", "new", track if track != "other" else None,
-             "uncertain", jdumps(["no specific vacancy: an expression of interest only"]), "exploratory", 1, "[]", "[]"))
-        return jid
 
     def process_fetch_tasks(self, limit: int = 20) -> list[dict]:
         out = []
@@ -580,7 +548,7 @@ class DiscoveryRunner:
                 local_terms = jloads(m["local_terms"], [])
                 for tr, qs in templates.items():
                     place = cities[0] if cities else geo.country_name(m["code"])
-                    queries = [f"{qs[0]} {place}", f"\"we're hiring\" {qs[1]} {geo.country_name(m['code'])}"]
+                    queries = [f"{qs[0]} {place}", f"{qs[1]} {geo.country_name(m['code'])}"]
                     if local_terms:
                         queries.append(f"{local_terms[0]} {qs[2]} {place}")
                     for q in queries:

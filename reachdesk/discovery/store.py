@@ -261,12 +261,20 @@ def store_found_address(conn: sqlite3.Connection, keys: KeyStore, *, employer_id
             updates["dedup_note"] = f"also seen as '{found.address}' (original spelling kept)"
         better = _PURPOSE_RANK.get(found.purpose, 0) > _PURPOSE_RANK.get(existing.get("permitted_purpose") or "", -1)
         same_spelling = existing.get("email") in (None, found.address)
-        if same_spelling and (existing.get("email_evidence_id") is None or better):
+        removed = False
+        if existing.get("email_evidence_id"):
+            last = conn.execute("SELECT present FROM evidence_checks WHERE evidence_id=? ORDER BY checked_at DESC, id DESC "
+                                "LIMIT 1", (existing["email_evidence_id"],)).fetchone()
+            removed = bool(last and not last["present"])
+            if existing.get("email_class") == "provider_reported":
+                better = True   # a public page outranks a provider record
+        updates["last_seen_at"] = now
+        if same_spelling and (existing.get("email_evidence_id") is None or better or removed):
             # Imported or previously unsealed addresses only become usable through this fresh retrieval.
             updates.update({"email_evidence_id": ev["id"], "route_state": found.state,
                             "route_reasons": jdumps(found.reasons), "missing_evidence": jdumps(found.missing),
                             "permitted_purpose": found.purpose, "email_origin": "discovery",
-                            "email": found.address})
+                            "email": found.address, "email_class": "published"})
         if not existing.get("name") and found.person_name:
             updates["name"] = found.person_name
         if not existing.get("title") and found.person_title:
@@ -281,17 +289,44 @@ def store_found_address(conn: sqlite3.Connection, keys: KeyStore, *, employer_id
         conn.execute(
             "INSERT INTO contacts(id, employer_id, kind, name, label, title, function, location, country, timezone, tz_basis,"
             " email, email_key, email_evidence_id, email_origin, route_state, route_reasons, missing_evidence,"
-            " permitted_purpose, confidence, confidence_reasons, next_action, origin, created_at, updated_at, affiliation_evidence)"
-            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            " permitted_purpose, confidence, confidence_reasons, next_action, origin, created_at, updated_at, affiliation_evidence,"
+            " email_class, first_seen_at, last_seen_at)"
+            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (cid, employer_id, found.kind, found.person_name, label, found.person_title, function, location, country, tz,
              tz_basis, found.address, akey, ev["id"], "discovery", found.state, jdumps(found.reasons),
              jdumps(found.missing), found.purpose, _confidence(found), jdumps(found.reasons[:3]),
-             _next_action(found), "discovery", now, now, source_url))
+             _next_action(found), "discovery", now, now, source_url, "published", now, now))
     if job_id:
         conn.execute("INSERT INTO contact_jobs(contact_id, job_id, relation, evidence_id) VALUES(?,?,?,?) "
                      "ON CONFLICT(contact_id, job_id) DO UPDATE SET relation=excluded.relation, evidence_id=excluded.evidence_id",
                      (cid, job_id, relation, ev["id"]))
+        _job_source(conn, cid, job_id, found.person_name, found.person_title, found.address, found.excerpt)
+    _classify(conn, cid, "hiring manager" if re.search(r"hiring manager", found.excerpt or "", re.I) and relation ==
+              "named_for_vacancy" else None)
     return {"stored": True, "contact_id": cid, "evidence_id": ev["id"], "new": existing is None}
+
+
+def _job_source(conn, contact_id: str, job_id: str, name, title, email, excerpt) -> None:
+    job = conn.execute("SELECT canonical_url, track FROM jobs WHERE id=?", (job_id,)).fetchone()
+    now = clock.now_iso()
+    if job and job.get("track") in ("software", "qa", "support", "data", "training"):
+        # The team a posting belongs to is a hint for which of your roles to mention. It is not a dependency:
+        # the person stays, and the enquiry still works, if the posting closes or is deleted.
+        row = conn.execute("SELECT fields FROM contacts WHERE id=?", (contact_id,)).fetchone()
+        fields = jloads((row or {}).get("fields"), []) or []
+        if job["track"] not in fields:
+            conn.execute("UPDATE contacts SET fields=? WHERE id=?", (jdumps(fields + [job["track"]]), contact_id))
+    conn.execute("INSERT INTO contact_sources(contact_id, source_kind, source_ref, name, title, email, email_class, excerpt,"
+                 " retrieved_at, last_seen_at) VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(contact_id, source_kind, source_ref) "
+                 "DO UPDATE SET last_seen_at=excluded.last_seen_at",
+                 (contact_id, "job_posting", (job or {}).get("canonical_url") or job_id, name, title, email,
+                  "published" if email else None, (excerpt or "")[:600] or None, now, now))
+
+
+def _classify(conn, contact_id: str, context: str | None = None) -> None:
+    from ..people.store import apply_classification
+
+    apply_classification(conn, contact_id, context=context)
 
 
 def demote_blocked(conn: sqlite3.Connection, address: str, reason: str, job_id: str | None) -> str | None:
@@ -305,7 +340,18 @@ def demote_blocked(conn: sqlite3.Connection, address: str, reason: str, job_id: 
         conn.execute("DELETE FROM contact_jobs WHERE contact_id=? AND job_id=?", (row["id"], job_id))
     if conn.execute("SELECT 1 FROM contact_jobs WHERE contact_id=? LIMIT 1", (row["id"],)).fetchone():
         return "kept"
-    used = row["last_contacted_at"] or conn.execute("SELECT 1 FROM batch_items WHERE contact_id=? LIMIT 1", (row["id"],)).fetchone()
+    # People found independently of vacancies (team pages, directories, providers) do not depend on a posting.
+    independent = conn.execute("SELECT 1 FROM contact_sources WHERE contact_id=? AND source_kind<>'job_posting' LIMIT 1",
+                               (row["id"],)).fetchone()
+    if independent:
+        conn.execute("UPDATE contacts SET route_state='needs_review', missing_evidence=?, updated_at=? WHERE id=? "
+                     "AND route_state IN ('published','confirmed')",
+                     (jdumps([f"a posting now lists this address for another purpose ({reason}); re-check the person's own page"]),
+                      clock.now_iso(), row["id"]))
+        return "kept_independent"
+    used = row["last_contacted_at"] or conn.execute(
+        "SELECT 1 FROM batch_items WHERE contact_id=? UNION SELECT 1 FROM events WHERE contact_id=? "
+        "UNION SELECT 1 FROM drafts WHERE contact_id=? LIMIT 1", (row["id"], row["id"], row["id"])).fetchone()
     if used:
         conn.execute("UPDATE contacts SET route_state='blocked', route_reasons=?, updated_at=? WHERE id=?",
                      (jdumps([f"excluded by current rules: {reason}"]), clock.now_iso(), row["id"]))
@@ -343,15 +389,25 @@ def store_named_person(conn: sqlite3.Connection, *, employer_id: str, job_id: st
              jdumps(["a published work address for candidate enquiries"]), manual,
              "Apply through the official link, or look for a published address on the employer's site.",
              source_url, same_name["id"] if same_name else None, "discovery", now, now))
+    else:
+        conn.execute("UPDATE contacts SET last_seen_at=? WHERE id=?", (now, cid))
+    conn.execute("UPDATE contacts SET email_class=COALESCE(email_class, 'unavailable'), first_seen_at=COALESCE(first_seen_at, ?),"
+                 " last_seen_at=? WHERE id=?", (now, now, cid))
     if job_id:
         conn.execute("INSERT OR IGNORE INTO contact_jobs(contact_id, job_id, relation) VALUES(?,?,?)", (cid, job_id, relation))
+        _job_source(conn, cid, job_id, name, title, None, None)
+    _classify(conn, cid, "hiring manager" if re.search(r"hiring manager", title or "", re.I) else None)
     return cid
 
 
 def record_evidence_presence(conn: sqlite3.Connection, source_url: str, basis_text: str, status: str = "ok",
-                             job_id: str | None = None) -> int:
-    """On a re-check of a source, note for each sealed address from that source whether it is still present."""
-    if job_id:
+                             job_id: str | None = None, page: bool = False) -> int:
+    """On a re-check of a source, note for each sealed address from that source whether it is still present.
+    Feed evidence is matched per job (one feed URL serves many jobs); page evidence is matched by URL."""
+    if page:
+        rows = conn.execute("SELECT id, address FROM evidence WHERE source_url=? AND method IN ('visible_text','mailto')",
+                            (source_url,)).fetchall()
+    elif job_id:
         rows = conn.execute("SELECT id, address FROM evidence WHERE source_url=? AND job_id=?", (source_url, job_id)).fetchall()
     else:
         rows = conn.execute("SELECT id, address FROM evidence WHERE source_url=? AND job_id IS NULL", (source_url,)).fetchall()
@@ -399,4 +455,4 @@ def named_people_in_text(text: str) -> list[tuple[str, str]]:
         role, name = m.group(1), m.group(2)
         if len(name.split()) >= 2 and not re.search(r"(team|department|group|recruitment|human)", name, re.I):
             out.append((name.strip(), role.strip().title()))
-    return out[:3]
+    return out

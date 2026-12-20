@@ -42,10 +42,19 @@ class PlannedSlot:
         }
 
 
-def resolve_tz(contact: dict | None, job: dict | None, user_tz: str) -> tuple[str, str, bool]:
-    """Pick the recipient time zone from evidence: contact location, then job location, then country default."""
+def resolve_tz(contact: dict | None, job: dict | None, user_tz: str, employer: dict | None = None) -> tuple[str, str, bool]:
+    """Pick the recipient time zone from evidence: contact location, then job location, then the contact's
+    country, then the employer's headquarters country (marked uncertain)."""
     contact = contact or {}
     job = job or {}
+    employer = employer or {}
+    if not contact.get("timezone") and contact.get("location"):
+        from .discovery.classify import parse_location
+
+        loc = parse_location(contact["location"])
+        if loc.get("tz"):
+            return loc["tz"], f"recipient location '{contact['location']}'" + ("" if loc.get("tz_certain") else
+                                                                                " (country default; uncertain)"),                 bool(loc.get("tz_certain"))
     if contact.get("timezone"):
         basis = contact.get("tz_basis") or "contact location"
         return contact["timezone"], basis, "uncertain" not in basis
@@ -58,6 +67,10 @@ def resolve_tz(contact: dict | None, job: dict | None, user_tz: str) -> tuple[st
     tz, certain = geo.country_tz(c)
     if tz:
         return tz, f"country default for {geo.country_name(c)}" + ("" if certain else " (multi-zone; uncertain)"), certain
+    hq = employer.get("hq_country")
+    tz, certain = geo.country_tz(hq)
+    if tz:
+        return tz, f"employer headquarters in {geo.country_name(hq)}; the recipient may be elsewhere (uncertain)", False
     return user_tz, "recipient location unknown; using your time zone", False
 
 
