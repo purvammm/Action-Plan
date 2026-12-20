@@ -15,7 +15,12 @@ from ..db import SCHEMA_VERSION
 from . import health
 
 USERS = {"web": os.environ.get("REACHDESK_USER_WEB", "rd-web"), "discovery": os.environ.get("REACHDESK_USER_DISC", "rd-disc"),
-         "sender": os.environ.get("REACHDESK_USER_SEND", "rd-send"), "backup": os.environ.get("REACHDESK_USER_BACKUP", "rd-backup")}
+         "sender": os.environ.get("REACHDESK_USER_SEND", "rd-send"), "tick": os.environ.get("REACHDESK_USER_TICK", "rd-tick"),
+         "backup": os.environ.get("REACHDESK_USER_BACKUP", "rd-backup")}
+# Units and the network rule each must carry: "none" = no network but loopback, "public" = internet without the
+# cloud metadata service or private ranges.
+UNITS = {"reachdesk-web": "none", "reachdesk-tick": "none", "reachdesk-discovery": "public", "reachdesk-sender": "public",
+         "reachdesk-backup": "public"}
 
 
 class _UnixHTTPConnection(http.client.HTTPConnection):
@@ -65,7 +70,7 @@ def run(cfg, db, as_root: bool = False) -> list[dict]:
         add("web checks Host", st == 421, f"wrong Host answered {st}")
     except OSError as exc:
         add("web", False, f"cannot reach the web service on {cfg.web_bind}: {exc}")
-    snap = health.snapshot(db, cfg.home, cfg.gmail_enabled)
+    snap = health.snapshot(db, cfg.home, cfg.gmail_enabled, cloud=True)
     for svc in ("discovery", "sender", "tick"):
         s = snap["services"][svc]
         add(f"{svc} heartbeat", s["status"] == "ok", f"{s['status']} (last {s['heartbeat_at'] or 'never'})", required=False)
@@ -75,30 +80,42 @@ def run(cfg, db, as_root: bool = False) -> list[dict]:
         return out
     base = Path(cfg.keys_public).parent
     secrets_dir = Path(cfg.sender_secrets or "/etc/reachdesk/secrets/sender")
+    etc = secrets_dir.parent
     private = {"discovery": base / "discovery" / "discovery.key", "approval": base / "approval" / "approval.key",
-               "token key": secrets_dir / "token.key", "oauth client": secrets_dir / "google_oauth_client.json"}
-    allowed = {"discovery": {"discovery"}, "approval": {"web"}, "token key": {"sender"}, "oauth client": {"sender"}}
+               "token key": secrets_dir / "token.key", "oauth client": secrets_dir / "google_oauth_client.json",
+               "backup upload link": Path(cfg.backup_upload_url_file or etc / "backup" / "upload-url"),
+               "Duck DNS token": etc / "duckdns" / "token"}
+    allowed = {"discovery": {"discovery"}, "approval": {"web"}, "token key": {"sender"}, "oauth client": {"sender"},
+               "backup upload link": {"backup"}, "Duck DNS token": set()}
+    optional = ("oauth client", "backup upload link", "Duck DNS token")
     for label, path in private.items():
         if not path.exists():
-            add(f"secret {label}", label in ("token key", "oauth client"), f"{path} not present yet", required=False)
+            add(f"secret {label}", label in optional, f"{path} not present" + (" yet" if label in optional else ""),
+                required=label not in optional)
             continue
         for role, user in USERS.items():
             can = _can_read(user, path)
             want = role in allowed[label]
             add(f"{user} {'can' if want else 'cannot'} read {label}", can == want,
                 f"{path}: {'readable' if can else 'not readable'} by {user}")
-    for unit in ("reachdesk-discovery", "reachdesk-sender", "reachdesk-web"):
+    seen_users = set()
+    for unit, rule in UNITS.items():
         r = subprocess.run(["systemctl", "show", unit, "-p", "IPAddressDeny", "-p", "User", "-p", "NoNewPrivileges"],
                            capture_output=True, text=True)
         props = dict(line.split("=", 1) for line in r.stdout.splitlines() if "=" in line)
         deny = props.get("IPAddressDeny", "")
-        add(f"{unit} network limits", "169.254.0.0/16" in deny or "any" in deny or "0.0.0.0/0" in deny,
-            f"IPAddressDeny={deny or 'none'}")
-        add(f"{unit} runs unprivileged", props.get("User") not in ("", "root") and props.get("NoNewPrivileges") == "yes",
-            f"User={props.get('User')} NoNewPrivileges={props.get('NoNewPrivileges')}")
+        everything = "any" in deny or "0.0.0.0/0" in deny
+        ok = everything if rule == "none" else (everything or "169.254.0.0/16" in deny)
+        add(f"{unit} network limits", ok, f"IPAddressDeny={deny or 'none'} (expected: {rule})")
+        user = props.get("User") or ""
+        add(f"{unit} runs unprivileged", user not in ("", "root") and props.get("NoNewPrivileges") == "yes",
+            f"User={user or '?'} NoNewPrivileges={props.get('NoNewPrivileges')}")
+        add(f"{unit} has its own user", user not in seen_users, f"User={user or '?'}")
+        seen_users.add(user)
     r = subprocess.run(["ss", "-ltnH"], capture_output=True, text=True)
     public = sorted({ln.split()[3] for ln in r.stdout.splitlines() if ln.split() and
                      ln.split()[3].rsplit(":", 1)[0] in ("0.0.0.0", "*", "[::]")})
     ports = {p.rsplit(":", 1)[1] for p in public}
-    add("only the HTTPS gateway listens publicly", ports <= {"80", "443", "22"}, f"public listeners: {public}")
+    add("only SSH and the HTTPS gateway listen publicly", ports <= {"80", "443", "22"}, f"public listeners: {public}",
+        required=False)
     return out

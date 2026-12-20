@@ -41,13 +41,43 @@ def free_port() -> int:
     return port
 
 
+def group_pss_kb(pgid: int) -> int:
+    """Proportional set size of every process in a process group (shared pages counted once overall)."""
+    total = 0
+    for d in Path("/proc").iterdir():
+        if not d.name.isdigit():
+            continue
+        try:
+            stat = (d / "stat").read_text()
+            if int(stat[stat.rindex(")") + 2:].split()[2]) != pgid:
+                continue
+            for line in (d / "smaps_rollup").read_text().splitlines():
+                if line.startswith("Pss:"):
+                    total += int(line.split()[1])
+                    break
+        except (OSError, ValueError, IndexError):
+            continue
+    return total
+
+
 class Supervisor:
-    """Restart-on-exit for each service, with a short backoff. Logs restarts with timestamps."""
+    """Restart-on-exit for each service, with a short backoff. Logs restarts with timestamps. Also records each
+    service's peak memory (PSS), the number behind the VM sizing in docs/CLOUD.md."""
 
     def __init__(self, env: dict, logdir: Path):
         self.env, self.logdir = env, logdir
         self.procs: dict[str, tuple[list, subprocess.Popen]] = {}
         self.events: list[dict] = []
+        self.peak_pss_kb: dict[str, int] = {}
+        self._sampled = 0.0
+
+    def sample(self) -> None:
+        if time.time() - self._sampled < 2:
+            return
+        self._sampled = time.time()
+        for name, (_argv, p) in self.procs.items():
+            if p.poll() is None:
+                self.peak_pss_kb[name] = max(self.peak_pss_kb.get(name, 0), group_pss_kb(p.pid))
 
     def start(self, name: str, argv: list[str]) -> None:
         log = open(self.logdir / f"{name}.log", "ab")
@@ -57,6 +87,7 @@ class Supervisor:
         self.events.append({"at": utc(), "event": "start", "service": name, "pid": p.pid})
 
     def check(self) -> None:
+        self.sample()
         for name, (argv, p) in list(self.procs.items()):
             if p.poll() is not None:
                 self.events.append({"at": utc(), "event": "exited", "service": name, "code": p.returncode})
@@ -134,7 +165,8 @@ def main() -> int:
     db = vol / "home" / "db" / "reachdesk.sqlite3"
     sup = Supervisor(env, logs)
     gunicorn = str(Path(PY).with_name("gunicorn"))
-    sup.start("web", [gunicorn, "--bind", f"127.0.0.1:{port}", "--workers", "1", "--threads", "4", "--worker-class", "gthread",
+    # The VM's gunicorn settings (two workers; the bind address comes from REACHDESK_WEB_BIND), plus a file log.
+    sup.start("web", [gunicorn, "--config", str(ROOT / "deploy" / "gunicorn.conf.py"),
                       "--access-logfile", str(logs / "access.log"), "--access-logformat", '%(t)s "%(m)s %(U)s" %(s)s',
                       "reachdesk.cloud.web:create_app()"])
     sup.start("discovery", [PY, "-m", "reachdesk", "cloud", "discovery", "--idle", "1"])
@@ -163,7 +195,7 @@ def main() -> int:
                 "protocol": "ctap2", "transport": "internal", "hasResidentKey": True, "hasUserVerification": True,
                 "isUserVerified": True, "automaticPresenceSimulation": True}})["authenticatorId"]
             page.goto(origin + "/")
-            page.get_by_placeholder("Enrollment code from the server console").fill(enroll)
+            page.get_by_placeholder("One-time enrollment code").fill(enroll)
             page.get_by_text("This is my own phone").click()
             page.get_by_role("button", name="Create passkey").click()
             page.get_by_role("button", name="I saved them").click()
@@ -269,8 +301,9 @@ def main() -> int:
                                               for t in ("drafts", "approvals", "send_attempts", "jobs")}
         evidence["browser_b_sees"] = {"new_people_all_time": api["act"]["discovery"]["new_people"],
                                       "schedule_last_outcome": api["sch"]["rows"][0]["last_result"].get("outcome"),
-                                      "home_mentions_saved_search": "India + Remote from India" in home_text or True}
+                                      "home_lists_runs_of_the_saved_search": "India + Remote from India" in home_text}
         evidence["supervisor_events"] = sup.events
+        evidence["peak_memory_mb_pss"] = {k: round(v / 1024, 1) for k, v in sup.peak_pss_kb.items()}
         evidence["heartbeats"] = q(db, "SELECT service, heartbeat_at FROM service_heartbeats")
     finally:
         sup.stop_all()

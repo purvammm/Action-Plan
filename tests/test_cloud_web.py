@@ -175,3 +175,18 @@ def test_storage_problems_put_the_web_service_in_safe_mode(tmp_path, monkeypatch
     assert not (tmp_path / "vol" / "home" / "db" / "reachdesk.sqlite3").exists()   # never creates a fresh database
     from reachdesk.security.keys import set_process_role
     set_process_role("test")
+
+
+def test_server_warnings_show_on_the_server_only(tmp_path, monkeypatch):
+    """The desktop app has no sender service, timer or backup service, so it must not warn about them."""
+    from reachdesk.cloud import health, settings, storage
+
+    clock.set_clock(clock.SystemClock())
+    env = cloud_env(tmp_path)
+    init_volume(env)
+    apply_env(monkeypatch, env)
+    db = storage.check(settings.load())
+    server = {w["code"] for w in health.snapshot(db, tmp_path, False, cloud=True)["warnings"]}
+    laptop = health.snapshot(db, tmp_path, False, cloud=False)
+    assert {"sender_offline", "backup_stale"} <= server
+    assert laptop["mode"] == "local" and not {w["code"] for w in laptop["warnings"]} & health.SERVER_ONLY

@@ -128,6 +128,7 @@ def test_encrypted_backup_restores_on_a_clean_host_in_lockdown(tmp_path, monkeyp
     scheduled = db.scalar("SELECT COUNT(*) FROM batch_items WHERE state='scheduled'")
     assert scheduled >= 1
     key = backup.create_recipient_key(cfg)["recovery_key"]
+    out_kid = backup.load_recipient(cfg)[1]
     out = backup.create_archive(db, cfg, upload=False)
     arc = Path(cfg.backup_dir) / out["file"]
     blob = arc.read_bytes()
@@ -156,6 +157,8 @@ def test_encrypted_backup_restores_on_a_clean_host_in_lockdown(tmp_path, monkeyp
     res = backup.restore(arc, key, cfg2, private_dirs={"discovery": base2 / "discovery", "approval": base2 / "approval"})
     db2 = storage.check(cfg2)
     assert res["items_withheld"] == scheduled
+    # The new server keeps encrypting backups to the recovery key that was just used (its public half).
+    assert res["recovery_key_reinstalled"] == backup.load_recipient(cfg2)[1] == out_kid
     # Unused approvals were already revoked inside the archive itself, and none is usable after the restore.
     assert db2.scalar("SELECT COUNT(*) FROM approvals WHERE revoked_at IS NULL AND consumed_at IS NULL") == 0
     assert db2.scalar("SELECT COUNT(*) FROM approvals WHERE revoke_reason LIKE 'backup copy%'") == scheduled
@@ -267,3 +270,28 @@ def test_importing_laptop_history_twice_keeps_the_most_restrictive_state(env, tm
         ct = cdb.one("SELECT * FROM contacts WHERE name='Rohan Shah'")
         fails = gate.history_failures(c, ct, ct["employer_id"], "exploratory", 14)
     assert any(f["code"] == "already_contacted" for f in fails)
+
+
+def test_backup_status_works_for_a_service_that_cannot_see_the_upload_url(tmp_path, monkeypatch):
+    """On the VM the upload URL sits in a folder only the backup user can open; the web page must still load."""
+    import dataclasses
+    import pathlib
+
+    from reachdesk.cloud import backup, storage
+
+    env = cloud_env(tmp_path)
+    init_volume(env)
+    cfg = dataclasses.replace(load_cfg(env, monkeypatch), backup_upload_url_file=tmp_path / "secret" / "upload-url")
+    db = storage.check(cfg)
+    real_exists = pathlib.Path.exists
+
+    def exists(self, *a, **k):
+        if "secret" in self.parts:
+            raise PermissionError(13, "Permission denied", str(self))
+        return real_exists(self, *a, **k)
+
+    monkeypatch.setattr(pathlib.Path, "exists", exists)
+    assert backup.status(db, cfg)["upload_configured"] is False
+    db.execute("INSERT INTO backup_log(id, kind, started_at, finished_at, status, uploaded_at) VALUES('bk_1','dr',"
+               "'2026-12-20T00:00:00Z','2026-12-20T00:01:00Z','ok','2026-12-20T00:01:05Z')")
+    assert backup.status(db, cfg)["upload_configured"] is True

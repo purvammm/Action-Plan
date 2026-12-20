@@ -967,7 +967,7 @@ function signinScreen(st) {
       root.replaceChildren(authCard(h("h1", null, "Use a recovery code"), h("p", { class: "muted" }, "Signs you in for one hour so you can add a new passkey (Settings → Sign-in)."),
         h("div", { class: "stack" }, code, h("button", { class: "primary", onclick: async () => { try { await authPost("/api/auth/recovery", { code: code.value }); done(); } catch (e) { fail(e); } } }, "Sign in"),
           h("button", { class: "ghost", onclick: () => location.reload() }, "Back")), msg)); };
-    const enroll = () => { const code = h("input", { placeholder: "Enrollment code from the server console", autocomplete: "one-time-code" });
+    const enroll = () => { const code = h("input", { placeholder: "One-time enrollment code", autocomplete: "one-time-code" });
       root.replaceChildren(authCard(h("h1", null, "Set up this ReachDesk"),
         h("p", { class: "muted" }, "Enter the one-time code from the server console (reachdesk-admin enroll-code), then create a passkey on this phone. Face ID or Touch ID protects it; nothing to remember."),
         h("div", { class: "stack" }, code, h("label", { class: "small" }, trusted, " This is my own phone: keep me signed in for 30 days"),
@@ -1103,12 +1103,12 @@ RENDER.home = async () => {
         tile(sd.missed, "missed window", "missed", "warn"), tile(sd.cancelled, "cancelled", "cancelled"), tile(sd.expired, "expired", "expired"),
         tile(sd.bounced, "bounces you recorded", "bounced", "bad"), tile(sd.replies, "replies you recorded", "replies", "ok")],
       "Nothing was sent or attempted in this period."),
-    h("div", { class: "section-title" }, h("h2", null, "Server"), h("span", { class: "muted small" }, `checked ${fmt(hl.computed_at)}`)),
-    h("div", { class: "health" }, svc("discovery", "People search worker"), svc("sender", "Sender"), svc("tick", "Schedule timer"), svc("backup", "Backups"), svc("web", "Web")),
+    h("div", { class: "section-title" }, h("h2", null, S.mode === "cloud" ? "Server" : "Status"), h("span", { class: "muted small" }, `checked ${fmt(hl.computed_at)}`)),
+    S.mode === "cloud" ? h("div", { class: "health" }, svc("discovery", "People search worker"), svc("sender", "Sender"), svc("tick", "Schedule timer"), svc("backup", "Backups"), svc("web", "Web")) : null,
     h("div", { class: "grid mt" },
       h("div", { class: "card" }, h("h3", null, "Next search"), nxt ? h("div", null, nxt.name, h("div", { class: "muted small" }, fmt(nxt.next_due_at))) : h("div", { class: "muted" }, "No repeating search. Use “Run now and repeat”."),
         disc.queue_age_seconds ? h("div", { class: "small mt" }, `Oldest waiting run: ${Math.round(disc.queue_age_seconds / 60)} min`) : null),
-      h("div", { class: "card" }, h("h3", null, "Backups"), hl.backup.last_ok_at ? h("div", null, `Last verified ${fmt(hl.backup.last_ok_at)}`, h("div", { class: "muted small" }, hl.backup.uploaded_at ? "Copy stored off this server" : "Only on this server so far")) : h("div", { class: "muted" }, "None yet (Settings → Backups)")),
+      S.mode !== "cloud" ? null : h("div", { class: "card" }, h("h3", null, "Backups"), hl.backup.last_ok_at ? h("div", null, `Last verified ${fmt(hl.backup.last_ok_at)}`, h("div", { class: "muted small" }, hl.backup.uploaded_at ? "Copy stored off this server" : "Only on this server so far")) : h("div", { class: "muted" }, "None yet (Settings → Backups)")),
       h("div", { class: "card" }, h("h3", null, "Sending"), h("div", null, hl.sending.paused ? `Paused: ${hl.sending.pause_reason || ""}` : "Not paused"), h("div", { class: "muted small" }, hl.sending.live_mode ? "Live mode ON" : "Simulation only"),
         hl.sending.next_due_at ? h("div", { class: "muted small" }, "Next due " + fmt(hl.sending.next_due_at)) : null)),
     a.runs.length ? h("div", null, h("div", { class: "section-title" }, h("h2", null, "Search runs in this period")),

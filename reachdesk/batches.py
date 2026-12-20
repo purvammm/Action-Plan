@@ -199,7 +199,9 @@ def freeze(db: Database, keys: KeyStore, paths, draft_ids: list[str], mode: str,
             frozen_dir.mkdir(parents=True, exist_ok=True)
             att_path = str(frozen_dir / f"{seq:03d}-{r['sha256'][:12]}.pdf")
             shutil.copyfile(r["stored_path"], att_path)
-            os.chmod(att_path, 0o400)
+            # Read-only. Group-readable because on a server the sender runs as another user in the same group
+            # (the folder itself stays private to that group; on a laptop it is private to you).
+            os.chmod(att_path, 0o440)
             att_name, att_sha, att_size = r["filename"], r["sha256"], len(data)
         item = {
             "id": random_id("item"), "batch_id": bid, "seq": seq, "draft_id": d["id"], "draft_version": d["version"],

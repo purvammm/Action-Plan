@@ -1,9 +1,37 @@
-# Upgrading from 0.1.0 to 0.2.0, and rolling back
+# Upgrading ReachDesk, and rolling back
+
+## 0.2.0 → 0.3.0 (laptop)
+
+0.3.0 adds cloud mode; on a laptop nothing changes in how you use it. The first time any 0.3.0 command opens the
+database it makes a complete copy (`~/.reachdesk/backups/pre-migration-004-YYYYMMDD-HHMMSS.sqlite3`, SQLite's backup
+API) and applies `004_cloud.sql` (schema version 3 → 4). The change is additive: saved searches with schedules
+(`search_schedules`, `schedule_occurrences`, `schedule_cursors`), lease, attempt, outcome and usage columns on `runs`,
+claim columns on `search_tasks`, per-run people and merge records (`run_people`, `merge_log`), owner sign-in tables
+(passkeys, sessions, challenges, enrollment and recovery codes, attempts), service heartbeats, backup log, sender
+requests and imported history. No existing column changes meaning and no row is deleted.
+
+Upgrade: *Pause all sending*, quit ReachDesk, check out `reachdesk-v2` (or download it), run `./install.sh` again,
+start it. Your saved people, drafts and history are where they were; **Saved searches** is new.
+
+Roll back: 0.2.0 runs on the migrated database unchanged (it ignores the new tables and columns; tested by
+`test_previous_code_version_runs_on_the_migrated_database`), so checking out the 0.2.0 commit is enough. If you want
+the exact 0.2.0 file instead, quit ReachDesk and copy the `pre-migration-004-…` file over
+`~/.reachdesk/db/reachdesk.sqlite3` (anything done after the upgrade is not in it).
+
+## Laptop → your own server
+
+The server starts with an empty database (`deploy/install.sh --new`); bringing laptop history is optional and done
+with the importer (docs/RUNBOOK.md, section H): dry run first, suppressions and do-not-contact states always win,
+past outreach becomes read-only history, and nobody is emailable until discovery finds the address again on the
+server. Upgrades on the server use `sudo reachdesk-admin upgrade` (pre-upgrade archive, migration copy, automatic
+rollback) and `sudo reachdesk-admin rollback` (docs/RUNBOOK.md, section G).
+
+## 0.1.0 → 0.2.0
 
 0.2.0 keeps your data folder (`~/.reachdesk`, or `REACHDESK_HOME`). The first time any 0.2.0 command opens the
 database, it makes a complete copy of it, then applies migration `003_people_first.sql` (schema version 2 → 3).
 
-## What changes in your data
+### What changes in your data
 
 * **Additive schema.** New columns on companies (team locations, remote label and its evidence, permitted
   locations, time-zone and employment rules, candidate and verified domains), contacts (actual role, team,
@@ -27,7 +55,7 @@ database, it makes a complete copy of it, then applies migration `003_people_fir
   If an older batch is still scheduled and you no longer want its text, cancel it (or press *Pause all sending*)
   before upgrading.
 
-## Upgrade
+### Upgrade
 
 1. Press **Pause all sending**, then stop ReachDesk (Ctrl+C in its window).
 2. Optional extra copy: `./reachdesk.sh backup` (Windows: `.\reachdesk.bat backup`).
@@ -44,7 +72,7 @@ database, it makes a complete copy of it, then applies migration `003_people_fir
 The copy is `~/.reachdesk/backups/pre-migration-003-YYYYMMDD-HHMMSS.sqlite3`, made with SQLite's backup API
 (consistent even while the database is in WAL mode).
 
-## Roll back to 0.1.0
+### Roll back to 0.1.0
 
 The pre-migration copy is a complete 0.1.0 database. Anything you did in 0.2.0 after the upgrade (new people,
 drafts, replies, opt-outs, bounces) is not in it.
@@ -71,7 +99,7 @@ drafts, replies, opt-outs, bounces) is not in it.
 
 Do not run 0.1.0 on a migrated (version 3) database: it was never tested that way.
 
-## How this was tested
+### How this was tested
 
 `tests/test_v2_people_first.py::test_migration_from_a_v1_database_keeps_people_and_removes_fake_jobs` builds a
 0.1.0 database (migrations 001 and 002) with a person, an exploratory job and a draft, migrates it, and checks that

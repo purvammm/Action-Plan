@@ -89,7 +89,66 @@ neutralise formulas. Imports never create sendable contacts: people from CSV exp
 candidates. Restores fill gaps only and keep newer suppressions.
 Retention controls delete old closed jobs and uncontacted people while keeping minimal suppression records.
 
+## Cloud mode (0.3.0)
+
+On a server ReachDesk is reachable from the internet, so the laptop's "only on 127.0.0.1" protection is replaced by
+the controls below. Everything in *Controls* above still applies unchanged: the same seals, approvals, gate and
+sender checks run on the server.
+
+**Sign-in.** Only the owner signs in, with a passkey (WebAuthn, user verification required, bound to the site's
+name). The first passkey needs a one-time enrollment code (30 minutes, single use) printed on the server console, so
+the first visitor cannot claim the site. Ten single-use recovery codes are shown once. There are no passwords, no
+magic links and no Google sign-in for the app itself (Gmail is only a sending channel). Sign-in attempts are
+rate-limited.
+
+**Sessions and requests.** Cookie `__Host-rd_session` (Secure, HttpOnly, SameSite=Strict, host-only); 30 minutes idle
+and 12 hours at most, or 14 days idle and 30 days at most on a device you mark as your own. Every request must carry
+the configured Host (421 otherwise); every POST needs the exact Origin, a same-origin fetch, JSON, a size limit and
+the session's CSRF token. Approvals, live mode, settings, exports, backups, restores, imports, passkey changes and the
+Gmail connection need a passkey check within the last 10 minutes. Pausing never does. Pages are served with a strict
+Content-Security-Policy and no third-party code. No service worker: nothing private is cached on the phone.
+
+**Gateway.** Caddy terminates TLS (Let's Encrypt) and is the only public listener besides SSH; it has no admin API,
+limits request bodies to 10 MB and writes no access log (so OAuth codes in query strings are never stored). The web
+service and the sender's OAuth endpoint listen on 127.0.0.1 only, and the web service's own log has paths without
+query strings.
+
+**Service separation.** Five Unix users under systemd, each with only what it needs:
+
+| Service | User | Private material | Network |
+|---|---|---|---|
+| web | rd-web | approval signing key | loopback only |
+| discovery | rd-disc | evidence seal key | internet, but not cloud metadata, private or link-local ranges |
+| sender | rd-send | Gmail token key, OAuth client, encrypted token | same as discovery |
+| tick | rd-tick | none | none |
+| backup | rd-backup | the Object Storage upload link (write-only) | same as discovery |
+
+Each private item is in a folder only its user can open, and the units also make the other services' folders
+inaccessible. All units run with `NoNewPrivileges`, a read-only system (`ProtectSystem=strict`), private /tmp,
+no capabilities, a system-call filter and memory limits. `sudo reachdesk-admin smoke` checks on the VM that each user
+can read exactly its own secrets and that the units carry these restrictions.
+
+**Backups.** Archives are encrypted to your recovery key (X25519, HKDF-SHA256, AES-256-GCM in authenticated chunks);
+the server keeps only the public half, so it cannot read its own backups. Sessions, sign-in challenges, Gmail state
+and all unused approvals are removed from the copy before encryption. Uploads use an Object Storage link that can
+write but not read, list or delete. A restore always starts in lockdown: sending paused, live mode off, Gmail
+disconnected, every unused approval revoked, pending items withheld, anything that was mid-dispatch marked
+"Unknown, check Sent". A restore onto a new server has new signing keys, so old seals stop verifying and nobody is
+emailable until discovery finds the address again.
+
+**Residual risks (cloud).**
+* All services can write the shared database (SQLite has no per-user permissions). A compromised service can change
+  rows, but cannot forge seals or approvals without the matching private key, and the sender re-verifies both before
+  every dispatch.
+* The web service holds the approval key. Someone who could run code inside it could sign approvals. They would still
+  be limited to sealed addresses found on permitted sources, the caps, the sending window and the final inspection, and
+  nothing is sent for real unless Gmail is switched on, connected and live mode is on (all off by default).
+* Root on the VM, or your Oracle account, controls everything. Protect the Oracle account with MFA and keep the SSH key
+  in Cloud Shell only.
+* Your passkey is as safe as your Apple Account and phone lock.
+
 ## Reporting a problem
 
-Pause all sending first (`./reachdesk.sh pause`), revoke Gmail if a token may be exposed, then inspect
-Settings → audit history.
+Pause all sending first (`./reachdesk.sh pause`; on the server the header button or `sudo reachdesk-admin
+stop-sending`), revoke Gmail if a token may be exposed, then inspect Settings → audit history. On the server also
+run `sudo reachdesk-admin sessions --revoke-all`.

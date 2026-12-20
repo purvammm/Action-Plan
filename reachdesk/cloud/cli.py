@@ -102,7 +102,7 @@ def cmd_doctor(args) -> int:
 
     cfg = _cfg()
     db = _db(cfg, write_test=False)
-    print(json.dumps(health.snapshot(db, cfg.home, cfg.gmail_enabled), indent=1, default=str))
+    print(json.dumps(health.snapshot(db, cfg.home, cfg.gmail_enabled, cloud=True), indent=1, default=str))
     return 0
 
 
@@ -285,7 +285,7 @@ def cmd_smoke(args) -> int:
     ok = all(r["ok"] for r in results if r.get("required", True))
     for r in results:
         print(f"{'PASS' if r['ok'] else ('FAIL' if r.get('required', True) else 'WARN')}  {r['name']}: {r['detail']}")
-    snap = health.snapshot(db, cfg.home, cfg.gmail_enabled)
+    snap = health.snapshot(db, cfg.home, cfg.gmail_enabled, cloud=True)
     for w in snap["warnings"]:
         print(f"NOTE  {w['message']}")
     return 0 if ok else 6

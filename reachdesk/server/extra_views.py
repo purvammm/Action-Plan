@@ -97,7 +97,8 @@ def register(app) -> None:
             out = activity.summary(db, q.get("window") or "since_last_visit", q.get("from"), q.get("to"))
         except ValueError as exc:
             raise err(400, str(exc))
-        out["health"] = health.snapshot(db, app.ctx.paths.home, getattr(app, "gmail_enabled", None))
+        out["health"] = health.snapshot(db, app.ctx.paths.home, getattr(app, "gmail_enabled", None),
+                               cloud=getattr(app, "mode", None) == "cloud")
         cfg = getattr(app, "cfg", None)
         from pathlib import Path
 
@@ -135,7 +136,8 @@ def register(app) -> None:
 
     @R("GET", r"/api/health")
     def health_view(sess, m, q, b):
-        return health.snapshot(db, app.ctx.paths.home, getattr(app, "gmail_enabled", None))
+        return health.snapshot(db, app.ctx.paths.home, getattr(app, "gmail_enabled", None),
+                               cloud=getattr(app, "mode", None) == "cloud")
 
     @R("GET", r"/api/time")
     def server_time(sess, m, q, b):

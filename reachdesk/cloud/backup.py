@@ -316,6 +316,20 @@ def due(db: Database, hours: float = 24.0) -> bool:
     return t is None or (clock.now() - t).total_seconds() > hours * 3600
 
 
+def upload_configured(db: Database, cfg) -> bool:
+    """Whether archives go off the VM. The upload URL file is readable only by the backup service's user, so the web
+    service (which cannot even look inside that folder) falls back to what the last backup recorded."""
+    f = cfg.backup_upload_url_file
+    if not f:
+        return False
+    try:
+        return Path(f).exists()
+    except OSError:
+        last = db.one("SELECT uploaded_at, upload_detail FROM backup_log WHERE kind IN ('dr','pre-upgrade') AND "
+                      "status='ok' ORDER BY finished_at DESC LIMIT 1")
+        return bool(last and last["uploaded_at"])
+
+
 def status(db: Database, cfg) -> dict:
     out_dir = Path(cfg.backup_dir)
     try:
@@ -326,8 +340,7 @@ def status(db: Database, cfg) -> dict:
     if out_dir.exists():
         for p in sorted(out_dir.glob("reachdesk-dr-*.rdbk"), reverse=True):
             files.append({"name": p.name, "bytes": p.stat().st_size, "download": f"/api/backups/download/{p.name}"})
-    return {"recovery_key_id": kid, "upload_configured": bool(cfg.backup_upload_url_file and
-                                                              Path(cfg.backup_upload_url_file).exists()),
+    return {"recovery_key_id": kid, "upload_configured": upload_configured(db, cfg),
             "archives": files, "log": db.all("SELECT kind, started_at, finished_at, status, file_name, bytes, uploaded_at, "
                                              "upload_detail, error FROM backup_log ORDER BY started_at DESC LIMIT 15"),
             "lockdown": jloads(db.scalar("SELECT value FROM meta WHERE key='restore_lockdown'"), None),
@@ -448,6 +461,7 @@ def restore(archive: Path, recovery_key: str, cfg, *, private_dirs: dict | None 
             if src.exists():
                 shutil.copytree(src, home / sub, dirs_exist_ok=True)
     db = open_db(db_path=target, create=False, migrate=True)
+    reinstalled = _reinstall_recipient(cfg, recovery_key)
     if private_dirs:
         KeyStore(cfg.keys_public, use_keyring=False, private_dirs=private_dirs, manage_dir=False).ensure_keys()
     out = lockdown(db, manifest, "approvals are never restored")
@@ -455,4 +469,18 @@ def restore(archive: Path, recovery_key: str, cfg, *, private_dirs: dict | None 
     storage.sentinel_path(cfg).write_text(json.dumps({"deployment_id": dep, "created_at": clock.now_iso(),
                                                       "restored_from": manifest["created_at"]}), encoding="utf-8")
     return {"restored": str(target), "moved_aside": str(moved) if moved else None, "manifest_counts": manifest["counts"],
-            "backup_created_at": manifest["created_at"], **out}
+            "backup_created_at": manifest["created_at"], "recovery_key_reinstalled": reinstalled, **out}
+
+
+def _reinstall_recipient(cfg, recovery_key: str) -> str | None:
+    """On a new server, keep backing up to the same recovery key: its public half is derived from the key you just
+    used, so new archives open with the key you already hold. An existing recipient file is never replaced."""
+    pub_file = Path(cfg.backup_recipient)
+    if pub_file.exists():
+        return None
+    pub = decode_private(recovery_key).public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+    pub_file.parent.mkdir(parents=True, exist_ok=True)
+    tmp = pub_file.with_suffix(".tmp")
+    tmp.write_text(base64.b64encode(pub).decode("ascii"), encoding="ascii")
+    os.replace(tmp, pub_file)
+    return _kid(pub)

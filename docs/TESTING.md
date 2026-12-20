@@ -3,15 +3,57 @@
 Run: `./.venv/bin/python -m pytest -q` (offline) or `REACHDESK_LIVE=1 ./.venv/bin/python -m pytest -q` (adds 9
 read-only calls to public sources).
 
-**Result on 20 Dec 2026 (Linux, Python 3.11.15), version 0.2.0:**
+**Result on 20 Dec 2026, version 0.3.0:**
 
-* offline: **136 passed, 9 skipped** (the skipped ones are the live tests);
-* with `REACHDESK_LIVE=1`: **145 passed, 0 failed**.
+* offline, Linux, Python 3.11.15: **172 passed, 9 skipped** (the skipped ones are the live tests);
+* the 36 cloud tests (`tests/test_cloud_*.py`) on Python 3.12.16 with SQLite 3.54.1, in a virtualenv holding only
+  `requirements-cloud.lock` (installed with `--require-hashes`) plus pytest: **36 passed**.
 
-0.1.0 had 107 offline tests; 0.2.0 adds 28 people-first tests in `tests/test_v2_people_first.py` and one launch
-test for the starter report. All offline tests use fictional companies and people under the reserved `.example`
-domain, a controlled clock and the fake transport. `REACHDESK_TEST_MODE=1` disables the Gmail transport, OAuth and
-the HTTP client for paid services, so a real email or a paid call is impossible during tests.
+0.2.0 had 136 offline tests (0.1.0 had 107). 0.3.0 adds the cloud tests. All offline tests use fictional companies
+and people under the reserved `.example` domain, a controlled clock and the fake transport. `REACHDESK_TEST_MODE=1`
+disables the Gmail transport, OAuth, backup uploads and the HTTP client for paid services, so a real email, a real
+Google call or a paid call is impossible during tests.
+
+## Cloud mode (0.3.0)
+
+Status: **deployment-ready, tested on one machine; not running on a VM yet** (that needs the owner's Oracle account).
+
+| Requirement | Expected | Actual | Evidence | Result |
+|---|---|---|---|---|
+| Searches run with every browser closed | the timer queues runs and the worker finishes them with nobody signed in | runs 2 and 3 were started by the schedule; the web log shows **0 requests** between 21:14:18Z and 21:16:23Z | `scripts/hosted_proof.py` (evidence below), `test_recurring_search_runs_finds_new_person_and_never_drafts` | pass |
+| One run per occurrence | duplicate ticks and double taps start one run | one run | `test_duplicate_ticks_and_double_taps_start_one_run` (UNIQUE schedule + time) | pass |
+| Missed intervals | one catch-up run, not a burst | one | `test_missed_intervals_collapse_into_one_catch_up` | pass |
+| Worker killed mid-run | the run is taken over and finished, nothing lost or doubled | SIGKILL at 21:15:24Z; run finished with attempts=2 and found the new person | proof; `test_a_takeover_reruns_the_task_a_killed_worker_left_running`, `test_lease_fencing_stops_a_worker_that_lost_its_run` | pass |
+| Pause, stop after this run, cancel | survive restarts | as expected | `test_pause_survives_a_restart_and_resume_continues`, `test_stop_after_this_run_and_cancel` | pass |
+| Phone dashboard | "Since your last visit", windows, every count opens its records, no overflow | 52 views (13 screens × 375/390/430/1280 px), no overflow, no console errors | `scripts/ui_check.py`; `test_saved_search_through_the_api_and_activity_checkpoint` | pass (Chromium); Safari unverified |
+| Owner-only access | nothing private before enrollment; first passkey needs the console code | as expected; second browser signs in with the synced passkey | `test_everything_private_is_closed_until_the_owner_enrolls`, `test_enroll_sign_in_second_browser_and_sign_out_everywhere`, proof browser B | pass |
+| Request checks | wrong Host, Origin, missing CSRF and cross-site requests refused; sensitive actions need a recent passkey; pausing never does | as expected | `test_forged_and_cross_site_requests_are_refused`, `test_sensitive_actions_need_a_recent_passkey_check_but_pausing_never_does`, `test_recovery_code_gives_a_short_session_once` | pass |
+| Gmail web OAuth | PKCE, single-use state, scope and account checks, token encrypted, live mode untouched | as expected against a fake Google | `tests/test_cloud_gmail.py` (6 tests) | pass; real Google consent unverified |
+| No real email | simulation by default; live needs the server switch, a confirmed account and live mode | as expected | `test_live_needs_the_server_switch_and_a_confirmed_account`, `test_gmail_switch_off_blocks_connect_and_live_mode`; proof: drafts, approvals, send attempts, jobs all **0** | pass |
+| Sender safety on the server | one sender; lost responses never retried; restart marks "Unknown, check Sent" | as expected | `tests/test_cloud_sender.py` (6 tests) | pass |
+| Wrong storage | refuse to start, explain on every page | missing mount, marker, empty, corrupt, foreign, emptied and read-only all refused | `test_storage_refuses_missing_mount_marker_empty_corrupt_foreign_and_emptied`, `test_a_read_only_volume_is_reported`, `test_storage_problems_put_the_web_service_in_safe_mode` | pass |
+| Encrypted backup and restore | unreadable without the recovery key; tamper and truncation detected; restore in lockdown on a clean host; same recovery key keeps working | as expected | `test_encrypted_backup_restores_on_a_clean_host_in_lockdown`, `test_backup_status_works_for_a_service_that_cannot_see_the_upload_url` | pass; real Object Storage upload unverified (stand-in) |
+| Laptop import | dry run; twice adds nothing; most restrictive state wins | as expected | `test_importing_laptop_history_twice_keeps_the_most_restrictive_state` | pass |
+| Upgrade and rollback | 0.2.0 → 0.3.0 migration; the old code still runs on the migrated file | as expected | `test_previous_code_version_runs_on_the_migrated_database`; `deploy/upgrade.sh` not run on a VM | pass (code); upgrade script unverified |
+| HTTPS gateway | TLS, headers, `/oauth/gmail/*` only to the sender, sign-in required, 10 MB limit, no query strings in logs, friendly page when down | **12 of 12** checks passed (Caddy v2.11.9 with its local CA instead of Let's Encrypt) | `scripts/gateway_check.py` | pass; Let's Encrypt and DNS unverified |
+| systemd units | valid units with the hardening options | `systemd-analyze verify` clean on systemd 252 (two restart-backoff keys need systemd 254+, which Ubuntu 24.04 has) | units in `deploy/systemd/` | pass (syntax); runtime unverified |
+| Install scripts | no shell errors | ShellCheck 0.12.0 clean | `deploy/*.sh`, `deploy/reachdesk-admin` | pass (static); not run on Ubuntu |
+| Separate service users | each user reads only its own secrets; network limits on each unit | checked by `sudo reachdesk-admin smoke` on the VM | `reachdesk/cloud/smoke.py` | unverified (needs the VM) |
+| Pinned dependencies | install with hashes on ARM64 and x86_64 | x86_64 installed with `--require-hashes`; all 17 ARM64 wheels downloaded and hash-checked | `requirements-cloud.lock` | pass |
+| SQLite with the WAL-reset fix | bundled SQLite ≥ 3.51.3 | 3.54.1 in Python 3.12.16 (x86_64 build checked; ARM64 is the same release) | `reachdesk cloud check` | pass (x86_64) |
+| ₹0 per month | only Always Free resources | documented from Oracle's pages (docs/CLOUD.md) | — | unverified until a month runs on Oracle |
+| iPhone | Safari and the Home Screen app, passkey with Face ID | not available here | — | unverified |
+
+**Hosted proof** (`scripts/hosted_proof.py`, 20 Dec 2026, real processes and a real browser, fictional data): the
+services ran as separate processes (gunicorn with `deploy/gunicorn.conf.py`, the discovery worker, the sender in
+simulation, the schedule timer) under a supervisor that restarts them like systemd. Browser A enrolled a passkey
+through the UI, saved "India + Remote from India" with *Run now and repeat* every minute, and closed at 21:14:18Z.
+Run 1 found 23 people; between runs a sixth person joined a fixture team page; run 2 was killed mid-fetch and finished
+on its second attempt with that 1 new person; run 3 found nothing new. A clean browser B signed in with the copied
+passkey and saw the same results, with no console errors. Requests and bytes per run: 49 / 18.0 kB, 30 / 10.3 kB,
+26 / 11.9 kB. Peak memory (PSS): web 67.5 MB, discovery 28.0 MB, sender 21.5 MB, timer 21.7 MB.
+Screenshots (fictional data): [passkey setup](screenshots/08-cloud-set-up-passkey.png),
+[home on a phone](screenshots/09-cloud-home-phone.png), [saved searches](screenshots/10-cloud-saved-searches.png).
 
 ## The brief's section 6 ("Prove it")
 
@@ -121,3 +163,5 @@ subject style. Screenshots (fictional demo data): [Find people](screenshots/01-f
 * Windows: `install.ps1` was executed under PowerShell 7.7.1 on Linux. Windows PowerShell 5.1, `reachdesk.bat` and
   the macOS `.command` launcher were not executed; the batch file is checked for CRLF line endings and plain ASCII.
 * Safari on iPhone and a private tunnel (Tailscale/SSH).
+* Cloud: an Oracle VM, Let's Encrypt, Duck DNS, the systemd units at runtime, the five-user permission split, a real
+  Object Storage upload, and a physical iPhone (see the cloud table above).

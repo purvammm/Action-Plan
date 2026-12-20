@@ -55,7 +55,15 @@ def _age(iso: str | None) -> float | None:
     return (clock.now() - t).total_seconds() if t else None
 
 
-def snapshot(db: Database, home=None, gmail_enabled: bool | None = None) -> dict:
+# Warnings about the server's own services. The desktop app has none of these services (it runs searches itself
+# and starts the sender on request), so it never shows them.
+SERVER_ONLY = {"worker_offline", "queue_slow", "timer_offline", "sender_offline", "backup_stale", "backup_local_only",
+               "sqlite_old"}
+
+
+def snapshot(db: Database, home=None, gmail_enabled: bool | None = None, cloud: bool | None = None) -> dict:
+    if cloud is None:
+        cloud = os.environ.get("REACHDESK_MODE") == "cloud"
     now = clock.now()
     beats = {r["service"]: r for r in db.all("SELECT * FROM service_heartbeats")}
     services = {}
@@ -140,4 +148,7 @@ def snapshot(db: Database, home=None, gmail_enabled: bool | None = None) -> dict
         out["restore_lockdown"] = lock
     if not out["sqlite"]["wal_reset_fixed"]:
         warnings.append({"code": "sqlite_old", "message": out["sqlite"]["note"]})
+    out["mode"] = "cloud" if cloud else "local"
+    if not cloud:
+        warnings[:] = [w for w in warnings if w["code"] not in SERVER_ONLY]
     return out

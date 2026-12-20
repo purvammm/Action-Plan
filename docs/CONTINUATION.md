@@ -1,10 +1,14 @@
 # Continuation note (for another developer or AI agent)
 
-State on 20 Dec 2026: version 0.2.0 on branch `reachdesk-v2` (0.1.0 is on `reachdesk`). People first: Find people
-is the default; vacancies are an optional feature that is off by default. Simulation path complete end to end;
-Gmail path implemented and tested with a fake live transport, never connected to a real account. Test results:
-[TESTING.md](TESTING.md). Read [SECURITY.md](SECURITY.md) before changing anything in `security/`, `batches.py`,
-`gate.py` or `sender/`, and [WRITING.md](WRITING.md) before changing `drafting/`.
+State on 20 Dec 2026: version 0.3.0 on branch `reachdesk-v2` (0.1.0 is on `reachdesk`). People first: Find people
+is the default; vacancies are an optional feature that is off by default. 0.3.0 adds cloud mode: the same app run as
+supervised services on one Ubuntu VM (Oracle Cloud Always Free), with saved searches on schedules, owner passkeys,
+a phone dashboard, sender-owned Gmail web OAuth (off by default), encrypted backups and a deploy package. Cloud mode is
+deployment-ready and tested on one machine; it has not been run on a VM (no account was available). Simulation path
+complete end to end; Gmail path implemented and tested with fake transports and a fake Google, never connected to a
+real account. Test results: [TESTING.md](TESTING.md). Read [SECURITY.md](SECURITY.md) before changing anything in
+`security/`, `batches.py`, `gate.py`, `sender/` or `cloud/auth.py`, [WRITING.md](WRITING.md) before changing
+`drafting/`, and [CLOUD.md](CLOUD.md) before changing `cloud/` or `deploy/`.
 
 ## Map
 
@@ -23,6 +27,12 @@ Gmail path implemented and tested with a fake live transport, never connected to
 | Drafting | `drafting/enquiry.py` (the writer), `drafting/quality.py` (checks), `drafting/voice.py` |
 | Services and API | `services.py`, `portability.py`, `server/app.py`, `server/api_views.py`, `web/app.js`, `web/app.css` |
 | Fixtures | `demo_people.py` (fictional people web, provider fakes), `demo_data.py` (fictional job web), `demo.py` |
+| Cloud: config and storage | `cloud/settings.py` (environment), `cloud/storage.py` (refuse wrong storage, init), `cloud/health.py` (heartbeats, warnings) |
+| Cloud: schedules and worker | `cloud/schedules.py` (occurrences, catch-up, tick), `cloud/worker.py` (leases, fencing, slices), `cloud/fixtures.py` (Lotus Ledger fixture web) |
+| Cloud: web and sign-in | `cloud/web.py` (WSGI adapter, request rules, safe mode), `cloud/auth.py` (passkeys, sessions, codes), `cloud/cloud_views.py`, `server/extra_views.py` (dashboard, history, health), `cloud/activity.py` |
+| Cloud: sender, Gmail, backups | `cloud/sender_service.py`, `cloud/gmail_web.py`, `cloud/backup.py`, `cloud/importer.py`, `cloud/cli.py` (`reachdesk cloud …`), `cloud/smoke.py` |
+| Deploy | `deploy/install.sh`, `deploy/lib.sh`, `deploy/reachdesk-admin`, `deploy/upgrade.sh`, `deploy/rollback.sh`, `deploy/systemd/*`, `deploy/Caddyfile`, `deploy/gunicorn.conf.py`, `deploy/reachdesk.env.example`, `requirements-cloud.in` / `.lock` |
+| Proof scripts | `scripts/hosted_proof.py` (closed-browser run), `scripts/ui_check.py` (layout at phone widths), `scripts/gateway_check.py` (Caddy + gunicorn config) |
 
 ## Commands
 
@@ -40,6 +50,12 @@ Gmail path implemented and tested with a fake live transport, never connected to
 ./reachdesk.sh open                  # reopen the running app with a fresh one-time sign-in link
 ./reachdesk.sh demo [--reset]        # fictional demo (idempotent; --reset rebuilds)
 # Windows: the same commands through .\reachdesk.bat; install with install.ps1 (docs/WINDOWS.md)
+
+# Server (cloud mode), on the VM; reachdesk-admin runs each command as the right service user
+sudo /opt/reachdesk/src/deploy/install.sh --domain NAME.duckdns.org --data-device /dev/sdb --format --new
+sudo reachdesk-admin status | logs SERVICE | smoke | enroll-code | stop-sending | backup | restore FILE | upgrade
+# Locally: python -m reachdesk cloud {init,check,doctor,discovery,sender,tick,backup,restore,...} with the
+# REACHDESK_* environment from deploy/reachdesk.env.example (tests use tests/cloudkit.py)
 python scripts/starter_report.py OUT # private people-first starter report (needs REACHDESK_HOME)
 ```
 
@@ -57,6 +73,14 @@ python scripts/starter_report.py OUT # private people-first starter report (need
 6. A listing, a directory tag, "remote" or "APAC" never makes a company *India explicitly supported*.
 7. Unknown outcomes are never retried. Missed windows go to review. One dispatch per tick.
 8. Simulation approvals never use Gmail; live needs a new live batch.
+9. Cloud: a service never creates a database or writes elsewhere when storage looks wrong (`cloud/storage.check`).
+   Only `reachdesk cloud init` creates one, once, on an empty volume.
+10. Cloud: one active run per saved search and one run per occurrence (`UNIQUE(schedule_id, scheduled_for_utc)`);
+    every write by a worker is fenced by its lease (`LostLease`). A scheduled search never drafts or sends.
+11. Cloud: no private route works without an owner session; sensitive routes need a recent passkey check
+    (`RECENT_AUTH` in `cloud/web.py`); pausing never does. The web service never holds the Gmail token or the seal key.
+12. Cloud: a restore always ends in lockdown and never restores approvals; backups never contain private keys,
+    tokens or sessions.
 
 ## Known limitations and next steps
 
@@ -75,3 +99,9 @@ python scripts/starter_report.py OUT # private people-first starter report (need
 * `install.ps1` was run under PowerShell 7 on Linux only; Windows PowerShell 5.1, `reachdesk.bat` (kept CRLF via
   `.gitattributes`) and OS credential stores were not executed on Windows/macOS.
 * The UI is a single vanilla JS file (`web/app.js`); there is no build step.
+* Cloud mode was tested on one Linux machine with real processes, Chromium and Caddy's local CA. Not yet run: an
+  Oracle VM, systemd at runtime, the five-user permission split, Let's Encrypt, Duck DNS, a real Object Storage
+  upload, Safari on an iPhone. The first install on a VM is the remaining acceptance step (docs/RUNBOOK.md).
+* Cloud: all services share one SQLite file (group-writable); keys and secrets are separated, rows are not.
+* Cloud: a restore onto a new server creates new signing keys, so earlier seals stop verifying until discovery
+  re-finds each address. Carrying keys inside backups would avoid that but widens what a stolen archive could do.

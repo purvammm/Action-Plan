@@ -1,14 +1,34 @@
 # ReachDesk
 
-A private job-search desk that runs on your own laptop. It finds companies and the people in them (recruiters,
+A private job-search desk that runs on your own laptop, or on your own small cloud server so that searches keep
+running while your phone is closed. It finds companies and the people in them (recruiters,
 talent acquisition, HR, hiring and engineering managers, team leads, heads of department, founders, CTOs,
 developers and other staff), finds their published work addresses, and writes a short enquiry asking whether they
 have any current or upcoming openings in your field. **No vacancy is needed.** It sends only the exact emails you
 approved, one at a time, inside the time window you approved. It starts in **simulation mode with Gmail
 disconnected** and never sends anything until you connect Gmail, switch on live mode and approve a new live batch.
 
-Version 0.2.0 (people first). Built for Purvam Prajapati from the ReachDesk briefs of 19 and 20 December 2026.
-Upgrading from 0.1.0: [docs/MIGRATION.md](docs/MIGRATION.md).
+Version 0.3.0 (people first, plus cloud mode). Built for Purvam Prajapati from the ReachDesk briefs of 19 and 20
+December 2026. Upgrading: [docs/MIGRATION.md](docs/MIGRATION.md).
+
+## Cloud mode (your own server, ₹0 a month)
+
+The same app can run on one Oracle Cloud Always Free VM with an HTTPS address (Duck DNS + Caddy), used from Safari or
+the Home Screen on an iPhone:
+
+* **Saved searches** run on the server every few hours (6 by default), with every browser closed. Missed runs become
+  one catch-up run; a crashed worker's run is taken over and finished. New people wait for your review; a search never
+  drafts or sends.
+* **Home** answers "what happened since my last visit": new people, companies checked, sent, failed, waiting for you.
+  Every number opens the records behind it.
+* **Sign-in with a passkey** (Face ID), set up with a one-time code from the server console. No passwords.
+* **Gmail is off on the server by default**; when you switch it on, the sender service owns the Google connection and
+  the encrypted token. Simulation stays the default.
+* **Encrypted daily backups** to your recovery key, copied off the VM; restore on a new server always starts with
+  sending paused.
+
+Status: deployment-ready and tested on one machine; putting it online needs your Oracle account. Phone-first steps:
+[docs/RUNBOOK.md](docs/RUNBOOK.md). Design, costs and limits: [docs/CLOUD.md](docs/CLOUD.md).
 
 ## What it does
 
@@ -78,9 +98,11 @@ A message already handed to Gmail cannot be recalled by ReachDesk.
 * [docs/GUIDE.md](docs/GUIDE.md): Find people, Remote from India, drafts, dry run, Gmail, pause, revoke, restore
 * [docs/WRITING.md](docs/WRITING.md): the enquiry rules, the four styles and subject lines
 * [docs/SOURCES.md](docs/SOURCES.md): every connector, its terms, limits, cost and status
-* [docs/MIGRATION.md](docs/MIGRATION.md): upgrading a 0.1.0 data folder, and rolling back
+* [docs/MIGRATION.md](docs/MIGRATION.md): upgrading (0.1.0 → 0.2.0 → 0.3.0), and rolling back
 * [docs/WINDOWS.md](docs/WINDOWS.md): step-by-step Windows install and daily use
-* [docs/GMAIL_SETUP.md](docs/GMAIL_SETUP.md): creating your own Google OAuth desktop client (gmail.send only)
+* [docs/CLOUD.md](docs/CLOUD.md): cloud mode design, costs in rupees, sizing, failure modes
+* [docs/RUNBOOK.md](docs/RUNBOOK.md): set up, restore, upgrade and fix the server from an iPhone
+* [docs/GMAIL_SETUP.md](docs/GMAIL_SETUP.md): your own Google OAuth client (gmail.send only), laptop and server
 * [docs/SECURITY.md](docs/SECURITY.md): threat model, controls and their limits
 * [docs/TESTING.md](docs/TESTING.md): acceptance tests with actual results
 * [docs/CONTINUATION.md](docs/CONTINUATION.md): handoff note for another developer or AI agent
@@ -96,12 +118,15 @@ reachdesk/            application package (Python 3.10+, SQLite, stdlib HTTP ser
   drafting/           the enquiry writer (enquiry.py), quality checks, voice
   sender/             message builder + inspector, fake and Gmail transports, OAuth, worker
   security/           Ed25519 keys, sealed evidence, signed approvals
-  server/, web/       loopback-only local service and UI
-  migrations/         SQLite schema (003_people_first.sql is the v2 upgrade)
+  server/, web/       loopback-only local service and UI (the cloud web service reuses the same routes)
+  cloud/              cloud mode: schedules, leased worker, passkeys, web adapter, Gmail web OAuth, backups, importer
+  migrations/         SQLite schema (003_people_first.sql is the v2 upgrade, 004_cloud.sql the 0.3.0 one)
   optional.py         Hunter, Apollo, Snov.io, Brave Search and the model adapter (all off, zero budget)
+deploy/               server installer, systemd units, Caddyfile, reachdesk-admin, upgrade and rollback
 tests/                acceptance tests (fictional data under reserved .example domains)
-scripts/              starter report generator
+scripts/              starter report, hosted proof, UI check, gateway check
 ```
 
 Your data lives outside the code in `~/.reachdesk` (or `$REACHDESK_HOME`): database, signing keys, frozen
-attachments, backups. Keep that folder private; never commit it.
+attachments, backups. Keep that folder private; never commit it. On a server the data is on its own volume at
+`/var/lib/reachdesk` and the keys and secrets under `/etc/reachdesk` (docs/RUNBOOK.md, section J).

@@ -98,7 +98,7 @@ def main() -> int:
                      "automaticPresenceSimulation": True}})
             page.goto(origin + "/")
             page.screenshot(path=str(out / "00-enroll.png"))
-            page.get_by_placeholder("Enrollment code from the server console").fill(enroll)
+            page.get_by_placeholder("One-time enrollment code").fill(enroll)
             page.get_by_role("button", name="Create passkey").click()
             page.wait_for_selector("text=Save your recovery codes")
             page.screenshot(path=str(out / "01-recovery-codes.png"))
