@@ -106,7 +106,10 @@ separate counts (companies 10, people 20, team inboxes 3, work emails 19, eligib
 decision 7, drafts 6, approvals 6, replies 1, useful replies 1, vacancies 0) and 23 rows. The person drawer shows
 sources, "Hiring authority: not stated (never inferred from seniority)" and the company controls. Remote from India
 shows supported 2, worldwide 1, unclear 2, excluded 3. A sent draft opens read-only. Results shows outcomes by
-subject style. Screenshots were taken of each of these views.
+subject style. Screenshots (fictional demo data): [Find people](screenshots/01-find-people.png),
+[person drawer](screenshots/02-person-drawer.png), [Remote from India](screenshots/03-remote-from-india.png),
+[draft editor](screenshots/04-draft-editor.png), [Results](screenshots/05-results.png),
+[Settings → Connectors](screenshots/06-settings-connectors.png) and [Find people on a phone](screenshots/07-find-people-phone.png).
 
 ## Not tested here
 

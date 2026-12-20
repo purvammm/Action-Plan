@@ -536,7 +536,8 @@ async function openDraft(id) {
   const subj = h("input", { value: d.subject, class: "wide" });
   const body = h("textarea", { class: "medium" }); body.value = d.body;
   const wc = h("span", { class: "muted small" });
-  const count = () => { const parts = body.value.trim().split(/\n\n+/); const core = parts.length > 2 ? parts.slice(1, -1).join(" ") : body.value;
+  // Same core as the server checks: without greeting, sign-off and the "I found your address on …" line.
+  const count = () => { const parts = body.value.trim().split(/\n\n+/).filter(x => !/^I found your address (on|through|in)\b/i.test(x.trim())); const core = parts.length > 2 ? parts.slice(1, -1).join(" ") : body.value;
     const sents = core.split(/(?<=[.!?])\s+/).filter(x => x.trim()).length; wc.textContent = `${(core.match(/[A-Za-z0-9][A-Za-z0-9'’-]*/g) || []).length} words · ${sents} sentences (usually two or three are enough)`; };
   body.addEventListener("input", count); count();
   const resumeSel = select([["", "No attachment (default)"], ...settings.resumes.map(r => [r.id, `${r.label} — ${r.filename}${r.previewed_at ? "" : " (preview first)"}`])], d.attachment_resume_id || "", () => {});
