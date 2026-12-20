@@ -143,7 +143,7 @@ def status_all(db) -> list[dict]:
 
 
 def connector_usable(db, cid: str) -> bool:
-    return next((c for c in status_all(db) if c["id"] == cid), {}).get("status") in ("ready", "ok", "partial")
+    return next((c for c in status_all(db) if c["id"] == cid), {}).get("status") in ("ready", "ok", "partial", "failed")
 
 
 def dumps(o) -> str:

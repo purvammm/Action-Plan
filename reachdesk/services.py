@@ -250,7 +250,7 @@ def find_summary(db: Database, run_id: str | None = None) -> dict:
     tasks = []
     if run:
         tasks = db.all("SELECT kind, state, COUNT(*) AS n FROM search_tasks WHERE run_id=? GROUP BY 1,2 ORDER BY 1", (run["id"],))
-    return {"counts": {k: r[k] for k in ("companies_found", "companies_checked", "people_found", "work_emails_located",
+    return {"counts": {k: r[k] for k in ("companies_found", "companies_checked", "people_found", "team_inboxes", "work_emails_located",
                                           "eligible_recipients", "drafts", "approvals", "replies", "useful_replies",
                                           "inferred_addresses_not_used", "needs_your_decision", "jobs_in_database")},
             "address_classes": r["address_classes"], "by_country": r["by_country"], "by_remote_label": r["by_remote_label"],
@@ -568,7 +568,9 @@ def generate_draft(db: Database, contact_id: str, job_id: str | None = None, pur
     job = db.one("SELECT * FROM jobs WHERE id=?", (job_id,)) if job_id else None
     did = _draft_id(contact_id, (job or {}).get("id"))
     existing = db.one("SELECT * FROM drafts WHERE id=?", (did,))
-    if existing and existing["state"] in ("frozen", "scheduled", "sent"):
+    if existing and existing["state"] == "sent":
+        raise ValueError("an enquiry was already sent to this person; record the outcome in Conversations")
+    if existing and existing["state"] in ("frozen", "scheduled"):
         raise ValueError(f"draft is '{existing['state']}'; cancel its batch item before regenerating")
     prev_role = jloads((existing or {}).get("target_role"), None)
     roles = selected_roles(db)
@@ -1143,7 +1145,7 @@ def coverage(db: Database) -> dict:
         f["last_error"] = hist[-1]["error"] if hist else None
     return {"run": run, "markets": markets, "grid": grid, "tracks": classify.TRACKS, "sources": sources,
             "failures": failures,
-            "how_to_widen": ["Add employer domains or job-board tokens for thin markets (Discover → Add).",
+            "how_to_widen": ["Add employer domains or job-board tokens for thin markets (Job search → Add a company).",
                              "Paste URLs or job descriptions you find into the leads inbox.",
                              "Open the suggested searches (they are suggestions; nothing was run for you).",
                              "Enable an optional search API in Settings with a hard budget (off by default)."]}

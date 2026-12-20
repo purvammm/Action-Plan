@@ -145,6 +145,12 @@ def in_scope(emp: dict, p: dict) -> list[str]:
     return out
 
 
+# Task kinds whose failure says something about the connector as a whole (one company's pages failing does not).
+TASK_CONNECTOR = {"remoteintech": "remoteintech", "himalayas": "himalayas", "directory_page": "directory_pages",
+                  "hunter": "hunter", "apollo_people": "apollo_search", "apollo_titles": "apollo_search",
+                  "apollo_enrich": "apollo_enrich", "snov": "snov", "search_api": "search_api"}
+
+
 class PeopleSearch:
     def __init__(self, db: Database, keys: KeyStore, fetcher: SafeFetcher | None = None, *, http=None,
                  allow_reserved: bool = False, max_workers: int | None = None, sleep=None):
@@ -310,6 +316,10 @@ class PeopleSearch:
             state = "failed"
         self.db.execute("UPDATE search_tasks SET state=?, attempts=attempts+1, finished_at=?, result=? WHERE id=?",
                         (state, clock.now_iso(), jdumps({"error": msg}), t["id"]))
+        connector = TASK_CONNECTOR.get(t["kind"])
+        if state == "failed" and connector and not isinstance(exc, optional.QuotaExhausted):
+            # Shown in Settings → Connectors until the next successful call; the connector stays retryable.
+            set_state(self.db, connector, "failed", f"last call failed: {msg}", error=msg)
         if isinstance(exc, (optional.QuotaExhausted, optional.BudgetExceeded)):
             # Stop calling this provider for the rest of the run; free discovery carries on.
             kinds = {"hunter": ("hunter",), "apollo_people": ("apollo_people", "apollo_titles"),

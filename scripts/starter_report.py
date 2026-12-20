@@ -1,6 +1,9 @@
 """Write a private starter report from a ReachDesk data folder (REACHDESK_HOME).
 
-Output (private; contains names and work addresses): report.md, CSV files and a JSON backup.
+People first: companies, people, work addresses, Remote from India labels and the first review queue. Vacancies
+appear only as a count for the optional job search.
+
+Output (private; contains names and work addresses): report.md, people.csv, contacts.csv and a JSON backup.
 Usage:  REACHDESK_HOME=... python scripts/starter_report.py OUTPUT_DIR
 Nothing is sent. A one-item simulation batch is frozen to show the approval screen, then cancelled.
 """
@@ -16,186 +19,174 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from reachdesk import batches, portability, services  # noqa: E402
 from reachdesk.app_context import make_context  # noqa: E402
 from reachdesk.data import geo  # noqa: E402
-from reachdesk.discovery.classify import TRACK_LABELS, TRACKS  # noqa: E402
+from reachdesk.people.eligibility import LABELS  # noqa: E402
 from reachdesk.util import clock  # noqa: E402
-from reachdesk.util.text import jloads  # noqa: E402
+
+COUNT_LABELS = [("companies_found", "Companies found"), ("companies_checked", "…whose own pages were checked for people"),
+                ("people_found", "People found (named)"), ("team_inboxes", "Team inboxes found"),
+                ("work_emails_located", "Work emails located (sealed, with source)"),
+                ("eligible_recipients", "Eligible recipients (address and purpose decided)"),
+                ("needs_your_decision", "Need your decision on purpose"),
+                ("inferred_addresses_not_used", "Inferred or unsupported addresses (shown, never used)"),
+                ("drafts", "Drafts"), ("approvals", "Approvals"), ("replies", "Replies recorded"),
+                ("useful_replies", "Useful replies"), ("jobs_in_database", "Vacancies stored (optional job search)")]
 
 
 def md_table(headers, rows) -> str:
     out = ["| " + " | ".join(headers) + " |", "|" + "---|" * len(headers)]
     for r in rows:
-        out.append("| " + " | ".join(str(x).replace("|", "/").replace("\n", " ") for x in r) + " |")
+        out.append("| " + " | ".join(str(x if x is not None else "").replace("|", "/").replace("\n", " ") for x in r) + " |")
     return "\n".join(out)
 
 
-def market(row) -> str:
-    if row.get("remote_scope") == "india":
-        return "IN"
-    if row.get("remote_scope") == "worldwide":
-        return "WW"
-    return row.get("primary_country") or "?"
+def country(code: str | None) -> str:
+    if not code or code == "?":
+        return "not stated"
+    return "Worldwide" if code == "WW" else geo.country_name(code)
+
+
+def authority(value: str | None) -> str:
+    if not value or value == "not_stated":
+        return "not stated (never inferred from seniority)"
+    return value.replace("_", " ")
+
+
+def all_people(db) -> list[dict]:
+    rows, page = [], 1
+    while True:
+        res = services.people_rows(db, {"limit": 500, "page": page, "sort": "relevance"})
+        rows += res["rows"]
+        if page >= (res["pages"] or 1):
+            return rows
+        page += 1
 
 
 def main(out_dir: Path) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     ctx = make_context("server")
     db = ctx.db
-    now = clock.now_iso()
-    run = db.one("SELECT * FROM runs WHERE kind='refresh' ORDER BY started_at DESC LIMIT 1")
-    q1 = lambda sql, a=(): db.scalar(sql, a) or 0  # noqa: E731
-    credible = db.all("SELECT j.*, e.name AS employer FROM jobs j JOIN employers e ON e.id=j.employer_id WHERE j.duplicate_of IS NULL "
-                      "AND j.status='open' AND j.track IN ('software','qa','support','data','training') "
-                      "AND j.eligibility IN ('eligible','stretch','uncertain') AND j.origin<>'exploratory'")
-    lines = [f"# ReachDesk private starter report\n\nGenerated {now} from `{ctx.paths.home}`. **Private: contains names and work "
-             "addresses. Do not publish.** Nothing was sent; Gmail was never connected.\n"]
-    lines.append("## Live counts (actual, from public sources fetched on 19 Dec 2026)\n")
-    counts = [
-        ("Sources checked (job feeds and searches)", q1("SELECT COUNT(*) FROM sources WHERE last_checked_at IS NOT NULL AND kind<>'page'")),
-        ("…of which worked", q1("SELECT COUNT(*) FROM sources WHERE last_status='ok' AND kind<>'page'")),
-        ("…of which failed (mostly unknown board tokens, recorded)", q1("SELECT COUNT(*) FROM sources WHERE last_status IN ('error','not_found')")),
-        ("Employer pages fetched for contact discovery (path B, robots.txt checked)", q1("SELECT COUNT(*) FROM fetch_tasks WHERE state='done'")),
-        ("Distinct employers with at least one opening", q1("SELECT COUNT(DISTINCT employer_id) FROM jobs WHERE origin<>'exploratory'")),
-        ("Distinct open openings (all fields)", q1("SELECT COUNT(*) FROM jobs WHERE duplicate_of IS NULL AND status='open' AND origin<>'exploratory'")),
-        ("Openings in your five tracks", q1("SELECT COUNT(*) FROM jobs WHERE duplicate_of IS NULL AND status='open' AND track IN ('software','qa','support','data','training')")),
-        ("Credible openings (eligible, stretch or uncertain) in your five tracks", len(credible)),
-        ("…eligible", sum(1 for j in credible if j["eligibility"] == "eligible")),
-        ("…stretch", sum(1 for j in credible if j["eligibility"] == "stretch")),
-        ("…uncertain (mostly sponsorship or language unclear)", sum(1 for j in credible if j["eligibility"] == "uncertain")),
-        ("Named people identified", q1("SELECT COUNT(*) FROM contacts WHERE kind='person'")),
-        ("Team inboxes identified", q1("SELECT COUNT(*) FROM contacts WHERE kind='inbox'")),
-        ("Exact work addresses retrieved and sealed (distinct)", q1("SELECT COUNT(*) FROM contacts WHERE email_evidence_id IS NOT NULL")),
-        ("…published for candidate questions or applications (eligible route)", q1("SELECT COUNT(*) FROM contacts WHERE route_state='published'")),
-        ("…needs review (evidence missing)", q1("SELECT COUNT(*) FROM contacts WHERE route_state='needs_review'")),
-        ("Named people with no public address (manual route only)", q1("SELECT COUNT(*) FROM contacts WHERE route_state='no_email'")),
-        ("Drafts prepared for your review (one best route per employer)", q1("SELECT COUNT(*) FROM drafts WHERE state='review'")),
-        ("Approved / sent", "0 / 0"),
-    ]
-    lines.append(md_table(["Measure", "Count"], counts))
-    lines.append("\nAddresses excluded during discovery (privacy, accommodation, fraud-report, agency, union, legal, sales, "
-                 "press, support or portal-only contexts) are not stored. "
-                 f"Last run report:\n\n```\n{(run or {}).get('report', '')}\n```\n")
+    s = services.find_summary(db)
+    c = s["counts"]
+    lines = [f"# ReachDesk private starter report\n\nGenerated {clock.now_iso()} from `{ctx.paths.home}`. **Private: "
+             "contains names and work addresses. Do not publish.** Nothing was sent; Gmail was never connected.\n"]
+    run = s.get("run")
+    if run:
+        lines.append(f"Latest Find people run: {run['status']}, started {run['started_at']}, finished "
+                     f"{run['finished_at'] or '—'}.\n")
+    else:
+        lines.append("No Find people run yet. Start one from Find people (or `reachdesk find`).\n")
 
-    # coverage
-    lines.append("## Coverage by market and track (credible openings / with an eligible email route)\n")
-    rows = []
-    mk_codes = [m["code"] for m in db.all("SELECT code FROM markets WHERE enabled=1 ORDER BY tier, code")]
-    routes = {r["job_id"] for r in db.all("SELECT cj.job_id FROM contact_jobs cj JOIN contacts c ON c.id=cj.contact_id "
-                                         "WHERE c.route_state='published' AND c.status='active'")}
-    for mk in mk_codes:
-        cells = []
-        for t in TRACKS:
-            js = [j for j in credible if market(j) == mk and j["track"] == t]
-            cells.append(f"{len(js)} / {sum(1 for j in js if j['id'] in routes)}")
-        rows.append([geo.country_name(mk) if mk != "WW" else "Worldwide remote"] + cells)
-    lines.append(md_table(["Market"] + [TRACK_LABELS[t] for t in TRACKS], rows))
-    lines.append("\nRussia: hh.ru's API now refuses unauthenticated requests (HTTP 403 on 19 Dec 2026), so Russian coverage "
-                 "relies on manual search links in Discover. Several Gulf and Asian employers use ATSs without public APIs; "
-                 "add their careers pages in Discover → Add a company.\n")
+    lines.append("## Counts (each measured separately)\n")
+    lines.append(md_table(["Measure", "Count"], [[label, c.get(key, 0)] for key, label in COUNT_LABELS]))
+    lines.append("\nAddress classes: " + ", ".join(f"{k.replace('_', '-')} {v}" for k, v in
+                                                   sorted(s["address_classes"].items())) +
+                 ". Only published addresses, and provider-reported ones when you allow them and approve the person, "
+                 "can reach the send queue.\n")
 
-    # sources that worked / failed
-    ok = db.all("SELECT kind, locator, yield_jobs, last_checked_at FROM sources WHERE last_status='ok' AND kind<>'page' ORDER BY yield_jobs DESC LIMIT 25")
-    bad = db.all("SELECT kind, locator, last_http, last_checked_at FROM sources WHERE last_status IN ('error','not_found') ORDER BY kind LIMIT 25")
-    lines.append("## Source adapters tested on live public endpoints\n")
-    lines.append("Working examples (top 25 by openings):\n\n" + md_table(["Adapter", "Board / query", "Openings", "Checked (UTC)"],
-                 [[r["kind"], r["locator"], r["yield_jobs"], r["last_checked_at"]] for r in ok]))
-    lines.append("\nFailed examples (first 25; all recorded with HTTP status):\n\n" + md_table(["Adapter", "Board", "HTTP", "Checked (UTC)"],
-                 [[r["kind"], r["locator"], r["last_http"], r["last_checked_at"]] for r in bad]))
-    by_kind = db.all("SELECT kind, COUNT(*) n, SUM(last_status='ok') ok, SUM(yield_jobs) jobs, SUM(yield_emails) emails FROM sources GROUP BY kind")
-    lines.append("\nJob discovery versus contact discovery by source:\n\n" + md_table(
-        ["Source", "Sources", "Worked", "Openings", "Sealed address retrievals"],
-        [[r["kind"], r["n"], r["ok"], r["jobs"] or 0, r["emails"] or 0] for r in by_kind]))
+    lines.append("## By country\n")
+    lines.append(md_table(["Country", "Companies", "People", "Work emails"],
+                          [[country(r["country"]), r["companies"], r["people"], r["emails"]] for r in s["by_country"]]))
+    lines.append("\n## By remote eligibility (Remote from India)\n")
+    lines.append(md_table(["Label", "Companies", "People", "Work emails"],
+                          [[LABELS.get(r["label"], r["label"]), r["companies"], r["people"], r["emails"]]
+                           for r in s["by_remote_label"]]))
+    lines.append("\n## By role\n")
+    lines.append(md_table(["Contact type", "People", "Work emails"],
+                          [[r["role"].replace("_", " "), r["people"], r["emails"]] for r in s["by_role"]]))
+    lines.append("\n## By source\n")
+    lines.append(md_table(["Source", "People", "With an address"],
+                          [[r["source"], r["people"], r["with_address"]] for r in s["by_source"]]))
 
-    # review queue
-    q = services.review_queue(db)
-    lines.append(f"\n## First review queue ({len(q['queue'])} items; {q['total_in_review']} drafts in review)\n")
-    lines.append(f"Track counts {q['track_counts']}; gaps {q['gaps'] or 'none'}. {q['note']} Most eligible email routes today are "
-                 "Swedish vacancies whose ads list a contact person (Arbetsförmedlingen's open data). Indian postings on the "
-                 "job-board APIs rarely publish a recruiter address, so most Indian opportunities appear under "
-                 "'apply officially' below.\n")
-    rows = []
-    for r in q["queue"]:
-        rows.append([TRACK_LABELS.get(r["track"], r["track"]), r["employer_name"], r["contact_name"] or r["contact_label"],
-                     r["email"], r["primary_country"], r["score"], r["subject"]])
-    lines.append(md_table(["Track", "Employer", "Contact", "Address", "Country", "Score", "Subject"], rows))
+    remote = services.remote_rows(db, {"limit": 500})["rows"]
+    lines.append(f"\n## Remote from India: companies and evidence ({len(remote)})\n")
+    lines.append("A listing, a directory tag, “remote” or “APAC” never proves India is accepted; the label comes from the "
+                 "strongest source (your override, then the company's own page, then a directory, then a listing).\n")
+    lines.append(md_table(["Company", "Label", "Basis", "HQ", "Permitted locations", "People", "Emails"],
+                          [[r["name"], r.get("label_text") or LABELS.get(r["remote_label"], r["remote_label"] or "—"),
+                            (r["remote_label_basis"] or "")[:160], country(r["hq_country"]),
+                            ", ".join(r["permitted_locations"] or []) or "not stated", r["people"], r["emails"]]
+                           for r in remote]))
 
-    # international
-    intl = [j for j in credible if market(j) not in ("IN",) and j["sponsorship"] == "explicit_sponsored"]
-    intl.sort(key=lambda j: j["posted_at"] or "", reverse=True)
-    lines.append(f"\n## Strongest international opportunities: sponsorship stated for the opening ({len(intl)})\n")
-    lines.append(md_table(["Employer", "Title", "Where", "Track", "Evidence", "Posting"],
-                          [[j["employer"], j["title"], f"{j['primary_city'] or ''} {j['primary_country'] or ''}", j["track"],
-                            (j["sponsorship_evidence"] or "")[:120], j["canonical_url"]] for j in intl[:25]]))
-    unclear = [j for j in credible if market(j) not in ("IN", "WW") and j["sponsorship"] == "unclear" and j["id"] in routes]
-    lines.append(f"\n## Sponsorship unclear, with a published contact to ask ({len(unclear)})\n")
-    lines.append(md_table(["Employer", "Title", "Where", "Track", "Relocation", "Posting"],
-                          [[j["employer"], j["title"], f"{j['primary_city'] or ''} {j['primary_country'] or ''}", j["track"],
-                            j["relocation"] or "not stated", j["canonical_url"]] for j in unclear[:30]]))
+    people = all_people(db)
+    lines.append(f"\n## People (top 60 of {len(people)} by relevance; no points are ever given for a vacancy)\n")
+    lines.append(md_table(["Name", "Title", "Company", "Country", "Team", "Work email", "Address", "Source", "Checked",
+                           "Restrictions", "Last contact"],
+                          [[p["name"] or p["label"], p["title"] or "", p["company"], country(p["country"] or p["hq_country"]),
+                            p["team"] or "", p["email"] or "—", p["address_label"], p["source_ref"] or "",
+                            (p["checked_at"] or "")[:10], "; ".join(p["restrictions"]) or "none",
+                            (p["last_contacted_at"] or "")[:10] or "never"] for p in people[:60]]))
 
-    # India application-only
-    apps = [a for a in services.application_only(db, 400) if (a.get("primary_country") == "IN" or a.get("remote_scope") == "india")]
-    lines.append(f"\n## India: best openings with no usable email (apply officially) — top 40 of {len(apps)}\n")
-    lines.append(md_table(["Score", "Employer", "Title", "Track", "Eligibility", "Apply"],
-                          [[a["score"]["total"], a["employer_name"], a["title"], a["track"], a["eligibility"],
-                            a.get("apply_url") or a.get("canonical_url")] for a in apps[:40]]))
+    # First review queue: drafts for people whose address and purpose are decided. Nothing is scheduled.
+    prepared = services.prepare_review_drafts(db, max_new=60, mode="people")
+    review = db.all("SELECT d.id, d.subject, d.score, d.view, d.style, d.quality, c.name, c.label, c.email, "
+                    "e.name AS employer FROM drafts d JOIN contacts c ON c.id=d.contact_id JOIN employers e "
+                    "ON e.id=d.employer_id WHERE d.state='review' ORDER BY d.score DESC, d.id LIMIT 20")
+    lines.append(f"\n## First review queue ({len(review)} shown; {prepared} drafted for this report)\n")
+    lines.append("Broad discovery never sends anything. Only the exact items you freeze and approve are scheduled.\n")
+    lines.append(md_table(["Company", "To", "Address", "View", "Style", "Relevance", "Subject"],
+                          [[r["employer"], r["name"] or r["label"], r["email"], r["view"], r["style"], r["score"],
+                            r["subject"]] for r in review]))
 
-    # exploratory routes from employer pages (path B)
-    expl = db.all("SELECT e.name, c.email, c.permitted_purpose, ev.source_url FROM contacts c JOIN employers e ON e.id=c.employer_id "
-                  "JOIN evidence ev ON ev.id=c.email_evidence_id WHERE e.origin='path_b' AND c.route_state='published'")
-    lines.append(f"\n## Exploratory routes found on Indian employer pages (no vacancy implied) — {len(expl)}\n")
-    lines.append(md_table(["Employer", "Published address", "Purpose", "Source page"],
-                          [[r["name"], r["email"], r["permitted_purpose"], r["source_url"]] for r in expl]))
-
-    # worked example: prefer a queue item whose draft passed every check
-    clean = [r for r in q["queue"] if not (r["quality"] or {}).get("issues")]
-    ex = (clean or q["queue"] or [None])[0]
-    if ex:
-        d = services.get_draft(db, ex["id"])
-        c = db.one("SELECT * FROM contacts WHERE id=?", (d["contact_id"],))
-        ev = db.one("SELECT * FROM evidence WHERE id=?", (c["email_evidence_id"],))
-        job = db.one("SELECT * FROM jobs WHERE id=?", (d["job_id"],))
-        cmap = db.all("SELECT c.name, c.label, c.title, c.function, c.route_state, c.permitted_purpose FROM contacts c "
-                      "WHERE c.employer_id=?", (c["employer_id"],))
-        lines.append("\n## Worked example: source → contact choice → draft → approval screen\n")
-        lines.append(f"**1. Source.** {ev['source_url']} retrieved {ev['retrieved_at']} by the discovery service, method "
-                     f"`{ev['method']}`, sealed with Ed25519 key `{ev['seal_key_id']}`.\n\n> {ev['excerpt'][:600]}\n")
-        lines.append(f"**2. The opening.** {job['title']} — {job['primary_city'] or ''} {job['primary_country'] or ''}; track "
-                     f"{job['track']}; eligibility {job['eligibility']} ({'; '.join(jloads(job['eligibility_reasons'], []))}); "
-                     f"sponsorship {job['sponsorship']}; posted {job['posted_at']}. Posting: {job['canonical_url']}\n")
-        lines.append("**3. Contact map for this employer and why this route.**\n\n" + md_table(
-            ["Name / inbox", "Title", "Function", "Route", "Purpose"],
-            [[x["name"] or x["label"], x["title"] or "", x["function"] or "", x["route_state"], x["permitted_purpose"] or ""] for x in cmap]))
-        lines.append(f"\nChosen: {c['name'] or c['label']} — {'; '.join(jloads(c['route_reasons'], []))}. Score "
-                     f"{d['score']}/100: {(d['score_breakdown'] or {}).get('one_line', '')}. Biggest uncertainty: "
-                     f"{(d['score_breakdown'] or {}).get('uncertainty', '')}.\n")
-        lines.append(f"**4. Draft (local rules, no AI).** Subject: {d['subject']}\n\n```\n{d['body']}\n```\n")
-        lines.append("Evidence behind each claim:\n\n" + md_table(["Claim", "Kind", "Source"],
-                     [[e["claim"], e["kind"], e.get("source") or ""] for e in d["evidence_panel"]]))
-        lines.append(f"\nQuality checks: {[(i['severity'], i['message']) for i in d['quality'].get('issues', [])] or 'no issues'}.\n")
+    clean = [r for r in review if not any(i.get("severity") == "block" for i in
+                                          (json.loads(r["quality"] or "{}").get("issues") or []))]
+    example, held = None, []
+    for r in clean:   # the first draft every send check would accept today (cooldowns, suppressions, windows)
+        plan = batches.plan(db, ctx.keys, [r["id"]], "simulation")
+        if plan["included"]:
+            example = r
+            break
+        held += [f"{r['name'] or r['label']}: {x['message']}" for e in plan["excluded"] for x in e["reasons"]][:1]
+    if example:
+        d = services.get_draft(db, example["id"])
+        ct = db.one("SELECT * FROM contacts WHERE id=?", (d["contact_id"],))
+        ev = db.one("SELECT * FROM evidence WHERE id=?", (ct["email_evidence_id"],))
+        lines.append("\n## Worked example: source → person → enquiry → approval screen\n")
+        lines.append(f"**1. Source.** {ev['source_url']} retrieved {ev['retrieved_at']}, method `{ev['method']}`, sealed "
+                     f"with key `{ev['seal_key_id']}`.\n\n> {(ev['excerpt'] or '')[:600]}\n")
+        lines.append(f"**2. Person.** {ct['name'] or ct['label']}, {ct['title'] or 'no title'} "
+                     f"({(ct['contact_type'] or '').replace('_', ' ')}); hiring authority "
+                     f"{authority(ct['hiring_authority'])}. No vacancy involved.\n")
+        lines.append(f"**3. Enquiry (local rules, no AI).** Subject: {d['subject']}\n\n```\n{d['body']}\n```\n")
+        lines.append("Subject options: " + "; ".join(f"{o['text']}{' (recommended)' if o.get('recommended') else ''}"
+                                                     for o in d.get("subject_options") or []) + "\n")
+        lines.append(f"Checks: {[(i['severity'], i['message']) for i in d['quality'].get('issues', [])] or 'no issues'}.\n")
         v = batches.freeze(db, ctx.keys, ctx.paths, [d["id"]], "simulation")
         b, it = v["batch"], v["items"][0]
-        lines.append("**5. Approval screen (simulation batch frozen for this report, then cancelled — nothing scheduled).**\n")
+        lines.append("**4. Approval screen (simulation batch frozen for this report, then cancelled; nothing scheduled).**\n")
         lines.append(md_table(["Field", "Value"], [
-            ["Mode", "Simulation — fake transport"], ["Sender account", b["sender_account"]], ["Items", b["item_count"]],
+            ["Mode", "Simulation (fake transport)"], ["Sender account", b["sender_account"]], ["Items", b["item_count"]],
             ["Approve before", b["approve_by"]], ["Freeze digest", b["freeze_digest"]], ["To", it["to_addr"]],
-            ["Contact", it["contact_name"]], ["Employer · job", f"{it['employer_name']} · {it['job_title']}"],
+            ["Contact", it["contact_name"]], ["Company", it["employer_name"]], ["View", it["view"]],
             ["Address source", it["source_url"]], ["Scheduled (you)", it["scheduled_user_local"]],
             ["Scheduled (them)", it["scheduled_recipient_local"]], ["Window (them)", it["window_recipient_local"]],
             ["Zone basis", it["tz_basis"]], ["Links", ", ".join(it["links"]) or "none"], ["Attachment", it["attachment"]],
             ["Action button", v["action_label"]]]))
         batches.cancel_batch(db, b["id"], "frozen only to illustrate the approval screen in the starter report", "build")
-        services.get_draft(db, d["id"])
-    # files
-    with open(out_dir / "credible_openings.csv", "w", newline="", encoding="utf-8") as fh:
+    else:
+        lines.append("\nNo draft passes every check today, so there is no worked example. "
+                     + (f"Held back: {'; '.join(held[:5])}. " if held else "")
+                     + "Decide the purpose for a few people in Find people, then run this again.\n")
+
+    js = db.get_setting("job_search") or {}
+    lines.append(f"\n## Job search (optional)\n\nJob search is {'on' if js.get('enabled') else 'off'}. Vacancies stored: "
+                 f"{c.get('jobs_in_database', 0)}. Find people never needs a vacancy.\n")
+
+    with open(out_dir / "people.csv", "w", newline="", encoding="utf-8") as fh:
         w = csv.writer(fh)
-        w.writerow(["employer", "title", "track", "market", "city", "eligibility", "sponsorship", "relocation", "posted_at", "url", "has_email_route"])
-        for j in sorted(credible, key=lambda j: (j["track"], market(j), j["posted_at"] or "")):
-            w.writerow([portability.csv_safe(x) for x in [j["employer"], j["title"], j["track"], market(j), j["primary_city"],
-                        j["eligibility"], j["sponsorship"], j["relocation"], j["posted_at"], j["canonical_url"], j["id"] in routes]])
+        w.writerow(["name", "title", "company", "country", "team", "contact_type", "work_email", "address_class",
+                    "source", "checked_at", "confidence", "restrictions", "last_contacted_at"])
+        for p in people:
+            w.writerow([portability.csv_safe(x) for x in [
+                p["name"] or p["label"], p["title"], p["company"], p["country"] or p["hq_country"], p["team"],
+                p["contact_type"], p["email"], p["email_class"], p["source_ref"], p["checked_at"], p["confidence"],
+                "; ".join(p["restrictions"]), p["last_contacted_at"]]])
     (out_dir / "contacts.csv").write_text(portability.export_csv(db, "contacts"), encoding="utf-8")
     portability.export_backup(db, out_dir / "reachdesk-starter-backup.json", compact=True)
     (out_dir / "report.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
-    print(json.dumps({"report": str(out_dir / "report.md"), "credible": len(credible), "queue": len(q["queue"])}, indent=1))
+    print(json.dumps({"report": str(out_dir / "report.md"), "people": len(people), "review_queue": len(review)}, indent=1))
 
 
 if __name__ == "__main__":
+    if len(sys.argv) != 2:
+        sys.exit("usage: REACHDESK_HOME=... python scripts/starter_report.py OUTPUT_DIR")
     main(Path(sys.argv[1]))

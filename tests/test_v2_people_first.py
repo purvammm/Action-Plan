@@ -203,6 +203,19 @@ def test_exhausted_provider_credits_leave_free_discovery_working(env):
     assert {c["id"]: c for c in status_all(env.db)}["hunter"]["status"] in ("needs_key", "budget_zero")
 
 
+def test_a_failed_connector_shows_its_status_and_the_rest_keeps_working(env):
+    from reachdesk.connectors import remoteintech, status_all
+    env.people_overrides[remoteintech.ARCHIVE_URL] = (404, b"Not Found")
+    ps, rid, out = env.people_search()
+    st = {c["id"]: c for c in status_all(env.db)}
+    assert st["remoteintech"]["status"] == "failed" and "HTTP 404" in st["remoteintech"]["detail"]
+    assert st["himalayas"]["status"] == "ok"
+    assert person(env, "Rohan Shah")["email"] == "rohan.shah@sabarmati.example"     # registry companies still crawled
+    del env.people_overrides[remoteintech.ARCHIVE_URL]
+    env.people_search(register=False)
+    assert {c["id"]: c for c in status_all(env.db)}["remoteintech"]["status"] == "ok"   # retryable, not locked out
+
+
 def test_opt_out_survives_rediscovery_and_person_stays_visible(env):
     env.people_search()
     imran = person(env, "Imran Patel")

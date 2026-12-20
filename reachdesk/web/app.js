@@ -191,7 +191,7 @@ RENDER.find = async () => {
   const F = S.findForm || (S.findForm = { fields: new Set(), roles: new Set(), countries: new Set(), views: new Set(), types: new Set(),
     sources: new Set(["remoteintech", "himalayas", "directory_pages", "websites", "registry"]), include_jobs: false, force: false });
   const conn = Object.fromEntries(o.connectors.map(c => [c.id, c]));
-  const usable = (id) => ["remoteintech", "himalayas", "directory_pages", "websites", "registry"].includes(id) || ["ready", "ok", "partial"].includes((conn[id] || {}).status);
+  const usable = (id) => ["remoteintech", "himalayas", "directory_pages", "websites", "registry"].includes(id) || ["ready", "ok", "partial", "failed"].includes((conn[id] || {}).status);
   const srcItems = [["remoteintech", "Remote In Tech directory"], ["himalayas", "Himalayas companies (public API)"], ["directory_pages", "Directory pages you added"],
     ["websites", "Company websites"], ["registry", "Companies already in ReachDesk"],
     ...["hunter", "apollo_search", "apollo_enrich", "snov", "search_api"].map(id => [id, `${(conn[id] || {}).label || id} — ${(conn[id] || {}).detail || ""}`, (conn[id] || {}).terms])];
@@ -213,12 +213,12 @@ RENDER.find = async () => {
     sum.child && sum.child.running ? h("div", { class: "small" }, "The search is running now. This page does not refresh by itself: reopen Find people to see progress.") : null,
     sum.tasks.length ? h("details", null, h("summary", null, "Task progress"), table([["Task", x => x.kind], ["State", x => x.state], ["Count", x => String(x.n)]], sum.tasks)) : null);
   const c = sum.counts;
-  const counts = h("div", { class: "grid counts" }, [["companies_found", "Companies found"], ["people_found", "People found"], ["work_emails_located", "Work emails located"],
+  const counts = h("div", { class: "grid counts" }, [["companies_found", "Companies found"], ["people_found", "People found"], ["team_inboxes", "Team inboxes"], ["work_emails_located", "Work emails located"],
     ["eligible_recipients", "Eligible recipients"], ["needs_your_decision", "Need your decision"], ["drafts", "Drafts"], ["approvals", "Approvals"], ["replies", "Replies"],
     ["useful_replies", "Useful replies"], ["jobs_in_database", "Vacancies stored (job search)"]].map(([k, label]) => h("div", { class: "card" }, h("div", { class: "muted small" }, label), h("div", { class: "big" }, String(c[k] ?? 0)))));
   const mini = (title, rows, cols) => h("div", { class: "card" }, h("h3", null, title), rows.length ? table(cols, rows.slice(0, 12)) : h("p", { class: "muted small" }, "Nothing yet."));
   const breakdowns = h("div", { class: "grid" },
-    mini("By country", sum.by_country, [["Country", x => x.country], ["Companies", x => String(x.companies)], ["People", x => String(x.people)], ["Emails", x => String(x.emails || 0)]]),
+    mini("By country", sum.by_country, [["Country", x => x.country === "?" ? "not stated" : x.country], ["Companies", x => String(x.companies)], ["People", x => String(x.people)], ["Emails", x => String(x.emails || 0)]]),
     mini("By remote eligibility", sum.by_remote_label, [["Label", x => LABELS[x.label] || x.label], ["Companies", x => String(x.companies)], ["People", x => String(x.people)], ["Emails", x => String(x.emails || 0)]]),
     mini("By role", sum.by_role, [["Role", x => x.role.replace(/_/g, " ")], ["People", x => String(x.people)], ["Emails", x => String(x.emails || 0)]]),
     mini("By source", sum.by_source, [["Source", x => x.source], ["People", x => String(x.people)], ["With address", x => String(x.with_address)]]),
@@ -473,10 +473,11 @@ async function openPerson(id) {
         c.seniority_label ? h("span", { class: "muted small" }, ` · seniority shown only: ${c.seniority_label}`) : null),
       h("div", null, "Hiring authority"), h("div", null, c.hiring_authority === "stated" ? "stated by the source (“hiring manager”)" : "not stated (never inferred from seniority)"),
       h("div", null, "Work email"), h("div", null, c.email && !["inferred", "unavailable"].includes(c.email_class) ? c.email : "none usable", " ", classChip(c.email_class), c.suppressed ? chip("suppressed", "bad") : null),
-      h("div", null, "Use of the address"), h("div", null, stateChip(c.route_state), " ", c.permitted_purpose || "", c.route_state === "confirmed" && !c.purpose_approved ? chip("needs your decision", "warn") : null),
+      h("div", null, "Use of the address"), h("div", null, stateChip(c.route_state), " ", c.permitted_purpose || "", c.route_state === "confirmed" && !c.purpose_approved ? chip("needs your decision", "warn") : null,
+        c.route_state === "confirmed" && c.purpose_approved ? chip("you decided this approach suits their role", "ok") : null),
       h("div", null, "Deliverability"), h("div", null, c.deliverability || "unknown", h("span", { class: "muted small" }, " (checked separately from whether contact is appropriate)")),
       h("div", null, "Why"), h("div", null, (c.route_reasons || []).join("; ") || "—"),
-      h("div", null, "Missing"), h("div", null, (c.missing_evidence || []).join("; ") || "nothing"),
+      h("div", null, "Missing"), h("div", null, (c.missing_evidence || []).filter(x => !(c.purpose_approved && /approach suits/.test(x))).join("; ") || "nothing"),
       h("div", null, "Best official route"), h("div", null, route ? (route.url ? ext(route.url, route.label) : route.label) : "—"),
       h("div", null, "Recipient location"), h("div", null, `${c.location || c.country || "unknown"} · ${c.timezone || "—"}`),
       h("div", null, "Company HQ / teams"), h("div", null, `${c.hq_country || "unknown"} / ${(JSON.parse(c.team_locations || "[]") || []).join(", ") || "—"}`),
@@ -484,11 +485,17 @@ async function openPerson(id) {
       h("div", null, "Status"), h("div", null, c.status + (c.last_contacted_at ? ` · last contacted ${fmt(c.last_contacted_at)}` : "")),
       h("div", null, "Manual search"), h("div", null, c.manual_route_url ? ext(c.manual_route_url, "search their professional profile yourself (manual; not an integration)") : "—")),
     h("div", { class: "row" },
-      c.email && ["published", "confirmed"].includes(c.route_state) && c.status === "active" && !["inferred", "unavailable", "blocked"].includes(c.email_class) ? h("button", { class: "primary", onclick: async () => { const d = await act(() => api(`/api/people/${id}/action`, { action: "draft" }), "Draft created"); openDraft(d.id); } }, "Draft enquiry") : null,
+      c.email && ["published", "confirmed"].includes(c.route_state) && c.status === "active" && !c.last_contacted_at && !["inferred", "unavailable", "blocked"].includes(c.email_class) ? h("button", { class: "primary", onclick: async () => { const d = await act(() => api(`/api/people/${id}/action`, { action: "draft" }), "Draft created"); openDraft(d.id); } }, "Draft enquiry") : null,
       c.route_state === "confirmed" && !c.purpose_approved ? h("button", { onclick: () => act(() => api(`/api/people/${id}/action`, { action: "approve_purpose" }), "Purpose approved for this person").then(() => openPerson(id)) }, "This approach suits their role") : null,
+      c.route_state === "confirmed" && c.purpose_approved ? h("button", { onclick: () => act(() => api(`/api/people/${id}/action`, { action: "revoke_purpose" }), "Decision undone; drafts and pending emails to this person are held back").then(() => openPerson(id)) }, "Undo my decision") : null,
       h("button", { onclick: () => act(() => api(`/api/people/${id}/action`, { action: "mark_contacted" }), "Marked as already contacted") }, "Already contacted"),
       c.email ? h("button", { class: "danger", onclick: () => confirm("Suppress this address across all campaigns?") && act(() => api(`/api/people/${id}/action`, { action: "suppress", note: "suppressed by you" }), "Suppressed").then(() => openPerson(id)) }, "Suppress address") : null,
       outcome),
+    // Company controls need no vacancy: pause or exclude outreach to the whole company from any person.
+    h("div", { class: "row small" }, h("span", { class: "muted" }, `Company (${c.employer}):`),
+      h("button", { onclick: () => act(() => api(`/api/employers/${c.employer_id}/flag`, { action: "pause", reason: "paused by you" }), "Outreach to this company paused") }, "Pause company"),
+      h("button", { onclick: () => act(() => api(`/api/employers/${c.employer_id}/flag`, { action: "unpause" }), "Company resumed") }, "Resume company"),
+      h("button", { class: "danger", onclick: () => confirm(`Exclude ${c.employer} and add it to the do-not-contact list?`) && act(() => api(`/api/employers/${c.employer_id}/flag`, { action: "exclude", reason: "excluded by you" }), "Company excluded and added to do-not-contact") }, "Exclude company")),
     h("h3", null, `Sources (${(c.sources || []).length})`),
     table([["Source", r => r.source_kind], ["Where", r => String(r.source_ref || "").startsWith("http") ? ext(r.source_ref, r.source_ref) : (r.source_ref || "")], ["Title", r => r.title || ""],
       ["Address", r => r.email ? `${r.email} (${r.email_class || ""})` : ""], ["Checked", r => fmt(r.last_seen_at)]], c.sources || []),

@@ -27,6 +27,8 @@ def cmd_setup(args) -> int:
 
     print(json.dumps({"home": str(ctx.paths.home), "database": str(ctx.paths.db), "bootstrap": out,
                       "signing_keys": "ready", "os_credential_store": secure_store_available()}, indent=1))
+    if ctx.db.last_migration_backup:
+        print(f"\nDatabase upgraded; the previous version was saved to {ctx.db.last_migration_backup}")
     print("\nNext: python -m reachdesk serve   (opens the local app; simulation mode, Gmail disconnected)")
     return 0
 
