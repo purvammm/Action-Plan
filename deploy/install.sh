@@ -110,6 +110,8 @@ say "3/9 Data volume at $DATA"
 mkdir -p "$DATA"
 if [[ -n $DEVICE ]]; then
   [[ -b $DEVICE ]] || die "$DEVICE is not a block device (check the volume is attached: lsblk)"
+  elsewhere=$(findmnt -rno TARGET -S "$DEVICE" 2>/dev/null | grep -vx "$DATA" || true)
+  [[ -z $elsewhere ]] || die "$DEVICE is already in use at $elsewhere; that is not the spare data volume"
   fstype=$(blkid -o value -s TYPE "$DEVICE" 2>/dev/null || true)
   if [[ -z $fstype ]]; then
     if [[ -n $(lsblk -no NAME "$DEVICE" | tail -n +2) ]]; then die "$DEVICE has partitions; give the partition instead"; fi
@@ -122,7 +124,7 @@ if [[ -n $DEVICE ]]; then
   uuid=$(blkid -o value -s UUID "$DEVICE")
   if ! grep -q "UUID=$uuid" /etc/fstab; then
     cp /etc/fstab "/etc/fstab.before-reachdesk-$(date +%Y%m%d%H%M%S)"
-    echo "UUID=$uuid $DATA $fstype defaults,nofail,noatime,x-systemd.device-timeout=30s 0 2" >> /etc/fstab
+    echo "UUID=$uuid $DATA $fstype defaults,_netdev,nofail,noatime,x-systemd.device-timeout=30s 0 2" >> /etc/fstab
   fi
   systemctl daemon-reload
   mountpoint -q "$DATA" || mount "$DATA"
@@ -154,6 +156,14 @@ note "$("$PYBIN" -c 'import sqlite3, sys; print("Python", sys.version.split()[0]
 
 say "5/9 Release ${SHA:0:12} (hash-checked dependencies)"
 rel=$(build_release "$SHA") || die "could not build the release (see the messages above)"
+have=$(db_schema)
+want=$(release_schema "$rel")
+if [[ -n $have && $have != "$want" ]]; then
+  die "the database is on schema $have and this version needs $want: use 'sudo reachdesk-admin upgrade' for upgrades"
+fi
+if [[ $(readlink -f "$PREFIX/current" 2>/dev/null || true) != "$rel" ]] && systemctl is-active --quiet reachdesk.target; then
+  systemctl stop reachdesk.target      # never let running services load code from two releases
+fi
 switch_to "$rel"
 ln -sfn "$PREFIX/current/deploy/reachdesk-admin" /usr/local/sbin/reachdesk-admin
 note "$PREFIX/current -> $rel"
@@ -204,6 +214,10 @@ if [[ $FIREWALL == 1 ]]; then
     fi
   done
   if command -v netfilter-persistent >/dev/null; then netfilter-persistent save >/dev/null 2>&1 || true; fi
+  if command -v ufw >/dev/null && [[ $(ufw status 2>/dev/null) == *"Status: active"* ]]; then
+    ufw allow 80/tcp >/dev/null
+    ufw allow 443/tcp >/dev/null
+  fi
   note "ports 80 and 443 open in the VM firewall"
 fi
 if ! grep -q '^nameserver 127.0.0.53' /etc/resolv.conf; then
@@ -243,15 +257,8 @@ if [[ ! -f $db ]]; then
   else
     note "No database on the data volume yet. Either:"
     note "  new install:     sudo /opt/reachdesk/src/deploy/install.sh --new"
-    note "  restore backup:  sudo reachdesk-admin restore /path/to/reachdesk-dr-....rdbk --key-file /path/to/key.txt"
+    note "  restore backup:  sudo reachdesk-admin restore /path/to/reachdesk-dr-....rdbk   (asks for the recovery key)"
     exit 0
-  fi
-else
-  have=$(db_schema)
-  want=$(release_schema "$PREFIX/current")
-  if [[ $have != "$want" ]]; then
-    note "The database is on schema $have and this release needs $want: use deploy/upgrade.sh for upgrades."
-    die "schema mismatch"
   fi
 fi
 rd_as rd-web check

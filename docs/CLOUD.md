@@ -81,11 +81,11 @@ the listed transfer allowance, still far above ReachDesk's use) and the USD/INR 
   at most 101 page requests per run. At the default interval (every 6 hours) that is about **400 page requests a day**
   per saved search. Five saved searches, or one search every 72 minutes, is the 5× case: about 2,000 a day.
 - **Measured (fictional fixture pages).** The three proof runs made 49, 30 and 26 requests and fetched 18.0, 10.3 and
-  11.9 kB, busy for 11.2, 11.1 and 0.9 seconds. Real pages are larger; at an assumed 50–500 KB per page, 400 requests a
+  11.9 kB, busy for 11.3, 11.0 and 0.9 seconds. Real pages are larger; at an assumed 50–500 KB per page, 400 requests a
   day is 20–200 MB downloaded, and the 5× case up to 1 GB. Oracle does not charge for incoming data, and the outgoing
   side (requests, your dashboard, backups) stays far below 10 TB.
 - **Memory (measured, peak proportional set size during the proof).** Web 67.5 MB (master and two workers),
-  discovery 28.0 MB, sender 21.5 MB, timer 21.7 MB: about 140 MB. Add Caddy and Ubuntu itself (not measured here;
+  discovery 27.7 MB, sender 21.6 MB, timer 21.7 MB: about 140 MB. Add Caddy and Ubuntu itself (not measured here;
   check with `free -m` after installing).
 - **Disk.** The database grows by a few MB per thousand people; 50 GB (the smallest block volume Oracle offers) is far
   more than needed.

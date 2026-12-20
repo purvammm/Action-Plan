@@ -14,7 +14,8 @@ What it does (and what it does not prove):
     it, the lease expires and the run completes.
   * Browser B (a clean profile; the passkey is copied over as iCloud Keychain would) signs in and reads the same
     results. The web access log proves no request reached the server while no browser was open.
-  It does not prove systemd units, Caddy/TLS, DNS or Oracle Cloud: those are checked by deploy/smoke on the VM.
+  It does not prove systemd units, Let's Encrypt, DNS or Oracle Cloud: scripts/gateway_check.py covers the Caddy and
+  gunicorn configuration locally, and `sudo reachdesk-admin smoke` checks the rest on the VM.
 """
 from __future__ import annotations
 

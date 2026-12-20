@@ -5,9 +5,9 @@ read-only calls to public sources).
 
 **Result on 20 Dec 2026, version 0.3.0:**
 
-* offline, Linux, Python 3.11.15: **172 passed, 9 skipped** (the skipped ones are the live tests);
-* the 36 cloud tests (`tests/test_cloud_*.py`) on Python 3.12.16 with SQLite 3.54.1, in a virtualenv holding only
-  `requirements-cloud.lock` (installed with `--require-hashes`) plus pytest: **36 passed**.
+* offline, Linux, Python 3.11.15: **173 passed, 9 skipped** (the skipped ones are the live tests);
+* the 37 cloud tests (`tests/test_cloud_*.py`) on Python 3.12.16 with SQLite 3.54.1, in a virtualenv holding only
+  `requirements-cloud.lock` (installed with `--require-hashes`) plus pytest: **37 passed**.
 
 0.2.0 had 136 offline tests (0.1.0 had 107). 0.3.0 adds the cloud tests. All offline tests use fictional companies
 and people under the reserved `.example` domain, a controlled clock and the fake transport. `REACHDESK_TEST_MODE=1`
@@ -20,10 +20,10 @@ Status: **deployment-ready, tested on one machine; not running on a VM yet** (th
 
 | Requirement | Expected | Actual | Evidence | Result |
 |---|---|---|---|---|
-| Searches run with every browser closed | the timer queues runs and the worker finishes them with nobody signed in | runs 2 and 3 were started by the schedule; the web log shows **0 requests** between 21:14:18Z and 21:16:23Z | `scripts/hosted_proof.py` (evidence below), `test_recurring_search_runs_finds_new_person_and_never_drafts` | pass |
+| Searches run with every browser closed | the timer queues runs and the worker finishes them with nobody signed in | runs 2 and 3 were started by the schedule; the web log shows **0 requests** between 21:33:02Z and 21:35:08Z | `scripts/hosted_proof.py` (evidence below), `test_recurring_search_runs_finds_new_person_and_never_drafts` | pass |
 | One run per occurrence | duplicate ticks and double taps start one run | one run | `test_duplicate_ticks_and_double_taps_start_one_run` (UNIQUE schedule + time) | pass |
 | Missed intervals | one catch-up run, not a burst | one | `test_missed_intervals_collapse_into_one_catch_up` | pass |
-| Worker killed mid-run | the run is taken over and finished, nothing lost or doubled | SIGKILL at 21:15:24Z; run finished with attempts=2 and found the new person | proof; `test_a_takeover_reruns_the_task_a_killed_worker_left_running`, `test_lease_fencing_stops_a_worker_that_lost_its_run` | pass |
+| Worker killed mid-run | the run is taken over and finished, nothing lost or doubled | SIGKILL at 21:34:09Z; run finished with attempts=2 and found the new person | proof; `test_a_takeover_reruns_the_task_a_killed_worker_left_running`, `test_lease_fencing_stops_a_worker_that_lost_its_run` | pass |
 | Pause, stop after this run, cancel | survive restarts | as expected | `test_pause_survives_a_restart_and_resume_continues`, `test_stop_after_this_run_and_cancel` | pass |
 | Phone dashboard | "Since your last visit", windows, every count opens its records, no overflow | 52 views (13 screens × 375/390/430/1280 px), no overflow, no console errors | `scripts/ui_check.py`; `test_saved_search_through_the_api_and_activity_checkpoint` | pass (Chromium); Safari unverified |
 | Owner-only access | nothing private before enrollment; first passkey needs the console code | as expected; second browser signs in with the synced passkey | `test_everything_private_is_closed_until_the_owner_enrolls`, `test_enroll_sign_in_second_browser_and_sign_out_everywhere`, proof browser B | pass |
@@ -47,11 +47,11 @@ Status: **deployment-ready, tested on one machine; not running on a VM yet** (th
 **Hosted proof** (`scripts/hosted_proof.py`, 20 Dec 2026, real processes and a real browser, fictional data): the
 services ran as separate processes (gunicorn with `deploy/gunicorn.conf.py`, the discovery worker, the sender in
 simulation, the schedule timer) under a supervisor that restarts them like systemd. Browser A enrolled a passkey
-through the UI, saved "India + Remote from India" with *Run now and repeat* every minute, and closed at 21:14:18Z.
+through the UI, saved "India + Remote from India" with *Run now and repeat* every minute, and closed at 21:33:02Z.
 Run 1 found 23 people; between runs a sixth person joined a fixture team page; run 2 was killed mid-fetch and finished
 on its second attempt with that 1 new person; run 3 found nothing new. A clean browser B signed in with the copied
 passkey and saw the same results, with no console errors. Requests and bytes per run: 49 / 18.0 kB, 30 / 10.3 kB,
-26 / 11.9 kB. Peak memory (PSS): web 67.5 MB, discovery 28.0 MB, sender 21.5 MB, timer 21.7 MB.
+26 / 11.9 kB. Peak memory (PSS): web 67.5 MB, discovery 27.7 MB, sender 21.6 MB, timer 21.7 MB.
 Screenshots (fictional data): [passkey setup](screenshots/08-cloud-set-up-passkey.png),
 [home on a phone](screenshots/09-cloud-home-phone.png), [saved searches](screenshots/10-cloud-saved-searches.png).
 
