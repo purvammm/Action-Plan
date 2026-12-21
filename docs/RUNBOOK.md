@@ -51,6 +51,8 @@ different there (console commands, backups, the end of the free year). Everythin
    ```
    It asks for the Duck DNS token (typing is hidden), takes 5–10 minutes, runs its checks (`PASS`/`WARN` lines) and
    prints a **one-time enrollment code** (valid 30 minutes). `--format` only ever formats a disk that has no filesystem.
+   Code expired before you used it? `sudo reachdesk-admin enroll-code` makes a new one; add `--minutes 1440` for one
+   that lasts a day. A new code also lifts the 15-minute lock that wrong codes cause.
 8. **Your passkey.** On the iPhone open `https://NAME.duckdns.org` → *Set up this ReachDesk* → enter the code → tick
    *This is my own phone* → *Create passkey* (Face ID). Save the 10 **recovery codes** it shows (Passwords app note or
    your password manager). Then Share → *Add to Home Screen*.
@@ -216,8 +218,9 @@ it is not a good place for an SSH key. Run console commands through Azure instea
 ```
 az vm run-command invoke -g reachdesk -n reachdesk --command-id RunShellScript --scripts "reachdesk-admin status" --query "value[0].message" -o tsv
 ```
-Replace `reachdesk-admin status` with any command from this runbook, for example `reachdesk-admin enroll-code` (new
-phone), `reachdesk-admin stop-sending` or `reachdesk-admin sessions --revoke-all`. Leave out `sudo`. Each call takes
+Replace `reachdesk-admin status` with any command from this runbook, for example `reachdesk-admin enroll-code
+--minutes 1440` (new phone; the code then works for a day), `reachdesk-admin stop-sending` or
+`reachdesk-admin sessions --revoke-all`. Leave out `sudo`. Each call takes
 about a minute and shows the last few thousand characters of output.
 
 **Installing on a new Azure VM.** Attach the data disk first. Azure's device names are not stable (the data disk was

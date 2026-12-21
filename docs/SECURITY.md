@@ -96,8 +96,10 @@ the controls below. Everything in *Controls* above still applies unchanged: the 
 sender checks run on the server.
 
 **Sign-in.** Only the owner signs in, with a passkey (WebAuthn, user verification required, bound to the site's
-name). The first passkey needs a one-time enrollment code (30 minutes, single use) printed on the server console, so
-the first visitor cannot claim the site. Ten single-use recovery codes are shown once. There are no passwords, no
+name). The first passkey needs a one-time enrollment code (single use; 30 minutes by default, at most 24 hours with
+`--minutes`) printed on the server console, so the first visitor cannot claim the site. Five wrong codes from one
+address (twenty from all addresses) in 15 minutes lock enrollment until the window passes or a new code is issued; a
+real code that expired or was replaced is explained and never counts towards the lock. Ten single-use recovery codes are shown once. There are no passwords, no
 magic links and no Google sign-in for the app itself (Gmail is only a sending channel). Sign-in attempts are
 rate-limited.
 

@@ -35,12 +35,15 @@ def test_everything_private_is_closed_until_the_owner_enrolls(cloud):
     assert st == 200 and b"ReachDesk" in body and "default-src 'none'" in h["content-security-policy"]
     st, _h, s = c.get("/api/auth/status")
     assert s == {**s, "owner": False, "signed_in": False}
+    good = code(cloud)                                 # issued before the guessing starts
     st, _h, r = c.post("/api/auth/enroll/begin", {"code": "WRONG-CODE"})
-    assert st == 403
+    assert st == 403 and "not right" in r["error"]
     for _ in range(5):
         c.post("/api/auth/enroll/begin", {"code": "AAAAA-BBBBB-CCCCC-DDDDD"})
+    st, _h, r = c.post("/api/auth/enroll/begin", {"code": good})
+    assert st == 429                                   # throttled after repeated wrong codes, even with the right one
     st, _h, r = c.post("/api/auth/enroll/begin", {"code": code(cloud)})
-    assert st == 429                                   # throttled after repeated wrong codes from this client
+    assert st == 200                                   # a new code from the console lifts the lockout
 
 
 def test_enroll_sign_in_second_browser_and_sign_out_everywhere(cloud):
@@ -190,3 +193,48 @@ def test_server_warnings_show_on_the_server_only(tmp_path, monkeypatch):
     laptop = health.snapshot(db, tmp_path, False, cloud=False)
     assert {"sender_offline", "backup_stale"} <= server
     assert laptop["mode"] == "local" and not {w["code"] for w in laptop["warnings"]} & health.SERVER_ONLY
+
+
+def test_a_stale_enrollment_code_explains_itself_and_never_locks_the_owner_out(cloud):
+    """The owner came back after the code expired and tapped several times: each try says why, none counts as a guess,
+    and a longer-lived code from the console still works almost a day later."""
+    from datetime import timedelta
+
+    clk = clock.FixedClock(clock.now())
+    clock.set_clock(clk)
+    try:
+        c = Client(cloud)
+        first = code(cloud)
+        clk.advance(minutes=95)
+        for _ in range(8):                             # more tries than the lockout allows
+            st, _h, r = c.post("/api/auth/enroll/begin", {"code": first.lower()})
+            assert st == 403 and "expired at" in r["error"] and "30 minutes" in r["error"], r
+        day = cloud.app.auth.new_enrollment_code("test console", ttl=timedelta(hours=24))
+        st, _h, r = c.post("/api/auth/enroll/begin", {"code": first})
+        assert st == 403 and "a newer code replaced it" in r["error"]
+        clk.advance(hours=23, minutes=50)
+        out = enroll(c, day, SoftAuthenticator())
+        assert len(out["recovery_codes"]) == 10
+        st, _h, r = Client(cloud).post("/api/auth/enroll/begin", {"code": day})
+        assert st == 403                               # used: it works once
+        with pytest.raises(ValueError):
+            cloud.app.auth.new_enrollment_code("test console", ttl=timedelta(hours=25))
+    finally:
+        clock.set_clock(clock.SystemClock())
+
+
+def test_console_enrollment_code_lifetime(cloud, capsys):
+    import argparse
+    import re
+
+    from reachdesk.cloud import cli
+
+    assert cli.cmd_enroll_code(argparse.Namespace(minutes=2000)) == 2
+    assert cli.cmd_enroll_code(argparse.Namespace(minutes=1440)) == 0
+    out = capsys.readouterr().out
+    assert "valid 1440 minutes" in out and "it works once" in out
+    lines = [x.strip() for x in out.splitlines() if x.strip().count("-") == 3]     # what the proof scripts parse
+    assert len(lines) == 1 and re.fullmatch(r"[A-Z2-9]{5}(-[A-Z2-9]{5}){3}", lines[0])
+    row = cloud.app.auth.db.one("SELECT created_at, expires_at FROM enrollment_codes WHERE used_at IS NULL")
+    assert (clock.parse_iso(row["expires_at"]) - clock.parse_iso(row["created_at"])).total_seconds() == 24 * 3600
+

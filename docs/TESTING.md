@@ -5,9 +5,9 @@ read-only calls to public sources).
 
 **Result on 20 Dec 2026, version 0.3.0:**
 
-* offline, Linux, Python 3.11.15: **173 passed, 9 skipped** (the skipped ones are the live tests);
-* the 37 cloud tests (`tests/test_cloud_*.py`) on Python 3.12.16 with SQLite 3.54.1, in a virtualenv holding only
-  `requirements-cloud.lock` (installed with `--require-hashes`) plus pytest: **37 passed**.
+* offline, Linux, Python 3.11.15: **177 passed, 9 skipped** (the skipped ones are the live tests);
+* the 41 cloud tests (`tests/test_cloud_*.py`) on Python 3.12.16 with SQLite 3.54.1, in a virtualenv holding only
+  `requirements-cloud.lock` (installed with `--require-hashes`) plus pytest: **41 passed**.
 
 0.2.0 had 136 offline tests (0.1.0 had 107). 0.3.0 adds the cloud tests. All offline tests use fictional companies
 and people under the reserved `.example` domain, a controlled clock and the fake transport. `REACHDESK_TEST_MODE=1`
@@ -27,7 +27,7 @@ Oracle VM.
 | Worker killed mid-run | the run is taken over and finished, nothing lost or doubled | SIGKILL at 21:34:09Z; run finished with attempts=2 and found the new person | proof; `test_a_takeover_reruns_the_task_a_killed_worker_left_running`, `test_lease_fencing_stops_a_worker_that_lost_its_run` | pass |
 | Pause, stop after this run, cancel | survive restarts | as expected | `test_pause_survives_a_restart_and_resume_continues`, `test_stop_after_this_run_and_cancel` | pass |
 | Phone dashboard | "Since your last visit", windows, every count opens its records, no overflow | 52 views (13 screens × 375/390/430/1280 px), no overflow, no console errors | `scripts/ui_check.py`; `test_saved_search_through_the_api_and_activity_checkpoint` | pass (Chromium); Safari unverified |
-| Owner-only access | nothing private before enrollment; first passkey needs the console code | as expected; second browser signs in with the synced passkey | `test_everything_private_is_closed_until_the_owner_enrolls`, `test_enroll_sign_in_second_browser_and_sign_out_everywhere`, proof browser B | pass |
+| Owner-only access | nothing private before enrollment; first passkey needs the console code | as expected; second browser signs in with the synced passkey | `test_everything_private_is_closed_until_the_owner_enrolls`, `test_enroll_sign_in_second_browser_and_sign_out_everywhere`, `test_a_stale_enrollment_code_explains_itself_and_never_locks_the_owner_out`, proof browser B | pass |
 | Request checks | wrong Host, Origin, missing CSRF and cross-site requests refused; sensitive actions need a recent passkey; pausing never does | as expected | `test_forged_and_cross_site_requests_are_refused`, `test_sensitive_actions_need_a_recent_passkey_check_but_pausing_never_does`, `test_recovery_code_gives_a_short_session_once` | pass |
 | Gmail web OAuth | PKCE, single-use state, scope and account checks, token encrypted, live mode untouched | as expected against a fake Google | `tests/test_cloud_gmail.py` (6 tests) | pass; real Google consent unverified |
 | No real email | simulation by default; live needs the server switch, a confirmed account and live mode | as expected | `test_live_needs_the_server_switch_and_a_confirmed_account`, `test_gmail_switch_off_blocks_connect_and_live_mode`; proof: drafts, approvals, send attempts, jobs all **0** | pass |

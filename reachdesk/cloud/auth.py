@@ -1,14 +1,17 @@
 """Owner sign-in for cloud mode: passkeys (WebAuthn, via the py_webauthn library) with one-time recovery codes.
 
 * No public sign-up and no first-visitor ownership. The first passkey needs a one-time enrollment code made on the
-  server console (`reachdesk cloud enroll-code`, valid 30 minutes). Until a passkey exists every private page and
-  API answers 401. Adding another passkey later needs a signed-in session with recent authentication.
+  server console (`reachdesk cloud enroll-code`, valid 30 minutes unless --minutes says otherwise, at most 24 hours).
+  Until a passkey exists every private page and API answers 401. Adding another passkey later needs a signed-in
+  session with recent authentication.
 * App sign-in is independent of Gmail: it works with Gmail disconnected and never uses Google.
 * Sessions are random 256-bit tokens stored only as SHA-256 hashes, with idle and absolute expiry. "Trust this
   device" lengthens them, but sensitive actions still need a fresh passkey check. "Sign out everywhere" revokes all.
 * Recovery codes (shown once) sign you in for a short session so you can add a new passkey. The console can always
   issue a new enrollment code (that is the recovery path if you lose the phone and the codes).
-* Failed attempts are throttled per client address and globally.
+* Failed attempts are throttled per client address and globally. Only wrong codes count: a real code that has
+  expired or was replaced gets its own explanation and does not lock the owner out. Issuing a new code from the
+  console starts the count again (the old guesses were against a code that no longer works).
 """
 from __future__ import annotations
 
@@ -23,6 +26,7 @@ from ..util import clock
 from ..util.text import jdumps, jloads
 
 ENROLL_TTL = timedelta(minutes=30)
+ENROLL_TTL_MIN, ENROLL_TTL_MAX = timedelta(minutes=5), timedelta(hours=24)
 CHALLENGE_TTL = timedelta(minutes=5)
 RECOVERY_CODES = 10
 THROTTLE_WINDOW = timedelta(minutes=15)
@@ -77,9 +81,13 @@ class OwnerAuth:
     def throttle(self, kind: str, client: str) -> None:
         per_client, overall = THROTTLE.get(kind, (10, 60))
         since = clock.iso(clock.now() - THROTTLE_WINDOW)
-        mine = self.db.scalar("SELECT COUNT(*) FROM auth_attempts WHERE kind=? AND client=? AND ok=0 AND at>=?",
-                              (kind, client, since))
-        total = self.db.scalar("SELECT COUNT(*) FROM auth_attempts WHERE kind=? AND ok=0 AND at>=?", (kind, since))
+        # Enrollment failures before the newest code was issued no longer count (they guessed at an older code).
+        after = int(self.db.scalar("SELECT value FROM meta WHERE key='enroll_attempts_counted_after'") or 0) \
+            if kind == "enroll" else 0
+        mine = self.db.scalar("SELECT COUNT(*) FROM auth_attempts WHERE kind=? AND client=? AND ok=0 AND at>=? AND id>?",
+                              (kind, client, since, after))
+        total = self.db.scalar("SELECT COUNT(*) FROM auth_attempts WHERE kind=? AND ok=0 AND at>=? AND id>?",
+                               (kind, since, after))
         if mine >= per_client or total >= overall:
             raise AuthError(429, "Too many failed attempts. Wait 15 minutes and try again.")
 
@@ -88,20 +96,46 @@ class OwnerAuth:
                         (clock.now_iso(), kind, client[:64], 1 if ok else 0))
 
     # ------------------------------------------------------------------------------------------ enrollment codes
-    def new_enrollment_code(self, created_by: str = "console") -> str:
-        """One-time code for adding the first (or a replacement) passkey. Older unused codes stop working."""
+    def new_enrollment_code(self, created_by: str = "console", ttl: timedelta | None = None) -> str:
+        """One-time code for adding the first (or a replacement) passkey. Older unused codes stop working, and failed
+        attempts made before it no longer count towards the lockout."""
+        ttl = ttl or ENROLL_TTL
+        if not ENROLL_TTL_MIN <= ttl <= ENROLL_TTL_MAX:
+            raise ValueError("an enrollment code can last from 5 minutes to 24 hours")
         code = _code()
         now = clock.now()
         with self.db.tx() as c:
             c.execute("UPDATE enrollment_codes SET used_at=? WHERE used_at IS NULL", (clock.iso(now),))
             c.execute("INSERT INTO enrollment_codes(code_hash, created_at, expires_at, created_by) VALUES(?,?,?,?)",
-                      (token_hash(_norm_code(code)), clock.iso(now), clock.iso(now + ENROLL_TTL), created_by))
-        self.db.audit(created_by, "auth.enrollment_code", None, None, {"expires_minutes": int(ENROLL_TTL.total_seconds() // 60)})
+                      (token_hash(_norm_code(code)), clock.iso(now), clock.iso(now + ttl), created_by))
+            c.execute("INSERT INTO meta(key, value) VALUES('enroll_attempts_counted_after', (SELECT COALESCE(MAX(id), 0) "
+                      "FROM auth_attempts)) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
+        self.db.audit(created_by, "auth.enrollment_code", None, None, {"expires_minutes": int(ttl.total_seconds() // 60)})
         return code
 
     def _enrollment_row(self, c, code: str) -> dict | None:
         return c.execute("SELECT * FROM enrollment_codes WHERE code_hash=? AND used_at IS NULL AND expires_at>?",
                          (token_hash(_norm_code(code)), clock.now_iso())).fetchone()
+
+    def local_time(self, iso: str | None) -> str:
+        """A time for the owner to read, in their time zone (Settings), like '4:24 pm on 21 Dec'."""
+        from zoneinfo import ZoneInfo
+
+        t = clock.parse_iso(iso)
+        if t is None:
+            return "?"
+        try:
+            t = t.astimezone(ZoneInfo(self.db.get_setting("user_timezone") or "Asia/Kolkata"))
+        except Exception:  # noqa: BLE001 - unknown zone name: show UTC
+            return t.strftime("%H:%M UTC on %d %b").lstrip("0")
+        return f"{t.strftime('%I:%M %p').lstrip('0').lower()} on {t.day} {t.strftime('%b')}"
+
+    def _stale_code_message(self, row: dict) -> str:
+        new = "Make a new one on the server console (reachdesk-admin enroll-code)."
+        if row["used_at"]:
+            return "This enrollment code was already used, or a newer code replaced it. " + new
+        minutes = int((clock.parse_iso(row["expires_at"]) - clock.parse_iso(row["created_at"])).total_seconds() // 60)
+        return f"This enrollment code expired at {self.local_time(row['expires_at'])} (it worked for {minutes} minutes). " + new
 
     # ------------------------------------------------------------------------------------------ challenges
     def _new_challenge(self, purpose: str, *, session_hash: str | None = None, extra: dict | None = None) -> tuple[str, bytes]:
@@ -144,9 +178,15 @@ class OwnerAuth:
                                      "server console to add a replacement passkey.")
             with self.db.conn() as c:
                 row = self._enrollment_row(c, enrollment_code or "")
+                stale = None if row else c.execute("SELECT * FROM enrollment_codes WHERE code_hash=?",
+                                                   (token_hash(_norm_code(enrollment_code or "")),)).fetchone()
+            if stale:
+                # A real code that no longer works: only its holder can send it, so it is not a guess.
+                raise AuthError(403, self._stale_code_message(stale))
             if not row:
                 self.record("enroll", client, False)
-                raise AuthError(403, "That enrollment code is wrong, used or expired. Create a new one on the server console.")
+                raise AuthError(403, "That enrollment code is not right. Check it, or make a new one on the server console "
+                                     "(reachdesk-admin enroll-code).")
             extra["code_hash"] = row["code_hash"]
             via = "code"
         existing = [PublicKeyCredentialDescriptor(id=_unb64u(r["id"])) for r in

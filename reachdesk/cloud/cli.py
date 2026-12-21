@@ -243,13 +243,23 @@ def cmd_import_laptop(args) -> int:
 
 
 def cmd_enroll_code(args) -> int:
-    from .auth import OwnerAuth
+    from datetime import timedelta
+
+    from ..util import clock
+    from .auth import ENROLL_TTL_MAX, ENROLL_TTL_MIN, OwnerAuth
 
     cfg = _cfg()
     db = _db(cfg)
-    code = OwnerAuth(db, cfg).new_enrollment_code("console")
-    print(f"\nOne-time enrollment code (valid 30 minutes):\n\n    {code}\n\nOpen {cfg.public_origin} and choose "
-          "'Use an enrollment code'. Any older unused code stops working now.")
+    ttl = timedelta(minutes=args.minutes)
+    if not ENROLL_TTL_MIN <= ttl <= ENROLL_TTL_MAX:
+        print("--minutes must be between 5 and 1440 (24 hours)", file=sys.stderr)
+        return 2
+    auth = OwnerAuth(db, cfg)
+    code = auth.new_enrollment_code("console", ttl=ttl)
+    until = auth.local_time(clock.iso(clock.now() + ttl))
+    print(f"\nOne-time enrollment code (valid {args.minutes} minutes, until {until}; it works once):\n\n    {code}\n\n"
+          f"Open {cfg.public_origin} on your phone and choose 'Set up this ReachDesk' (or 'Use an enrollment code' if a "
+          "passkey exists). Any older unused code stops working now.")
     return 0
 
 
@@ -339,6 +349,7 @@ def register(sub) -> None:
     s.add_argument("--apply", action="store_true")
     s.set_defaults(fn=cmd_import_laptop)
     s = cs.add_parser("enroll-code", help="print a one-time code for adding the first or a replacement passkey")
+    s.add_argument("--minutes", type=int, default=30, help="how long the code works: 5 to 1440 (default 30)")
     s.set_defaults(fn=cmd_enroll_code)
     s = cs.add_parser("sessions", help="list sign-in sessions, or --revoke-all")
     s.add_argument("--revoke-all", action="store_true")
