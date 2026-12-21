@@ -295,3 +295,43 @@ def test_backup_status_works_for_a_service_that_cannot_see_the_upload_url(tmp_pa
     db.execute("INSERT INTO backup_log(id, kind, started_at, finished_at, status, uploaded_at) VALUES('bk_1','dr',"
                "'2026-12-20T00:00:00Z','2026-12-20T00:01:00Z','ok','2026-12-20T00:01:05Z')")
     assert backup.status(db, cfg)["upload_configured"] is True
+
+
+def test_uploads_go_to_oracle_or_azure_write_only_links(tmp_path, monkeypatch):
+    """The archive is PUT through the write-only link: an Oracle pre-authenticated request or an Azure SAS URL."""
+    import dataclasses
+
+    from reachdesk.cloud import backup, storage
+
+    assert backup.object_url("https://objectstorage.ap-hyderabad-1.oraclecloud.com/p/tok/n/ns/b/bk/o/", "a.rdbk") == \
+        "https://objectstorage.ap-hyderabad-1.oraclecloud.com/p/tok/n/ns/b/bk/o/a.rdbk"
+    assert backup.object_url("https://acct.blob.core.windows.net/reachdesk-backups?sv=2022-11-02&si=w&sr=c&sig=x%2B",
+                             "a.rdbk") == "https://acct.blob.core.windows.net/reachdesk-backups/a.rdbk?sv=2022-11-02&si=w&sr=c&sig=x%2B"
+    for bad in ("http://acct.blob.core.windows.net/c?sig=x", "https://example.com/no-slash", "https://u:p@example.com/o/", ""):
+        assert backup.object_url(bad, "a.rdbk") is None
+    env = cloud_env(tmp_path)
+    init_volume(env)
+    link = tmp_path / "upload-url"
+    cfg = dataclasses.replace(load_cfg(env, monkeypatch), backup_upload_url_file=link)
+    db = storage.check(cfg)
+    arc = tmp_path / "reachdesk-dr-20261221T000000Z.rdbk"
+    arc.write_bytes(b"encrypted bytes")
+    calls = []
+
+    def put(url, body, headers):
+        calls.append((url, headers))
+        return 201, {"content-md5": headers["Content-MD5"]}
+
+    db.execute("INSERT INTO backup_log(id, kind, started_at, status) VALUES('bk_az','dr','2026-12-21T00:00:00Z','ok')")
+    link.write_text("https://acct.blob.core.windows.net/reachdesk-backups?sv=2022-11-02&sig=abc\n", encoding="utf-8")
+    assert backup.upload_archive(db, cfg, "bk_az", arc, http_put=put) == "HTTP 201"
+    url, headers = calls[-1]
+    assert url == "https://acct.blob.core.windows.net/reachdesk-backups/reachdesk-dr-20261221T000000Z.rdbk?sv=2022-11-02&sig=abc"
+    assert headers["x-ms-blob-type"] == "BlockBlob"
+    assert db.scalar("SELECT uploaded_at FROM backup_log WHERE id='bk_az'")
+    # A reply whose checksum does not match is not counted as stored off the VM.
+    db.execute("INSERT INTO backup_log(id, kind, started_at, status) VALUES('bk_oci','dr','2026-12-21T00:00:00Z','ok')")
+    link.write_text("https://objectstorage.example.oraclecloud.com/p/t/n/ns/b/bk/o/", encoding="utf-8")
+    assert backup.upload_archive(db, cfg, "bk_oci", arc, http_put=lambda u, b, h: (200, {"opc-content-md5": "wrong"})) \
+        == "HTTP 200 (not stored off-VM)"
+    assert db.scalar("SELECT uploaded_at FROM backup_log WHERE id='bk_oci'") is None

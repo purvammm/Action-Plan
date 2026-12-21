@@ -27,6 +27,7 @@ import sqlite3
 import tarfile
 import tempfile
 from pathlib import Path
+from urllib.parse import urlsplit, urlunsplit
 
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
@@ -279,17 +280,33 @@ def _retain(out_dir: Path) -> None:
             pass
 
 
+def object_url(base: str, name: str) -> str | None:
+    """Where one archive goes, from a write-only link: an Oracle Object Storage pre-authenticated request (ends with
+    /o/) or an Azure Blob container SAS URL with only the Create permission (`https://ACCOUNT.blob.core.windows.net/
+    CONTAINER?sv=...`). None if the link is not one of those shapes."""
+    parts = urlsplit((base or "").strip())
+    if parts.scheme != "https" or not parts.hostname or parts.fragment or parts.username or parts.password:
+        return None
+    if not parts.query and not parts.path.endswith("/"):
+        return None
+    return urlunsplit((parts.scheme, parts.netloc, parts.path.rstrip("/") + "/" + name, parts.query, ""))
+
+
 def upload_archive(db: Database, cfg, bid: str, path: Path, *, http_put=None) -> str:
-    """PUT to an Object Storage pre-authenticated request URL that can only write (it cannot read, list or delete)."""
+    """PUT the archive through a link that can only write (it cannot read, list, overwrite or delete)."""
     f = cfg.backup_upload_url_file
     if not f or not Path(f).exists():
         return "not configured (the archive stays on this server only)"
-    base = Path(f).read_text(encoding="utf-8").strip()
-    if not base.startswith("https://") or not base.endswith("/"):
-        db.execute("UPDATE backup_log SET upload_detail=? WHERE id=?", ("upload URL must be https and end with /", bid))
+    url = object_url(Path(f).read_text(encoding="utf-8"), path.name)
+    if url is None:
+        db.execute("UPDATE backup_log SET upload_detail=? WHERE id=?",
+                   ("upload link must be https: an Oracle link ending in /o/ or an Azure container SAS URL", bid))
         return "upload URL invalid"
     data = path.read_bytes()
     md5 = base64.b64encode(hashlib.md5(data).digest()).decode()  # noqa: S324 - integrity check required by the API
+    headers = {"Content-MD5": md5, "Content-Type": "application/octet-stream"}
+    if (urlsplit(url).hostname or "").endswith(".blob.core.windows.net"):
+        headers["x-ms-blob-type"] = "BlockBlob"
     if http_put is None:
         if os.environ.get("REACHDESK_TEST_MODE") == "1":
             raise BackupError("uploads are disabled in test mode")
@@ -298,8 +315,9 @@ def upload_archive(db: Database, cfg, bid: str, path: Path, *, http_put=None) ->
         def http_put(url, body, headers):
             r = requests.put(url, data=body, headers=headers, timeout=120)
             return r.status_code, {k.lower(): v for k, v in r.headers.items()}
-    status, headers = http_put(base + path.name, data, {"Content-MD5": md5, "Content-Type": "application/octet-stream"})
-    ok = 200 <= status < 300 and headers.get("opc-content-md5", md5) == md5
+    status, reply = http_put(url, data, headers)
+    echoed = reply.get("opc-content-md5") or reply.get("content-md5")
+    ok = 200 <= status < 300 and (echoed is None or echoed == md5)
     detail = f"HTTP {status}" + ("" if ok else " (not stored off-VM)")
     db.execute("UPDATE backup_log SET uploaded_at=?, upload_detail=? WHERE id=?", (clock.now_iso() if ok else None, detail, bid))
     if not ok:

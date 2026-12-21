@@ -79,8 +79,23 @@ fi
 
 say "1/9 System packages and Caddy (HTTPS gateway)"
 export DEBIAN_FRONTEND=noninteractive
-apt-get update -q
-apt-get install -y -q ca-certificates curl git gnupg util-linux iptables >/dev/null
+# A fresh VM may still be running cloud-init or its first automatic updates: wait for them instead of failing.
+if command -v cloud-init >/dev/null; then cloud-init status --wait >/dev/null 2>&1 || true; fi
+apt_get() { apt-get -o DPkg::Lock::Timeout=600 "$@"; }
+apt_get update -q
+apt_get install -y -q ca-certificates curl git gnupg util-linux iptables >/dev/null
+mem_kb=$(awk '/^MemTotal:/ {print $2}' /proc/meminfo)
+if (( mem_kb < 1800000 )) && [[ -z $(swapon --show=NAME --noheadings) && ! -e /swapfile ]]; then
+  # 1 GB VMs (Azure B-series, Oracle E2.1.Micro): a swap file keeps upgrades and installs from running out of memory.
+  fallocate -l 2G /swapfile
+  chmod 600 /swapfile
+  mkswap -q /swapfile
+  swapon /swapfile
+  grep -q '^/swapfile ' /etc/fstab || echo '/swapfile none swap sw 0 0' >> /etc/fstab
+  echo 'vm.swappiness=10' > /etc/sysctl.d/90-reachdesk-swap.conf
+  sysctl -q -p /etc/sysctl.d/90-reachdesk-swap.conf
+  note "added a 2 GB swap file (this VM has $((mem_kb / 1024)) MB of memory)"
+fi
 if ! command -v caddy >/dev/null; then
   # Caddy's own package repository; the signing key's fingerprint is checked before apt trusts it.
   key=$(mktemp)
@@ -91,8 +106,8 @@ if ! command -v caddy >/dev/null; then
   rm -f "$key"
   echo "deb [signed-by=/usr/share/keyrings/caddy-stable-archive-keyring.gpg] https://dl.cloudsmith.io/public/caddy/stable/deb/debian any-version main" \
     > /etc/apt/sources.list.d/caddy-stable.list
-  apt-get update -q
-  apt-get install -y -q caddy >/dev/null
+  apt_get update -q
+  apt_get install -y -q caddy >/dev/null
 fi
 note "$(caddy version | head -1)"
 
@@ -221,8 +236,8 @@ if [[ $FIREWALL == 1 ]]; then
   note "ports 80 and 443 open in the VM firewall"
 fi
 if ! grep -q '^nameserver 127.0.0.53' /etc/resolv.conf; then
-  note "Warning: /etc/resolv.conf does not use systemd-resolved. The services block 169.254.0.0/16 (cloud metadata),"
-  note "which on Oracle Cloud is also the DNS server; name lookups may fail. Ubuntu images use systemd-resolved."
+  note "Warning: /etc/resolv.conf does not use systemd-resolved. The services block cloud metadata and host"
+  note "addresses (169.254.0.0/16, and 168.63.129.16 on Azure), which can also be the DNS server; lookups may fail."
 fi
 
 say "8/9 Duck DNS"
