@@ -914,11 +914,12 @@ class PeopleSearch:
             "SELECT employer_id, kind FROM search_tasks WHERE run_id=? AND stage=2 AND kind IN "
             "('verify_domain','crawl','crawl_skip','providers_only')", (run_id,)).fetchall()}
         used = sum(1 for k in planned.values() if k in ("verify_domain", "crawl"))
-        # A website that did not name the company is not checked again until the re-check interval has passed;
-        # otherwise the same few failures would take the first places of every run.
+        # A website that did not name the company, refused us or kept failing is not tried again until the re-check
+        # interval has passed; otherwise the same failures would take the first places of every run.
         not_verified = set() if p.get("force") else {r["employer_id"] for r in c.execute(
-            "SELECT DISTINCT employer_id FROM search_tasks WHERE kind='verify_domain' AND state='done' AND finished_at>=? "
-            "AND json_extract(result, '$.verified') = 0", (clock.iso(clock.now() - self._recheck(p)),)).fetchall()}
+            "SELECT DISTINCT employer_id FROM search_tasks WHERE kind IN ('verify_domain','crawl') AND finished_at>=? AND "
+            "(state='failed' OR (kind='verify_domain' AND state='done' AND json_extract(result, '$.verified') = 0))",
+            (clock.iso(clock.now() - self._recheck(p)),)).fetchall()}
         work, fresh = [], []
         for emp, views, score, explicit in self._scope(run_id, p):
             eid = emp["id"]
@@ -932,6 +933,8 @@ class PeopleSearch:
             if "websites" in src and not p.get("force") and self._is_fresh(emp, p):
                 fresh.append((emp, det))
                 continue
+            if "websites" in src and eid in not_verified and not explicit:
+                continue                 # its site failed recently; counted again after the re-check interval
             work.append(("crawl" if "websites" in src else "providers_only", emp, det, explicit))
         ordered = self._rotate(work)
         if cap:

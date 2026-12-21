@@ -387,3 +387,29 @@ def test_a_website_that_does_not_name_the_company_is_not_rechecked_every_run(env
     drain(env, w)
     assert tries() == 1                                                    # not again on the next run
     assert env.db.scalar("SELECT COUNT(*) FROM runs WHERE schedule_id=?", (out["schedule"]["id"],)) == 2
+
+
+def test_a_company_whose_site_check_failed_waits_for_the_recheck_interval(env):
+    params = setup(env, recheck_hours=24.0 * 14)
+    with env.db.tx() as c:
+        c.execute("INSERT INTO employers(id, name, hq_country, candidate_domain, origin, created_at, updated_at) VALUES("
+                  "'emp_refuses', 'Refusing Labs', 'IN', 'refusing.example', 'user', ?, ?)",
+                  ("2026-12-01T00:00:00Z", "2026-12-01T00:00:00Z"))
+    base = fixture_fetcher(env.paths.home)
+    real = base.transport
+
+    def transport(method, url, headers):
+        if "refusing.example" in url:
+            return 403, {"content-type": "text/plain"}, b"forbidden"
+        return real(method, url, headers)
+
+    base.transport = transport
+    out = schedules.create(env.db, params, name="Keep going", keep_going=5000, run_now=True)
+    w = worker(env, fetcher=base)
+    drain(env, w)
+    tries = lambda: env.db.scalar("SELECT COUNT(*) FROM search_tasks WHERE employer_id='emp_refuses'")
+    assert env.db.scalar("SELECT state FROM search_tasks WHERE employer_id='emp_refuses'") == "failed"
+    env.clock.advance(minutes=3)
+    schedules.tick(env.db)
+    drain(env, w)
+    assert tries() == 1 and env.db.scalar("SELECT COUNT(*) FROM runs WHERE schedule_id=?", (out["schedule"]["id"],)) == 2
