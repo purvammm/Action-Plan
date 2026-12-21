@@ -205,9 +205,7 @@ fi
 mkdir -p "$STATE"
 
 say "7/9 systemd services, HTTPS gateway and firewall"
-install -m 0644 "$PREFIX/current/deploy/systemd/"*.service "$PREFIX/current/deploy/systemd/"*.timer \
-  "$PREFIX/current/deploy/systemd/"*.target /etc/systemd/system/
-systemctl daemon-reload
+install_units "$PREFIX/current"
 if [[ -f /etc/caddy/Caddyfile ]] && ! grep -q 'ReachDesk' /etc/caddy/Caddyfile; then
   cp /etc/caddy/Caddyfile "/etc/caddy/Caddyfile.before-reachdesk"
 fi

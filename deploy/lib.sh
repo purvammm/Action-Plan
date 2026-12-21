@@ -129,6 +129,15 @@ build_release() {
   echo "$rel"
 }
 
+# install_units RELEASE_DIR: that release's systemd units (services, timers, target), then reload systemd.
+# Duck DNS units are installed too; their timer is only enabled by install.sh.
+install_units() {
+  local rel=$1
+  install -m 0644 "$rel/deploy/systemd/"*.service "$rel/deploy/systemd/"*.timer "$rel/deploy/systemd/"*.target \
+    /etc/systemd/system/
+  systemctl daemon-reload
+}
+
 # switch_to RELEASE_DIR: point /opt/reachdesk/current at it in one rename (no moment without a `current`).
 switch_to() {
   local rel=$1

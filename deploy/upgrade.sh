@@ -43,6 +43,7 @@ back_out() {
   say "Upgrade failed: returning to ${OLD:0:12}"
   systemctl stop reachdesk.target || true
   switch_to "$OLD_REL"
+  install_units "$OLD_REL" || true
   printf '%s\n' "$PREV_BEFORE" > "$STATE/previous"     # a later rollback must not pick the failed release
   if [[ -n $copy && -f $copy ]]; then restore_copy "$copy"; fi
   fix_perms
@@ -53,6 +54,7 @@ back_out() {
 
 say "4/6 Switching to ${NEW:0:12} and migrating"
 switch_to "$REL"
+install_units "$REL" || back_out
 out=$(rd_as rd-web migrate) || back_out
 copy=$(printf '%s\n' "$out" | "$PYBIN" -c 'import json, sys
 lines = [ln for ln in sys.stdin.read().splitlines() if ln.startswith("{")]

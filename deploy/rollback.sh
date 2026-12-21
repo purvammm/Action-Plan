@@ -28,6 +28,7 @@ fi
 systemctl stop reachdesk.target
 if [[ -n $copy ]]; then restore_copy "$copy"; fi
 switch_to "$prev"
+install_units "$prev"
 fix_perms
 systemctl start reachdesk.target
 wait_web || die "the web service did not answer (sudo reachdesk-admin logs web)"
