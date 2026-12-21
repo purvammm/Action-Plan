@@ -13,8 +13,8 @@ December 2026. Upgrading: [docs/MIGRATION.md](docs/MIGRATION.md).
 
 ## Cloud mode (your own server, ₹0 a month)
 
-The same app can run on one Oracle Cloud Always Free VM with an HTTPS address (Duck DNS + Caddy), used from Safari or
-the Home Screen on an iPhone:
+The same app can run on one small VM (Oracle Cloud Always Free, or Azure for Students for a year) with an HTTPS
+address (Duck DNS + Caddy), used from Safari or the Home Screen on an iPhone:
 
 * **Saved searches** run on the server every few hours (6 by default), with every browser closed. Missed runs become
   one catch-up run; a crashed worker's run is taken over and finished. New people wait for your review; a search never
@@ -27,8 +27,8 @@ the Home Screen on an iPhone:
 * **Encrypted daily backups** to your recovery key, copied off the VM; restore on a new server always starts with
   sending paused.
 
-Status: deployment-ready and tested on one machine; putting it online needs your Oracle account. Phone-first steps:
-[docs/RUNBOOK.md](docs/RUNBOOK.md). Design, costs and limits: [docs/CLOUD.md](docs/CLOUD.md).
+Status: running for the owner on an Azure for Students VM; the same installer targets Oracle Cloud Always Free.
+Phone-first steps: [docs/RUNBOOK.md](docs/RUNBOOK.md). Design, costs and limits: [docs/CLOUD.md](docs/CLOUD.md).
 
 ## What it does
 

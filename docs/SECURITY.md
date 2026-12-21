@@ -108,7 +108,8 @@ the session's CSRF token. Approvals, live mode, settings, exports, backups, rest
 Gmail connection need a passkey check within the last 10 minutes. Pausing never does. Pages are served with a strict
 Content-Security-Policy and no third-party code. No service worker: nothing private is cached on the phone.
 
-**Gateway.** Caddy terminates TLS (Let's Encrypt) and is the only public listener besides SSH; it has no admin API,
+**Gateway.** Caddy terminates TLS (Let's Encrypt) and is the only public listener besides SSH. The cloud firewall
+(Oracle security list or Azure network security group) lets in only 80, 443 and, during setup, SSH from one address; it has no admin API,
 limits request bodies to 10 MB and writes no access log (so OAuth codes in query strings are never stored). The web
 service and the sender's OAuth endpoint listen on 127.0.0.1 only, and the web service's own log has paths without
 query strings.
@@ -118,7 +119,7 @@ query strings.
 | Service | User | Private material | Network |
 |---|---|---|---|
 | web | rd-web | approval signing key | loopback only |
-| discovery | rd-disc | evidence seal key | internet, but not cloud metadata, private or link-local ranges |
+| discovery | rd-disc | evidence seal key | internet, but not cloud metadata (169.254.0.0/16), Azure's host endpoint (168.63.129.16), private or link-local ranges |
 | sender | rd-send | Gmail token key, OAuth client, encrypted token | same as discovery |
 | tick | rd-tick | none | none |
 | backup | rd-backup | the Object Storage upload link (write-only) | same as discovery |

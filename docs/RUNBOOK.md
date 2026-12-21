@@ -6,7 +6,10 @@ Commands are shown in boxes; copy them into Cloud Shell. Words in CAPITALS are y
 
 Contents: A. First setup · B. Every day · C. Something is wrong · D. Storage problem · E. Phone lost or new phone ·
 F. Move to a new server (restore) · G. Upgrade or roll back · H. Bring your laptop history · I. Switch Gmail on ·
-J. What the installer changes
+J. What the installer changes · K. On Azure for Students
+
+Sections A–J describe Oracle Cloud. The owner's install runs on Azure for Students instead: section K lists what is
+different there (console commands, backups, the end of the free year). Everything inside the VM is the same.
 
 ## A. First setup (about an hour, once)
 
@@ -201,3 +204,47 @@ Connect in Settings → Gmail. Live mode stays off until you turn it on, and eac
   kept as `Caddyfile.before-reachdesk`), the Duck DNS timer, and iptables rules opening TCP 80 and 443 (saved with
   `netfilter-persistent`).
 - `/usr/local/sbin/reachdesk-admin`.
+
+## K. On Azure for Students
+
+The owner's install (21 Dec 2026): resource group `reachdesk` in India South Central (Hyderabad) with the VM
+`reachdesk` (Standard_B2ats_v2, Ubuntu 24.04), a 64 GB system disk, a 64 GB data disk, a static public IPv4
+address, a network security group that lets only ports 80 and 443 in, and a storage account for backups.
+
+**Console commands without SSH.** Azure Cloud Shell (portal → `>_`, choose Bash) keeps no files between sessions, so
+it is not a good place for an SSH key. Run console commands through Azure instead; they run as root on the VM:
+```
+az vm run-command invoke -g reachdesk -n reachdesk --command-id RunShellScript --scripts "reachdesk-admin status" --query "value[0].message" -o tsv
+```
+Replace `reachdesk-admin status` with any command from this runbook, for example `reachdesk-admin enroll-code` (new
+phone), `reachdesk-admin stop-sending` or `reachdesk-admin sessions --revoke-all`. Leave out `sudo`. Each call takes
+about a minute and shows the last few thousand characters of output.
+
+**Installing on a new Azure VM.** Attach the data disk first. Azure's device names are not stable (the data disk was
+`/dev/sda` and the system disk `/dev/sdb` here), so name the disk by its slot:
+```
+sudo /opt/reachdesk/src/deploy/install.sh --domain NAME.duckdns.org --data-device /dev/disk/azure/scsi1/lun0 --format --new --seed-registry
+```
+Use `--seed-registry` on a new install so Find people starts with the employer list, as the laptop app does.
+
+**Backups.** Archives go to the container `reachdesk-backups` through a link that can create files only: it cannot
+read, list, overwrite or delete them. The link is tied to the container's access policy `backup-writer`, which
+expires on 21 Dec 2027. To keep backups going after that, extend the policy in Cloud Shell (the link stays the same):
+```
+SA=$(az storage account list -g reachdesk --query "[0].name" -o tsv)
+az storage container policy update --account-name $SA -c reachdesk-backups -n backup-writer --expiry 2028-12-21T00:00Z
+```
+Archives older than 90 days are deleted automatically. To fetch one for a restore (section F, step 2):
+```
+az storage blob list --account-name $SA -c reachdesk-backups --query "[].name" -o tsv
+az storage blob download --account-name $SA -c reachdesk-backups -n ARCHIVE.rdbk -f ARCHIVE.rdbk
+```
+Both the VM and the storage account belong to the same student subscription, so keep a copy outside Azure too:
+download an archive now and then (Settings → Backups → *Download*) and keep it in Files.
+
+**Credit and the end of the free year.** Your remaining credit is at
+[microsoftazuresponsorships.com/Balance](https://www.microsoftazuresponsorships.com/Balance). The VM and disks are
+free for 12 months from your Azure sign-up (about 21 Dec 2027); the address uses about $3.65 of credit a month. Before the free year ends, move to a new server
+with section F (a new Oracle or Azure account, or the paid fallback in docs/CLOUD.md), then delete the resource group
+`reachdesk` in the portal.
+

@@ -185,6 +185,11 @@ def cmd_backup(args) -> int:
     if args.if_due and not backup.due(db):
         health.beat(db, "backup", health.instance_id("backup"), {"skipped": "not due"})
         return 0
+    if args.if_due and not Path(cfg.backup_recipient).exists():
+        # A new install has no recovery key until the owner creates one in Settings: wait for it instead of failing
+        # every ten minutes. The dashboard keeps warning that there is no backup.
+        health.beat(db, "backup", health.instance_id("backup"), {"skipped": "no recovery key yet"})
+        return 0
     try:
         out = backup.create_archive(db, cfg, kind=args.kind, upload=not args.no_upload)
     except backup.BackupError as exc:

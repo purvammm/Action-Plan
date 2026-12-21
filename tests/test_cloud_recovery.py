@@ -335,3 +335,20 @@ def test_uploads_go_to_oracle_or_azure_write_only_links(tmp_path, monkeypatch):
     assert backup.upload_archive(db, cfg, "bk_oci", arc, http_put=lambda u, b, h: (200, {"opc-content-md5": "wrong"})) \
         == "HTTP 200 (not stored off-VM)"
     assert db.scalar("SELECT uploaded_at FROM backup_log WHERE id='bk_oci'") is None
+
+
+def test_backup_timer_waits_for_the_recovery_key(tmp_path, monkeypatch):
+    """The ten-minute timer must not fail before the owner has created a recovery key; a manual backup still does."""
+    import argparse
+
+    from reachdesk.cloud import cli, health, storage
+
+    env = cloud_env(tmp_path)
+    init_volume(env)
+    cfg = load_cfg(env, monkeypatch)
+    timer = argparse.Namespace(if_due=True, kind="dr", no_upload=True)
+    assert cli.cmd_backup(timer) == 0
+    db = storage.check(cfg)
+    assert db.scalar("SELECT COUNT(*) FROM backup_log") == 0
+    assert health.snapshot(db, cfg.home, False, cloud=True)["services"]["backup"]["detail"] == {"skipped": "no recovery key yet"}
+    assert cli.cmd_backup(argparse.Namespace(if_due=False, kind="dr", no_upload=True)) == 5

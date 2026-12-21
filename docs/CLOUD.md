@@ -1,8 +1,9 @@
 # ReachDesk in the cloud (0.3.0)
 
-Status: **deployment-ready and tested on one machine, not yet running on a VM.** Putting it online needs your own
-Oracle Cloud account (card verification, terms) and your approval; [RUNBOOK.md](RUNBOOK.md) has the steps, all doable
-from an iPhone. Prices and limits below were checked on 20 Dec 2026.
+Status: **running for the owner since 21 Dec 2026 on an Azure for Students VM** (India South Central, Hyderabad);
+the checks run there are in [TESTING.md](TESTING.md). The same installer targets Oracle Cloud Always Free, which stays
+the option that is free with no end date. [RUNBOOK.md](RUNBOOK.md) has the steps for both, all doable from an iPhone.
+Prices and limits below were checked on 20 and 21 Dec 2026.
 
 ## What runs where
 
@@ -19,7 +20,8 @@ sender (simulation unless Gmail + live mode are on)  user rd-send   holds the Gm
 tick timer, every minute (schedules, leases)         user rd-tick   no keys, no network
 backup timer, every 10 min (writes if due)           user rd-backup no keys; uploads encrypted archives
    │
-SQLite (WAL) on a 50 GB block volume at /var/lib/reachdesk; archives on the boot disk and in Object Storage
+SQLite (WAL) on its own data disk at /var/lib/reachdesk; archives on the boot disk and off the VM
+(Oracle Object Storage or Azure Blob Storage, through a link that can only add files)
 ```
 
 With the phone closed, saved searches keep running (every 6 hours by default, 30 minutes at the shortest), missed
@@ -33,6 +35,7 @@ processes and no browser open.
 |---|---|---|---|---|
 | **Oracle Cloud Always Free Ampere A1 VM**, Caddy, systemd | ₹0 | yes: systemd services and timers | yes: block volume | **chosen** |
 | Oracle Always Free AMD E2.1.Micro (1 GB) | ₹0 | yes | yes | fallback if A1 has no capacity; more likely to be reclaimed as idle (Oracle's rule there uses only CPU and network, both low) |
+| **Azure for Students**: B2ats v2 VM (2 vCPUs, 1 GB), two 64 GB Premium SSD disks | ₹0 for 12 months; the public IPv4 address (at most $3.65 a month) comes out of the $100 credit; no card | yes | yes | **used for the owner's install** (Oracle sign-up was the blocker); move before the free year ends |
 | Google Cloud Run + Cloud Scheduler + managed database | billing account needed; the database is not free | yes | no: needs a database rewrite, cold starts | rejected |
 | Render free web service | ₹0 | no: free instances spin down after 15 idle minutes | no: the free disk is ephemeral and free Postgres expires after 30 days | rejected |
 | Static hosting, GitHub Actions cron, browser timers | ₹0 | cron runs, but there is no server to hold data or send | no | rejected |
@@ -41,7 +44,9 @@ processes and no browser open.
 One VM keeps the code the same as the laptop version: the same routes, gate, seals, approvals and sender checks.
 Nothing needed rewriting for a managed database, and there is no Kubernetes, Redis or queue service to look after.
 
-## Costs (checked 20 Dec 2026)
+## Costs
+
+### Oracle Cloud Always Free (checked 20 Dec 2026)
 
 | Item | What ReachDesk uses | Free allowance | ₹ per month | Source |
 |---|---|---|---|---|
@@ -58,6 +63,28 @@ Nothing needed rewriting for a managed database, and there is no Kubernetes, Red
 One-off: Oracle verifies the card at sign-up with a temporary authorisation hold that is released; no charge is made
 for Always Free resources. Do not create anything outside the Always Free shapes and sizes above, and do not upgrade the
 account to Pay As You Go unless you decide to (then only use beyond the free amounts is billed).
+
+### Azure for Students (the owner's install)
+
+Azure for Students needs a college email and no card. It gives $100 of credit for 12 months plus Azure's 12-month free
+services, and the subscription is switched off (not billed) if the credit runs out. Each student subscription may
+deploy only to a few regions Microsoft picks; this one allows India South Central (Hyderabad), Japan East, Indonesia
+Central, East Asia and Korea Central, so the VM is in Hyderabad.
+
+| Item | What ReachDesk uses | Free allowance (12 months) | Cost | Source |
+|---|---|---|---|---|
+| VM | Standard_B2ats_v2, 2 vCPUs, 1 GB (836 MB usable), Ubuntu 24.04 | 750 hours a month of B1s, B2pts v2 or B2ats v2 | ₹0 | [Microsoft: free services](https://learn.microsoft.com/en-us/azure/cost-management-billing/manage/create-free-services) |
+| Disks | 64 GB Premium SSD (P6) system disk + 64 GB P6 data disk | two 64 GB P6 disks | ₹0 | [Microsoft Q&A: free P6 disks](https://learn.microsoft.com/en-us/answers/questions/5556769/which-storage-type-is-free-12months-in-free-tier) |
+| Public IPv4 | one Standard static address | not found in the free list | at most $3.65/month ($0.005/hour) from the credit | [Azure retail prices API](https://prices.azure.com/api/retail/prices) (Central India, 21 Dec 2026) |
+| Backups | Blob Storage, a few MB a month, deleted after 90 days | 5 GB of Blob Storage | ₹0 | free services page above |
+| Outbound data | well under 1 GB | 100 GB a month | ₹0 | [Azure bandwidth pricing](https://azure.microsoft.com/pricing/details/bandwidth/) |
+
+So the credit pays about $44 over the year and nothing is charged to you. After 12 months the free services end. At
+list prices (Central India; Microsoft's price list had no B2ats v2 entry for Hyderabad yet) the VM ($4.49), two P6
+disks ($10.21 each) and the address ($3.65) come to about $28.60 a month, which a renewed $100 student credit covers
+for about three and a half months. Before the free year ends (about 21 Dec 2027),
+move to a new server with a backup (RUNBOOK.md, section F) or shrink the disks. The 1 GB of memory is enough: with every service running the VM
+used 351 MB, and the installer adds a 2 GB swap file on VMs this small.
 
 ### Paid fallback, in rupees
 
@@ -123,9 +150,9 @@ x86_64).
 | Phone lost | — | sessions can be revoked from the console | RUNBOOK.md, "Phone lost" |
 | Upgrade breaks something | upgrade prints the failed step | switches back to the previous release and its database copy | nothing, or `reachdesk-admin rollback` later |
 
-## Not verified here
+## Not verified
 
-The sandbox that built this has no cloud account and no running systemd. Not tested: an Oracle VM, Let's Encrypt,
-Duck DNS updates, the units under a real systemd (they pass `systemd-analyze verify`), the five-user permission split
-on a real system (the smoke check tests it on the VM), Safari/WebKit and a physical iPhone (Chromium emulation only), a
-real Object Storage upload (tested against a stand-in), and a real Gmail send (never attempted, by design).
+Checked on the Azure VM (TESTING.md): the installer, systemd units, the five-user permission split, Let's Encrypt,
+Duck DNS updates and an upload to Blob Storage. Not tested yet: an Oracle VM and an Oracle Object Storage upload, a
+restore on a real VM (tested on one machine), Safari and a physical iPhone until the owner signs in, and a real Gmail
+send (never attempted, by design).

@@ -3,8 +3,9 @@
 State on 20 Dec 2026: version 0.3.0 on branch `reachdesk-v2` (0.1.0 is on `reachdesk`). People first: Find people
 is the default; vacancies are an optional feature that is off by default. 0.3.0 adds cloud mode: the same app run as
 supervised services on one Ubuntu VM (Oracle Cloud Always Free), with saved searches on schedules, owner passkeys,
-a phone dashboard, sender-owned Gmail web OAuth (off by default), encrypted backups and a deploy package. Cloud mode is
-deployment-ready and tested on one machine; it has not been run on a VM (no account was available). Simulation path
+a phone dashboard, sender-owned Gmail web OAuth (off by default), encrypted backups and a deploy package. Cloud mode runs
+for the owner on an Azure for Students VM since 21 Dec 2026 (installer, systemd, Let's Encrypt and the permission split
+checked there; see TESTING.md). Simulation path
 complete end to end; Gmail path implemented and tested with fake transports and a fake Google, never connected to a
 real account. Test results: [TESTING.md](TESTING.md). Read [SECURITY.md](SECURITY.md) before changing anything in
 `security/`, `batches.py`, `gate.py`, `sender/` or `cloud/auth.py`, [WRITING.md](WRITING.md) before changing
@@ -99,9 +100,8 @@ python scripts/starter_report.py OUT # private people-first starter report (need
 * `install.ps1` was run under PowerShell 7 on Linux only; Windows PowerShell 5.1, `reachdesk.bat` (kept CRLF via
   `.gitattributes`) and OS credential stores were not executed on Windows/macOS.
 * The UI is a single vanilla JS file (`web/app.js`); there is no build step.
-* Cloud mode was tested on one Linux machine with real processes, Chromium and Caddy's local CA. Not yet run: an
-  Oracle VM, systemd at runtime, the five-user permission split, Let's Encrypt, Duck DNS, a real Object Storage
-  upload, Safari on an iPhone. The first install on a VM is the remaining acceptance step (docs/RUNBOOK.md).
+* Cloud mode runs on Azure for Students (docs/RUNBOOK.md, section K). Not yet run: an Oracle VM, an Oracle Object
+  Storage upload and a restore on a real VM. The free Azure services end about 21 Dec 2027; move before then.
 * Cloud: all services share one SQLite file (group-writable); keys and secrets are separated, rows are not.
 * Cloud: a restore onto a new server creates new signing keys, so earlier seals stop verifying until discovery
   re-finds each address. Carrying keys inside backups would avoid that but widens what a stolen archive could do.
