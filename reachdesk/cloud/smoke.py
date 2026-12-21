@@ -84,10 +84,10 @@ def run(cfg, db, as_root: bool = False) -> list[dict]:
     private = {"discovery": base / "discovery" / "discovery.key", "approval": base / "approval" / "approval.key",
                "token key": secrets_dir / "token.key", "oauth client": secrets_dir / "google_oauth_client.json",
                "backup upload link": Path(cfg.backup_upload_url_file or etc / "backup" / "upload-url"),
-               "Duck DNS token": etc / "duckdns" / "token"}
+               "Duck DNS token": etc / "duckdns" / "token", "provider keys": etc / "discovery.env"}
     allowed = {"discovery": {"discovery"}, "approval": {"web"}, "token key": {"sender"}, "oauth client": {"sender"},
-               "backup upload link": {"backup"}, "Duck DNS token": set()}
-    optional = ("oauth client", "backup upload link", "Duck DNS token")
+               "backup upload link": {"backup"}, "Duck DNS token": set(), "provider keys": set()}
+    optional = ("oauth client", "backup upload link", "Duck DNS token", "provider keys")
     for label, path in private.items():
         if not path.exists():
             add(f"secret {label}", label in optional, f"{path} not present" + (" yet" if label in optional else ""),

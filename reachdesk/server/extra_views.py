@@ -27,23 +27,27 @@ def register(app) -> None:
         return {"rows": schedules.list_all(db, include_cancelled=q.get("all") == "1"),
                 "default_interval_minutes": schedules.DEFAULT_INTERVAL_MINUTES,
                 "min_interval_minutes": schedules.min_interval_minutes(db),
+                "keep_going": {"default_goal": schedules.KEEP_GOING_DEFAULT_GOAL, "max_goal": schedules.KEEP_GOING_MAX_GOAL,
+                               "daily_requests": schedules.KEEP_GOING_DAILY_REQUESTS},
+                "usable": activity.usable_people(db),
                 "discovery_paused": (db.get_control("pause_discovery") or {}).get("value") == "1"}
 
     @R("POST", r"/api/schedules", {"params": ("dict", True), "name": "str", "repeat": "bool", "interval_minutes": "int",
-                                   "run_now": "bool"})
+                                   "run_now": "bool", "keep_going": "int"})
     def schedule_create(sess, m, q, b):
         out = guard(lambda: schedules.create(db, b["params"], name=b.get("name"), repeat=bool(b.get("repeat")),
                                              interval_minutes=b.get("interval_minutes"),
-                                             run_now=b.get("run_now", True) is not False))
+                                             run_now=b.get("run_now", True) is not False, keep_going=b.get("keep_going")))
         if out.get("run_id"):
             app.on_run_queued(out["run_id"])
         return {**out, "note": "Saved. The search runs on the server; nothing is drafted or sent by it."}
 
     @R("POST", r"/api/schedules/(?P<id>sch_[0-9a-f]+)", {"params": "dict", "name": "str", "repeat": "bool",
-                                                        "interval_minutes": "int"})
+                                                        "interval_minutes": "int", "keep_going": "int"})
     def schedule_update(sess, m, q, b):
         return guard(lambda: schedules.update(db, m["id"], params=b.get("params"), name=b.get("name"),
-                                              repeat=b.get("repeat"), interval_minutes=b.get("interval_minutes")))
+                                              repeat=b.get("repeat"), interval_minutes=b.get("interval_minutes"),
+                                              keep_going=b.get("keep_going")))
 
     @R("POST", r"/api/schedules/(?P<id>sch_[0-9a-f]+)/(?P<action>run_now|pause|resume|stop_after|cancel)", {})
     def schedule_action(sess, m, q, b):

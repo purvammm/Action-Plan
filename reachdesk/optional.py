@@ -159,7 +159,7 @@ class HunterDomainSearch(_Provider):
 
     def preview(self, domain: str) -> dict:
         s = self.cfg()
-        return {"service": "Hunter Domain Search", "will_send": {"domain": domain, "limit": 10},
+        return {"service": "Hunter Domain Search", "will_send": {"domain": domain, "limit": 10, "type": "personal"},
                 "will_not_send": ["your profile", "drafts", "other contacts", "your Gmail account"],
                 "credit_cost": "Hunter bills credits per request (X-Credits-Used header); a repeat search in the "
                                "same billing period can be free.",
@@ -173,7 +173,9 @@ class HunterDomainSearch(_Provider):
         self.guard(confirm, 1.0, run_cap, run_used)
         if not domain or "/" in domain or " " in domain:
             raise ValueError("give a bare domain such as example.com")
-        endpoint = self.endpoint + "?" + urlencode({"domain": domain, "limit": int(limit), "offset": int(offset)})
+        # Personal addresses only: each revealed address costs a credit, and team inboxes are not what ReachDesk counts.
+        endpoint = self.endpoint + "?" + urlencode({"domain": domain, "limit": int(limit), "offset": int(offset),
+                                                    "type": "personal"})
         status, headers, body = self.http("GET", endpoint, {"X-API-KEY": self.api_key, "Accept": "application/json"})
         units = float(headers.get("x-credits-used") or (1 if status == 200 else 0))
         _record(self.db, self.service, units, None, {"domain": domain, "status": status, "offset": offset})

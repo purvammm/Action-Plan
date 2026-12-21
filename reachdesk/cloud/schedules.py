@@ -5,6 +5,10 @@
   under a unique constraint, so duplicate timer events, two browser tabs and retries claim the same occurrence.
 * One active run per schedule. Missed intervals (the VM was down) collapse into at most one catch-up run.
 * Pause, resume, "stop after this run" and cancel are stored in the database, so they survive restarts.
+* "Keep going" mode: instead of waiting hours between runs, the next run starts shortly after the last one, until
+  enough named people are ready to email (team inboxes such as careers@ are listed but not counted). It pauses by
+  itself at the goal (and resumes when sending brings the count down), when every company in scope was checked
+  recently, or when the day's page budget is used, and it backs off after a failed run.
 * Searching never drafts, freezes, approves or sends anything. Job search stays independent and off by default.
 """
 from __future__ import annotations
@@ -22,6 +26,13 @@ MIN_INTERVAL_MINUTES = 30
 MAX_INTERVAL_MINUTES = 7 * 24 * 60
 CATCH_UP_GRACE = timedelta(minutes=10)
 ACTIVE_RUN_STATES = ("queued", "running", "paused", "waiting")
+# Keep-going mode.
+KEEP_GOING_DEFAULT_GOAL = 300            # about a month of sending at the default 10 a day
+KEEP_GOING_MAX_GOAL = 5000
+KEEP_GOING_REST = timedelta(minutes=2)
+KEEP_GOING_FAILED_REST = timedelta(minutes=30)
+KEEP_GOING_DAILY_REQUESTS = 5000         # page requests per rolling 24 hours, across all people searches
+KEEP_GOING_LIMITS = {"companies_per_run": 40, "himalayas_pages": 2}
 
 
 class ScheduleError(ValueError):
@@ -65,6 +76,36 @@ def _params(db: Database, raw: dict) -> dict:
     return p
 
 
+def _goal(value) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ScheduleError("the goal must be a whole number of people")
+    if not 0 <= value <= KEEP_GOING_MAX_GOAL:
+        raise ScheduleError(f"the goal must be between 1 and {KEEP_GOING_MAX_GOAL} people (0 turns keep-going off)")
+    return value
+
+
+def _set_keep_going(p: dict, goal: int) -> dict:
+    """Turn keep-going on (goal > 0) or off (0). Bigger runs while it is on; the usual limits when it is off."""
+    lim = dict(p.get("limits") or {})
+    if goal:
+        p["keep_going"] = {"goal": goal}
+        for k, v in KEEP_GOING_LIMITS.items():
+            if lim.get(k) in (None, SCHEDULE_LIMITS.get(k)):
+                lim[k] = v
+    else:
+        p.pop("keep_going", None)
+        for k, v in KEEP_GOING_LIMITS.items():
+            if lim.get(k) == v:
+                lim[k] = SCHEDULE_LIMITS[k]
+    p["limits"] = lim
+    return p
+
+
+def keep_going_goal(s: dict) -> int:
+    params = s["params"] if isinstance(s.get("params"), dict) else jloads(s.get("params"), {})
+    return int(((params or {}).get("keep_going") or {}).get("goal") or 0)
+
+
 def active_run(c, schedule_id: str) -> dict | None:
     return c.execute(f"SELECT id, status FROM runs WHERE schedule_id=? AND status IN ({','.join('?' * len(ACTIVE_RUN_STATES))}) "
                      "ORDER BY queued_at DESC LIMIT 1", (schedule_id, *ACTIVE_RUN_STATES)).fetchone()
@@ -87,9 +128,14 @@ def _start_run(c, db: Database, s: dict, slot: datetime, kind: str) -> str | Non
 
 # ------------------------------------------------------------------------------------------------ owner actions
 def create(db: Database, raw_params: dict, *, name: str | None = None, repeat: bool = False,
-           interval_minutes: int | None = None, run_now: bool = True, actor: str = "user") -> dict:
+           interval_minutes: int | None = None, run_now: bool = True, keep_going: int | None = None,
+           actor: str = "user") -> dict:
     p = _params(db, raw_params)
     minutes = _interval(db, interval_minutes)
+    goal = _goal(keep_going) if keep_going is not None else 0
+    if goal:
+        repeat = True                            # keep-going is a repeating search with no fixed interval
+        _set_keep_going(p, goal)
     now = clock.now()
     sid = random_id("sch")
     label = (name or p.get("name") or "").strip()[:80] or _default_name(p)
@@ -103,7 +149,7 @@ def create(db: Database, raw_params: dict, *, name: str | None = None, repeat: b
             s = c.execute("SELECT * FROM search_schedules WHERE id=?", (sid,)).fetchone()
             rid = _start_run(c, db, s, now, "manual")
     db.audit(actor, "schedule.created", "schedule", sid, {"repeat": bool(repeat), "interval_minutes": minutes,
-                                                         "run_now": bool(run_now), "views": p["views"]})
+                                                         "run_now": bool(run_now), "views": p["views"], "keep_going": goal})
     return {"schedule": get(db, sid), "run_id": rid}
 
 
@@ -115,7 +161,9 @@ def _default_name(p: dict) -> str:
 
 
 def update(db: Database, schedule_id: str, *, params: dict | None = None, name: str | None = None,
-           repeat: bool | None = None, interval_minutes: int | None = None, actor: str = "user") -> dict:
+           repeat: bool | None = None, interval_minutes: int | None = None, keep_going: int | None = None,
+           actor: str = "user") -> dict:
+    goal = _goal(keep_going) if keep_going is not None else None
     with db.tx() as c:
         s = c.execute("SELECT * FROM search_schedules WHERE id=?", (schedule_id,)).fetchone()
         if not s:
@@ -123,9 +171,16 @@ def update(db: Database, schedule_id: str, *, params: dict | None = None, name: 
         if s["state"] == "cancelled":
             raise ScheduleError("this saved search was cancelled; save a new one")
         sets: dict = {"updated_at": clock.now_iso()}
+        current_goal = keep_going_goal(s)
         if params is not None:
-            sets["params"] = jdumps(_params(db, params))
+            newp = _params(db, params)
             sets["search_version"] = int(s["search_version"]) + 1   # past runs keep the filters they used
+            sets["params"] = jdumps(_set_keep_going(newp, current_goal if goal is None else goal))
+        elif goal is not None and goal != current_goal:
+            # The goal is about pacing, not about whom to look for: past runs keep the same search version.
+            sets["params"] = jdumps(_set_keep_going(jloads(s["params"], {}), goal))
+        if goal:
+            repeat = True
         if name is not None:
             sets["name"] = name.strip()[:80] or s["name"]
         minutes = _interval(db, interval_minutes) if interval_minutes is not None else int(s["interval_minutes"])
@@ -139,6 +194,8 @@ def update(db: Database, schedule_id: str, *, params: dict | None = None, name: 
             sets["next_due_at"] = clock.iso(clock.now() + timedelta(minutes=minutes))
         c.execute(f"UPDATE search_schedules SET {', '.join(k + '=?' for k in sets)} WHERE id=?",
                   [*sets.values(), schedule_id])
+    if goal is not None and goal != current_goal:
+        db.audit(actor, "schedule.keep_going", "schedule", schedule_id, {"goal": goal, "before": current_goal})
     db.audit(actor, "schedule.updated", "schedule", schedule_id, {k: v for k, v in sets.items() if k != "params"})
     return get(db, schedule_id)
 
@@ -243,13 +300,27 @@ def _require(c, schedule_id: str) -> dict:
 def tick(db: Database, now: datetime | None = None) -> dict:
     """Turn due schedules into queued runs. Safe to call from any number of timers at once."""
     now = now or clock.now()
-    created, waiting = [], []
+    created, waiting, keep_going = [], [], []
     paused_all = (db.get_control("pause_discovery") or {}).get("value") == "1"
     if not paused_all:
+        usable = None
         with db.tx() as c:
-            rows = c.execute("SELECT * FROM search_schedules WHERE state='active' AND repeat=1 AND next_due_at IS NOT NULL "
-                             "AND next_due_at <= ? ORDER BY next_due_at", (clock.iso(now),)).fetchall()
+            rows = c.execute("SELECT * FROM search_schedules WHERE state='active' AND repeat=1 ORDER BY next_due_at").fetchall()
             for s in rows:
+                goal = keep_going_goal(s)
+                if goal:
+                    if usable is None:
+                        from .activity import usable_people
+
+                        usable = usable_people(db, conn=c)
+                    st = _tick_keep_going(c, db, s, now, goal, usable)
+                    keep_going.append({"schedule_id": s["id"], **st})
+                    if st.get("started"):
+                        created.append({"schedule_id": s["id"], "run_id": st["run_id"], "scheduled_for": clock.iso(now),
+                                        "kind": "keep_going"})
+                    continue
+                if not s["next_due_at"] or s["next_due_at"] > clock.iso(now):
+                    continue
                 if active_run(c, s["id"]):
                     waiting.append(s["id"])     # one active run per schedule; this slot is coalesced
                     continue
@@ -265,8 +336,65 @@ def tick(db: Database, now: datetime | None = None) -> dict:
                     created.append({"schedule_id": s["id"], "run_id": rid, "scheduled_for": clock.iso(slot), "kind": kind})
     for x in created:
         db.audit("scheduler", "schedule.occurrence", "run", x["run_id"], x)
-    return {"created": created, "coalesced": waiting, "discovery_paused": paused_all,
+    return {"created": created, "coalesced": waiting, "keep_going": keep_going, "discovery_paused": paused_all,
             "reconciled": reconcile_stale(db, now)}
+
+
+def requests_last_24h(c, now: datetime) -> tuple[int, datetime | None]:
+    """Page requests made by people searches in the last 24 hours, and when the oldest of those runs finished."""
+    since = clock.iso(now - timedelta(hours=24))
+    row = c.execute(f"SELECT COALESCE(SUM(fetch_requests), 0) AS n, MIN(finished_at) AS oldest FROM runs WHERE kind='people' "
+                    f"AND (finished_at >= ? OR status IN ({','.join('?' * len(ACTIVE_RUN_STATES))}))",
+                    (since, *ACTIVE_RUN_STATES)).fetchone()
+    return int(row["n"] or 0), clock.parse_iso(row["oldest"])
+
+
+def _tick_keep_going(c, db: Database, s: dict, now: datetime, goal: int, usable: dict) -> dict:
+    """Decide what a keep-going search does on this tick and remember why (shown on Saved searches)."""
+    st: dict = {"goal": goal, "counted": usable["counted"], "ready": usable["ready"],
+                "waiting_for_you": usable["waiting_for_you"], "team_inboxes": usable["team_inboxes"],
+                "checked_at": clock.iso(now)}
+    nxt = now + timedelta(minutes=1)
+    act = active_run(c, s["id"])
+    used, oldest = requests_last_24h(c, now)
+    st["requests_24h"], st["daily_requests"] = used, KEEP_GOING_DAILY_REQUESTS
+    if act:
+        st.update(status="searching", run_id=act["id"])
+    elif usable["counted"] >= goal:
+        st["status"] = "goal_reached"
+    else:
+        other = c.execute(f"SELECT r.id, x.params FROM runs r JOIN search_schedules x ON x.id=r.schedule_id WHERE "
+                          f"r.kind='people' AND x.id<>? AND r.status IN ({','.join('?' * len(ACTIVE_RUN_STATES))})",
+                          (s["id"], *ACTIVE_RUN_STATES)).fetchall()
+        last = c.execute("SELECT status, outcome, outcome_detail, finished_at FROM runs WHERE id=?",
+                         (s["last_run_id"],)).fetchone() if s["last_run_id"] else None
+        done_at = clock.parse_iso(last["finished_at"]) if last else None
+        detail = jloads(last["outcome_detail"], {}) if last else {}
+        no_work = bool(last and last["status"] in ("finished", "partial") and (
+            last["outcome"] == "fresh" or (not int(detail.get("companies_checked") or 0) and not int(detail.get("new_people") or 0))))
+        interval = timedelta(minutes=int(s["interval_minutes"]))
+        rest = KEEP_GOING_FAILED_REST if last and last["status"] == "failed" else KEEP_GOING_REST
+        if any(keep_going_goal({"params": r["params"]}) for r in other):
+            st["status"] = "waiting_turn"            # one keep-going search at a time
+        elif no_work and done_at and now < done_at + interval:
+            st["status"], nxt = "no_work", done_at + interval
+        elif used >= KEEP_GOING_DAILY_REQUESTS:
+            st["status"] = "daily_limit"
+            nxt = (oldest + timedelta(hours=24)) if oldest else now + timedelta(hours=1)
+        elif done_at and now < done_at + rest:
+            st["status"], nxt = ("backing_off" if rest == KEEP_GOING_FAILED_REST else "resting"), done_at + rest
+        else:
+            rid = _start_run(c, db, s, now, "scheduled")
+            if rid:
+                st.update(status="searching", run_id=rid, started=True)
+            else:
+                st["status"] = "searching"
+    st["next_check_at"] = clock.iso(max(nxt, now + timedelta(minutes=1)))
+    c.execute("UPDATE search_schedules SET next_due_at=? WHERE id=?", (st["next_check_at"], s["id"]))
+    c.execute("INSERT INTO schedule_cursors(schedule_id, key, value, updated_at) VALUES(?, 'keep_going', ?, ?) "
+              "ON CONFLICT(schedule_id, key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
+              (s["id"], jdumps({k: v for k, v in st.items() if k != "started"}), clock.iso(now)))
+    return st
 
 
 def reconcile_stale(db: Database, now: datetime | None = None) -> dict:
@@ -328,6 +456,11 @@ def _decorate(db: Database, s: dict) -> dict:
                               "ORDER BY r.queued_at DESC LIMIT 8", (s["id"],))
     s["overdue"] = bool(s["state"] == "active" and s["repeat"] and s["next_due_at"] and
                         clock.parse_iso(s["next_due_at"]) < clock.now() - timedelta(minutes=10))
+    goal = keep_going_goal(s)
+    s["keep_going"] = None
+    if goal:
+        st = jloads(db.scalar("SELECT value FROM schedule_cursors WHERE schedule_id=? AND key='keep_going'", (s["id"],)), {})
+        s["keep_going"] = {**(st or {}), "goal": goal}
     return s
 
 

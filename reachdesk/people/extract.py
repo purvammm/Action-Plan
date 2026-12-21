@@ -12,7 +12,7 @@ from dataclasses import dataclass
 
 from ..discovery import classify as jobclass
 from ..discovery.contacts import _name_matches_local, valid_address
-from ..net.html_extract import decode_mailto
+from ..net.html_extract import PROFILE_RX, decode_mailto
 from ..util.text import fold
 from .roles import TITLE_WORDS
 
@@ -63,6 +63,7 @@ class PersonHit:
     excerpt: str
     method: str
     line: int = -1
+    profile_url: str | None = None      # a professional profile the company's own page links for this person
 
 
 def clean_name(s: str) -> str | None:
@@ -165,8 +166,45 @@ def people_from_jsonld(objs: list[dict]) -> list[PersonHit]:
             loc = ", ".join(str(a.get(k)) for k in ("addressLocality", "addressCountry") if a.get(k)) or None
         excerpt = json.dumps({k: o.get(k) for k in ("name", "jobTitle", "email") if o.get(k)}, ensure_ascii=False,
                              sort_keys=True)
-        out.append(PersonHit(name, clean_title(str(title)) if title else None, email, loc, excerpt, "jsonld"))
+        same = o.get("sameAs")
+        profiles = [m.group(0) for m in (PROFILE_RX.match(str(u).split("?", 1)[0]) for u in
+                                         (same if isinstance(same, list) else [same]) if u) if m]
+        out.append(PersonHit(name, clean_title(str(title)) if title else None, email, loc, excerpt, "jsonld",
+                             profile_url=_profile(profiles[0]) if profiles else None))
     return out
+
+
+def _profile(url: str) -> str | None:
+    m = PROFILE_RX.match((url or "").split("?", 1)[0])
+    return "https://www.linkedin.com/in/" + m.group(1).rstrip("/") if m else None
+
+
+def _slug_matches(name: str, url: str) -> bool:
+    m = PROFILE_RX.match(url)
+    if not m:
+        return False
+    slug = set(re.split(r"[\-_.%0-9]+", fold(m.group(1))))
+    parts = [x for x in re.split(r"\s+", fold(name)) if len(x) > 1]
+    return len(parts) >= 2 and parts[0] in slug and parts[-1] in slug
+
+
+def attach_profiles(hits: list[PersonHit], links: list[dict]) -> None:
+    """Give each card-style person the profile link inside their own card: between their name and the next person.
+    A link whose address spells the name wins; otherwise only a single link in the card is used."""
+    profs = [l for l in links or [] if l.get("profile") and isinstance(l.get("line"), int)]
+    if not profs:
+        return
+    cards = sorted((h for h in hits if h.line >= 0), key=lambda h: h.line)
+    for i, h in enumerate(cards):
+        if h.profile_url:
+            continue
+        end = cards[i + 1].line if i + 1 < len(cards) else h.line + 6
+        inside = [l["profile"] for l in profs if h.line <= l["line"] < end]
+        named = [u for u in inside if _slug_matches(h.name, u)]
+        if named:
+            h.profile_url = named[0]
+        elif len(set(inside)) == 1:
+            h.profile_url = inside[0]
 
 
 def people_from_text(text: str, title: str | None = None) -> list[PersonHit]:
@@ -234,7 +272,9 @@ def people_from_text(text: str, title: str | None = None) -> list[PersonHit]:
 
 def extract_people(page) -> list[PersonHit]:
     """All named people on a page (JSON-LD first, then text). Deduplicated by name within the page."""
-    hits = people_from_jsonld(getattr(page, "jsonld", []) or []) + people_from_text(page.text, getattr(page, "title", None))
+    text_hits = people_from_text(page.text, getattr(page, "title", None))
+    attach_profiles(text_hits, getattr(page, "links", None) or [])
+    hits = people_from_jsonld(getattr(page, "jsonld", []) or []) + text_hits
     seen: dict[str, PersonHit] = {}
     for h in hits:
         key = fold(h.name)
@@ -245,4 +285,5 @@ def extract_people(page) -> list[PersonHit]:
         cur.title = cur.title or h.title
         cur.email = cur.email or h.email
         cur.location = cur.location or h.location
+        cur.profile_url = cur.profile_url or h.profile_url
     return list(seen.values())

@@ -115,6 +115,12 @@ def main() -> int:
                     report["views"][f"{v}@{width}"] = {"overflow_px": over, "heading": h1[:40]}
                     if width == 390:
                         page.screenshot(path=str(out / f"390-{v}.png"))
+            # The run controls on Find people (keep-going goal), scrolled into view.
+            page.set_viewport_size({"width": 390, "height": 844})
+            page.goto(f"{origin}/#find")
+            page.wait_for_load_state("networkidle")
+            page.get_by_role("button", name="Run now and repeat").scroll_into_view_if_needed()
+            page.screenshot(path=str(out / "390-find-run.png"))
             # Pause all sending: the button only changes after the server confirms.
             page.set_viewport_size({"width": 390, "height": 844})
             page.goto(f"{origin}/#home")

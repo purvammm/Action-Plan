@@ -83,8 +83,28 @@ def set_state(db, connector: str, status: str, detail: str | None = None, counts
         db.execute(sql, params)
 
 
-def _keys_present(meta: dict) -> bool:
-    return all(os.environ.get(k) for k in meta.get("key_env") or [])
+def key_names() -> list[str]:
+    return sorted({k for m in CONNECTORS for k in m.get("key_env") or []})
+
+
+def keys_present_names() -> list[str]:
+    """Names (never values) of the provider keys this process can see. On a server only the people-search service
+    holds them; it reports the names in its heartbeat so the settings page can say whether a key is installed."""
+    return [k for k in key_names() if os.environ.get(k)]
+
+
+def _keys_present(meta: dict, elsewhere: set | None = None) -> bool:
+    return all(os.environ.get(k) or k in (elsewhere or set()) for k in meta.get("key_env") or [])
+
+
+def _discovery_key_names(db) -> set:
+    if os.environ.get("REACHDESK_MODE") != "cloud":
+        return set()
+    try:
+        row = db.one("SELECT detail FROM service_heartbeats WHERE service='discovery'")
+        return set((json.loads(row["detail"] or "{}") or {}).get("keys") or []) if row else set()
+    except Exception:  # noqa: BLE001 - no heartbeat table or a malformed row: treat as no keys
+        return set()
 
 
 def status_all(db) -> list[dict]:
@@ -96,6 +116,7 @@ def status_all(db) -> list[dict]:
     search_api = merged_setting(db, "search_api")
     job_search = merged_setting(db, "job_search")
     states = {r["connector"]: r for r in db.all("SELECT * FROM connector_state")}
+    elsewhere = _discovery_key_names(db)
     out = []
     for meta in CONNECTORS:
         cid = meta["id"]
@@ -124,8 +145,11 @@ def status_all(db) -> list[dict]:
             status, detail = "manual_only", "manual links only (not an integration)"
         elif not cfg["enabled"]:
             status, detail = "off", "off (default)" if meta["kind"] != "free" or cid == "job_feeds" else "turned off"
-        elif meta.get("key_env") and not _keys_present(meta):
-            status, detail = "needs_key", "set " + " and ".join(meta["key_env"]) + " in the environment"
+        elif meta.get("key_env") and not _keys_present(meta, elsewhere):
+            if os.environ.get("REACHDESK_MODE") == "cloud":
+                status, detail = "needs_key", f"add the key on the server: sudo reachdesk-admin provider-key {cid.split('_')[0]}"
+            else:
+                status, detail = "needs_key", "set " + " and ".join(meta["key_env"]) + " in the environment"
         elif cfg["budget"] is not None and float(cfg["budget"] or 0) <= 0:
             status, detail = "budget_zero", "budget is 0; set a budget to allow calls"
         elif cfg["budget"] is not None and used is not None and used >= float(cfg["budget"] or 0):

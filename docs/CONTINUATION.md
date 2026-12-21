@@ -82,6 +82,11 @@ python scripts/starter_report.py OUT # private people-first starter report (need
     (`RECENT_AUTH` in `cloud/web.py`); pausing never does. The web service never holds the Gmail token or the seal key.
 12. Cloud: a restore always ends in lockdown and never restores approvals; backups never contain private keys,
     tokens or sessions.
+13. Keep-going searches (`cloud/schedules.py`, `_tick_keep_going`) count named people only (`activity.usable_people`),
+    run one at a time, and stop at the goal, when nothing in scope is due, at `KEEP_GOING_DAILY_REQUESTS` page
+    requests per 24 hours and after a failed run. They still never draft, approve or send.
+14. Provider keys on a server live only in `/etc/reachdesk/secrets/discovery.env` (root, read by systemd for the
+    discovery unit); the web service learns key names, never values, from the discovery heartbeat.
 
 ## Known limitations and next steps
 

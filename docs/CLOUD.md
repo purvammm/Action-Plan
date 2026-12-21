@@ -29,6 +29,43 @@ intervals become one catch-up run, backups keep being written, and the sender ke
 (the default) nothing leaves the server as email. The hosted proof in [TESTING.md](TESTING.md) shows this with real
 processes and no browser open.
 
+## Keep-going searches
+
+A saved search can run every few hours, or **keep going**: the next run starts 2 minutes after the last one ends, until
+a goal of named people you can email is reached (300 to start; up to 5,000). Team inboxes such as careers@ and jobs@
+are listed but never counted, because the goal is people who can refer you. It pauses by itself:
+
+| When | What it does |
+|---|---|
+| the goal is reached | waits, and starts again when sending (or opt-outs) brings the count below the goal |
+| every company in scope was checked recently (14 days) | waits for the search's interval, then looks again |
+| 5,000 page requests in the last 24 hours (all searches together) | continues when the oldest of those runs is 24 hours old |
+| the last run failed | tries again after 30 minutes |
+| another keep-going search is running | waits its turn (one at a time) |
+
+Keep-going runs check up to 40 companies each (25 otherwise) and read 2 Himalayas pages. A company website that does
+not name the company is not checked again for 14 days, so failures cannot take the first places in every run.
+
+What to expect: on the owner's first run (21 Dec 2026), 21 companies gave 74 named people but only 1 address ready to
+email; 73 people had no published address. At that rate, company websites alone give roughly 50–100 usable
+addresses from the ~1,100 companies ReachDesk knows. Two ways to get more:
+
+* **Email lookup (optional, paid beyond a small free plan).** The built-in Hunter connector asks Hunter's Domain Search
+  for personal addresses at each company it checks. Hunter charges 1 credit per address it reveals and nothing when it
+  finds none; the free plan has 50 credits a month and Starter is $49 a month for 2,000 (prices on
+  [hunter.io/pricing](https://hunter.io/pricing), checked 21 Dec 2026). Only addresses Hunter found on public pages
+  (with the source) are used, as *provider-reported*: you allow that class in Settings and approve each person.
+  Addresses Hunter guessed from a name pattern are shown and never used. When Hunter's source is the company's own
+  site, ReachDesk fetches that page itself and, if the address is there, records it as published. The key lives only
+  in the people-search service's environment (`sudo reachdesk-admin provider-key hunter`); the settings page sees
+  only whether it is installed.
+* **LinkedIn, by hand.** ReachDesk never visits LinkedIn: its User Agreement (section 8.2) forbids scrapers and bots,
+  and since 20 Dec 2026 LinkedIn's connections export no longer includes email addresses. What ReachDesk does: when a
+  company's own team page links someone's LinkedIn profile, that link is saved on the person, and every person without
+  an address has a link that opens LinkedIn's search for their name and company. Free LinkedIn accounts can add a
+  personal note to only a few invitations a month; Premium members can personalize every invitation
+  ([LinkedIn help](https://www.linkedin.com/help/linkedin/answer/46662)).
+
 ## Why this design
 
 | Option | Recurring cost | Works with the phone closed | Keeps the SQLite data | Verdict |

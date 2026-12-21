@@ -81,3 +81,29 @@ def test_model_adapter_minimal_context_and_no_recipient_control(env):
 def test_search_api_off_by_default(env):
     with pytest.raises(optional.ServiceDisabled):
         optional.BraveSearch(env.db, http=fake_http(), api_key="k").run("junior java developer pune", confirm=True)
+
+
+def test_hunter_asks_for_personal_addresses_only(env):
+    env.db.set_setting("enrichment", {"hunter": {"enabled": True, "budget_credits": 5, "used_credits": 0}})
+    http = fake_http(body=HUNTER_BODY, headers={"x-credits-used": "1"})
+    optional.HunterDomainSearch(env.db, http=http, api_key="dummy").fetch("acme.example", confirm=True)
+    assert "type=personal" in http.calls[0]["url"]           # team inboxes would cost credits and are not counted
+
+
+def test_on_a_server_only_the_people_search_service_holds_provider_keys(env, monkeypatch):
+    """The settings page (web service) has no keys; it learns which are installed from the search worker's heartbeat,
+    by name only."""
+    from reachdesk import connectors
+    from reachdesk.cloud import health
+
+    monkeypatch.setenv("REACHDESK_MODE", "cloud")
+    monkeypatch.delenv("HUNTER_API_KEY", raising=False)
+    env.db.set_setting("enrichment", {"hunter": {"enabled": True, "budget_credits": 50, "used_credits": 0}})
+    hunter = lambda: next(x for x in connectors.status_all(env.db) if x["id"] == "hunter")
+    assert hunter()["status"] == "needs_key" and "reachdesk-admin provider-key hunter" in hunter()["detail"]
+    monkeypatch.setenv("HUNTER_API_KEY", "k" * 40)
+    names = connectors.keys_present_names()
+    assert names == ["HUNTER_API_KEY"] and ("k" * 40) not in json.dumps(names)
+    monkeypatch.delenv("HUNTER_API_KEY")
+    health.beat(env.db, "discovery", "discovery-test", {"keys": names})
+    assert hunter()["status"] != "needs_key"

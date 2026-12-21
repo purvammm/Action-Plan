@@ -264,7 +264,10 @@ RENDER.find = async () => {
     ...["hunter", "apollo_search", "apollo_enrich", "snov", "search_api"].map(id => [id, `${(conn[id] || {}).label || id} — ${(conn[id] || {}).detail || ""}`, (conn[id] || {}).terms])];
   const domains = h("textarea", { class: "short", placeholder: "Optional: company domains or URLs, one per line (bulk input). Leave empty to search directories and the registry." });
   const run = sum.run;
-  const interval = select([["360", "every 6 hours"], ["180", "every 3 hours"], ["720", "every 12 hours"], ["1440", "once a day"], ["60", "every hour"]], "360", () => {});
+  const goal = h("input", { type: "number", min: 1, max: 5000, value: 300, inputmode: "numeric", class: "goal", "aria-label": "people ready to email" });
+  const goalNote = h("span", { class: "small" }, " named people are ready to email");
+  const showGoal = (v) => { goal.hidden = goalNote.hidden = v !== "keep"; };
+  const interval = select([["keep", "keep going until"], ["360", "every 6 hours"], ["180", "every 3 hours"], ["720", "every 12 hours"], ["1440", "once a day"], ["60", "every hour"]], "keep", showGoal);
   const sname = h("input", { placeholder: "Name (optional)", size: 22, "aria-label": "Name this search" });
   const params = () => ({ fields: [...F.fields], roles: [...F.roles], countries: [...F.countries], views: [...F.views], contact_types: [...F.types],
     sources: [...F.sources].filter(usable), force: F.force, domains: domains.value.split("\n").map(x => x.trim()).filter(Boolean) });
@@ -273,14 +276,18 @@ RENDER.find = async () => {
       await act(() => api("/api/find/run", { ...params(), include_jobs: true }), "Search with job listings started. Nothing is drafted or sent.", btn);
       return setTimeout(() => go("find"), 1200);
     }
-    await act(() => api("/api/schedules", { params: params(), name: sname.value || null, repeat, interval_minutes: parseInt(interval.value, 10), run_now: true }),
-      repeat ? "Saved. It runs now on the server and then on schedule. You can close this page." : "Running once on the server. You can close this page.", btn);
+    const keep = repeat && interval.value === "keep";
+    const body = { params: params(), name: sname.value || null, repeat, interval_minutes: interval.value === "keep" ? 360 : parseInt(interval.value, 10), run_now: true };
+    if (keep) body.keep_going = Math.max(1, Math.min(5000, parseInt(goal.value, 10) || 300));
+    await act(() => api("/api/schedules", body),
+      keep ? `Saved. It keeps searching on the server until ${body.keep_going} named people are ready to email. You can close this page.`
+        : (repeat ? "Saved. It runs now on the server and then on schedule. You can close this page." : "Running once on the server. You can close this page."), btn);
     go("searches");
   };
   const runBox = h("div", { class: "card" },
     h("div", { class: "row" },
       h("button", { class: "primary", onclick: (e) => save(false, e.currentTarget) }, "Run once"),
-      h("button", { class: "primary", onclick: (e) => save(true, e.currentTarget) }, "Run now and repeat"), interval, sname),
+      h("button", { class: "primary", onclick: (e) => save(true, e.currentTarget) }, "Run now and repeat"), interval, goal, goalNote, sname),
     h("p", { class: "muted small" }, "Searches run on the server, not in this page: close it whenever you like. New people always wait for your review; a search never drafts, approves or sends."),
     h("div", { class: "row" },
       run && run.status === "running" ? h("button", { onclick: () => act(() => api("/api/find/pause", { run_id: run.id }), "Pause requested").then(() => setTimeout(() => go("find"), 1200)) }, "Pause") : null,
@@ -561,6 +568,7 @@ async function openPerson(id) {
       h("div", null, "Company HQ / teams"), h("div", null, `${c.hq_country || "unknown"} / ${(JSON.parse(c.team_locations || "[]") || []).join(", ") || "—"}`),
       h("div", null, "Remote label"), h("div", null, labelChip(c.remote_label), " ", h("span", { class: "small" }, (c.remote_label_basis || "").slice(0, 200))),
       h("div", null, "Status"), h("div", null, c.status + (c.last_contacted_at ? ` · last contacted ${fmt(c.last_contacted_at)}` : "")),
+      c.profile_url ? h("div", null, "Profile") : null, c.profile_url ? h("div", null, ext(c.profile_url, "LinkedIn profile (linked from their company's page; message them there yourself)")) : null,
       h("div", null, "Manual search"), h("div", null, c.manual_route_url ? ext(c.manual_route_url, "search their professional profile yourself (manual; not an integration)") : "—")),
     h("div", { class: "row" },
       c.email && ["published", "confirmed"].includes(c.route_state) && c.status === "active" && !c.last_contacted_at && !["inferred", "unavailable", "blocked"].includes(c.email_class) ? h("button", { class: "primary", onclick: async () => { const d = await act(() => api(`/api/people/${id}/action`, { action: "draft" }), "Draft created"); openDraft(d.id); } }, "Draft enquiry") : null,
@@ -1093,7 +1101,8 @@ RENDER.home = async () => {
         tile(d.duplicates_merged, "duplicates merged", "duplicates_merged"), tile(d.source_hits, "source hits (not people)", "source_hits"), tile(d.runs, "search runs", "runs")],
       "No searches finished in this period."),
     tileGroup("Waiting for you", "right now",
-      [tile(n.pending_decisions, "need your decision", "pending_decisions", "warn"), tile(n.eligible_recipients, "ready to draft", "eligible_recipients", "ok"),
+      [tile(n.people_ready, "named people you can email", "people_ready", "ok"), tile(n.pending_decisions, "need your decision", "pending_decisions", "warn"),
+        tile(n.eligible_recipients, "ready to draft (with inboxes)", "eligible_recipients"),
         tile(n.held, "held back (with reason)", "held"), tile(n.drafts_in_review, "drafts to review", "drafts_in_review"),
         tile(n.approvals_pending, "frozen, awaiting approval", "approvals_pending"), tile(n.scheduled, "approved and scheduled", "scheduled")],
       "Nothing is waiting for you."),
@@ -1139,8 +1148,20 @@ RENDER.searches = async () => {
   const d = await api("/api/schedules");
   const rows = d.rows;
   const act2 = (id, a, msg) => (e) => act(() => api(`/api/schedules/${id}/${a}`, {}), msg, e.currentTarget).then(() => go("searches"));
+  const u = d.usable || {};
+  const setGoal = (id, n, msg) => (e) => act(() => api(`/api/schedules/${id}`, { keep_going: n, ...(n ? {} : { interval_minutes: 360 }) }), msg, e.currentTarget).then(() => go("searches"));
+  const askGoal = (id, cur) => (e) => { const v = prompt("Keep searching until how many named people are ready to email? (1 to 5000)", String(cur || d.keep_going.default_goal)); if (!v) return; const n = parseInt(v, 10); if (!(n >= 1 && n <= 5000)) return toast("Give a number from 1 to 5000"); setGoal(id, n, `Goal set to ${n}`)(e); };
+  const kgText = (s) => { const k = s.keep_going || {}, ar = s.active_run;
+    if (s.state !== "active") return "Paused";
+    if (ar || k.status === "searching") return ar ? `Searching now${ar.progress && ar.progress.total ? ` (${ar.progress.done}/${ar.progress.total} tasks)` : ""}` : "Searching now";
+    return ({ resting: `Next run ${fmt(k.next_check_at)}`, goal_reached: `Goal reached: ${k.counted} ready. It starts again when fewer are ready.`,
+      no_work: `Every company in scope was checked recently. Next look ${fmt(k.next_check_at)}; add company lists or directories to widen it.`,
+      daily_limit: `Today's page limit (${k.daily_requests}) is used. It continues ${fmt(k.next_check_at)}.`,
+      backing_off: `The last run failed; trying again ${fmt(k.next_check_at)}.`, waiting_turn: "Waiting for your other keep-going search to finish its run." })[k.status] || "Starts within a minute."; };
   return h("div", null, h("h1", null, "Saved searches"),
-    h("p", { class: "lead" }, "Each saved search runs on the server at its interval, even with every browser closed. Missed runs (the server was off) are folded into one catch-up run. New people always wait for your review."),
+    h("p", { class: "lead" }, "Each saved search runs on the server, even with every browser closed. “Keep going” starts the next run a couple of minutes after the last one, until enough named people are ready to email; the others run at their interval. New people always wait for your review."),
+    h("div", { class: "card flat" }, h("b", null, `${u.counted || 0} named people you can email`), h("span", { class: "muted small" }, ` · ${u.ready || 0} ready now, ${u.waiting_for_you || 0} need your yes · ${u.team_inboxes || 0} team inboxes listed (not counted)`),
+      " ", h("button", { class: "ghost", onclick: () => openRecords("people_ready", "Named people you can email") }, "See them ›")),
     h("div", { class: "row" }, h("button", { class: "primary", onclick: () => go("find") }, "New search"),
       h("button", { class: d.discovery_paused ? "primary" : "", onclick: (e) => act(() => api("/api/controls/pause_discovery", { on: !d.discovery_paused }), d.discovery_paused ? "Searches resumed" : "All searches paused (sending is separate)", e.currentTarget).then(() => go("searches")) },
         d.discovery_paused ? "Resume all searches" : "Pause all searches")),
@@ -1148,14 +1169,18 @@ RENDER.searches = async () => {
       const ar = s.active_run, lr = s.last_result || {};
       return h("div", { class: "card" },
         h("div", { class: "row" }, h("h3", { class: "grow", style: null }, s.name), h("span", { class: "badge " + (s.state === "active" ? "ok" : (s.state === "paused" ? "warn" : "")) }, s.state),
-          s.repeat ? h("span", { class: "badge" }, `every ${s.interval_minutes >= 60 ? (s.interval_minutes / 60) + " h" : s.interval_minutes + " min"}`) : h("span", { class: "badge" }, "once")),
+          s.keep_going ? h("span", { class: "badge ok" }, `keep going · ${s.keep_going.counted ?? u.counted ?? 0}/${s.keep_going.goal} ready`)
+            : (s.repeat ? h("span", { class: "badge" }, `every ${s.interval_minutes >= 60 ? (s.interval_minutes / 60) + " h" : s.interval_minutes + " min"}`) : h("span", { class: "badge" }, "once"))),
         h("div", { class: "muted small" }, `views ${s.params.views.join(", ")} · countries ${s.params.countries.join(", ") || "all"} · up to ${s.params.limits.companies_per_run || "all"} companies per run`),
-        h("div", { class: "small mt" }, ar ? `Now: ${ar.status}${ar.progress.total ? ` (${ar.progress.done}/${ar.progress.total} tasks)` : ""}` : (s.repeat && s.state === "active" ? `Next run ${fmt(s.next_due_at)}${s.overdue ? " (overdue: is the server running?)" : ""}` : "No run waiting"),
+        h("div", { class: "small mt" }, s.keep_going ? kgText(s) + (s.overdue ? " (overdue: is the server running?)" : "") : (ar ? `Now: ${ar.status}${ar.progress.total ? ` (${ar.progress.done}/${ar.progress.total} tasks)` : ""}` : (s.repeat && s.state === "active" ? `Next run ${fmt(s.next_due_at)}${s.overdue ? " (overdue: is the server running?)" : ""}` : "No run waiting")),
           lr.outcome ? h("span", null, " · last: ", outcomeChip(lr.outcome), ` ${lr.new_people || 0} new`) : null,
           s.stop_after_current ? h("span", { class: "badge warn" }, "stops after this run") : null, s.paused_reason ? h("span", { class: "muted" }, ` (${s.paused_reason})`) : null),
         h("div", { class: "row mt" }, h("button", { class: "primary", onclick: act2(s.id, "run_now", "Queued on the server") }, ar ? "Running…" : "Run now"),
           s.state === "active" ? h("button", { onclick: act2(s.id, "pause", "Paused") }, "Pause") : h("button", { onclick: act2(s.id, "resume", "Resumed") }, "Resume"),
           ar && !s.stop_after_current ? h("button", { onclick: act2(s.id, "stop_after", "Will stop after this run") }, "Stop after this run") : null,
+          s.keep_going ? h("button", { onclick: askGoal(s.id, s.keep_going.goal) }, "Change goal") : null,
+          s.keep_going ? h("button", { onclick: setGoal(s.id, 0, "Now runs every 6 hours") }, "Every 6 hours instead")
+            : h("button", { onclick: setGoal(s.id, d.keep_going.default_goal, `Keeps searching until ${d.keep_going.default_goal} are ready`) }, `Keep going until ${d.keep_going.default_goal} ready`),
           h("button", { class: "danger", onclick: (e) => confirm("Cancel this saved search? A run in progress stops at its next step; past runs stay in history.") && act2(s.id, "cancel", "Cancelled")(e) }, "Cancel"),
           s.recent_runs.length ? h("button", { class: "ghost", onclick: () => openRun(s.recent_runs[0].id) }, "Last run ›") : null));
     })) : h("div", { class: "card mt" }, h("p", null, "No saved searches yet."), h("button", { class: "primary", onclick: () => go("find") }, "Find people")));

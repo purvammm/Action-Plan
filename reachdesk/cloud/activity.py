@@ -82,6 +82,38 @@ def eligible_sql(db: Database) -> str:
             f"COALESCE(c.email_class,'published') IN {classes} AND e.no_contact_evidence IS NULL AND e.portal_only=0")
 
 
+def _usable_where(db: Database) -> str:
+    """Someone you could email: a sealed work address of an allowed class, never contacted, not opted out or
+    suppressed, at a company you have not excluded. The gate checks all of this again before anything is sent."""
+    classes = "('published','provider_reported')" if db.get_setting("allow_provider_reported") else "('published')"
+    return ("c.email IS NOT NULL AND c.email_evidence_id IS NOT NULL AND c.status='active' AND c.last_contacted_at IS NULL "
+            "AND e.excluded=0 AND e.no_contact_evidence IS NULL AND e.portal_only=0 AND "
+            f"COALESCE(c.email_class,'published') IN {classes} AND c.route_state IN ('published','confirmed') AND "
+            "NOT EXISTS (SELECT 1 FROM suppressions s WHERE (s.kind='address' AND s.value=c.email_key) OR "
+            "(s.kind='domain' AND s.value=e.official_domain) OR (s.kind='company' AND s.value=e.id))")
+
+
+READY_NOW = "(c.route_state='published' OR c.purpose_approved=1)"
+
+
+def usable_people(db: Database, conn=None) -> dict:
+    """The keep-going goal counts named people only. 'ready' needs nothing more from you; 'waiting_for_you' needs your
+    'this approach suits their role' decision first. Team inboxes (careers@, jobs@) are listed, never counted."""
+    where = _usable_where(db)
+
+    def n(sql: str) -> int:
+        if conn is not None:
+            row = conn.execute(sql).fetchone()
+            return int(next(iter(row.values())) or 0) if row else 0
+        return int(db.scalar(sql) or 0)
+
+    base = f"SELECT COUNT(*) FROM contacts c JOIN employers e ON e.id=c.employer_id WHERE {where}"
+    ready = n(f"{base} AND c.kind='person' AND {READY_NOW}")
+    waiting = n(f"{base} AND c.kind='person' AND NOT {READY_NOW}")
+    inboxes = n(f"{base} AND c.kind<>'person'")
+    return {"ready": ready, "waiting_for_you": waiting, "counted": ready + waiting, "team_inboxes": inboxes}
+
+
 def summary(db: Database, window: str = "since_last_visit", frm: str | None = None, to: str | None = None) -> dict:
     w = window_bounds(db, window, frm, to)
 
@@ -121,6 +153,9 @@ def summary(db: Database, window: str = "since_last_visit", frm: str | None = No
         "scheduled": n("SELECT COUNT(*) FROM batch_items WHERE state='scheduled'", []),
         "held": len(held_people(db, limit=10000)),
     }
+    up = usable_people(db)
+    now.update({"people_ready": up["counted"], "people_ready_now": up["ready"], "people_waiting_for_you": up["waiting_for_you"],
+                "team_inboxes_usable": up["team_inboxes"]})
     ub, uba = _between("bi.updated_at", w)
     sa, saa = _between("sa.dispatched_at", w)
     sending = {
@@ -244,6 +279,13 @@ def records(db: Database, metric: str, window: str = "since_last_visit", frm: st
     if metric == "eligible_recipients":
         rows = db.all(f"SELECT {person_cols} FROM contacts c JOIN employers e ON e.id=c.employer_id WHERE {eligible_sql(db)} "
                       "ORDER BY COALESCE(c.relevance, 0) DESC LIMIT ? OFFSET ?", [limit, off])
+        return {"kind": "people", "metric": metric, "window": w, "rows": rows}
+    if metric in ("people_ready", "people_ready_now", "people_waiting_for_you", "team_inboxes_usable"):
+        extra = {"people_ready": "c.kind='person'", "people_ready_now": f"c.kind='person' AND {READY_NOW}",
+                 "people_waiting_for_you": f"c.kind='person' AND NOT {READY_NOW}",
+                 "team_inboxes_usable": "c.kind<>'person'"}[metric]
+        rows = db.all(f"SELECT {person_cols} FROM contacts c JOIN employers e ON e.id=c.employer_id WHERE {_usable_where(db)} "
+                      f"AND {extra} ORDER BY COALESCE(c.relevance, 0) DESC, c.first_seen_at DESC LIMIT ? OFFSET ?", [limit, off])
         return {"kind": "people", "metric": metric, "window": w, "rows": rows}
     if metric == "pending_decisions":
         rows = db.all(f"SELECT {person_cols} FROM contacts c JOIN employers e ON e.id=c.employer_id WHERE "

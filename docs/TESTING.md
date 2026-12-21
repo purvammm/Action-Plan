@@ -5,9 +5,9 @@ read-only calls to public sources).
 
 **Result on 20 Dec 2026, version 0.3.0:**
 
-* offline, Linux, Python 3.11.15: **177 passed, 9 skipped** (the skipped ones are the live tests);
-* the 41 cloud tests (`tests/test_cloud_*.py`) on Python 3.12.16 with SQLite 3.54.1, in a virtualenv holding only
-  `requirements-cloud.lock` (installed with `--require-hashes`) plus pytest: **41 passed**.
+* offline, Linux, Python 3.11.15: **184 passed, 9 skipped** (the skipped ones are the live tests);
+* the 45 cloud tests (`tests/test_cloud_*.py`) on Python 3.12.16 with SQLite 3.54.1, in a virtualenv holding only
+  `requirements-cloud.lock` (installed with `--require-hashes`) plus pytest: **45 passed**.
 
 0.2.0 had 136 offline tests (0.1.0 had 107). 0.3.0 adds the cloud tests. All offline tests use fictional companies
 and people under the reserved `.example` domain, a controlled clock and the fake transport. `REACHDESK_TEST_MODE=1`
@@ -23,6 +23,8 @@ Oracle VM.
 |---|---|---|---|---|
 | Searches run with every browser closed | the timer queues runs and the worker finishes them with nobody signed in | runs 2 and 3 were started by the schedule; the web log shows **0 requests** between 21:33:02Z and 21:35:08Z | `scripts/hosted_proof.py` (evidence below), `test_recurring_search_runs_finds_new_person_and_never_drafts` | pass |
 | One run per occurrence | duplicate ticks and double taps start one run | one run | `test_duplicate_ticks_and_double_taps_start_one_run` (UNIQUE schedule + time) | pass |
+| Keep-going searches | next run 2 minutes after the last; pauses at the goal and restarts when the count drops; waits when nothing is left, at 5,000 requests a day, after a failure and for another keep-going search | as expected; team inboxes listed, not counted; a site that does not name its company is not re-checked every run | `test_keep_going_runs_back_to_back_until_the_goal_then_waits_for_sending`, `test_keep_going_stops_at_the_daily_page_limit_and_takes_turns`, `test_team_inboxes_are_listed_but_not_counted`, `test_a_website_that_does_not_name_the_company_is_not_rechecked_every_run` | pass |
+| Profile links and provider keys | a company page's LinkedIn link goes to the right person; on a server only the search service holds lookup keys; Hunter asks for personal addresses only | as expected | `test_profile_links_on_a_team_page_go_to_the_right_person`, `test_on_a_server_only_the_people_search_service_holds_provider_keys`, `test_hunter_asks_for_personal_addresses_only` | pass |
 | Missed intervals | one catch-up run, not a burst | one | `test_missed_intervals_collapse_into_one_catch_up` | pass |
 | Worker killed mid-run | the run is taken over and finished, nothing lost or doubled | SIGKILL at 21:34:09Z; run finished with attempts=2 and found the new person | proof; `test_a_takeover_reruns_the_task_a_killed_worker_left_running`, `test_lease_fencing_stops_a_worker_that_lost_its_run` | pass |
 | Pause, stop after this run, cancel | survive restarts | as expected | `test_pause_survives_a_restart_and_resume_continues`, `test_stop_after_this_run_and_cancel` | pass |

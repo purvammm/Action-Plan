@@ -283,3 +283,107 @@ def test_interval_limits_and_job_search_stays_separate(env):
         schedules.create(env.db, {**params, "include_jobs": True}, repeat=True)
     s = schedules.create(env.db, params, repeat=True, run_now=False)["schedule"]
     assert s["interval_minutes"] == 360 and s["params"]["limits"]["companies_per_run"] == 25
+
+
+# ------------------------------------------------------------------------------------------------ keep going
+def kg_status(env, sid):
+    return schedules.get(env.db, sid)["keep_going"]
+
+
+def test_keep_going_runs_back_to_back_until_the_goal_then_waits_for_sending(env):
+    from reachdesk.cloud.activity import usable_people
+
+    params = setup(env)
+    out = schedules.create(env.db, params, name="Keep going", keep_going=5000, run_now=True)
+    s, r1 = out["schedule"], out["run_id"]
+    assert s["repeat"] and s["params"]["keep_going"] == {"goal": 5000}
+    assert s["params"]["limits"]["companies_per_run"] == schedules.KEEP_GOING_LIMITS["companies_per_run"]
+    w = worker(env)
+    drain(env, w)
+    assert env.db.one("SELECT status FROM runs WHERE id=?", (r1,))["status"] == "finished"
+    assert schedules.tick(env.db)["created"] == []                         # a short rest after each run
+    assert kg_status(env, s["id"])["status"] == "resting"
+    env.clock.advance(minutes=3)
+    t = schedules.tick(env.db)
+    assert len(t["created"]) == 1 and t["created"][0]["kind"] == "keep_going"     # not six hours later
+    r2 = t["created"][0]["run_id"]
+    assert schedules.tick(env.db)["created"] == []                         # one active run per search
+    assert kg_status(env, s["id"])["status"] == "searching"
+    drain(env, w)
+    # Everything in scope was checked a moment ago: wait for the normal interval instead of spinning.
+    assert env.db.one("SELECT outcome FROM runs WHERE id=?", (r2,))["outcome"] == "fresh"
+    env.clock.advance(minutes=3)
+    assert schedules.tick(env.db)["created"] == [] and kg_status(env, s["id"])["status"] == "no_work"
+    # The goal: named people only; once reached it waits, and starts again when sending lowers the count.
+    have = usable_people(env.db)["counted"]
+    assert have >= 1
+    schedules.update(env.db, s["id"], keep_going=have)
+    env.clock.advance(hours=7)
+    assert schedules.tick(env.db)["created"] == [] and kg_status(env, s["id"])["status"] == "goal_reached"
+    first = env.db.one("SELECT c.id FROM contacts c JOIN employers e ON e.id=c.employer_id WHERE c.kind='person' AND "
+                       "c.email_evidence_id IS NOT NULL AND c.route_state IN ('published','confirmed') LIMIT 1")
+    env.db.execute("UPDATE contacts SET last_contacted_at=? WHERE id=?", ("2026-12-21T00:00:00Z", first["id"]))
+    t = schedules.tick(env.db)
+    assert len(t["created"]) == 1 and kg_status(env, s["id"])["counted"] == have - 1
+    assert env.db.scalar("SELECT COUNT(*) FROM drafts") == 0 and env.db.scalar("SELECT COUNT(*) FROM approvals") == 0
+    # Switching back to an interval keeps the search and restores the usual run size.
+    s2 = schedules.update(env.db, s["id"], keep_going=0, interval_minutes=360)
+    assert s2["keep_going"] is None and s2["params"]["limits"]["companies_per_run"] == 25
+
+
+def test_keep_going_stops_at_the_daily_page_limit_and_takes_turns(env, monkeypatch):
+    params = setup(env)
+    a = schedules.create(env.db, params, name="A", keep_going=5000, run_now=True)
+    w = worker(env)
+    drain(env, w)
+    used = env.db.scalar("SELECT fetch_requests FROM runs WHERE id=?", (a["run_id"],))
+    assert used > 0
+    monkeypatch.setattr(schedules, "KEEP_GOING_DAILY_REQUESTS", used)
+    env.clock.advance(minutes=3)
+    assert schedules.tick(env.db)["created"] == []
+    st = kg_status(env, a["schedule"]["id"])
+    assert st["status"] == "daily_limit" and st["requests_24h"] == used
+    finished = env.db.scalar("SELECT finished_at FROM runs WHERE id=?", (a["run_id"],))
+    assert st["next_check_at"] == schedules.clock.iso(schedules.clock.parse_iso(finished) + timedelta(hours=24))
+    monkeypatch.setattr(schedules, "KEEP_GOING_DAILY_REQUESTS", 10 ** 6)
+    b = schedules.create(env.db, params, name="B", keep_going=5000, run_now=False)
+    created = schedules.tick(env.db)["created"]
+    assert len(created) == 1                                              # one keep-going run at a time
+    waiting = [x for x in (a["schedule"]["id"], b["schedule"]["id"]) if kg_status(env, x)["status"] == "waiting_turn"]
+    assert len(waiting) == 1
+
+
+def test_team_inboxes_are_listed_but_not_counted(env):
+    from reachdesk.cloud.activity import records, usable_people
+
+    params = setup(env)
+    schedules.create(env.db, params, name="Once", run_now=True)
+    drain(env, worker(env))
+    before = usable_people(env.db)
+    person = env.db.one("SELECT c.id FROM contacts c WHERE c.kind='person' AND c.email_evidence_id IS NOT NULL AND "
+                        "c.route_state IN ('published','confirmed') LIMIT 1")
+    env.db.execute("UPDATE contacts SET kind='inbox' WHERE id=?", (person["id"],))
+    after = usable_people(env.db)
+    assert after["counted"] == before["counted"] - 1 and after["team_inboxes"] == before["team_inboxes"] + 1
+    rows = records(env.db, "people_ready")["rows"]
+    assert len(rows) == after["counted"] and person["id"] not in {r["contact_id"] for r in rows}
+    assert person["id"] in {r["contact_id"] for r in records(env.db, "team_inboxes_usable")["rows"]}
+
+
+def test_a_website_that_does_not_name_the_company_is_not_rechecked_every_run(env):
+    params = setup(env, recheck_hours=24.0 * 14)
+    with env.db.tx() as c:
+        c.execute("INSERT INTO employers(id, name, hq_country, candidate_domain, origin, created_at, updated_at) VALUES("
+                  "'emp_mystery', 'Mystery Works', 'IN', 'lotusledger.example', 'user', ?, ?)",
+                  ("2026-12-01T00:00:00Z", "2026-12-01T00:00:00Z"))
+    out = schedules.create(env.db, params, name="Keep going", keep_going=5000, run_now=True)
+    w = worker(env)
+    drain(env, w)
+    tries = lambda: env.db.scalar("SELECT COUNT(*) FROM search_tasks WHERE kind='verify_domain' AND employer_id='emp_mystery'")
+    first = env.db.one("SELECT result FROM search_tasks WHERE kind='verify_domain' AND employer_id='emp_mystery'")
+    assert tries() == 1 and '"verified": false' in first["result"]
+    env.clock.advance(minutes=3)
+    schedules.tick(env.db)
+    drain(env, w)
+    assert tries() == 1                                                    # not again on the next run
+    assert env.db.scalar("SELECT COUNT(*) FROM runs WHERE schedule_id=?", (out["schedule"]["id"],)) == 2

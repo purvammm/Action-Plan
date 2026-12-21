@@ -714,3 +714,23 @@ def test_migration_from_a_v1_database_keeps_people_and_removes_fake_jobs(tmp_pat
     assert old.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0] == "2"
     assert old.execute("SELECT COUNT(*) FROM jobs WHERE exploratory=1").fetchone()[0] == 1
     old.close()
+
+
+def test_profile_links_on_a_team_page_go_to_the_right_person():
+    """A company's own team page often links each person's LinkedIn profile: keep that link so the owner can message
+    them there by hand. LinkedIn itself is never fetched."""
+    from reachdesk.discovery.adapters.pages import parse_page
+    from reachdesk.people.extract import extract_people
+
+    html = (b"<html><head><title>Team</title></head><body><h2>Our team</h2>"
+            b"<div><h3>Aarav Mehta</h3><p>Head of Talent Acquisition</p><a href='https://in.linkedin.com/in/aarav-mehta-12/'>"
+            b"<svg></svg></a></div><div><h3>Diya Kapoor</h3><p>Engineering Manager</p>"
+            b"<a href='https://www.linkedin.com/in/someone-else'>x</a><a href='https://www.linkedin.com/in/diya-kapoor-9?trk=t'>"
+            b"LinkedIn</a></div><div><h3>Kabir Nair</h3><p>Software Engineer</p></div>"
+            b"<script type='application/ld+json'>{\"@type\": \"Person\", \"name\": \"Neel Joshi\", \"jobTitle\": \"CTO\", "
+            b"\"sameAs\": [\"https://x.example/neel\", \"https://www.linkedin.com/in/neeljoshi\"]}</script></body></html>")
+    pg = parse_page("https://lotus.example/team", "https://lotus.example/team", 200, html, "text/html")
+    got = {h.name: h.profile_url for h in extract_people(pg)}
+    assert got == {"Aarav Mehta": "https://www.linkedin.com/in/aarav-mehta-12",
+                   "Diya Kapoor": "https://www.linkedin.com/in/diya-kapoor-9", "Kabir Nair": None,
+                   "Neel Joshi": "https://www.linkedin.com/in/neeljoshi"}

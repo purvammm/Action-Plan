@@ -49,6 +49,7 @@ fix_perms() {
   find "$ETC/secrets/sender" -mindepth 1 -exec chown rd-send:rd-send {} + -exec chmod 0600 {} +
   find "$ETC/secrets/backup" -mindepth 1 -exec chown rd-backup:rd-backup {} + -exec chmod 0600 {} +
   find "$ETC/secrets/duckdns" -mindepth 1 -exec chown root:root {} + -exec chmod 0600 {} +
+  if [[ -f $ETC/secrets/discovery.env ]]; then chown root:root "$ETC/secrets/discovery.env"; chmod 0600 "$ETC/secrets/discovery.env"; fi
   if [[ -f $ETC/reachdesk.env ]]; then chown "root:$GROUP" "$ETC/reachdesk.env"; chmod 0640 "$ETC/reachdesk.env"; fi
   chown "root:$GROUP" "$DATA"
   chmod 0750 "$DATA"

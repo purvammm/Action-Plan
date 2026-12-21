@@ -14,6 +14,7 @@ from datetime import timedelta
 from pathlib import Path
 
 from .. import services
+from ..connectors import keys_present_names
 from ..db import Database
 from ..people.search import Lease, LostLease, PeopleSearch
 from ..util import clock
@@ -145,7 +146,8 @@ class DiscoveryWorker:
         log.info("discovery worker %s started", self.instance)
         while not self.stop.is_set():
             paused = (self.db.get_control("pause_discovery") or {}).get("value") == "1"
-            health.beat(self.db, "discovery", self.instance, {"run": self.current_run, "paused": paused})
+            health.beat(self.db, "discovery", self.instance, {"run": self.current_run, "paused": paused,
+                                                              "keys": keys_present_names()})
             worked = False
             if not paused:
                 worked = self.step() or self.job_search_step()

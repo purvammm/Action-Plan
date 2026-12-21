@@ -77,6 +77,13 @@ different there (console commands, backups, the end of the free year). Everythin
 
 - **Home** starts with *Since your last visit*: new people, companies checked, what was sent or failed. Tap any number
   to see the records behind it. *Mark as seen* moves the starting point to now.
+- **Keep searching until N are ready**: Saved searches → *Keep going until 300 ready* (or choose "keep going until"
+  on Find people). The card shows how many named people you can email and why it is waiting (goal reached, resting
+  between runs, daily page limit, nothing left to check). *Every 6 hours instead* switches back.
+- **Email lookup (optional)**: create a Hunter account, copy its API key, then on the VM
+  `sudo reachdesk-admin provider-key hunter` (from Azure Run Command, where nothing can be typed in:
+  `printf '%s\n' 'YOUR_KEY' | reachdesk-admin provider-key hunter`). In ReachDesk: Settings → Connectors → turn Hunter on
+  with a credit budget, and allow provider-reported addresses. Remove it with `provider-key hunter --remove`.
 - **Pause all sending** (top right) works instantly and never asks for Face ID. Resuming, approving, live mode, exports
   and settings ask for a fresh Face ID check (within 10 minutes).
 - Emergency stop from the console, whatever the web page is doing:

@@ -14,6 +14,8 @@ from urllib.parse import unquote, urljoin, urlsplit
 _SKIP = {"script", "style", "noscript", "template", "svg", "canvas", "iframe", "object", "head"}
 _BLOCK = {"p", "div", "li", "ul", "ol", "br", "tr", "td", "th", "h1", "h2", "h3", "h4", "h5", "h6", "section",
           "article", "header", "footer", "table", "dt", "dd", "blockquote", "address", "pre", "hr", "main", "nav"}
+# A person's public professional profile, as a company's own team page links it (the profile is never fetched).
+PROFILE_RX = re.compile(r"^https?://(?:[a-z]{2,3}\.)?(?:www\.)?linkedin\.com/in/([A-Za-z0-9\-_%.]{3,100})/?$", re.I)
 
 
 class _Extractor(HTMLParser):
@@ -26,6 +28,7 @@ class _Extractor(HTMLParser):
         self.jsonld: list[str] = []
         self.title = ""
         self._skip_depth = 0
+        self._len = 0               # characters in text_parts so far (positions of links and mailtos)
         self._in_title = False
         self._in_jsonld = False
         self._jsonld_buf: list[str] = []
@@ -44,6 +47,7 @@ class _Extractor(HTMLParser):
             return
         if tag in _BLOCK:
             self.text_parts.append("\n")
+            self._len += 1
         if tag == "a":
             href = a.get("href", "").strip()
             self._anchor = {"href": href, "text": []}
@@ -60,18 +64,19 @@ class _Extractor(HTMLParser):
             return
         if tag in _BLOCK:
             self.text_parts.append("\n")
+            self._len += 1
         if tag == "a" and self._anchor is not None:
             anchor_text = " ".join("".join(self._anchor["text"]).split())
             href = self._anchor["href"]
             if href.lower().startswith("mailto:"):
-                self.mailtos.append({"raw": href, "text": anchor_text, "pos": len("".join(self.text_parts))})
+                self.mailtos.append({"raw": href, "text": anchor_text, "pos": self._len})
             elif href and not href.lower().startswith(("javascript:", "data:", "tel:", "#")):
                 try:
                     absolute = urljoin(self.base_url, href)
                 except ValueError:
                     absolute = None
                 if absolute:
-                    self.links.append({"url": absolute.split("#", 1)[0], "text": anchor_text})
+                    self.links.append({"url": absolute.split("#", 1)[0], "text": anchor_text, "pos": self._len})
             self._anchor = None
 
     def handle_data(self, data):
@@ -83,6 +88,7 @@ class _Extractor(HTMLParser):
         if self._skip_depth:
             return
         self.text_parts.append(data)
+        self._len += len(data)
         if self._anchor is not None:
             self._anchor["text"].append(data)
 
@@ -94,12 +100,22 @@ def parse_html(markup: str, base_url: str) -> dict:
         p.close()
     except Exception:  # malformed markup: keep what was parsed
         pass
-    text = "".join(p.text_parts)
-    text = re.sub(r"[ \t\u00a0]+", " ", text)
-    text = re.sub(r"\n\s*\n+", "\n", text)
-    text = "\n".join(line.strip() for line in text.split("\n") if line.strip())
+    raw = "".join(p.text_parts)
+    text = "\n".join(_lines(raw))
+    for link in p.links:
+        m = PROFILE_RX.match(link["url"].split("?", 1)[0])
+        if m:
+            # Which line of `text` the link sits on (its card), so a profile link can be matched to the right person.
+            link["profile"] = "https://www.linkedin.com/in/" + m.group(1).rstrip("/")
+            link["line"] = max(0, len(_lines(raw[:link["pos"]])) - 1)
     return {"title": " ".join(p.title.split()), "text": text, "links": p.links, "mailtos": p.mailtos,
             "jsonld": p.jsonld}
+
+
+def _lines(raw: str) -> list[str]:
+    t = re.sub(r"[ \t\u00a0]+", " ", raw)
+    t = re.sub(r"\n\s*\n+", "\n", t)
+    return [line.strip() for line in t.split("\n") if line.strip()]
 
 
 def html_to_text(fragment: str) -> str:

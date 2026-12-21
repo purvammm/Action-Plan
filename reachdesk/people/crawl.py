@@ -231,7 +231,7 @@ def apply_crawl(c, keys, employer: dict, result: CrawlResult, *, allow_reserved:
             loc = jobclass.parse_location(p.location) if p.location else {}
             cid, created = pstore.upsert_person(c, employer, name=p.name, title=p.title, source_kind="page",
                                                 source_ref=pg.final_url, excerpt=p.excerpt, location=p.location,
-                                                country=loc.get("country"))
+                                                country=loc.get("country"), profile_url=p.profile_url)
             stats["people_new" if created else "people_seen"] += 1
     c.execute("UPDATE employers SET team_locations=?, people_checked_at=?, last_success_at=?, last_error=? WHERE id=?",
               (jdumps(sorted(team_locs)), now, now if result.pages else employer.get("last_success_at"),
