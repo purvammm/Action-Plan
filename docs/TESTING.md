@@ -16,7 +16,8 @@ Google call or a paid call is impossible during tests.
 
 ## Cloud mode (0.3.0)
 
-Status: **deployment-ready, tested on one machine; not running on a VM yet** (that needs the owner's Oracle account).
+Status: **running on the owner's Azure for Students VM since 21 Dec 2026** (results below the table). Not run yet: an
+Oracle VM.
 
 | Requirement | Expected | Actual | Evidence | Result |
 |---|---|---|---|---|
@@ -32,17 +33,26 @@ Status: **deployment-ready, tested on one machine; not running on a VM yet** (th
 | No real email | simulation by default; live needs the server switch, a confirmed account and live mode | as expected | `test_live_needs_the_server_switch_and_a_confirmed_account`, `test_gmail_switch_off_blocks_connect_and_live_mode`; proof: drafts, approvals, send attempts, jobs all **0** | pass |
 | Sender safety on the server | one sender; lost responses never retried; restart marks "Unknown, check Sent" | as expected | `tests/test_cloud_sender.py` (6 tests) | pass |
 | Wrong storage | refuse to start, explain on every page | missing mount, marker, empty, corrupt, foreign, emptied and read-only all refused | `test_storage_refuses_missing_mount_marker_empty_corrupt_foreign_and_emptied`, `test_a_read_only_volume_is_reported`, `test_storage_problems_put_the_web_service_in_safe_mode` | pass |
-| Encrypted backup and restore | unreadable without the recovery key; tamper and truncation detected; restore in lockdown on a clean host; same recovery key keeps working | as expected | `test_encrypted_backup_restores_on_a_clean_host_in_lockdown`, `test_backup_status_works_for_a_service_that_cannot_see_the_upload_url` | pass; real Object Storage upload unverified (stand-in) |
+| Encrypted backup and restore | unreadable without the recovery key; tamper and truncation detected; restore in lockdown on a clean host; same recovery key keeps working | as expected | `test_encrypted_backup_restores_on_a_clean_host_in_lockdown`, `test_backup_status_works_for_a_service_that_cannot_see_the_upload_url`, `test_uploads_go_to_oracle_or_azure_write_only_links`; upload from the VM to Azure Blob Storage: HTTP 201 | pass; restore on a real VM and an Oracle upload unverified |
 | Laptop import | dry run; twice adds nothing; most restrictive state wins | as expected | `test_importing_laptop_history_twice_keeps_the_most_restrictive_state` | pass |
-| Upgrade and rollback | 0.2.0 → 0.3.0 migration; the old code still runs on the migrated file | as expected | `test_previous_code_version_runs_on_the_migrated_database`; `deploy/upgrade.sh` not run on a VM | pass (code); upgrade script unverified |
-| HTTPS gateway | TLS, headers, `/oauth/gmail/*` only to the sender, sign-in required, 10 MB limit, no query strings in logs, friendly page when down | **12 of 12** checks passed (Caddy v2.11.9 with its local CA instead of Let's Encrypt) | `scripts/gateway_check.py` | pass; Let's Encrypt and DNS unverified |
-| systemd units | valid units with the hardening options | `systemd-analyze verify` clean on systemd 252 (two restart-backoff keys need systemd 254+, which Ubuntu 24.04 has) | units in `deploy/systemd/` | pass (syntax); runtime unverified |
-| Install scripts | no shell errors | ShellCheck 0.12.0 clean | `deploy/*.sh`, `deploy/reachdesk-admin` | pass (static); not run on Ubuntu |
-| Separate service users | each user reads only its own secrets; network limits on each unit | checked by `sudo reachdesk-admin smoke` on the VM | `reachdesk/cloud/smoke.py` | unverified (needs the VM) |
+| Upgrade and rollback | 0.2.0 → 0.3.0 migration; the old code still runs on the migrated file | as expected | `test_previous_code_version_runs_on_the_migrated_database`; on the VM: upgrade, rollback and upgrade again, each ending with 51 passing smoke checks | pass |
+| HTTPS gateway | TLS, headers, `/oauth/gmail/*` only to the sender, sign-in required, 10 MB limit, no query strings in logs, friendly page when down | **12 of 12** checks passed locally (Caddy v2.11.9, local CA); on the VM a Let's Encrypt certificate, TLS 1.3, HTTP/2, HSTS, CSP, http → https (308), `/api` 401 without sign-in, `/oauth/gmail/*` answered by the sender | `scripts/gateway_check.py`; checks from outside the VM | pass |
+| systemd units | valid units with the hardening options | `systemd-analyze verify` clean; on the VM (systemd 255) all services and the three timers run | units in `deploy/systemd/` | pass |
+| Install scripts | no shell errors | ShellCheck 0.12.0 clean; `install.sh --format --new --seed-registry` ran start to finish on Ubuntu 24.04.5 | `deploy/*.sh`, `deploy/reachdesk-admin` | pass |
+| Separate service users | each user reads only its own secrets; network limits on each unit | on the VM each of the five users can read exactly its own secrets (25 read checks) and each unit has its own user, `NoNewPrivileges` and its network limit | `sudo reachdesk-admin smoke` | pass |
 | Pinned dependencies | install with hashes on ARM64 and x86_64 | x86_64 installed with `--require-hashes`; all 17 ARM64 wheels downloaded and hash-checked | `requirements-cloud.lock` | pass |
 | SQLite with the WAL-reset fix | bundled SQLite ≥ 3.51.3 | 3.54.1 in Python 3.12.16 (x86_64 build checked; ARM64 is the same release) | `reachdesk cloud check` | pass (x86_64) |
-| ₹0 per month | only Always Free resources | documented from Oracle's pages (docs/CLOUD.md) | — | unverified until a month runs on Oracle |
-| iPhone | Safari and the Home Screen app, passkey with Face ID | not available here | — | unverified |
+| ₹0 per month | only free resources | Azure for Students: free VM size and disks; the public IPv4 address (at most $3.65 a month) comes from the student credit, no card | docs/CLOUD.md | pass for 12 months (see the first bill in the portal); Oracle unverified |
+| iPhone | Safari and the Home Screen app, passkey with Face ID | the live site opens at iPhone size in Chromium with no console errors | — | unverified until the owner signs in |
+
+**The owner's VM** (21 Dec 2026): Azure for Students, Standard_B2ats_v2 (2 vCPUs, 836 MB usable memory) in India
+South Central, Ubuntu 24.04.5, systemd 255, a 64 GB Premium SSD data disk at `/var/lib/reachdesk`. The installer ran
+once from start to finish (data disk formatted, Python 3.12.16 with SQLite 3.54.1, release built from
+`requirements-cloud.lock` with hashes, Duck DNS updated, Let's Encrypt certificate issued) and ended with every smoke
+check passing; after the backup link was added there were 51. With all services running the VM used 351 MB of memory
+and none of the 2 GB swap file. The backup link was tested directly: creating a file worked (201) and overwriting,
+reading, listing and deleting were all refused (403). Real people searches have not run there yet; the owner starts
+them after signing in.
 
 **Hosted proof** (`scripts/hosted_proof.py`, 20 Dec 2026, real processes and a real browser, fictional data): the
 services ran as separate processes (gunicorn with `deploy/gunicorn.conf.py`, the discovery worker, the sender in
@@ -163,5 +173,5 @@ subject style. Screenshots (fictional demo data): [Find people](screenshots/01-f
 * Windows: `install.ps1` was executed under PowerShell 7.7.1 on Linux. Windows PowerShell 5.1, `reachdesk.bat` and
   the macOS `.command` launcher were not executed; the batch file is checked for CRLF line endings and plain ASCII.
 * Safari on iPhone and a private tunnel (Tailscale/SSH).
-* Cloud: an Oracle VM, Let's Encrypt, Duck DNS, the systemd units at runtime, the five-user permission split, a real
-  Object Storage upload, and a physical iPhone (see the cloud table above).
+* Cloud: an Oracle VM and an Oracle Object Storage upload, a restore on a real VM, and a physical iPhone (see the
+  cloud table above).
