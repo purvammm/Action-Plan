@@ -110,7 +110,7 @@ export default {
 }
 `,
       why: `<p>Divide and conquer is a good O(N log k) alternative, but the base case only covers a range of one list. With k = 0 the first call is <code>mergeRange(0, -1)</code>; <code>mid</code> becomes 0 (Java's division truncates −1/2 to 0) and <code>lists[0]</code> throws <code>ArrayIndexOutOfBoundsException</code>. The fix is <code>if (lo &gt; hi) return null;</code>.</p>`,
-      test: { a: [[]], e: null }
+      test: { a: [[]], e: [] }
     }
   ],
   variations: [

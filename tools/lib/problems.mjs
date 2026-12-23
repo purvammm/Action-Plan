@@ -101,7 +101,12 @@ export function harnessData(pr, gen) {
     limitMs: t.limitMs || 3000, helpers: t.helpers || [], helperCode: t.helperCode || "",
     hooks: [pr.hooks ? classBody(pr.hooks, "Hooks") : "", genBody].filter(Boolean).join("\n\n"),
     tests: fillE(t.tests, "v"), hidden: fillE(t.hidden, "h"),
-    perf: (t.perf || []).map((p, i) => ({ n: p.n || "", lim: p.lim || 3000, gen: `return perfInput${i}(rnd);`, eh: (gen.perfHash || [])[i] || "" })),
+    perf: (t.perf || []).map((p, i) => {
+      const o = { n: p.n || "", lim: p.lim || 3000, gen: `return perfInput${i}(rnd);`, seed: i, eh: (gen.perfHash || [])[i] || "" };
+      const out = (gen.perfOut || [])[i];
+      if (out != null) o.e = JSON.parse(out);
+      return o;
+    }),
     stress: t.stress && pr.brute ? { gen: "return stressInput(rnd, t);", trials: t.stress.trials || 300, seed: t.stress.seed || 42, brute: pr.brute, bruteMethod: t.stress.method || t.method } : null,
     stub: t.stub || ""
   };

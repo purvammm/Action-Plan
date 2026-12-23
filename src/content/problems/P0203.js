@@ -58,7 +58,7 @@ export default {
       find: "        return dummy.next;                        // the old head may have been removed",
       replace: "        return head;                              // the old head may be gone",
       why: `<p><code>head</code> still points at the original first node, even after that node has been unlinked. When the head is removed the method returns a node that is no longer in the list, together with whatever it still points to: for [7] with val = 7 it returns [7] instead of null.</p>`,
-      test: { a: [[7], 7], e: null }
+      test: { a: [[7], 7], e: [] }
     },
     {
       id: "w2", label: "Moving prev after an unlink", defect: "invariant",
@@ -71,7 +71,7 @@ export default {
       id: "w3", label: "No dummy, and an if for the head", defect: "edge-case",
       code: "class Solution {\n    public ListNode removeElements(ListNode head, int val) {\n        if (head != null && head.val == val) head = head.next;   // removes only one leading match\n        ListNode cur = head;\n        while (cur != null && cur.next != null) {\n            if (cur.next.val == val) cur.next = cur.next.next;\n            else cur = cur.next;\n        }\n        return head;\n    }\n}\n",
       why: `<p>Without a dummy the head needs its own rule, and here that rule is an <code>if</code>: it removes one matching head, but the next node can match too, and the loop only ever checks <code>cur.next</code>, never <code>cur</code> itself. [7, 7] keeps its second 7. It would need a <code>while</code>; the dummy removes the special case altogether.</p>`,
-      test: { a: [[7, 7], 7], e: null }
+      test: { a: [[7, 7], 7], e: [] }
     }
   ],
   variations: [

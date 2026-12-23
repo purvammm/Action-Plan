@@ -42,7 +42,15 @@ for (const m of outline.modules) for (const h of m.home) homeOf.set(h, m.id);
 const PLACEHOLDER = /\b(TODO|TBD|FIXME|lorem ipsum|coming soon|placeholder text|XXX)\b/i;
 const US_SPELLING = /\b(optimiz\w*|behavior\w*|analyz\w*|favor\w*|labeled|labeling|modeling|modeled|traveled|traveling|centered|catalog|colors?|colored|coloring|neighbor\w*|recognize\w*|realize\w*|minimize\w*|maximize\w*|initialize\w*|memoiz\w*|serializ\w*|normaliz\w*|summariz\w*|prioritiz\w*|organiz\w*|visualiz\w*|categoriz\w*|utiliz\w*|emphasiz\w*|generaliz\w*|finaliz\w*)\b/i;
 const AI_WORDS = /\b(delve|delves|delving|leverage[sd]?|leveraging|robust|landscape|pivotal|foster(?:s|ing)?|tapestry|seamless(?:ly)?|game-changer|unlock the power|in today's|it's worth noting|serves as|stands as)\b/i;
-function prose(html) { return String(html || "").replace(/<code>[\s\S]*?<\/code>/g, " ").replace(/<pre>[\s\S]*?<\/pre>/g, " ").replace(/<[^>]+>/g, " "); }
+// Official problem titles keep their own spelling ("Sort Colors"), so they are removed before the
+// spelling check.
+const US_TITLES = [...lcCat.questions.map(q => q.title), ...csesCat.sections.flatMap(s => s.tasks.map(t => t.title))].filter(t => US_SPELLING_RE().test(t)).sort((a, b) => b.length - a.length);
+function US_SPELLING_RE() { return /\b(optimiz\w*|behavior\w*|analyz\w*|favor\w*|labeled|labeling|modeling|modeled|traveled|traveling|centered|catalog|colors?|colored|coloring|neighbor\w*|recognize\w*|realize\w*|minimize\w*|maximize\w*|initialize\w*|memoiz\w*|serializ\w*|normaliz\w*|summariz\w*|prioritiz\w*|organiz\w*|visualiz\w*|categoriz\w*|utiliz\w*|emphasiz\w*|generaliz\w*|finaliz\w*)\b/i; }
+function prose(html) {
+  let t = String(html || "").replace(/<code>[\s\S]*?<\/code>/g, " ").replace(/<pre>[\s\S]*?<\/pre>/g, " ").replace(/<[^>]+>/g, " ");
+  if (US_SPELLING_RE().test(t)) for (const title of US_TITLES) if (t.includes(title)) t = t.split(title).join(" ");
+  return t;
+}
 function checkText(where, value) {
   if (value == null) return;
   if (typeof value === "string") {
@@ -57,9 +65,9 @@ function checkText(where, value) {
     return;
   }
   if (Array.isArray(value)) value.forEach((v, i) => checkText(where + "[" + i + "]", v));
-  else if (typeof value === "object") for (const [k, v] of Object.entries(value)) if (!["file", "url", "code", "find", "replace", "svg", "id", "engine", "widget", "ref"].includes(k)) checkText(where + "." + k, v);
+  else if (typeof value === "object") for (const [k, v] of Object.entries(value)) if (!["file", "url", "code", "find", "replace", "svg", "id", "engine", "widget", "ref", "title", "source"].includes(k)) checkText(where + "." + k, v);
 }
-const nonEmpty = v => typeof v === "string" ? prose(v).trim().length > 0 : v != null;
+const nonEmpty = v => typeof v === "string" ? String(v).replace(/<[^>]+>/g, " ").trim().length > 0 : v != null;
 function need(where, obj, keys) { for (const k of keys) if (!obj || !nonEmpty(obj[k])) err(where, `missing "${k}"`); }
 
 // ---------------------------------------------------------------- quiz questions
@@ -167,6 +175,7 @@ async function checkProblem(id) {
   if (!Array.isArray(p.variations) || !p.variations.length) err(where, "needs at least one variation");
   need(where + " insight", p.insight, ["trigger", "technique", "invariant", "trap"]);
   if (!Array.isArray(p.followups) || !p.followups.length) warn(where, "no interview follow-ups");
+  for (const r of p.related || []) if (!knownIds.has(r)) (extras.length ? err : warn)(where, `related id ${r} is neither a core problem nor in the extra bank`);
   // tests and Java
   if (!pr.tests) return err(where, "missing practice/problems/" + id + "/tests.json");
   if (!pr.reference) return err(where, "missing reference solution in practice/solutions/" + id);

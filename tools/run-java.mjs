@@ -78,7 +78,7 @@ function parseResultLine(out) {
 
 function inputsHash(pr) {
   const files = [pr.referenceFile, path.join(pr.dir, "tests.json"), path.join(pr.dir, "Brute.java"), path.join(pr.dir, "Gen.java"), path.join(pr.dir, "Hooks.java"), path.join(pr.dir, "Custom.java"), path.join(P.content, pr.id + ".js")];
-  const text = files.map(f => readIf(f) || "").join("\u0000") + JSON.stringify(Object.values(T)) + "v3";
+  const text = files.map(f => readIf(f) || "").join("\u0000") + JSON.stringify(Object.values(T)) + readIf(path.join(ROOT, "src/app/harness-core.js")) + "v5";
   return HarnessCore.hash64(text);
 }
 
@@ -99,6 +99,15 @@ async function checkMethodProblem(pr, log) {
   for (const line of r.out.split("\n")) { const m = line.match(/^OUT (\d+) (.*)$/); if (m) outs[+m[1]] = m[2]; }
   const perfHash = [], perfMs = [];
   for (const line of r.out.split("\n")) { const m = line.match(/^PERF (\d+) ([0-9a-f]{16}) ([\d.]+)$/); if (m) { perfHash[+m[1]] = m[2]; perfMs[+m[1]] = +m[3]; } }
+  // Small performance answers are stored in full (better failure messages, and float tolerance
+  // works), but only when every integer survives a round trip through JavaScript numbers.
+  const perfOut = [];
+  for (const line of r.out.split("\n")) {
+    const m = line.match(/^PERFOUT (\d+) (.*)$/);
+    if (!m) continue;
+    const safe = (m[2].match(/-?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?/g) || []).every(tok => /[.eE]/.test(tok) || Math.abs(Number(tok)) <= Number.MAX_SAFE_INTEGER);
+    if (safe) { try { JSON.parse(m[2]); perfOut[+m[1]] = m[2]; } catch (e) { /* not JSON: keep the hash */ } }
+  }
   const nv = (t.tests || []).length, nh = (t.hidden || []).length, np = (t.perf || []).length;
   const expected = {};
   for (let i = 0; i < nv + nh; i++) {
@@ -116,8 +125,8 @@ async function checkMethodProblem(pr, log) {
   if (result.errors.length) { result.log = r.out.slice(-4000); return result; }
 
   // 2. the full suite with the reference must pass
-  h = harnessData(pr, { expected, perfHash });
-  result.suite = h.suite; result.expected = expected; result.perfHash = perfHash; result.perfMs = perfMs;
+  h = harnessData(pr, { expected, perfHash, perfOut });
+  result.suite = h.suite; result.expected = expected; result.perfHash = perfHash; result.perfOut = perfOut; result.perfMs = perfMs;
   const full = Object.assign({}, page, { harness: h });
   file = H.methodHarness(full, display);
   r = await runSource(work, file);
@@ -156,9 +165,9 @@ async function checkMethodProblem(pr, log) {
         if (!pick) throw new Error(`wrong version ${w.id}: testIndex ${w.testIndex} does not exist`);
         sepHarness = Object.assign({}, h, { tests: [pick], hidden: [], perf: [] });
       } else if (w.perf) {
+        if (!h.perf[w.perf - 1]) throw new Error(`wrong version ${w.id}: perf ${w.perf} does not exist`);
+        // the entry keeps its own generator and seed, so the input is the same as in the full suite
         sepHarness = Object.assign({}, h, { tests: [], hidden: [], perf: [h.perf[w.perf - 1]] });
-        // the perf entry keeps its generator index: rebuild the generator list so index 0 is the chosen one
-        sepHarness.perf = [Object.assign({}, h.perf[w.perf - 1], { gen: `return perfInput${w.perf - 1}(rnd);` })];
       } else throw new Error(`wrong version ${w.id} needs "test", "testIndex" or "perf"`);
       sepHarness.suite = HarnessCore.suiteVersion(sepHarness);
       const sp = Object.assign({}, page, { harness: sepHarness });
@@ -209,7 +218,7 @@ async function checkMethodProblem(pr, log) {
 
 async function recordTrace(pr, h, work) {
   const cls = pr.id + "T";
-  const traceClass = `class Trace {\n    static final java.util.List<java.util.Map<String, String>> ROWS = new java.util.ArrayList<>();\n    static void row(Object... kv) {\n        if (ROWS.size() >= 60) return;\n        java.util.Map<String, String> m = new java.util.LinkedHashMap<>();\n        for (int i = 0; i + 1 < kv.length; i += 2) m.put(String.valueOf(kv[i]), ${cls}.canon(kv[i + 1]));\n        ROWS.add(m);\n    }\n}`;
+  const traceClass = `class Trace {\n    static final java.util.List<java.util.Map<String, String>> ROWS = new java.util.ArrayList<>();\n    static void row(Object... kv) {\n        if (ROWS.size() >= 60) return;\n        java.util.Map<String, String> m = new java.util.LinkedHashMap<>();\n        for (int i = 0; i + 1 < kv.length; i += 2) { Object v = kv[i + 1]; m.put(String.valueOf(kv[i]), v instanceof String || v instanceof Character ? String.valueOf(v) : ${cls}.canon(v)); }\n        ROWS.add(m);\n    }\n}`;
   const page = { id: pr.id, title: pr.page.title, source: pr.page.source };
   const th = Object.assign({}, h, { tests: [{ a: pr.tests.trace.a, ops: pr.tests.trace.ops, n: "trace" }], hidden: [], perf: [] });
   let file = H.methodHarness(Object.assign({}, page, { harness: th }), pr.reference + "\n\n" + traceClass, { className: cls });

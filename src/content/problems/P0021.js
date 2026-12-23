@@ -72,7 +72,7 @@ export default {
       find: "        return dummy.next;",
       replace: "        return dummy;                             // includes the placeholder node",
       why: `<p>The dummy is a placeholder with value 0 in front of the real result. Returning it adds a 0 at the front of every answer, and for two empty lists the answer is [0] instead of <code>null</code>.</p>`,
-      test: { a: [[], []], e: null }
+      test: { a: [[], []], e: [] }
     }
   ],
   variations: [

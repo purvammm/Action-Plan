@@ -34,9 +34,13 @@ class __HARNESS__ {
         System.out.println("Java " + System.getProperty("java.version") + " · " + TESTS.length + " tests");
         System.out.println();
         StringBuilder pattern = new StringBuilder();
-        int passed = 0;
+        int passed = 0, timeouts = 0;
         for (int t = 0; t < TESTS.length; t++) {
             if (only && !argv[1].equals(String.valueOf(t + 1))) { pattern.append('0'); continue; }
+            if (timeouts >= 2) {   // threads that hit the limit keep running, so stop before they slow every later test
+                System.out.printf(Locale.ROOT, "SKIP  #%-3d not run: two earlier tests hit the time limit%n", t + 1);
+                pattern.append('0'); continue;
+            }
             @SuppressWarnings("unchecked")
             Map<String, Object> test = (Map<String, Object>) Json.parse(TESTS[t]);
             String label = test.containsKey("p") ? "perf   " : Boolean.TRUE.equals(test.get("h")) ? "hidden " : "visible";
@@ -64,15 +68,20 @@ class __HARNESS__ {
             double ms = out.nanos / 1e6;
             boolean ok = false;
             String actualText = "";
-            if (out.timedOut) { status = "TLE "; detail = "stopped after " + limit + " ms (time limit)"; if (emitAll) System.out.println("OUT " + (t + 1) + " <TLE>"); }
+            if (out.timedOut) { timeouts++; status = "TLE "; detail = "stopped after " + limit + " ms (time limit)"; if (emitAll) System.out.println("OUT " + (t + 1) + " <TLE>"); }
             else if (out.error != null) { status = "FAIL"; detail = "threw " + describeError(out.error); if (emitAll) System.out.println("OUT " + (t + 1) + " <ERROR " + describeError(out.error).replace('\n', ' ') + ">"); }
             else {
                 actualText = canon(out.value);
                 if (emitAll && !test.containsKey("p")) System.out.println("OUT " + (t + 1) + " " + actualText);
-                if (emitPerf && test.containsKey("p")) System.out.println("PERF " + test.get("p") + " " + hash64(canonForHash(out.value)) + " " + String.format(Locale.ROOT, "%.1f", ms));
+                if (emitPerf && test.containsKey("p")) {
+                    System.out.println("PERF " + test.get("p") + " " + hash64(canonForHash(out.value)) + " " + String.format(Locale.ROOT, "%.1f", ms));
+                    if (actualText.length() <= 4096) System.out.println("PERFOUT " + test.get("p") + " " + actualText);
+                }
                 try {
                     if (test.containsKey("p")) {
-                        ok = COMPARE.equals("checker") ? check(input, out.value, null) : hash64(canonForHash(out.value)).equals(test.get("eh"));
+                        if (COMPARE.equals("checker")) ok = check(input, out.value, test.get("e"));
+                        else if (test.containsKey("e")) ok = matches(out.value, test.get("e"), COMPARE, TOL);
+                        else ok = hash64(canonForHash(out.value)).equals(test.get("eh"));
                     } else if (COMPARE.equals("checker")) {
                         ok = check(input, out.value, test.get("e"));
                     } else ok = matches(out.value, test.get("e"), COMPARE, TOL);
@@ -144,8 +153,11 @@ class __HARNESS__ {
         Object[] typed = convertArgs(m, Arrays.asList(input));
         Object r = m.invoke(self, typed);
         if (RETURN_ARG >= 0) r = typed[RETURN_ARG];
+        else if (r == null && isNodeType(m.getReturnType())) r = new ArrayList<>();   // an empty list or tree prints as []
         return post(r, typed);
     }
+
+    static boolean isNodeType(Class<?> c) { return c.getSimpleName().equals("ListNode") || c.getSimpleName().equals("TreeNode"); }
 
 @@HOOKS@@
 

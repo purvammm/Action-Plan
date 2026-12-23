@@ -60,9 +60,11 @@ class __HARNESS__ {
 
     static Object call(Method m, String cls, Object[] input) throws Exception {
         Object self = Modifier.isStatic(m.getModifiers()) ? null : findConstructor(Class.forName(cls), 0).newInstance();
-        Object[] typed = convertArgs(m, Arrays.asList(input));
+        Object[] typed = convertArgs(m, Arrays.asList(adapt(input)));
         Object r = m.invoke(self, typed);
-        return RETURN_ARG >= 0 ? typed[RETURN_ARG] : r;
+        if (RETURN_ARG >= 0) r = typed[RETURN_ARG];
+        else if (r == null && (m.getReturnType().getSimpleName().equals("ListNode") || m.getReturnType().getSimpleName().equals("TreeNode"))) r = new ArrayList<>();
+        return post(r, typed);
     }
 
     static String describeArgs(Object[] raw) {

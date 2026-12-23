@@ -26,7 +26,7 @@
     return (h1 >>> 0).toString(16).padStart(8, "0") + (h2 >>> 0).toString(16).padStart(8, "0");
   }
   function suiteVersion(h) {
-    const basis = JSON.stringify({ k: h.kind, c: h.compare, t: h.tol, r: h.returnArg, m: h.method, x: h.target, v: h.tests, d: h.hidden, p: (h.perf || []).map(p => [p.gen, p.eh, p.args, p.hash]), s: h.stdin ? [h.stdin.tests, h.stdin.hidden, (h.stdin.perf || []).map(p => [p.args, p.hash])] : null });
+    const basis = JSON.stringify({ k: h.kind, c: h.compare, t: h.tol, r: h.returnArg, m: h.method, x: h.target, v: h.tests, d: h.hidden, p: (h.perf || []).map(p => [p.gen, p.eh, p.e, p.args, p.hash, p.seed]), s: h.stdin ? [h.stdin.tests, h.stdin.hidden, (h.stdin.perf || []).map(p => [p.args, p.hash])] : null });
     return "s" + fnv32(basis).toString(36).padStart(7, "0");
   }
 
@@ -63,8 +63,10 @@
     const out = [];
     if (!forStress) {
       const perf = h.perf || [];
-      out.push("    static Object[] perf(int which) throws Exception {\n        Random rnd = new Random(1_000_003L * (which + 1));\n        switch (which) {\n" +
-        perf.map((p, i) => `            case ${i}: return perf${i}(rnd);\n`).join("") +
+      // Each performance input has its own seed (its index in the full suite), so a suite that
+      // contains only one of them still generates exactly the same input.
+      out.push("    static Object[] perf(int which) throws Exception {\n        switch (which) {\n" +
+        perf.map((p, i) => `            case ${i}: return perf${i}(new Random(1_000_003L * (${p.seed == null ? i : p.seed} + 1)));\n`).join("") +
         "            default: throw new IllegalArgumentException(\"No performance test \" + which);\n        }\n    }");
       perf.forEach((p, i) => out.push(`    static Object[] perf${i}(Random rnd) throws Exception {\n${indent(p.gen, 8)}\n    }`));
     }
@@ -88,7 +90,7 @@
     for (const t of h.tests || []) lines.push(Object.assign({}, h.kind === "design" ? { ops: t.ops, a: t.a } : { a: t.a }, t.e !== undefined ? { e: t.e } : {}, { n: t.n || "" }, t.lim ? { lim: t.lim } : {}));
     for (const t of h.hidden || []) lines.push(Object.assign({}, h.kind === "design" ? { ops: t.ops, a: t.a } : { a: t.a }, t.e !== undefined ? { e: t.e } : {}, { n: t.n || "", h: true }, t.lim ? { lim: t.lim } : {}));
     (h.perf || []).forEach((p, i) => {
-      if (!opts.withoutPerf) lines.push(Object.assign({ p: i, n: p.n || "performance", lim: p.lim || 3000 }, p.eh ? { eh: p.eh } : {}));
+      if (!opts.withoutPerf) lines.push(Object.assign({ p: i, n: p.n || "performance", lim: p.lim || 3000 }, p.e !== undefined ? { e: p.e } : p.eh ? { eh: p.eh } : {}));
     });
     return lines.map(o => "        " + javaStr(JSON.stringify(o))).join(",\n");
   }

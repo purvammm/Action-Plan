@@ -57,7 +57,7 @@ export default {
       find: "        ListNode lead = dummy, trail = dummy;",
       replace: "        ListNode lead = head, trail = head;       // no node before the head",
       why: `<p>Starting at the head shifts both pointers by one, and with <code>lead.next != null</code> as the loop test the result is still right whenever the target is not the head. When n equals the length, though, there is no node before the target: <code>lead</code> walks past the last node to <code>null</code>, and <code>lead.next</code> throws a <code>NullPointerException</code>. On [5] with n = 1 that happens straight away.</p>`,
-      test: { a: [[5], 1], e: null }
+      test: { a: [[5], 1], e: [] }
     },
     {
       id: "w2", label: "A gap of n + 1", defect: "off-by-one",
