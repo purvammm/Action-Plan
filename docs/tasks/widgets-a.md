@@ -1,0 +1,33 @@
+# Task: the visualiser framework, plus the array and binary-search visualisers
+
+You are building the prediction-first visualisers of the "DSA Mastery in Java" course app in `/projects/sandbox/Action-Plan` (branch `dsa-mastery-java-course`; do not commit, switch branches or push). The app core (shell, store, components) is being written by someone else at the same time, and later developers will add the remaining visualisers on top of your framework, so the framework and its documentation matter as much as your two visualisers.
+
+Read first: `docs/ARCHITECTURE.md` §8 and §9 (the widget contract and the CSS tokens), `src/content/widgets.js` (the catalogue: widgets, engines and input formats), and the lesson `src/content/modules/m05/m05-l4.js` (its `trace` block uses `array/prefix-count`).
+
+## Why the design matters
+
+Animations teach only when learners act (Hundhausen, Douglas & Stasko 2002; Naps et al. 2002). So every visualiser asks the learner to predict before each step it reveals (which pointer moves, which index enters the window, which bound changes), stepping is under the learner's control with no autoplay by default, steps are grouped by subgoal, the learner can edit the input, and the panel shows the invariant in words, the Java line that produced the step and the current variable values. Every prediction is logged (`onEvent`), and misses feed the learner's retry queue. Each widget offers a static snapshot for printing and a reduced-motion mode. **The JavaScript engine must mirror a tested Java method exactly.**
+
+## What to build
+
+1. **Framework** `src/app/widgets/_framework.js` (it sorts first): `DSA.widgets.mount(container, { widget, engine, input, mode, onEvent })` → `{ destroy() }`, the engine registry `DSA.widgets.engines`, renderer registry per widget family, and the shared stepper UI: the Java code panel with the current line highlighted, a variables panel, the invariant in words, the subgoal label, the prediction prompt (choice, number or short text; the learner commits, then sees right or wrong with an explanation, then the step is revealed), controls (back, step, reset, play/pause with speed for "explore" mode only, after a first pass or when the learner switches mode), an input editor (a small form or JSON text box validated against the catalogue format, with friendly errors and limits on size), keyboard support (←/→ step, Enter commits, focus management, `aria-live` announcements of each step), reduced motion (respect `prefers-reduced-motion` and `document.body.classList.contains("reduce-motion")`), and **Print snapshot** (renders every step as a table: step, subgoal, line, variables). Region shading always carries labels or patterns as well as colour.
+   The app core is not available yet, so keep the widget code self-contained: put small helpers in `DSA.widgets._h` (escape, element creation), read colours only from the CSS variables in ARCHITECTURE §9, and do not assume any other `DSA.*` API exists. Create `window.DSA = window.DSA || {}` defensively.
+2. **Renderers and engines** for the `array` family (all 11 engines in the catalogue: two pointers, read/write indices, Dutch flag, trapping rain water, fixed and variable windows, prefix sums with a count map, difference arrays) and the `binary-search` family (all 6, including `midpoint-bug`, which replays the learner's own LeetCode 34 line `int mid = left = (right - left) / 2;` on `[1, 3, 5, 7]`, target 7, until the loop repeats a state, and marks the first wrong state). Files: `src/app/widgets/array.js`, `src/app/widgets/binary-search.js`. Arrays draw as strips of cells with index labels; pointers as small labelled arrows; the binary search lab shows lo, mid and hi, a meter of the shrinking interval and the predicate where relevant.
+3. **Java mirrors and verification.** For every engine, a Java 21 program under `practice/widgets/<widget>/<engine>.java` that contains the exact method the engine animates (between `// @code-start` and `// @code-end`; lines ending `// @step` record states and are hidden from the displayed code) and a `main` that reads a JSON input and prints one line per recorded step. Write `practice/widgets/samples.json` (2–4 sample inputs per engine, including edge cases) and `tools/verify-widgets.mjs`, which runs each mirror with JDK 21 (find it as `tools/run-java.mjs` does) and the JavaScript engine in Node (load the widget files with a stub `window`/`DSA`), and fails unless the sequences of (subgoal, displayed line number, variables) are identical. The code panel shows the mirror's method with the `// @step` lines removed, so the line numbers match. Keep the verifier generic so later developers only add files.
+4. **A developer page** `src/app/screens/devwidgets.js` registering `#/dev/widgets` (when `DSA.router` exists) that lists every engine with its sample input, for testing and screenshots. Also a standalone harness for your own testing that does not need the app core (for example `.work/widgets-test.html` that loads your CSS and scripts directly).
+5. **Styles** in `src/styles/widgets/*.css` (the core's style manifest includes that folder).
+6. **docs/WIDGETS.md**: how the framework works, the step format, the renderer interface, the Java mirror and verification protocol, and a checklist for adding a new engine. Later developers will build the recursion, linked-list, stack, heap, HashMap, tree, trie, union-find, graph, DP, sorting, range-query and complexity visualisers from this document alone.
+
+## How to test
+
+- `node tools/verify-widgets.mjs` passes for all 17 engines.
+- In Chromium via Playwright (installed in the repository; write throwaway scripts under `.work/`): every engine mounts with its sample inputs, the prediction flow works with the keyboard only, the snapshot prints, no console errors, layout works at 360 px and 1280 px wide, reduced motion disables transitions. Take a few screenshots under `.work/` to check the look in light and dark themes (set `data-theme="dark"` on `<html>`).
+
+## Rules
+
+- Own only: `src/app/widgets/_framework.js`, `src/app/widgets/array.js`, `src/app/widgets/binary-search.js`, `src/app/screens/devwidgets.js`, `src/styles/widgets/*`, `practice/widgets/**`, `tools/verify-widgets.mjs`, `docs/WIDGETS.md`. Do not edit `src/content/widgets.js` (if an input format there is unworkable, report it), content, other tools or other people's files.
+- No external libraries, no network, no `eval`/`new Function` (the page's CSP forbids them), no inline event-handler attributes.
+
+## Your final message
+
+Files built, the verification result, what you tested, and anything the lead must change (for example a catalogue format).

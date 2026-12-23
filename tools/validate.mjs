@@ -13,6 +13,7 @@ import { loadModule } from "./lib/content.mjs";
 const args = process.argv.slice(2);
 const opt = n => { const i = args.indexOf(n); return i >= 0 ? (args[i + 1] && !args[i + 1].startsWith("--") ? args[i + 1] : true) : null; };
 const ONLY_MODULE = opt("--module"), NO_JAVA = !!opt("--no-java"), QUIET = !!opt("--quiet"), STRICT = !!opt("--strict");
+const BANKS = !!opt("--banks");   // only the extra bank and the glossary
 const ONLY_IDS = opt("--only") ? String(opt("--only")).split(",") : null;   // problem ids; implies --problems-only
 const PROBLEMS_ONLY = !!opt("--problems-only") || !!ONLY_IDS;
 
@@ -278,17 +279,65 @@ async function checkModule(mod) {
 }
 const deferredBugRefs = [];
 
+// ---------------------------------------------------------------- banks
+function checkExtras() {
+  for (const x of extras) {
+    const w = "extra " + x.id;
+    need(w, x, ["source", "site", "title", "difficulty", "hint1", "hint2", "module"]);
+    checkText(w, { hint1: x.hint1, hint2: x.hint2 });
+    if (!/^https:\/\//.test(x.url || "")) err(w, "needs an https url");
+    if (![1, 2, 3, 4].includes(x.tier)) err(w, "tier must be 1 to 4");
+    if (!Array.isArray(x.patterns) || !x.patterns.length) err(w, "needs patterns"); else for (const p of x.patterns) if (!patternIds.has(p)) err(w, `unknown pattern "${p}"`);
+    if (!outline.modules.some(m => m.id === x.module)) err(w, `unknown module "${x.module}"`);
+    if (x.site === "leetcode") {
+      const q = lcById[String(x.num)];
+      if (!q) err(w, `LeetCode ${x.num} not in the catalogue`);
+      else {
+        if (q.title !== x.title) err(w, `title "${x.title}" differs from "${q.title}"`);
+        if (q.paid) err(w, "premium-only problem");
+        if (x.url !== `https://leetcode.com/problems/${q.slug}/`) err(w, `url should be https://leetcode.com/problems/${q.slug}/`);
+        if (x.id !== "P" + String(x.num).padStart(4, "0")) err(w, "LeetCode ids are P + four digits");
+        if (q.difficulty !== x.difficulty) err(w, `difficulty should be ${q.difficulty}`);
+      }
+    } else if (x.site === "cses") {
+      const t = csesById[String(x.num)];
+      if (!t) err(w, `CSES ${x.num} not in the catalogue`); else if (t.title !== x.title) err(w, `title should be "${t.title}"`);
+    } else if (x.site === "atcoder") {
+      const t = atByLetter[x.letter];
+      if (!t || t.title !== x.title) err(w, "AtCoder DP letter or title wrong");
+    } else if (x.site !== "codeforces") err(w, "site must be leetcode, cses, atcoder or codeforces");
+  }
+}
+async function checkGlossary() {}
+let glossary = [];
+const glossaryFile = path.join(ROOT, "src/content/glossary.js");
+if (fs.existsSync(glossaryFile)) glossary = (await import(pathToFileURL(glossaryFile).href)).default || [];
+function checkGlossarySync() {
+  const seen = new Set();
+  for (const g of glossary) {
+    const w = "glossary " + (g.term || "?");
+    need(w, g, ["term", "def"]);
+    checkText(w, g.def);
+    const k = String(g.term || "").toLowerCase();
+    if (seen.has(k)) err(w, "duplicate term"); seen.add(k);
+    if (g.module && !outline.modules.some(m => m.id === g.module)) err(w, `unknown module "${g.module}"`);
+  }
+}
+
 // ---------------------------------------------------------------- run
 const mods = outline.modules.filter(m => !ONLY_MODULE || m.id === ONLY_MODULE);
 const probIds = [...coreIds].filter(id => (!ONLY_MODULE || homeOf.get(id) === ONLY_MODULE) && (!ONLY_IDS || ONLY_IDS.includes(id)));
-for (const id of probIds) await checkProblem(id);
-if (!PROBLEMS_ONLY) {
+if (BANKS) { checkExtras(); checkGlossarySync(); }
+else for (const id of probIds) await checkProblem(id);
+if (!PROBLEMS_ONLY && !BANKS) {
   for (const m of mods) await checkModule(m);
   for (const [lw, ref] of deferredBugRefs) if (!wrongIds.has(ref)) err(lw, `bug ref ${ref} is not a verified wrong version of a problem`);
   if (!ONLY_MODULE) {
     for (const m of outline.modules) for (const h of m.home) if (!coreIds.has(h)) err("outline", `home problem ${h} (${m.id}) has no page yet`);
     const seen = new Set();
     for (const x of extras) { if (seen.has(x.id)) err("extras", "duplicate id " + x.id); seen.add(x.id); if (coreIds.has(x.id)) err("extras", x.id + " is also a core problem"); }
+    checkExtras();
+    checkGlossarySync();
   }
 }
 // duplicate IDs across lessons/sessions
@@ -298,5 +347,5 @@ if (new Set(allSessionIds).size !== allSessionIds.length) err("outline", "duplic
 const show = list => list.slice(0, QUIET ? 40 : 400).map(x => "  - " + x).join("\n");
 if (warnings.length && !QUIET) console.log(`Warnings (${warnings.length}):\n` + show(warnings));
 if (errors.length) { console.log(`\nErrors (${errors.length}):\n` + show(errors)); }
-console.log(`validate: ${probIds.length} problems, ${PROBLEMS_ONLY ? 0 : mods.length} modules checked · ${errors.length} errors · ${warnings.length} warnings`);
+console.log(`validate: ${BANKS ? `${extras.length} extra problems and ${glossary.length} glossary terms` : `${probIds.length} problems, ${PROBLEMS_ONLY ? 0 : mods.length} modules`} checked · ${errors.length} errors · ${warnings.length} warnings`);
 process.exit(errors.length || (STRICT && warnings.length) ? 1 : 0);

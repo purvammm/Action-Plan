@@ -132,9 +132,20 @@ const course = {
 };
 
 // ---------------------------------------------------------------- assemble the HTML
+// Manifest entries are file names relative to the folder; "sub/*.js" expands to the sorted
+// matching files in that subfolder (names starting with "_" sort first).
 const readList = (dir, manifest) => {
   const m = JSON.parse(fs.readFileSync(path.join(ROOT, dir, manifest), "utf8"));
-  return m.map(f => ({ name: f, text: fs.readFileSync(path.join(ROOT, dir, f), "utf8") }));
+  const out = [];
+  for (const entry of m) {
+    if (entry.includes("*")) {
+      const sub = path.dirname(entry), pat = new RegExp("^" + path.basename(entry).replace(/[.]/g, "\\.").replace(/\*/g, ".*") + "$");
+      const d = path.join(ROOT, dir, sub);
+      if (!fs.existsSync(d)) continue;
+      for (const f of fs.readdirSync(d).filter(f => pat.test(f)).sort()) out.push({ name: path.join(sub, f), text: fs.readFileSync(path.join(d, f), "utf8") });
+    } else out.push({ name: entry, text: fs.readFileSync(path.join(ROOT, dir, entry), "utf8") });
+  }
+  return out;
 };
 const tplFile = path.join(ROOT, "src/template.html");
 if (!fs.existsSync(tplFile)) { console.error("build: src/template.html is missing"); process.exit(1); }
