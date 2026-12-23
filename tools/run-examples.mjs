@@ -20,6 +20,7 @@
 //   "normalize": [["regex", "replacement"]],  applied to both outputs before comparing
 //   "stderr": true,                      include stderr (default true)
 //   "env": "JDK 25.0.5 (Corretto), Linux x86_64"   written by --update
+//   "envFixed": "JDK Temurin-27.0.1.1+4, Linux x86_64"   optional: use this label instead (e.g. for JDK 27 demos)
 // }
 // $MVNW points to examples/mvnw (Maven 3.10.3 wrapper). $EXAMPLES is examples/.
 import fs from 'node:fs';
@@ -138,7 +139,7 @@ async function main() {
       if (UPDATE) {
         fs.writeFileSync(outFile, cleaned);
         meta.recordedAt = new Date().toISOString().slice(0, 10);
-        meta.env = envString(meta.services || []);
+        meta.env = meta.envFixed || envString(meta.services || []);
         fs.writeFileSync(metaPath, JSON.stringify(meta, null, 2) + '\n');
         console.log(`REC  ${id} (${secs}s, ${cleaned.split('\n').length - 1} lines)`);
         pass++;
