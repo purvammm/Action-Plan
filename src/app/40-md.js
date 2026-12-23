@@ -22,7 +22,8 @@
      lesson(id) -> { num, title, href? } (a lesson object works)             (or a trusted HTML string)
      term(name) -> { term, def }                                              (or a trusted HTML string)
      link(hash) -> href for an internal route (optional rewrite)
-   Without ctx (MD.render(md)), tokens render as plain text from COURSE when it is loaded.
+   Without ctx (MD.render(md)), tokens read COURSE (facts, modules, glossary) directly when it is loaded,
+   with the same links and source notes; opts.plain: true renders them as plain text instead.
    Unknown tokens render visibly as "[unknown …]"; nothing here throws on bad input. */
 var MD = (function () {
   'use strict';
@@ -34,6 +35,8 @@ var MD = (function () {
   var TOKEN_AT = /\{\{([a-z][a-z-]*):([^{}]*)\}\}/y;
   var KINDS = { price: 1, cost: 1, fact: 1, lesson: 1, term: 1, kbd: 1 };
   var ID_RE = /[a-z][a-z0-9.\-]*[a-z0-9]|[a-z]/g;
+  // A small "opens elsewhere" arrow as SVG (text arrows are missing from some fonts).
+  var EXT_ICON = '<svg class="md-ext-icon" viewBox="0 0 12 12" width="10" height="10" aria-hidden="true" focusable="false"><path d="M4.5 2.5h5v5M9.5 2.5L3 9"/></svg>';
 
   function course() { return typeof COURSE !== 'undefined' && COURSE ? COURSE : null; }
   function lib() { return typeof Tokens !== 'undefined' && Tokens ? Tokens : null; }
@@ -638,7 +641,7 @@ var MD = (function () {
           if (h.kind === 'internal') s += '<a class="md-link" href="' + esc(routeHref(h.href, ctx)) + '"' + title + '>' + inner + '</a>';
           else if (h.kind === 'mail') s += '<a class="md-link" href="' + esc(h.href) + '"' + title + '>' + inner + '</a>';
           else s += '<a class="md-link md-ext" href="' + esc(h.href) + '" target="_blank" rel="noopener noreferrer"' + title + '>' + inner +
-            '<span class="md-ext-icon" aria-hidden="true">↗</span><span class="visually-hidden"> (opens in a new tab)</span></a>';
+            EXT_ICON + '<span class="visually-hidden"> (opens in a new tab)</span></a>';
           break;
         }
         default: break;
@@ -749,7 +752,7 @@ var MD = (function () {
       if (md == null || md === '') return '';
       opts = opts || {};
       if (!opts.used) opts = Object.assign({}, opts, { used: {} });
-      var mode = ctx ? 'rich' : 'plain';
+      var mode = opts.plain ? 'plain' : 'rich';
       var nodes = parseLines(prepare(md));
       var tight = !!opts.tight && nodes.length === 1 && nodes[0].t === 'p';
       return '<div class="md">' + blocksHtml(nodes, ctx, mode, opts, tight) + '</div>';
@@ -762,7 +765,7 @@ var MD = (function () {
     try {
       if (md == null || md === '') return '';
       var s = String(md).replace(/\r\n?/g, '\n').trim();
-      return inlineHtml(parseInline(s), ctx, ctx ? 'rich' : 'plain');
+      return inlineHtml(parseInline(s), ctx, 'rich');
     } catch (e) {
       return esc(md);
     }

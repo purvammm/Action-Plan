@@ -74,7 +74,16 @@ COURSE.addAdrs = function (list) { COURSE.adrs.push.apply(COURSE.adrs, list); };
 COURSE.setFacts = function (f) {
   if (f.versions) Object.assign(COURSE.facts.versions, f.versions);
   if (f.prices) Object.assign(COURSE.facts.prices, f.prices);
-  if (f.values) Object.assign(COURSE.facts.values, f.values);
+  if (f.values) {
+    // Merge value groups one level deeper, so a module's 03-facts file can add keys to an
+    // existing group (for example values.freePlan) without replacing it.
+    Object.keys(f.values).forEach(function (k) {
+      var cur = COURSE.facts.values[k];
+      var add = f.values[k];
+      var isGroup = function (o) { return o && typeof o === 'object' && !Array.isArray(o) && !('value' in o); };
+      if (isGroup(cur) && isGroup(add)) Object.assign(cur, add); else COURSE.facts.values[k] = add;
+    });
+  }
   if (f.sources) COURSE.facts.sources.push.apply(COURSE.facts.sources, f.sources);
   ['checkedOn', 'region', 'currency', 'notes'].forEach(function (k) { if (f[k] !== undefined) COURSE.facts[k] = f[k]; });
 };
