@@ -1,0 +1,284 @@
+id: m01-l5
+num: "1.5"
+title: Reasoning models, long context and multimodality
+minutes: 60
+label: High priority
+prereqs: [m01-l3, m01-l4]
+summary: What thinking tokens and effort settings buy and cost, when reasoning pays, advertised versus effective context and "lost in the middle", and images, PDFs and audio as tokens.
+simple: |
+  Some models write hidden working notes, called thinking tokens, before they answer. This makes them better at
+  multi-step problems but slower and more expensive, because you pay for the notes too. Models also advertise huge
+  context windows, but they do not use every part of a long prompt equally well. Images, PDFs and audio are turned
+  into tokens as well, and they count towards the same budget.
+analogy:
+  text: |
+    A service adviser can answer "Is E-17 covered?" from memory, or can first work through the warranty clauses on a
+    notepad. The notepad version is slower and uses paper, but it gets the tricky cases right. A thick binder on the
+    desk (a long context) helps only if the adviser actually reads the right page; pages buried in the middle are the
+    easiest to skim past.
+  limit: |
+    A model's thinking is not a reliable account of how it reached the answer, and it cannot choose to reread a page:
+    attention over the context happens in one pass per token.
+how: |
+  ### Thinking tokens and effort settings
+
+  A **reasoning model** is trained (often with verifiable-reward RL, lesson 1.3) to generate a chain of thought before
+  its visible answer. Providers expose a control for how much it thinks: OpenAI's `reasoning.effort`
+  ({{fact:m01.openai.effort}}), Anthropic's adaptive thinking steered by `effort` ({{fact:m01.anthropic.effort}}) and
+  Gemini's `thinking_level` ({{fact:m01.gemini.thinking}}). Thinking tokens are billed as **output tokens**, usually the
+  most expensive kind, and they add latency before the first visible token. Hosted providers typically return a summary
+  or nothing of the raw reasoning; open models such as {{model:local.small}} return it in a separate `thinking` field.
+
+  The worked example shows the trade-off on the course laptop: the same booking-arithmetic question answered with and
+  without thinking.
+
+  {{diagram:think-bars}}
+
+  ### When reasoning pays, and when it only adds cost
+
+  Reasoning pays on multi-step problems where an error is costly and the steps can be checked: arithmetic over several
+  numbers, applying policy clauses with conditions (warranty v2's 48-hour E-17 rule), planning a sequence of tool calls,
+  debugging. It wastes money and latency on look-ups, classification, extraction and short chat, where a non-reasoning
+  call at temperature 0 is as accurate and many times cheaper. In a product, route: send intent classification and FAQ
+  answers to a fast, low-effort model and reserve higher effort for the few requests that need it (M12 builds this
+  router). Decide with your evals (M10), not with benchmark headlines.
+
+  ### Advertised versus effective context
+
+  Current frontier models advertise context windows of about a million tokens ({{ctx:openai.balanced}} for
+  {{modelname:openai.balanced}}). Three caveats:
+
+  1. **Cost and latency scale with input.** A full window is expensive per request and slow to prefill; some providers
+     charge higher rates above a threshold ({{fact:m01.openai.longctx}}).
+  2. **Recall is uneven.** Models retrieve facts placed at the start or end of a long prompt more reliably than facts in
+     the middle; the "lost in the middle" paper documented this, and newer models reduce but do not remove it. Effective
+     context, the length at which your task still works, is often much shorter than the advertised window.
+  3. **More context can hurt.** Irrelevant or conflicting passages distract the model; the superseded warranty v1 sitting
+     next to v2 in the prompt is the M6 failure in miniature.
+
+  So retrieval (M5) is still the default for large document sets, and you test long-context behaviour with your own
+  "needle" questions at the positions and lengths you will use.
+
+  {{diagram:position-curve}}
+
+  ### Images, PDFs and audio as tokens
+
+  Multimodal models convert non-text input into tokens too. Images are cut into patches and encoded into a number of
+  tokens that grows with resolution; PDFs are processed as page images plus extracted text; audio is encoded into
+  tokens per second of sound. All of these count against the context window and the bill, so resize images and send
+  only the pages you need. **Real-time voice models** stream audio in and out over a persistent connection with low
+  latency; they are useful for a phone-booking assistant but need careful turn-taking and safety handling (an optional
+  stretch in P4).
+
+  > [!PROD]
+  > Log reasoning tokens separately from visible output tokens. They are the line item that surprises teams most after
+  > switching a feature to a reasoning model.
+diagrams:
+  - id: think-bars
+    title: Thinking versus no thinking on one arithmetic question (recorded in this lesson)
+    alt: >-
+      Bars from the worked example on a CPU laptop: without thinking the model produced 5 output tokens and answered
+      1698, which is wrong; with thinking it produced 463 output tokens, including its reasoning, and answered 1896,
+      which is correct.
+    type: bars
+    unit: output tokens
+    bars:
+      - {label: "No thinking (answer 1698, wrong)", value: 5, tone: muted}
+      - {label: "Thinking (answer 1896, correct)", value: 463}
+    caption: Recorded with the local small model at temperature 0; see the worked example for timings.
+  - id: position-curve
+    title: Where facts sit in a long prompt matters
+    alt: >-
+      A schematic stack of a long prompt from top to bottom: the start of the prompt where recall is strongest, a long
+      middle section where facts are most often missed, and the end of the prompt where recall is strong again.
+    type: stack
+    layers:
+      - {label: Start of the prompt, sub: "instructions and key facts: recalled well", tone: ok}
+      - {label: Middle of a long context, sub: "facts here are missed most often (lost in the middle)", tone: warn}
+      - {label: End of the prompt, sub: "the question and recent turns: recalled well", tone: ok}
+example:
+  intro: |
+    We ask {{model:local.small}} a short booking-arithmetic question twice through Ollama's native API, once with
+    thinking off and once with it on, and print the answer, the output tokens (thinking included) and the time. A warm-up
+    call loads the model first so the timings compare like with like. The correct answer is 2 × (899 + 299) − 500 =
+    ₹1,896. On a CPU laptop expect tens of seconds; timings vary between runs.
+  tabs:
+    - id: think
+      label: Ollama, think on and off
+      lang: python
+      file: thinking_cost.py
+      run: python
+      services: [ollama]
+      deterministic: false
+      model: local.small
+      params: {temperature: 0, seed: 7}
+      timeout: 900
+      code: |
+        import time
+        import httpx
+
+        URL = "http://127.0.0.1:11434/api/chat"
+        MODEL = "{{model:local.small}}"
+        question = ("Pravah's periodic service costs Rs 899 and a battery health check Rs 299. Kavya books both "
+                    "for her two scooters and has a Rs 500 voucher for the whole bill. How much does she pay? "
+                    "Reply with the number only.")
+
+        def ask(think: bool) -> dict:
+            return httpx.post(URL, timeout=900, json={
+                "model": MODEL, "stream": False, "think": think,
+                "messages": [{"role": "user", "content": question}],
+                "options": {"temperature": 0, "seed": 7, "num_predict": 1200},
+            }).json()
+
+        ask(False)  # warm-up: load the model into memory before timing
+        for think in (False, True):
+            start = time.perf_counter()
+            r = ask(think)
+            seconds = time.perf_counter() - start
+            msg = r["message"]
+            print(f"think={think!s:5} answer={msg['content'].strip()!r:8} "
+                  f"output_tokens={r['eval_count']:4} thinking_chars={len(msg.get('thinking') or ''):5} "
+                  f"seconds={seconds:5.1f}")
+  after: |
+    Read the two lines as a cost-benefit table. Without thinking the model answered in a handful of tokens and got it
+    wrong (1698: it seems to have mangled the voucher arithmetic). With thinking it spent a few hundred output tokens
+    (about a thousand characters of reasoning) and got ₹1,896 right, taking about 45 seconds instead of under one on this
+    CPU laptop. On a hosted reasoning
+    model the same pattern shows up on your bill, because those thinking tokens are priced as output. The engineering
+    answer is not "always think": compute arithmetic like this in code from the price list, and keep reasoning for
+    problems code cannot solve, such as applying a policy with conditions to a messy customer story.
+tryit:
+  - id: route
+    type: choose
+    prompt: |
+      Which Pravah Mitra request most justifies a high-effort reasoning call?
+    options:
+      - text: Deciding whether a water-damage claim qualifies under warranty v2, given the customer's timeline, the E-17 log and photos.
+        why: Correct. Several conditions must be checked against policy text, and an error is costly.
+      - text: Classifying a ticket into one of 12 intents.
+        why: A low-cost model or a small fine-tuned classifier does this at a fraction of the latency and cost.
+      - text: Answering "What are your Baner centre's opening hours?"
+        why: A retrieval look-up; reasoning adds latency for no gain.
+    answer: 0
+    reveal: |
+      Route by difficulty and risk. Most traffic is look-ups and classification; a small share needs multi-step policy
+      reasoning, and a human should review the final claim decision anyway.
+  - id: think-cost
+    type: numeric
+    prompt: |
+      A feature makes 50,000 calls a day. Switching to a reasoning setting adds an average of 400 thinking tokens per call,
+      billed as output at an illustrative {{usd:10}} per million output tokens. How many USD a day does thinking add?
+    answer: 200
+    tolerance: 0.01
+    unit: USD per day
+    reveal: |
+      50,000 × 400 = 20,000,000 extra output tokens a day; 20 × USD 10 = **USD 200 a day**, about USD 6,000 a month, before
+      any change in visible output. Always estimate this before turning reasoning on for a whole feature.
+  - id: needle
+    type: selfcheck
+    prompt: |
+      Design a quick test to find the effective context length of a model for Pravah's warranty questions. Write the steps
+      you would take.
+    checklist:
+      - Places a known fact (the needle) at several positions (start, middle, end)
+      - Varies total prompt length up to the lengths you will really use
+      - Uses realistic distractors, such as the superseded warranty v1
+      - Repeats runs and reports accuracy per position and length, with cost and latency
+    model_answer: |
+      Take 20 warranty questions with known answers. For each, build prompts of 8K, 32K, 128K and 400K tokens from real
+      Pravah documents, including warranty v1 as a distractor, and insert the answering clause at 10%, 50% and 90% depth.
+      Run each configuration several times at temperature 0, grade answers automatically, and plot accuracy by depth and
+      length next to latency and cost. The effective context is the longest length where accuracy stays at the target in
+      the middle positions.
+    reveal: |
+      You will usually find that accuracy holds at the start and end long after it degrades in the middle, and that cost
+      makes the longest prompts unattractive anyway, which is why retrieval wins for large corpora.
+mistakes:
+  - mistake: Turning on high reasoning effort for every request "for quality".
+    fix: Measure accuracy, latency and cost per task; route only hard, checkable, high-stakes requests to high effort.
+  - mistake: Forgetting that thinking tokens are billed as output.
+    fix: Log reasoning tokens separately and include them in cost per request and in budgets.
+  - mistake: Stuffing whole manuals into a million-token window instead of retrieving.
+    fix: Retrieve the relevant sections; test long-context recall with needles at the depths you rely on.
+  - mistake: Sending full-resolution images or whole PDFs when one page matters.
+    fix: Crop, resize and select pages; image and PDF tokens count against the same budget.
+  - mistake: Treating the visible reasoning summary as an audit trail.
+    fix: Log inputs, tool calls, retrieved sources and outputs; reasoning text is not a faithful explanation.
+production: |
+  Make reasoning a routing decision, not a global switch. A typical Pravah Mitra setup sends greetings, FAQs and intent
+  classification to a fast low-cost model at low or no effort, uses a balanced model for grounded answers, and escalates
+  warranty adjudication or multi-step booking changes to a higher effort, with a person approving anything that commits
+  money. Track the share of requests at each level; cost follows that share.
+
+  For long context, keep prompts lean even when the window is huge: put stable instructions first (they cache well, lesson
+  2.5), retrieved evidence next, and the question last. Re-test effective context when you change model, because providers
+  change long-context behaviour between versions.
+
+  For multimodal input (a customer's photo of the dashboard showing E-17), budget image tokens, strip location metadata from
+  photos before sending (privacy, M11), and keep a text fallback path for low-bandwidth users.
+deeper: |
+  - **Test-time compute.** Reasoning models trade more inference compute for accuracy; accuracy often rises roughly with
+    the logarithm of thinking tokens until it plateaus, so the last increments of effort are the least valuable.
+  - **Self-consistency versus reasoning.** Sampling several answers and voting (lesson 3.2) is an older way to buy accuracy
+    with compute; reasoning models internalise a similar search.
+  - **Why the middle is weak.** Positional encodings and training data favour attending to nearby tokens and to the start
+    of the prompt; recall in the middle depends on how well long-context training covered it.
+  - **Hybrid attention for long context.** Models that mix linear-attention and full-attention layers (like the small model
+    in this module) keep memory nearly flat as context grows, at some cost to exact recall.
+interview:
+  answer: |
+    Reasoning models generate thinking tokens before answering, which helps on multi-step, checkable problems but adds
+    latency and cost because thinking is billed as output. In a small test on my laptop, thinking took the model from a
+    wrong answer in five tokens to the right one in about 460 tokens, at roughly 75 times the latency. So I route: low effort
+    or no reasoning for look-ups and classification, higher effort for policy decisions or planning. For long context I
+    treat the advertised window as an upper bound: recall is weaker in the middle and cost grows with input, so I retrieve
+    relevant sections and test effective context with needle questions at real lengths.
+  followups:
+    - q: How would you decide whether a feature needs a reasoning model?
+      a: Run the golden set with and without reasoning at a few effort levels, and compare accuracy, p95 latency and cost per request; pick the cheapest setting that meets the target, possibly per intent.
+    - q: Why not put all Pravah documents into a million-token prompt?
+      a: Cost and prefill latency per request, weaker recall in the middle, distraction from stale or irrelevant text, and no per-user permissions; retrieval fixes all four.
+recall:
+  line: Thinking buys accuracy on hard, checkable steps at output-token prices; effective context is shorter than advertised.
+  cards:
+    - front: How are a reasoning model's thinking tokens billed?
+      back: As output tokens, usually the most expensive kind, and they also delay the first visible token.
+    - front: What is "lost in the middle"?
+      back: Models recall facts at the start and end of a long prompt more reliably than facts in the middle.
+    - front: When is a reasoning model a waste?
+      back: On look-ups, classification, extraction and short chat, where a fast non-reasoning call is as accurate and far cheaper.
+quick:
+  - id: m01-l5-k1
+    type: single
+    q: Which Pravah task is the best candidate for routing to a low-cost, low-effort model?
+    options:
+      - text: Classifying a ticket's intent
+        why: Correct. High volume, simple, easy to evaluate.
+      - text: Adjudicating a disputed water-damage claim
+        why: Multi-condition policy reasoning with financial impact; use more effort and human review.
+      - text: Planning a three-step booking change across two centres
+        why: Planning benefits from more reasoning.
+    answer: 0
+  - id: m01-l5-k2
+    type: multi
+    q: Which statements about long context are true? (Choose all that apply.)
+    options:
+      - text: Cost and prefill latency grow with input length.
+        why: Correct.
+      - text: Facts in the middle of a long prompt are recalled less reliably.
+        why: Correct. The lost-in-the-middle effect.
+      - text: Once a model has a 1M-token window, retrieval is unnecessary.
+        why: Retrieval still wins on cost, latency, freshness and permissions for large corpora.
+    answer: [0, 1]
+  - id: m01-l5-k3
+    type: short
+    q: As what kind of tokens are a reasoning model's thinking tokens billed?
+    accept: [output, output tokens, "output token"]
+    why: Thinking is billed as output, usually the most expensive token type.
+refs:
+  - title: "Liu et al., Lost in the Middle: How Language Models Use Long Contexts"
+    url: https://arxiv.org/abs/2307.03172
+  - title: OpenAI API docs, reasoning models
+    url: https://developers.openai.com/api/docs/guides/reasoning
+  - title: Ollama API documentation (thinking)
+    url: https://docs.ollama.com/capabilities/thinking

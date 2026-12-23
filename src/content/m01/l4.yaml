@@ -1,0 +1,291 @@
+id: m01-l4
+num: "1.4"
+title: Decoding and sampling
+minutes: 60
+label: Core
+prereqs: [m01-l2]
+summary: How the next token is chosen from logits (greedy, temperature, top-k, top-p, min-p, penalties, stop sequences, logprobs), why outputs vary even at temperature 0, and how constrained decoding enables structured outputs.
+simple: |
+  At every step the model gives a score to every possible next token. Decoding is the rule for picking one:
+  always take the highest, or draw at random from the likely ones. Settings such as temperature and top-p
+  decide how adventurous that draw is. The same settings, used carelessly, make answers either repetitive or
+  unreliable.
+analogy:
+  text: |
+    A service adviser drafting a reply has a shortlist of next words in mind, some much likelier than others.
+    Low temperature is an adviser who always says the safest word; high temperature is one who sometimes picks an
+    odd word from deep in the list. Top-p is a rule like "only consider the words that together cover half of my
+    confidence".
+  limit: |
+    People pick words with intent and look ahead; the model commits to one token at a time with no plan beyond what
+    its probabilities already encode.
+how: |
+  ### From logits to a choice
+
+  The model outputs one **logit** per vocabulary entry; **softmax** turns them into probabilities that sum to 1.
+  **Greedy decoding** takes the most probable token every time. It is deterministic in principle and good for
+  short, factual outputs, but on long text it tends to loop and repeat.
+
+  **Sampling** draws the next token at random in proportion to the probabilities. Four settings reshape the
+  distribution first:
+
+  | Setting | What it does | Typical use |
+  |---|---|---|
+  | `temperature` | divides logits by T before softmax: T < 1 sharpens, T > 1 flattens | 0 to 0.3 for extraction and classification; 0.7 to 1 for drafting |
+  | `top_k` | keeps only the k most probable tokens | a blunt cap on the long tail |
+  | `top_p` (nucleus) | keeps the smallest set of top tokens whose probabilities add up to p | adapts to how confident the model is |
+  | `min_p` | keeps tokens with probability at least `min_p × p_max` | scales the cut-off with the top token; robust at higher temperatures |
+
+  **Repetition penalties** (frequency, presence) lower the logits of tokens already used. **Stop sequences** end
+  generation when a string appears (for example `"\n\n###"`). **Logprobs**, where the API returns them, give the
+  log-probability of each chosen token and its alternatives: useful for confidence signals (M3) and for debugging.
+
+  {{diagram:decode-loop}}
+
+  Not every model accepts every knob. Reasoning models often fix sampling internally and expose an effort or
+  thinking setting instead (lesson 1.5); check each provider's API reference before you rely on a parameter.
+
+  ### Why output varies even at temperature 0
+
+  Setting temperature to 0 (greedy) or fixing a **seed** makes output *mostly* repeatable, not guaranteed. On a
+  server your request is batched with other people's; batch size changes the order of floating-point additions in
+  the GPU kernels, which changes the last bits of the logits; when two candidates are nearly tied, the winner can
+  flip, and every later token can differ. Mixture-of-experts routing can amplify this. Providers also update
+  model snapshots. Treat model output as non-deterministic in tests: record responses as fixtures (M2) and grade
+  with checks that tolerate wording changes (M10).
+
+  ### Constrained decoding: the basis of structured outputs
+
+  If you only allow tokens that keep the output valid against a **grammar** (a JSON Schema, a regular expression
+  or a context-free grammar), you can guarantee its shape. At each step the decoder masks every token that would
+  break the grammar, then samples from the rest. This is how strict structured outputs and local `format` options
+  work; M3 builds on it. Constraints guarantee *syntax*, not *truth*: a schema-valid booking request can still
+  contain a wrong date.
+
+  {{widget:sampling}}
+
+  In the sampling playground, the distributions are real next-token probabilities recorded from a small open
+  model. Move the sliders and try the tasks: for example, find a top-p that allows exactly three candidates, or a
+  temperature at which the top token's probability falls below 50%.
+diagrams:
+  - id: decode-loop
+    title: One decoding step
+    alt: >-
+      The prompt tokens go to the model, which produces logits for every vocabulary entry. Temperature rescales
+      them, top-k, top-p or min-p filters remove unlikely tokens, an optional grammar mask removes tokens that would
+      break a schema, and a sampler picks one token, which is appended to the input for the next step.
+    type: flow
+    direction: lr
+    nodes:
+      - {id: ctx, label: Prompt + tokens so far, icon: doc}
+      - {id: model, label: Model forward pass, icon: model, sub: logits for every token}
+      - {id: temp, label: Temperature, icon: chart}
+      - {id: filt, label: "top-k / top-p / min-p", icon: code}
+      - {id: gram, label: Grammar mask (optional), icon: guard}
+      - {id: pick, label: Sample or argmax, icon: check}
+    edges:
+      - {from: ctx, to: model}
+      - {from: model, to: temp}
+      - {from: temp, to: filt}
+      - {from: filt, to: gram}
+      - {from: gram, to: pick}
+      - {from: pick, to: ctx, label: append token, style: dashed}
+example:
+  intro: |
+    We take the real next-token distribution of {{model:hf.small}} for one Pravah sentence and reshape it with
+    each setting. For every setting the script prints how many candidate tokens remain and the top six with their
+    probabilities, then draws ten samples at temperature 1 with a fixed seed. Runs on CPU in about 20 seconds.
+  tabs:
+    - id: sampling
+      label: Sampling on real logits
+      lang: python
+      file: sampling.py
+      run: python
+      deterministic: true
+      timeout: 300
+      code: |
+        import torch
+        from transformers import AutoModelForCausalLM, AutoTokenizer
+
+        name = "{{model:hf.small}}"
+        tok = AutoTokenizer.from_pretrained(name)
+        model = AutoModelForCausalLM.from_pretrained(name, dtype=torch.float32).eval()
+        prompt = "To stop water entering the charging port during the monsoon, always"
+        with torch.no_grad():
+            logits = model(tok(prompt, return_tensors="pt")["input_ids"]).logits[0, -1]
+
+        def show(title, probs):
+            kept = int((probs > 0).sum())
+            top = torch.topk(probs, min(6, kept))
+            pieces = ", ".join(f"{tok.decode([int(i)])!r} {p:.3f}" for p, i in zip(top.values, top.indices))
+            print(f"{title:<12} kept {kept:>6} | {pieces}")
+
+        def masked(keep):
+            return torch.softmax(torch.where(keep, logits, torch.tensor(float("-inf"))), -1)
+
+        p = torch.softmax(logits, -1)
+        show("T=1.0", p)
+        show("T=0.5", torch.softmax(logits / 0.5, -1))
+        show("T=1.5", torch.softmax(logits / 1.5, -1))
+        show("top-k 3", masked(logits >= torch.topk(logits, 3).values[-1]))
+        sorted_p, order = torch.sort(p, descending=True)
+        nucleus = torch.zeros_like(p, dtype=torch.bool)
+        nucleus[order[(torch.cumsum(sorted_p, 0) - sorted_p) < 0.5]] = True
+        show("top-p 0.5", masked(nucleus))
+        show("min-p 0.1", masked(p >= 0.1 * p.max()))
+
+        g = torch.Generator().manual_seed(7)
+        draws = torch.multinomial(p, 10, replacement=True, generator=g)
+        print("10 samples at T=1:", [tok.decode([int(i)]) for i in draws])
+        print("greedy:", repr(tok.decode([int(torch.argmax(logits))])))
+  after: |
+    The raw distribution is flat: the top token " use" has only 0.187 and the vocabulary's 248,320 rows all keep
+    some probability. Temperature 0.5 sharpens it (" use" rises to 0.590); 1.5 flattens it so even the favourite is
+    only 0.052. Top-k 3 keeps " use", " ensure" and " check" and renormalises them. Top-p 0.5 and min-p 0.1 both keep
+    seven candidates here, but they would differ on a more confident distribution: top-p adapts to the shape, min-p
+    scales with the top token. Now look at the ten unfiltered samples: only one of them (" ensure") is among the top
+    three, and words like " repeat" and " lock" come from deep in the tail. That long tail is why production settings
+    combine a moderate temperature with top-p or min-p, and why extraction tasks use temperature 0.
+tryit:
+  - id: predict-temp
+    type: predict
+    prompt: |
+      Logits for three candidate tokens are 2.0, 1.0 and 0.0. Without computing exactly: what happens to the top
+      token's probability when you change temperature from 1.0 to 0.5?
+    options:
+      - text: It rises
+        why: Correct. Dividing logits by 0.5 doubles the gaps, so softmax concentrates on the top token (about 0.67 → 0.87).
+      - text: It falls
+        why: That happens when temperature rises above 1.
+      - text: It stays the same
+        why: Temperature changes the relative gaps between logits, so probabilities change.
+    answer: 0
+    reveal: |
+      At T = 1 the probabilities are about 0.665, 0.245 and 0.090; at T = 0.5 the logits become 4, 2 and 0, giving
+      about 0.867, 0.117 and 0.016.
+  - id: settings
+    type: choose
+    prompt: |
+      Pravah Mitra extracts a `ServiceRequest` JSON from customer emails. Which decoding setup fits best?
+    options:
+      - text: Temperature 0 (or near 0), a schema-constrained structured output, and validation in code.
+        why: Correct. Extraction needs consistent, valid output; constraints guarantee syntax and code checks the content.
+      - text: Temperature 1.2 with top-p 0.95 for creativity.
+        why: Creativity is the opposite of what extraction needs; it raises the chance of invented fields.
+      - text: Greedy decoding with no schema, then a regular expression to find the JSON.
+        why: Without constraints the output can be malformed; regex rescue is fragile.
+    answer: 0
+    reveal: |
+      Low temperature reduces variance; the schema guarantees shape; validation (M3) catches values that are
+      well-formed but wrong.
+  - id: nondeterminism
+    type: selfcheck
+    prompt: |
+      A colleague says: "Our tests call the model at temperature 0 with a seed, so expected outputs never change."
+      Explain in three or four sentences why this is risky and what you would do instead.
+    checklist:
+      - Mentions batching and floating-point non-associativity on GPUs changing logits slightly
+      - Mentions near-ties flipping and later tokens diverging
+      - Mentions provider model or snapshot updates
+      - Proposes recorded fixtures for unit tests and tolerant graders or evals for behaviour
+    model_answer: |
+      Temperature 0 and a seed make outputs mostly repeatable, but server-side batching changes the order of
+      floating-point operations, which perturbs logits; when two tokens are nearly tied the choice can flip and the
+      rest of the answer changes. Providers also update snapshots. I would record responses as fixtures for unit
+      tests, pin model versions, and test behaviour with graders that check meaning, schema and key fields rather than
+      exact strings.
+    reveal: |
+      This is why the course's labs replay recorded responses offline and use evaluation metrics, not string equality,
+      for live runs.
+mistakes:
+  - mistake: Using high temperature for extraction, classification or tool arguments.
+    fix: Use temperature 0 to 0.3 and schema constraints; reserve higher temperatures for drafting text a human reviews.
+  - mistake: Setting both a very low temperature and an aggressive top-p, then wondering why output is bland or truncated.
+    fix: Tune one knob at a time against a small evaluation set, and keep provider defaults unless you have evidence.
+  - mistake: Asserting exact output strings in tests.
+    fix: Replay recorded fixtures for unit tests; evaluate live behaviour with tolerant graders (M10).
+  - mistake: Believing structured outputs guarantee correct values.
+    fix: Constraints guarantee shape only; validate values in code and measure field accuracy.
+  - mistake: Sending sampling parameters a reasoning model ignores or rejects.
+    fix: Check the model's API reference; reasoning models often take an effort setting instead.
+production: |
+  Pick decoding settings per task and version them with the prompt. For Pravah Mitra: extraction and routing at
+  temperature 0 with schema constraints; customer-facing answers at a moderate temperature with top-p, grounded in
+  retrieved text; brainstorming internal FAQ phrasings at higher temperature, reviewed by a person.
+
+  Expect variance and design for it. Record a sample of production outputs, run your evaluation set several times
+  when you compare prompts (M10 covers paired comparisons and confidence intervals), and alert on drift in output
+  length or refusal rate after provider updates.
+
+  Logprobs, where available, are cheap uncertainty signals: a low top-token probability on a field value is a good
+  trigger for a second check or a human review. Stop sequences and maximum output tokens are cost controls: they
+  cap how much you pay when a model rambles.
+deeper: |
+  - **Why min-p helps at high temperature.** As temperature rises, top-p's nucleus grows to include junk; min-p ties
+    the cut-off to the top token's probability, so a confident step keeps few candidates and an uncertain step keeps
+    many.
+  - **Beam search.** Keeps several partial sequences and extends the best; common in translation, rare for chat
+    because it favours bland, short outputs.
+  - **Speculative decoding.** A small draft model proposes several tokens and the large model verifies them in one
+    pass; the output distribution is unchanged, only faster (M12).
+  - **Grammar engines.** Constrained decoding compiles a schema or grammar into a token-level automaton; the cost is
+    a little latency per token and occasional quality loss when the grammar forces awkward tokenisations.
+interview:
+  answer: |
+    The model outputs logits for every token; softmax turns them into probabilities. Greedy decoding takes the top
+    token; sampling draws from the distribution after reshaping it: temperature sharpens or flattens it, top-k keeps a
+    fixed number of candidates, top-p keeps the smallest set covering probability p, and min-p keeps tokens above a
+    fraction of the top one. Temperature zero is not fully deterministic on servers, because batching changes
+    floating-point arithmetic and near-ties can flip. For extraction I use temperature near zero with
+    schema-constrained decoding and validate values in code; for drafting I use moderate temperature with top-p.
+  followups:
+    - q: How do temperature and top-p interact?
+      a: Temperature reshapes the distribution first; top-p then cuts the tail of the reshaped distribution, so a high temperature with top-p still admits more candidates than a low one.
+    - q: How do structured outputs guarantee valid JSON?
+      a: The decoder masks tokens that would violate the schema's grammar at each step, so only valid continuations can be sampled; values can still be wrong.
+recall:
+  line: Temperature reshapes, top-k/top-p/min-p filter, constraints mask; temperature 0 is mostly, not perfectly, repeatable.
+  cards:
+    - front: What does top-p (nucleus) sampling keep?
+      back: The smallest set of most-probable tokens whose probabilities add up to at least p, renormalised.
+    - front: Why can output differ at temperature 0?
+      back: Server batching changes floating-point operation order, perturbing logits; near-ties flip and later tokens diverge. Snapshots also change.
+    - front: What does constrained decoding guarantee?
+      back: That output matches a grammar or schema (syntax), not that the values are correct.
+quick:
+  - id: m01-l4-k1
+    type: single
+    q: Which setting keeps tokens whose probability is at least a fraction of the top token's probability?
+    options:
+      - text: min-p
+        why: Correct.
+      - text: top-k
+        why: Top-k keeps a fixed number of tokens.
+      - text: Presence penalty
+        why: Penalties lower logits of tokens already used.
+    answer: 0
+  - id: m01-l4-k2
+    type: multi
+    q: Which settings suit a customer-facing extraction task? (Choose all that apply.)
+    options:
+      - text: Temperature 0 or close to it
+        why: Correct. Low variance for consistent fields.
+      - text: A JSON Schema constraint
+        why: Correct. Guarantees the shape.
+      - text: Temperature 1.5
+        why: Raises the chance of invented values.
+      - text: A maximum output token limit
+        why: Correct. Caps cost and runaway output.
+    answer: [0, 1, 3]
+  - id: m01-l4-k3
+    type: short
+    q: What is the decoding strategy that always takes the most probable next token called?
+    accept: [greedy, greedy decoding, argmax]
+    why: Greedy decoding (argmax) at every step.
+refs:
+  - title: "Holtzman et al., The Curious Case of Neural Text Degeneration (nucleus sampling)"
+    url: https://arxiv.org/abs/1904.09751
+  - title: Hugging Face, Generation strategies
+    url: https://huggingface.co/docs/transformers/generation_strategies
+  - title: "Nguyen et al., Turning Up the Heat: Min-p Sampling"
+    url: https://arxiv.org/abs/2407.01082

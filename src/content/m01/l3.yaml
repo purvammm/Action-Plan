@@ -1,0 +1,283 @@
+id: m01-l3
+num: "1.3"
+title: How models are made
+minutes: 60
+label: High priority
+prereqs: [m01-l2]
+summary: Pre-training on next-token loss, post-training with SFT, RLHF, DPO and verifiable-reward RL, safety training and model specs, distillation, and why models hallucinate.
+simple: |
+  A model is first trained to predict the next token across a huge amount of text; this gives it language and
+  broad knowledge, frozen at a cut-off date. It is then taught to follow instructions and to prefer helpful,
+  safe answers, using examples and human or automatic feedback. Nothing in this process makes the model know
+  what it does not know, which is why it can state wrong things confidently.
+analogy:
+  text: |
+    Pre-training is like a new service adviser reading every manual, forum post and repair log in the country
+    for years. Post-training is the induction at Pravah: shadowing senior advisers (examples), getting feedback on
+    which reply was better (preferences), and practising on cases with known right answers (verifiable rewards).
+  limit: |
+    A human adviser can say "let me check" and look things up; a model only does that if it was trained to and is
+    given a tool, otherwise it produces the most plausible continuation.
+how: |
+  ### Pre-training: next-token loss at scale
+
+  Pre-training minimises **cross-entropy loss**: for every position in trillions of tokens of text and code, the
+  model is penalised by `−log p(true next token)`. Lower loss means the model assigns more probability to what
+  actually came next; **perplexity**, `exp(loss)`, is the effective number of choices it hesitates between. The
+  worked example measures this on real sentences. The mixture of training data (web text, books, code,
+  multilingual data, synthetic data) shapes what the model is good at, including how well it handles Hindi.
+  Training stops at a **knowledge cut-off**: anything after it is unknown unless you supply it in the prompt
+  (retrieval, M5) or the provider adds tools such as web search.
+
+  ### Post-training: from a text predictor to an assistant
+
+  A pre-trained model continues text; it does not follow instructions reliably. Post-training adds layers:
+
+  1. **Supervised fine-tuning (SFT).** Train on curated prompt–response pairs in the chat template, so the model
+     learns the assistant format and style.
+  2. **RLHF (reinforcement learning from human feedback).** Humans rank pairs of responses; a **reward model** is
+     trained to predict those preferences; the assistant is then optimised (classically with PPO) to earn higher
+     reward while a KL penalty keeps it close to the SFT model, so it does not drift into reward hacking.
+  3. **DPO (direct preference optimisation).** Skips the separate reward model: it optimises a loss computed
+     directly from the log-probabilities of chosen and rejected answers under the model and a frozen reference.
+     Cheaper and more stable; widely used for open models (M12 runs a small DPO).
+  4. **RL with verifiable rewards (RLVR).** For maths, code and tool use, a program can check the answer (tests
+     pass, result matches). Methods such as **GRPO** sample several answers per prompt and push the model towards
+     the ones that score above the group average. This is how today's reasoning models learn long, self-checking
+     chains of thought (lesson 1.5).
+
+  {{diagram:training-stages}}
+
+  ### Safety training and model specs
+
+  Providers also train refusals and safe completions, often guided by a written **model spec** or constitution
+  describing priorities (follow the developer's instructions, refuse clearly harmful requests, be honest about
+  uncertainty). This training reduces risk but does not make a model a security boundary: M11 shows how prompt
+  injection still steers it. When a model refuses something legitimate for Pravah (for example, an explanation
+  of battery fire risks), that is **over-refusal**, a quality bug you measure like any other.
+
+  ### Distillation
+
+  **Distillation** trains a small "student" model on outputs (or probabilities) of a large "teacher". Many small
+  open and low-cost hosted models are built this way. For you it is a product option (M12): generate labelled
+  data with a strong model, then tune a small model for one narrow job, within the teacher's licence terms.
+
+  ### Why models hallucinate
+
+  A **hallucination** is a fluent, confident statement that is false or unsupported. It follows from the
+  training: the objective rewards the most plausible continuation, not the true one, and most evaluations score
+  a guess higher than "I don't know", so models learn to guess. Rare facts (a specific warranty clause, a part
+  price) are exactly where plausibility and truth diverge. Mitigations are engineering, not hope: ground answers
+  in retrieved documents with citations (M5), allow and reward "not in the documents", constrain outputs with
+  schemas (M3), check claims automatically (M6, M10), and keep critical numbers in code and databases rather than
+  in the model's memory.
+
+  > [!WATCH]
+  > Hallucination is not solved by a better prompt alone. Measure it on your own questions, slice by type (prices,
+  > dates, policies), and design the product so a wrong answer is caught before it reaches a customer.
+diagrams:
+  - id: training-stages
+    title: From raw text to an assistant
+    alt: >-
+      A left-to-right pipeline: pre-training on trillions of tokens with next-token loss produces a base model;
+      supervised fine-tuning on chat examples produces an instruction model; preference optimisation with RLHF or
+      DPO and reinforcement learning with verifiable rewards such as GRPO produce the assistant; safety training and
+      a model spec shape refusals; distillation can transfer the result to a smaller model.
+    type: flow
+    direction: lr
+    nodes:
+      - {id: pre, label: Pre-training, icon: doc, sub: next-token loss}
+      - {id: sft, label: SFT, icon: user, sub: chat examples}
+      - {id: pref, label: RLHF or DPO, icon: chart, sub: preferences}
+      - {id: rl, label: RL with verifiable rewards, icon: check, sub: "GRPO: tests, maths"}
+      - {id: safe, label: Safety training, icon: guard, sub: model spec}
+      - {id: small, label: Distilled small model, icon: model}
+    edges:
+      - {from: pre, to: sft}
+      - {from: sft, to: pref}
+      - {from: pref, to: rl}
+      - {from: rl, to: safe}
+      - {from: safe, to: small, label: distil, style: dotted}
+example:
+  intro: |
+    We measure the pre-training objective directly. The script loads the small open model {{model:hf.small}} on
+    CPU, computes its mean next-token loss and perplexity on three sentences (two about Indian geography, one about
+    a fictional Pravah scooter), then computes one DPO loss from a pair of sequence log-probabilities. It needs
+    `torch` and `transformers` and takes about 20 seconds after the first download.
+  tabs:
+    - id: loss
+      label: Next-token loss and DPO
+      lang: python
+      file: training_losses.py
+      run: python
+      deterministic: true
+      timeout: 300
+      code: |
+        import math
+        import torch
+        from transformers import AutoModelForCausalLM, AutoTokenizer
+
+        name = "{{model:hf.small}}"
+        tok = AutoTokenizer.from_pretrained(name)
+        model = AutoModelForCausalLM.from_pretrained(name, dtype=torch.float32).eval()
+
+        def nll(text):
+            ids = tok(text, return_tensors="pt")["input_ids"]
+            with torch.no_grad():
+                loss = model(ids, labels=ids).loss.item()  # mean cross-entropy of each next token
+            return loss, ids.shape[1]
+
+        for text in ["The capital of India is New Delhi.",
+                     "The capital of India is Mumbai.",
+                     "Pravah Swift Pro scooters show error E-17 when water reaches the charging port."]:
+            loss, n = nll(text)
+            print(f"loss {loss:5.2f}  perplexity {math.exp(loss):7.1f}  tokens {n:2}  | {text}")
+
+        # DPO loss for one preference pair, from sequence log-probabilities
+        beta = 0.1
+        pol_chosen, pol_rejected = -42.0, -47.5   # under the model being trained
+        ref_chosen, ref_rejected = -44.0, -46.0   # under the frozen reference model
+        margin = beta * ((pol_chosen - ref_chosen) - (pol_rejected - ref_rejected))
+        dpo = -math.log(1 / (1 + math.exp(-margin)))
+        print(f"DPO margin {margin:.2f} -> loss {dpo:.3f} "
+              "(lower when the chosen answer gains probability relative to the reference)")
+  after: |
+    The model finds the true sentence more predictable (perplexity 14.5) than the false one (26.5): the training
+    objective has pushed probability towards facts that appear often in text. The Pravah sentence scores 278: it is
+    about a fictional product the model has never seen, so every specific detail is a surprise. This is the gap
+    hallucination lives in. Ask the model about Pravah's E-17 rule and it has no stored fact, only plausible
+    continuations; retrieval has to supply the truth. In the DPO line, the chosen answer gained 2 nats of
+    log-probability against the reference while the rejected one lost 1.5, giving a positive margin and a loss of
+    0.533, below the 0.693 of an untrained pair (margin 0). Training lowers the loss by widening that gap.
+tryit:
+  - id: stages
+    type: order
+    prompt: Put the usual training stages of a modern assistant model in order.
+    items:
+      - Pre-training on next-token loss
+      - Supervised fine-tuning on chat examples
+      - Preference optimisation (RLHF or DPO)
+      - Reinforcement learning with verifiable rewards for reasoning
+    reveal: |
+      Pre-training gives knowledge and language; SFT gives the assistant format; preference optimisation aligns
+      tone and helpfulness; verifiable-reward RL (for example GRPO) trains long reasoning on checkable tasks. Real
+      pipelines interleave and repeat stages, and safety training runs through the post-training phases.
+  - id: hallucinate
+    type: choose
+    prompt: |
+      Pravah Mitra invented a warranty clause during testing. Which change most directly reduces this for policy
+      questions?
+    options:
+      - text: Retrieve the current warranty sections, require citations, and allow and test a "not in the documents" answer.
+        why: Correct. It replaces guessing with grounded text and gives the model a sanctioned way to abstain.
+      - text: Raise the temperature so the model explores more answers.
+        why: Higher temperature makes unsupported continuations more likely, not less.
+      - text: Add "Do not hallucinate" to the system prompt.
+        why: Instructions help a little, but without the facts in context the model still has only plausible guesses.
+    answer: 0
+    reveal: |
+      Hallucination is a property of the training objective meeting missing information. Supply the information,
+      constrain the output, and measure (M5, M6, M10).
+  - id: ppl
+    type: numeric
+    prompt: |
+      A model's mean next-token loss on a test set is 2.3 (natural log). What is its perplexity? Round to one
+      decimal place.
+    answer: 9.97
+    tolerance: 0.01
+    reveal: |
+      Perplexity = exp(2.3) ≈ **9.97**: on average the model is as uncertain as if choosing among about ten equally
+      likely tokens.
+mistakes:
+  - mistake: Expecting a model to know facts after its knowledge cut-off, or private company facts at all.
+    fix: Supply current and private facts in the prompt through retrieval or tools, and cite them.
+  - mistake: Treating safety training as a security control.
+    fix: Enforce permissions, approvals and output checks in code (M11); safety training only lowers the odds of misuse.
+  - mistake: Confusing DPO with RLHF.
+    fix: RLHF trains a reward model and optimises against it with RL; DPO optimises a loss from preference pairs directly, with no separate reward model.
+  - mistake: Distilling from a provider's model without checking its terms.
+    fix: Read the licence and usage policy of the teacher before you generate training data with it (M12).
+production: |
+  Knowing how models are made explains behaviour you will debug. Models are fluent but uncalibrated on rare facts,
+  so Pravah Mitra must ground prices, policies and dates in retrieved documents and keep authoritative values in
+  systems of record. Models follow instructions because of SFT and preference training, which is also why a
+  well-written instruction inside a retrieved document can hijack them (M11).
+
+  When you choose models, read the model card for the knowledge cut-off, training-data notes, intended use and
+  licence. For open models, also check what post-training was done: a base model needs its own SFT before it
+  behaves like an assistant. Provider model specs explain refusal behaviour; keep a small over-refusal test set so
+  you notice when an upgrade starts declining legitimate battery-safety questions.
+
+  Finally, budget for evaluation: every claim that a new model "hallucinates less" has to be checked on your own
+  golden set (M10), because public benchmarks rarely contain your scooter's warranty rules.
+deeper: |
+  - **KL penalty.** RLHF adds `β · KL(policy ‖ reference)` to stop the policy exploiting reward-model flaws; DPO
+    builds the same constraint into its loss through the reference log-probabilities and β.
+  - **GRPO.** Group Relative Policy Optimisation samples a group of answers per prompt and uses each answer's
+    reward relative to the group mean as its advantage, so it needs no learned value function; it was introduced
+    in the DeepSeekMath paper.
+  - **Why guessing is rewarded.** If an evaluation gives one point for a correct answer and zero for both wrong
+    answers and abstentions, a model that always guesses scores higher than one that abstains when unsure.
+    Benchmarks that penalise confident errors push the other way.
+  - **Data contamination.** If benchmark questions leak into pre-training data, scores overstate ability; this is
+    one reason to build your own held-out golden set.
+interview:
+  answer: |
+    Pre-training minimises next-token cross-entropy over trillions of tokens, which gives language and broad
+    knowledge up to a cut-off. Supervised fine-tuning on chat examples teaches the assistant format. Preference
+    optimisation then aligns behaviour: RLHF trains a reward model on human rankings and optimises against it with a
+    KL penalty, while DPO learns directly from chosen-versus-rejected pairs without a separate reward model.
+    Reasoning models add reinforcement learning with verifiable rewards, such as GRPO on maths and code. None of this
+    teaches the model to know what it does not know, so for products like Pravah Mitra I ground facts with retrieval
+    and citations and measure hallucination directly.
+  followups:
+    - q: When would you choose DPO over RLHF for your own model?
+      a: When I have preference pairs and want a simpler, cheaper, more stable training run without maintaining a reward model; RL-based methods are worth it when rewards are verifiable or need exploration.
+    - q: Why do models hallucinate even after safety training?
+      a: The objective rewards plausible continuations and many evaluations reward guessing; without the fact in context there is nothing to retrieve, so the model produces a likely-sounding answer.
+recall:
+  line: Pre-training gives knowledge, SFT gives the format, RLHF or DPO give preferences, verifiable-reward RL gives reasoning; none gives self-knowledge.
+  cards:
+    - front: What does perplexity measure?
+      back: exp(mean next-token loss); roughly how many equally likely tokens the model is choosing between on average.
+    - front: How does DPO differ from RLHF?
+      back: DPO optimises a loss on chosen versus rejected answers using log-probabilities under the model and a frozen reference; RLHF trains a separate reward model and optimises against it with RL.
+    - front: Why do models hallucinate?
+      back: Training rewards plausible continuations and guessing over abstaining, so on rare or unseen facts the model produces confident, unsupported text.
+quick:
+  - id: m01-l3-k1
+    type: single
+    q: What is a knowledge cut-off?
+    options:
+      - text: The date after which the model's training data stops.
+        why: Correct. Later facts are unknown unless supplied in the prompt or via tools.
+      - text: The maximum number of tokens in the context window.
+        why: That is the context length.
+      - text: The point where the model stops generating.
+        why: That is a stop condition or maximum output length.
+    answer: 0
+  - id: m01-l3-k2
+    type: multi
+    q: Which are post-training methods? (Choose all that apply.)
+    options:
+      - text: Supervised fine-tuning on chat examples
+        why: Correct.
+      - text: Direct preference optimisation
+        why: Correct.
+      - text: Byte-pair encoding
+        why: That is how tokenisers are built, not a training stage.
+      - text: Reinforcement learning with verifiable rewards
+        why: Correct. Used for reasoning on checkable tasks.
+    answer: [0, 1, 3]
+  - id: m01-l3-k3
+    type: short
+    q: Which RL method samples a group of answers per prompt and scores each against the group average?
+    accept: [grpo, "group relative policy optimisation", "group relative policy optimization"]
+    why: GRPO, introduced in the DeepSeekMath paper.
+refs:
+  - title: "Ouyang et al., Training language models to follow instructions with human feedback (InstructGPT)"
+    url: https://arxiv.org/abs/2203.02155
+  - title: "Rafailov et al., Direct Preference Optimization"
+    url: https://arxiv.org/abs/2305.18290
+  - title: "Shao et al., DeepSeekMath (introduces GRPO)"
+    url: https://arxiv.org/abs/2402.03300

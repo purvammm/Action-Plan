@@ -1,0 +1,289 @@
+id: m01-l2
+num: "1.2"
+title: Embeddings, attention and the transformer
+minutes: 60
+label: Core
+prereqs: [m01-l1]
+summary: How a decoder-only transformer turns token IDs into next-token probabilities, why attention cost grows with context, and what mixture-of-experts and precision mean for memory.
+simple: |
+  Each token ID is turned into a list of numbers that represents it. The model then passes these lists
+  through many identical layers; in each one, every token looks back at the earlier tokens and borrows
+  information from the ones that matter. At the end, the model scores every token in its vocabulary as a
+  candidate for what comes next.
+analogy:
+  text: |
+    Picture a service-centre meeting where everyone holds a card with their role. Each person, in turn,
+    asks a question ("who here knows about batteries?"), checks every earlier speaker's card for a match,
+    and takes notes mostly from the best matches. After many rounds of this, the last person in the room
+    knows enough to guess the next word of the conversation.
+  limit: |
+    Real attention happens for every position at once, with dozens of "questions" per layer, and the
+    "cards" are learned vectors with no human-readable meaning.
+how: |
+  ### Token embeddings and positions
+
+  The first layer is a lookup table: token ID `i` selects row `i` of an **embedding matrix** of shape
+  `vocabulary × d_model`. With a vocabulary of about 248,000 and `d_model = 1,024` (the small open model
+  used in this module), that one table holds about 254 million numbers. The model also needs to know
+  *where* each token sits. Most current models use **RoPE** (rotary position embeddings): instead of
+  adding a position vector, they rotate pairs of query and key dimensions by an angle that grows with
+  position, so the dot product between two tokens depends on their relative distance.
+
+  ### Self-attention: queries, keys and values
+
+  In each attention layer, every token's vector is multiplied by three learned matrices to give a
+  **query** (what am I looking for?), a **key** (what do I contain?) and a **value** (what will I pass on?).
+  The model scores each query against every key with a scaled dot product, `Q·Kᵀ / √d`, applies a
+  **causal mask** so a token cannot see later tokens, turns each row of scores into weights with
+  **softmax**, and mixes the value vectors with those weights. The worked example computes exactly this
+  for four tokens; the weights it printed are drawn here:
+
+  {{diagram:attn-grid}}
+
+  **Multi-head attention** runs several of these in parallel with different matrices (8 query heads in
+  the small model), so one head can track subject–verb agreement while another tracks the error code.
+  Many models share keys and values across groups of query heads (**grouped-query attention**; the small
+  model has 2 key-value heads for its 8 query heads) to shrink the KV cache you will meet in lesson 1.4.
+
+  ### Why attention cost grows with context
+
+  For a context of `n` tokens, each head in each layer computes `n × n` scores. Doubling the context
+  quadruples that work: 1,000 tokens means 1 million scores per head per layer, 128,000 tokens means 16
+  billion. Prefill on a long prompt is therefore expensive in compute, and keeping every past key and value
+  in memory is expensive in GPU RAM. Architectures attack this from both sides: **grouped-query
+  attention** shares keys and values; **sliding-window** layers attend only to recent tokens; and
+  **linear-attention** layers keep a fixed-size state instead of every past token. The small model in this
+  module mixes them: {{fact:m01.qwen35.layers}}.
+
+  ### The rest of the block: MLP and the residual stream
+
+  After attention, each token passes through an **MLP** (a two-layer feed-forward network applied to each
+  position separately), which holds much of the model's stored knowledge. Both sub-layers *add* their output
+  back to the token's running vector, the **residual stream**, with normalisation before each sub-layer.
+  Stacking 24 to 100+ such blocks gives a decoder-only transformer.
+
+  {{diagram:block-stack}}
+
+  ### From the last vector to the next token
+
+  The final vector of the last position is multiplied by an output matrix (often the transpose of the
+  embedding table) to give one **logit** per vocabulary entry. **Softmax** turns logits into probabilities;
+  lesson 1.4 covers how you sample from them. Training (lesson 1.3) adjusts every matrix so that the
+  probability of the true next token rises: **next-token prediction**.
+
+  ### Mixture-of-experts and memory per parameter
+
+  A **mixture-of-experts** (MoE) model replaces each MLP with many expert MLPs and a router that sends each
+  token to a few of them. A model described as "35B-A3B" has 35 billion **total** parameters (all must be
+  held in memory) but only about 3 billion **active** per token (which sets compute per token). MoE models
+  are cheap to run per token but still need the memory of their full size.
+
+  Memory for weights is parameters × bytes per parameter: 4 bytes in float32, 2 in bfloat16 or float16, 1
+  in 8-bit formats and about 0.5 to 0.6 in 4-bit formats (M12). A 4-billion-parameter model needs about
+  8 GB in bfloat16 but about 2.5 GB at 4 bits, which is why the 8 GB laptop in this course runs a quantised
+  {{model:local.small}}.
+
+  > [!SIMPLIFIED]
+  > Real blocks also include normalisation layers, biases or their absence, gating in the MLP (SwiGLU) and,
+  > in hybrid models, linear-attention variants. The flow of information is the same.
+diagrams:
+  - id: attn-grid
+    title: Causal attention weights from the worked example
+    alt: >-
+      A four by four grid of attention weights for the tokens My, battery, is, hot. Row My attends only to
+      itself (1.0). Row battery gives 0.53 to My and 0.47 to itself. Row is gives 0.21, 0.49 and 0.29 to My,
+      battery and is. Row hot gives 0.27, 0.35, 0.16 and 0.22. Cells above the diagonal are zero because of
+      the causal mask.
+    type: grid
+    rows: [My, battery, is, hot]
+    cols: [My, battery, is, hot]
+    values:
+      - [1.0, 0.0, 0.0, 0.0]
+      - [0.53, 0.47, 0.0, 0.0]
+      - [0.21, 0.49, 0.29, 0.0]
+      - [0.27, 0.35, 0.16, 0.22]
+    caption: Rows are queries, columns are keys; the upper triangle is masked.
+  - id: block-stack
+    title: One decoder-only transformer, bottom to top
+    alt: >-
+      A stack from bottom to top: token IDs, embedding lookup with positions, then a block of attention and
+      MLP repeated N times with residual additions, then final normalisation and the output projection to
+      logits, then softmax to next-token probabilities. Shown top to bottom in the diagram.
+    type: stack
+    layers:
+      - {label: Softmax → next-token probabilities, tone: accent}
+      - {label: Output projection → one logit per vocabulary entry}
+      - {label: "× N blocks: attention + MLP, each added to the residual stream", sub: "24 blocks in the small model; 6 of them full attention", tone: muted}
+      - {label: Embedding lookup + positions (RoPE inside attention)}
+      - {label: Token IDs from the tokeniser, tone: muted}
+example:
+  intro: |
+    Self-attention is a few lines of NumPy. The script builds random embeddings for four tokens, projects
+    them into queries, keys and values for one head, applies the causal mask and softmax, and prints the
+    weights. Then it prints how many query-key scores one head needs at three context lengths. Seeds make
+    the numbers reproducible; in a trained model the matrices are learned, not random.
+  tabs:
+    - id: attention
+      label: Attention in NumPy
+      lang: python
+      file: attention.py
+      run: python
+      deterministic: true
+      code: |
+        import numpy as np
+
+        rng = np.random.default_rng(7)
+        tokens = ["My", "battery", "is", "hot"]
+        d_model, d_head = 8, 4
+        X = rng.normal(size=(len(tokens), d_model))            # token embeddings (+ position)
+        Wq, Wk, Wv = (rng.normal(size=(d_model, d_head)) / np.sqrt(d_model) for _ in range(3))
+        Q, K, V = X @ Wq, X @ Wk, X @ Wv
+
+        scores = Q @ K.T / np.sqrt(d_head)                      # query-key match scores
+        mask = np.triu(np.ones_like(scores), k=1).astype(bool)  # causal: no peeking ahead
+        scores[mask] = -np.inf
+        weights = np.exp(scores - scores.max(axis=1, keepdims=True))
+        weights /= weights.sum(axis=1, keepdims=True)           # softmax per row
+        out = weights @ V                                        # weighted mix of values
+
+        np.set_printoptions(precision=2, suppress=True)
+        print("attention weights (row = query token, columns = keys it can see)")
+        for t, row in zip(tokens, weights):
+            print(f"{t:>8}", row)
+        print("output shape:", out.shape, "| each row sums to", weights.sum(axis=1).round(6))
+        for n in (1_000, 8_000, 128_000):
+            print(f"n={n:>7,}: {n * n / 1e6:>10,.0f} million query-key scores per head per layer")
+  after: |
+    Each row is a probability distribution over the tokens that query may see: "My" can only attend to
+    itself; "battery" splits its attention 0.53 to 0.47 between "My" and itself; "hot" spreads attention over
+    all four. The output keeps one 4-number vector per token: a mixture of value vectors. The last three lines
+    are the scaling problem in numbers: going from 8,000 to 128,000 tokens multiplies the score matrix by 256,
+    from 64 million to 16,384 million entries per head per layer. That is why long prompts are slow to prefill
+    and why architectures add linear-attention or sliding-window layers.
+tryit:
+  - id: memory
+    type: numeric
+    prompt: |
+      A dense model has 12 billion parameters. How many GB of memory do its weights need in bfloat16
+      (2 bytes per parameter)? Use 1 GB = 10⁹ bytes.
+    answer: 24
+    tolerance: 0.01
+    unit: GB
+    reveal: |
+      12 × 10⁹ × 2 bytes = **24 GB**, before the KV cache and activations. At 4 bits (about 0.55 bytes per
+      parameter including scales) it drops to roughly 6.6 GB, which is why 12-billion-parameter models run on
+      16 GB laptops only when quantised.
+  - id: moe
+    type: choose
+    prompt: |
+      A model is described as 35B total, 3B active (mixture-of-experts). Which statement is right?
+    options:
+      - text: It needs memory for all 35B parameters, but compute per token is closer to a 3B dense model.
+        why: Correct. Every expert must be loaded; the router uses only a few per token.
+      - text: It needs memory for only 3B parameters.
+        why: All experts must be in memory because any token may be routed to any expert.
+      - text: It is as slow as a 35B dense model per token.
+        why: Only the active experts run for each token, so compute is much lower.
+    answer: 0
+    reveal: |
+      MoE trades memory for speed: good tokens-per-second for its quality, but it still needs the RAM or VRAM of
+      its total size.
+  - id: fill-attn
+    type: fill
+    prompt: Complete the scaled dot-product attention line.
+    code: |
+      weights = softmax( Q @ K.T / ____ )
+      output  = weights @ ____
+    blanks:
+      - ["np.sqrt(d_head)", "sqrt(d_head)", "np.sqrt(d_k)", "sqrt(d_k)", "math.sqrt(d_head)", "d_head ** 0.5"]
+      - ["V", "v", "values"]
+    reveal: |
+      Scores are divided by √d to keep softmax from saturating, and the weights then mix the **value** vectors.
+mistakes:
+  - mistake: Thinking attention looks up facts from a database.
+    fix: Attention only mixes information already in the context; stored knowledge lives in the weights (largely the MLPs).
+  - mistake: Treating a mixture-of-experts model's active parameter count as its memory requirement.
+    fix: Budget memory for total parameters; use active parameters to estimate compute per token.
+  - mistake: Assuming a longer context window is free.
+    fix: Prefill cost grows with context length and the KV cache grows linearly with it; measure latency at your real prompt sizes.
+  - mistake: Forgetting the causal mask when reasoning about what a token can "see".
+    fix: In a decoder-only model each position attends only to itself and earlier positions.
+production: |
+  You rarely implement attention yourself, but its cost model drives everyday decisions. Prompt length sets
+  prefill time and therefore time to first token; for Pravah Mitra a 6,000-token RAG prompt is noticeably slower
+  to start streaming than a 1,500-token one, so retrieval quality (fewer, better chunks) is also a latency win.
+
+  Memory per parameter decides where a model can run. A bfloat16 model needs about twice its parameter count in
+  GB; serving many users also needs room for the KV cache (lesson 1.4 and M12). When you pick an open model for a
+  laptop, a T4 or a server, start from this arithmetic and then measure.
+
+  For mixture-of-experts models, check the provider's or model card's total and active parameters: they explain
+  why a model can be fast and cheap per token yet impossible to fit on your GPU.
+deeper: |
+  - **Why √d?** Dot products of random vectors grow with dimension; dividing by √d keeps their variance near 1,
+    so softmax does not collapse onto one key early in training.
+  - **RoPE details.** Pairs of dimensions are rotated by angles `position × θᵢ` with frequencies θᵢ spread
+    geometrically; the dot product of a rotated query and key depends on their relative position. Context-
+    extension methods rescale these frequencies.
+  - **Linear attention.** Gated-DeltaNet-style layers keep a fixed-size matrix state updated per token, so their
+    cost and memory do not grow with context, at some loss of exact recall; hybrids keep a few full-attention
+    layers for precise look-ups. The small open model in this module uses three linear layers for each full one.
+  - **The residual stream as a bus.** Interpretability work treats the residual stream as a shared channel that
+    layers read from and write to; it is why skipping or pruning a few layers often degrades models gracefully.
+interview:
+  answer: |
+    Each token ID becomes an embedding vector. In every layer, each token produces a query, a key and a value;
+    the query is scored against the keys of itself and earlier tokens with a scaled dot product, softmax turns the
+    scores into weights, and the output is a weighted mix of values. Several heads do this in parallel, an MLP
+    follows, and both add into the residual stream. The final vector is projected to one logit per vocabulary
+    entry. Attention cost grows with the square of context length, and keeping keys and values grows memory
+    linearly, which is why long prompts are slow to prefill and why models use grouped-query or linear attention.
+  followups:
+    - q: What is grouped-query attention and why does it matter in serving?
+      a: Several query heads share one key-value head, which shrinks the KV cache per token, so more concurrent requests and longer contexts fit in GPU memory at a small quality cost.
+    - q: How does a mixture-of-experts model differ in cost?
+      a: A router activates a few expert MLPs per token, so compute per token is low relative to total size, but every expert must stay in memory.
+recall:
+  line: Attention mixes values weighted by softmax(QKᵀ/√d) under a causal mask; its cost grows with context squared.
+  cards:
+    - front: What do the query, key and value vectors do in self-attention?
+      back: The query is scored against keys to decide how much attention each earlier token gets; the values are mixed with those weights to produce the output.
+    - front: Why does prefill get much slower as prompts grow?
+      back: Full attention computes n × n query-key scores per head per layer, so doubling the context roughly quadruples that work.
+    - front: Total versus active parameters in a mixture-of-experts model?
+      back: Total parameters set memory (all experts are loaded); active parameters set compute per token.
+quick:
+  - id: m01-l2-k1
+    type: single
+    q: What does the causal mask do?
+    options:
+      - text: Stops each position from attending to later positions.
+        why: Correct. Decoder-only models predict the next token from the past only.
+      - text: Hides padding tokens from the loss.
+        why: That is a padding mask, a different mechanism.
+      - text: Removes low-probability tokens during sampling.
+        why: That is top-k or top-p filtering at inference (lesson 1.4).
+    answer: 0
+  - id: m01-l2-k2
+    type: single
+    q: A 4-billion-parameter dense model in bfloat16 needs roughly how much memory for its weights?
+    options:
+      - text: About 8 GB
+        why: Correct. Two bytes per parameter.
+      - text: About 4 GB
+        why: That would be one byte per parameter (an 8-bit format).
+      - text: About 16 GB
+        why: That would be float32.
+    answer: 0
+  - id: m01-l2-k3
+    type: short
+    q: What is the name of the running vector that each attention and MLP sub-layer adds its output to?
+    accept: [residual stream, "the residual stream", residual]
+    why: The residual stream carries each token's representation through the network.
+refs:
+  - title: "Vaswani et al., Attention Is All You Need"
+    url: https://arxiv.org/abs/1706.03762
+  - title: "Su et al., RoFormer: rotary position embedding"
+    url: https://arxiv.org/abs/2104.09864
+  - title: Hugging Face Transformers documentation
+    url: https://huggingface.co/docs/transformers/index

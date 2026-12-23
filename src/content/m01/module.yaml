@@ -1,0 +1,249 @@
+id: m01
+num: 1
+title: How LLMs work, for engineers
+phase: 1
+tagline: The mental model behind every later decision about cost, latency, context and quality.
+story: |
+  Pravah Electric wants an assistant, Pravah Mitra, to answer customers in English, Hindi and Hinglish and to book
+  service slots. Before choosing a model or writing a prompt, you need to predict what each choice does to the bill,
+  the response time and the answer quality. This module gives you that model of the machine, measured on Pravah's own
+  messages.
+intro: |
+  You will open the box. Text becomes tokens, tokens become vectors, attention mixes them across the context, and the
+  model scores every possible next token; a decoding rule picks one, and the loop repeats. Each step has an engineering
+  consequence: tokens set price and context use; prompt length sets prefill time; output length and thinking set total
+  latency; decoding settings set variance; training explains why models follow instructions and why they hallucinate.
+
+  Every number in this module was measured, on the course laptop, with a small open model ({{model:hf.small}}) and the
+  local model you will use throughout ({{model:local.small}}). The lab, "Inside the box", turns the worked examples into
+  a reproducible notebook: token counts in three languages across two tokenisers, top-10 next-token probabilities, and a
+  temperature and top-p sweep.
+
+  The module is deliberately about mechanisms, not maths for its own sake. If you want to train networks from scratch,
+  the Machine Learning and Deep Learning course goes deeper; here we stop at what you need to make and defend product
+  decisions.
+objectives:
+  - Explain how a tokeniser turns text into token IDs and measure the token cost of English, Hindi and Hinglish messages.
+  - Describe self-attention with queries, keys and values, and predict how context length affects compute and memory.
+  - Explain pre-training, SFT, RLHF, DPO and verifiable-reward RL, and why models hallucinate.
+  - Choose decoding settings per task and explain why outputs vary even at temperature 0.
+  - Decide when a reasoning model or a long context is worth its latency and cost, and test effective context.
+summary: |
+  | Step | What happens | Engineering consequence |
+  |---|---|---|
+  | Tokenise | Text → token IDs (byte-level BPE, WordPiece, SentencePiece); chat template adds special tokens | Price, context use and speed are all counted in tokens; Hindi can need 1.5–2× the tokens of English |
+  | Embed and attend | Each token's vector forms queries, keys, values; softmax(QKᵀ/√d) mixes values under a causal mask | Prefill compute grows with context squared; KV memory grows linearly |
+  | MLP and residual stream | Per-token feed-forward layers add stored knowledge to a running vector | Knowledge is frozen at the cut-off |
+  | Logits → next token | Softmax probabilities; greedy, temperature, top-k, top-p, min-p, penalties, stops | Low temperature and schemas for extraction; variance must be tested |
+  | Training | Pre-training (next-token loss) → SFT → RLHF or DPO → verifiable-reward RL (GRPO) → safety | Instructions are followed, facts are guessed; ground and measure |
+  | Reasoning and context | Thinking tokens billed as output; effective context shorter than advertised | Route by difficulty; retrieve instead of stuffing the window |
+
+  Rules of thumb you can defend: measure tokens per message per language; keep the stable prefix first for caching;
+  temperature 0 plus a schema for structured tasks; never assume temperature 0 is exactly repeatable; reasoning only where
+  accuracy needs it and you can afford the output tokens; test long-context recall at the depths you rely on.
+cheatsheets:
+  - id: cs-token-cost
+    title: Token and cost arithmetic
+    body: |
+      **Measured in this module** (one Pravah support message, `o200k_base` / Qwen3.5 tokeniser): English 19 / 20 tokens,
+      Hindi (Devanagari) 30 / 39, Hinglish 29 / 30. Re-measure for your model and traffic.
+
+      | Quantity | Formula |
+      |---|---|
+      | Cost per request | `input × input price + cached × cached price + (output + reasoning) × output price` (prices per 1M tokens ÷ 10⁶) |
+      | Daily cost | `requests per day × cost per request` |
+      | Cache saving | `cached share × input tokens × (input price − cached price)` |
+      | Context budget | `window − (system + tools + history + retrieved + reserved output)` must stay positive |
+      | Weight memory | `parameters × bytes per parameter` (fp32 4, bf16 2, int8 1, 4-bit about 0.55) |
+
+      **Current reference prices** (from the dated model matrix): {{modelname:openai.balanced}} input
+      {{price:openai.balanced:input}}, output {{price:openai.balanced:output}}; {{modelname:anthropic.balanced}} input
+      {{price:anthropic.balanced:input}}, output {{price:anthropic.balanced:output}}; {{modelname:google.balanced}} input
+      {{price:google.balanced:input}}, output {{price:google.balanced:output}}; {{modelname:openai.low}} input
+      {{price:openai.low:input}}.
+
+      **Worked example:** 1,00,000 requests a day × (1,200 input + 250 output) tokens on a model priced at USD 2 input and
+      USD 10 output per million tokens: input 120M tokens → USD 240; output 25M tokens → USD 250; total about USD 490 a day.
+      Cache an 800-token stable prefix at a 95% read discount and input cost falls to about USD 88.
+
+      **Thinking:** extra reasoning tokens × output price. 400 extra tokens on 50,000 calls a day at USD 10 per million is
+      USD 200 a day.
+  - id: cs-sampling
+    title: Sampling parameters
+    body: |
+      | Parameter | Effect | Start with |
+      |---|---|---|
+      | `temperature` | divides logits by T; < 1 sharper, > 1 flatter; 0 = greedy | 0 for extraction, routing, tool arguments; 0.3–0.7 grounded answers; 0.8–1.0 drafting |
+      | `top_p` | keep smallest set of top tokens with cumulative probability ≥ p | 0.9–0.95 with moderate temperature |
+      | `top_k` | keep the k most likely tokens | 20–50 if exposed; blunt |
+      | `min_p` | keep tokens with p ≥ min_p × p_max | 0.05–0.1; good at higher temperatures |
+      | frequency / presence penalty | lower logits of repeated tokens | small values only if you see loops |
+      | `stop` | end generation at a string | section markers, end of JSON |
+      | `max_output_tokens` | hard cap on output | always set; it is a cost control |
+      | `seed` | repeatable sampling where supported | tests only; not a guarantee |
+      | logprobs | log-probability of chosen and alternative tokens | confidence signals, debugging |
+      | reasoning effort / thinking level | how much the model thinks before answering | lowest level that passes your evals |
+
+      **Remember:** temperature 0 is mostly, not perfectly, repeatable (batching changes floating-point order; snapshots
+      change). Structured outputs guarantee shape, not truth. Reasoning models may ignore or reject sampling parameters.
+refs:
+  - title: "Vaswani et al., Attention Is All You Need"
+    url: https://arxiv.org/abs/1706.03762
+  - title: Hugging Face LLM course
+    url: https://huggingface.co/learn/llm-course/chapter1/1
+  - title: "Liu et al., Lost in the Middle"
+    url: https://arxiv.org/abs/2307.03172
+quiz:
+  - id: m01-q01
+    type: single
+    q: You move Pravah Mitra's system prompt from 400 to 1,400 tokens. Which metric moves first and most predictably?
+    options:
+      - text: Input-token cost and time to first token on every request
+        why: Correct. Every request pays for and prefills the longer prompt (unless it is cached).
+      - text: Output length
+        why: Output length depends on the task and instructions, not directly on prompt length.
+      - text: Accuracy on Hindi questions
+        why: Possibly, but that needs measuring; cost and prefill latency change for certain.
+    answer: 0
+  - id: m01-q02
+    type: multi
+    q: Why does the same support message usually need more tokens in Hindi (Devanagari) than in English? (Choose all that apply.)
+    options:
+      - text: Devanagari characters take three bytes each in UTF-8.
+        why: Correct. Byte-level tokenisers start from bytes.
+      - text: The tokeniser's merges were learned mostly from English and code.
+        why: Correct. Fewer merges for Hindi means more, shorter pieces.
+      - text: Hindi sentences always contain more words.
+        why: Word counts are similar; the difference is in how words are split.
+      - text: Models add a language-specific penalty.
+        why: There is no such penalty; it is purely tokenisation.
+    answer: [0, 1]
+  - id: m01-q03
+    type: order
+    q: Put the steps of generating one token in order.
+    items:
+      - Tokenise the prompt and apply the chat template
+      - Look up embeddings for every token
+      - Run the transformer blocks (attention and MLP)
+      - Project the last position to logits and apply softmax
+      - Apply decoding settings and pick a token
+    why: Tokens → embeddings → blocks → logits and probabilities → decoding; the chosen token is appended and the loop repeats.
+  - id: m01-q04
+    type: match
+    q: Match each training stage to what it mainly adds.
+    pairs:
+      - {left: Pre-training, right: Language and broad knowledge up to a cut-off}
+      - {left: Supervised fine-tuning, right: The assistant format and instruction following}
+      - {left: DPO, right: Preferences learned from chosen versus rejected answers}
+      - {left: RL with verifiable rewards, right: Long reasoning on checkable tasks such as maths and code}
+    why: Each stage builds on the previous one; none makes the model know what it does not know.
+  - id: m01-q05
+    type: short
+    q: What is exp(mean next-token loss) called?
+    accept: [perplexity]
+    why: Perplexity is the effective number of equally likely choices the model hesitates between.
+  - id: m01-q06
+    type: single
+    q: A 35B-total, 3B-active mixture-of-experts model needs how much weight memory in bfloat16?
+    options:
+      - text: About 70 GB
+        why: Correct. All 35B parameters must be loaded at 2 bytes each.
+      - text: About 6 GB
+        why: That counts only active parameters; every expert must be in memory.
+      - text: About 35 GB
+        why: That would be one byte per parameter.
+    answer: 0
+  - id: m01-q07
+    type: single
+    q: Why can two calls at temperature 0 with the same seed return different answers from a hosted API?
+    options:
+      - text: Batching changes floating-point operation order, so near-tied tokens can flip; snapshots also change.
+        why: Correct.
+      - text: Temperature 0 secretly means temperature 1.
+        why: No; it means greedy or near-greedy decoding.
+      - text: The tokeniser is random.
+        why: Tokenisation is deterministic.
+    answer: 0
+  - id: m01-q08
+    type: multi
+    q: Which tasks are good candidates for a low-effort or non-reasoning call? (Choose all that apply.)
+    options:
+      - text: Intent classification of support tickets
+        why: Correct. Simple, high volume, easy to evaluate.
+      - text: Extracting fields from an email into a schema
+        why: Correct. Constrained output at temperature 0 does well without reasoning.
+      - text: Deciding a contested warranty claim with several conditions
+        why: Multi-condition policy reasoning benefits from more effort and human review.
+      - text: Answering opening-hours questions from retrieved text
+        why: Correct. A look-up.
+    answer: [0, 1, 3]
+  - id: m01-q09
+    type: single
+    q: In self-attention, what is divided by √d before softmax?
+    options:
+      - text: The query-key dot products
+        why: Correct. Scaling keeps scores from growing with dimension and saturating softmax.
+      - text: The value vectors
+        why: Values are mixed with the weights after softmax.
+      - text: The logits of the output layer
+        why: Dividing output logits by a number is temperature, a different mechanism.
+    answer: 0
+  - id: m01-q10
+    type: short
+    q: Which sampling setting keeps the smallest set of top tokens whose probabilities add up to a threshold?
+    accept: [top-p, top p, top_p, nucleus, nucleus sampling]
+    why: Top-p (nucleus) sampling.
+  - id: m01-q11
+    type: single
+    q: A model advertises a 1M-token window. What is the best way to know whether Pravah's warranty questions work at 300K tokens?
+    options:
+      - text: Test with needle questions placed at several depths and lengths, including distractors, and grade the answers.
+        why: Correct. Effective context must be measured for your task.
+      - text: Trust the advertised window.
+        why: Recall varies by position and task; advertised length is an upper bound.
+      - text: Read the provider's benchmark chart.
+        why: Benchmarks do not contain your documents or distractors.
+    answer: 0
+  - id: m01-q12
+    type: single
+    q: What do structured outputs built on constrained decoding guarantee?
+    options:
+      - text: The output matches the schema's syntax.
+        why: Correct. Tokens that would break the grammar are masked.
+      - text: The values are factually correct.
+        why: A schema-valid date can still be the wrong date.
+      - text: The model will not refuse.
+        why: Refusals can still occur and need handling (M3).
+    answer: 0
+review:
+  id: m01-review
+  title: Review — how LLMs work
+  minutes: 60
+  spoken:
+    prompt: |
+      An interviewer asks: "Walk me through what happens between sending a prompt and receiving the first output token,
+      and what each step means for cost and latency." Answer aloud for about ten minutes, using Pravah Mitra as the
+      example, then compare with the points below.
+    points:
+      - Tokenisation with the chat template; tokens are the unit of price and context; Hindi costs more tokens
+      - Prefill runs the whole prompt through all layers in parallel; attention cost grows with prompt length
+      - Keys and values are stored in the KV cache so each new token does not recompute the past
+      - The last position's logits become probabilities; decoding settings choose the first token
+      - Time to first token is mostly prefill (plus queueing and any thinking); output length sets the rest
+      - Cost levers - shorter or cached prompts, fewer retrieved chunks, lower reasoning effort, routing to smaller models
+    model_answer: |
+      When Pravah Mitra sends a request, the provider applies the model's chat template and tokenises everything: system
+      prompt, tool definitions, history, retrieved chunks and the question. Tokens are what we pay for, and a Hindi
+      question costs about 1.5 to 2 times the tokens of the English one, so I budget per language. The model then runs
+      prefill: all prompt tokens pass through every layer in parallel; in attention each token's query is scored against
+      the keys of earlier tokens, so the work grows quickly with prompt length, and the keys and values are written to the
+      KV cache. The final position's logits are turned into probabilities, and the decoding settings, say temperature 0
+      for extraction, choose the first token. If it is a reasoning model, it first generates thinking tokens, billed as
+      output, which delays the first visible token. So time to first token is roughly queueing plus prefill plus thinking;
+      after that, decode speed and answer length set the total time. To cut cost and latency I keep a stable prefix first
+      so it caches, retrieve fewer but better chunks, cap output, use low reasoning effort except where accuracy needs it,
+      and route easy requests to a smaller model, and I verify each change on our evaluation set.
+  focus: |
+    If the spoken answer was weak on attention or the KV cache, revisit [1.2](#/learn/m01/l2) and the KV-cache part of
+    [1.4](#/learn/m01/l4) (decoding) and M12 later; if it was weak on cost, redo the token-budget task in
+    [1.1](#/learn/m01/l1) and the thinking-cost task in [1.5](#/learn/m01/l5).
