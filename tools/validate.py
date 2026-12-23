@@ -696,15 +696,12 @@ def check_interview(rep, data, models, strict, qids):
         lvl("interview", f"must-include questions missing: {sorted(missing)}")
 
 
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--module", action="append", help="validate only these module ids (repeatable)")
-    ap.add_argument("--strict", action="store_true")
-    ap.add_argument("--quiet", action="store_true", help="hide warnings")
-    args = ap.parse_args()
+def run(modules=None, strict=False, data=None):
+    """Validate content; returns (Report, total_sessions, total_minutes). Used by build.py too."""
     rep = Report()
     errs: list[str] = []
-    data = load_content(errors=errs)
+    if data is None:
+        data = load_content(errors=errs)
     for e in errs:
         rep.errors.append("ERROR " + e)
     models = matrix_models(data["matrix"])
@@ -712,16 +709,22 @@ def main():
     qids: set = set()
     total_min = 0
     total_sessions = 0
-    mods = args.module or sorted(SYLLABUS)
+    mods = modules or sorted(SYLLABUS)
     for mid in mods:
         mod = data["modules"].get(mid)
         if not mod:
-            (rep.err if (args.strict or args.module) else rep.warn)(f"src/content/{mid}", "module not written yet")
+            (rep.err if (strict or modules) else rep.warn)(f"src/content/{mid}", "module not written yet")
             continue
-        mins, ses = check_module(rep, mid, mod, data, models, args.strict, qids, all_lessons)
+        mins, ses = check_module(rep, mid, mod, data, models, strict, qids, all_lessons)
         total_min += mins
         total_sessions += ses
-    if not args.module:
+    if not modules:
+        _course_checks(rep, data, models, strict, qids, total_sessions, total_min)
+    return rep, total_sessions, total_min
+
+
+def _course_checks(rep, data, models, strict, qids, total_sessions, total_min):
+    if True:
         # allowed: retired names inside changed.yaml only
         if data["changed"]:
             walk_text(rep, "src/content/changed.yaml", data["changed"], data, models, allow_retired=True)
@@ -732,8 +735,11 @@ def main():
         for group in ("reference", "projects", "prompts"):
             for name, doc in data[group].items():
                 walk_text(rep, f"src/content/{group}/{name}.yaml", doc, data, models)
-        check_interview(rep, data, models, args.strict, qids)
-        lvl = rep.err if args.strict else rep.warn
+        for name, doc in data["interview"].items():
+            if not (isinstance(doc, dict) and "questions" in doc):
+                walk_text(rep, f"src/content/interview/{name}.yaml", doc, data, models)
+        check_interview(rep, data, models, strict, qids)
+        lvl = rep.err if strict else rep.warn
         if total_sessions != 110:
             lvl("course", f"{total_sessions} sessions; the course needs 110")
         if not 0.9 * 6600 <= total_min <= 1.1 * 6600:
@@ -742,6 +748,22 @@ def main():
         n_terms = len(gl.get("terms", [])) if isinstance(gl, dict) else 0
         if n_terms < 120:
             lvl("reference/glossary", f"{n_terms} terms; needs at least 120")
+        # every embedded widget must have an implementation
+        used = set()
+        for _, s in iter_strings({k: v for k, v in data["files"].items()}):
+            used.update(re.findall(r"\{\{\s*widget\s*:\s*([\w\-]+)\s*\}\}", s))
+        for w in sorted(used):
+            if not (ROOT / "src" / "widgets" / f"{w}.js").exists():
+                lvl("widgets", f"widget {w!r} is embedded but src/widgets/{w}.js does not exist")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--module", action="append", help="validate only these module ids (repeatable)")
+    ap.add_argument("--strict", action="store_true")
+    ap.add_argument("--quiet", action="store_true", help="hide warnings")
+    args = ap.parse_args()
+    rep, total_sessions, total_min = run(args.module, args.strict)
     if not args.quiet:
         for w in rep.warnings:
             print(w)

@@ -70,6 +70,67 @@ GA.widgets.register(id, {
 //   ctx.ui.tabs(container, [{id,label,render(el)}]), ctx.ui.toast(msg), ctx.fmt.{usd, inr, num, pct}
 ```
 
+## Two shell builders, one core API
+
+The shell is built by two agents in parallel:
+
+- **Shell-core (S1)** owns `src/template.html`, `src/styles.css`, `src/app/00-*.js`–`19-*.js`
+  (core, store, router, layout, search, focus timer, celebrations) and `src/app/20-*.js`–`29-*.js`
+  (Welcome, Today, Session, Plan, Progress, Notes, Settings incl. Versions & sources),
+  `tools/build.py`, `tests/ui/*`. S1 writes `src/app/00-core.js` **first** (within its first
+  steps) so that S3 can read the real API.
+- **Learning screens (S3)** owns `src/app/30-*.js`–`39-*.js` and `src/styles-learn.css`
+  (appended after `styles.css` by the build): Learn (module and lesson pages), Practice (quizzes,
+  flashcards, labs, drills, simulators list), Projects, Interview, Reference, and the engines
+  below.
+- **Diagrams (S2)** owns `src/app/40-*.js`–`42-*.js` and `tests/unit/*`.
+
+Core API provided by S1 (S3 codes against this; if something is missing, S3 adds a local helper
+in its own files and reports it; nobody edits another owner's files):
+
+```js
+GA.h(tag, attrs?, ...children) -> Element
+//   attrs: class, id, style (string|object), text, html (trusted build HTML only), on: {click: fn},
+//   aria-*, data-*, role, tabindex, href, type, value, checked, disabled, for. Children: Node|string|array|null.
+GA.esc(s) -> string                       // HTML-escape
+GA.icon(name, {size}) -> string           // inline SVG markup (icons named in AUTHORING §7 + ui icons)
+GA.data                                   // parsed #ga-data
+GA.store.state                            // current state object (read; mutate only via update)
+GA.store.update(fn)                       // fn(state) mutates; debounced save; emits 'change'
+GA.store.on(evt, fn)                      // 'change' | 'external' (other tab wrote) | 'blocked' | 'quota'
+GA.router.register(pattern, render, {title, nav})   // '/learn/:module/:lesson'; render(params, main) -> cleanup?
+GA.router.go(path), GA.router.current() -> {path, params, query}
+GA.ui.card({title, sub, body, actions, tone}) -> Element
+GA.ui.badge(text, tone)                   // tone: accent | ok | warn | muted | info
+GA.ui.progressBar(value0to1, label), GA.ui.ring(value0to1, {size, label})
+GA.ui.tabs(container, [{id, label, render(el)}], {key})  // ARIA tabs; remembers selection by key
+GA.ui.accordion({title, open, render(el)}) -> Element     // <details>-based, printable expanded
+GA.ui.dialog({title, body(el), actions: [{label, value, tone}]}) -> Promise<value>
+GA.ui.toast(text, {tone, action: {label, fn}})
+GA.ui.callout(kind, contentNodeOrHtml)    // tip | watch | interview | prod | note | simplified
+GA.ui.copyButton(getText) -> Element
+GA.ui.downloadText(filename, text, mime), GA.ui.downloadBlob(filename, blob)
+GA.ui.enhance(rootEl)                     // highlight code blocks, add copy buttons, render .ga-diagram
+                                          // and .ga-widget placeholders inside build HTML
+GA.fmt.date(d), GA.fmt.day(d), GA.fmt.mins(n), GA.fmt.pct(x), GA.fmt.num(x), GA.fmt.usd(x), GA.fmt.inr(x)
+GA.plan.sessions()                        // ordered plan entries with status and projected dates
+GA.plan.markSession(id, status, minutes)  // status: done | partial | skipped
+GA.log.addMinutes(n, sessionId?)          // daily log + streak
+```
+
+Engines provided by S3 (S1's Today/Session/Progress screens call them):
+
+```js
+GA.learn.renderLesson(el, lessonId, {inSession})   // full lesson anatomy (AUTHORING §4.2)
+GA.learn.renderLab(el, labId, {inSession})
+GA.learn.lessonDone(id) -> bool; GA.learn.markLesson(id, done)  // also adds flashcards to the deck
+GA.quiz.render(el, questions, {id, mode: 'quiz'|'review'|'checkpoint'|'quick', timed, onDone(result)})
+GA.quiz.mixed({modules, count, weakFirst}) -> questions   // for reviews, checkpoints, weekly mixed quiz
+GA.cards.dueCount(date?) -> n; GA.cards.renderReview(el, {limit, onDone}); GA.cards.add(cards, source)
+GA.mastery.byModule() -> {m01: {quiz: 0.8, retention: 0.7, done: 0.5}, ...}; GA.mastery.weakest(n)
+GA.interview.renderMock(el, formatId)               // timed mock with rubric
+```
+
 ## Store contract (localStorage key `genai-course:v1`)
 
 One JSON object with `schemaVersion`. The shell owns it; other parts use only the APIs above.

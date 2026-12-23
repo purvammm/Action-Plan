@@ -57,8 +57,8 @@ that concern your task.
 ```
 src/content/
   course.yaml                 course meta, phases, paces            (integrator)
-  matrix.yaml                 dated model matrix + prices           (research R1; local/hf entries pre-filled)
-  matrix-*.yaml               extra matrix entries merged by the loader (research R2: matrix-local.yaml)
+  matrix.yaml                 dated model matrix: hosted models + prices (research R1)
+  matrix-local.yaml           local + Hugging Face entries, merged by the loader (research R2)
   changed.yaml                "What changed in 2026"                (research R1)
   facts/providers.yaml        provider/API/free-tier facts           (research R1)
   facts/versions.yaml         tool versions and defaults             (research R2)
@@ -74,7 +74,13 @@ src/content/
   projects/p1.yaml..p4.yaml   portfolio projects
   prompts/*.yaml              library of every versioned prompt used in the course
 labs/
-  data/pravah/                shared synthetic data (corpus writer)
+  data/pravah/                shared synthetic data:
+    README.md, docs/, error-codes.jsonl, faq.jsonl, rag-questions.jsonl, golden-set.jsonl,
+    tools/                                                     (documents writer D1)
+    DATASETS.md, emails/, tickets/, agent-scenarios/, attacks/  (datasets writer D2)
+    api/                      seed data for the fake booking API (infrastructure K1)
+  shared/                     reusable lab code: pravah_api (fake booking API)  (K1)
+  m02-llmkit/solution/        llmkit, the provider-neutral client (K1)
   mNN-short-name/             one lab (lab builder)
 research/
   RESEARCH-NOTES.md, notes/*.md, recordings/*.json, scripts/*.py, example-outputs/*.json
@@ -559,9 +565,17 @@ Embed with `{{widget:<id>}}` on its own line in `how` (or a lab page). Ids:
   (2025)** gave both models 3 years or 30,000 km and had no E-17 clause — the source of wrong
   answers in M6.
 - Payments: **PaySetu**, a fictional UPI provider sandbox.
-- Customers: **Kavya** (Baner, Swift Pro), **Arjun** (Whitefield, Swift), **Farhan**
-  (Kondapur, Swift Pro). Staff: service advisers at each centre; the Java service-desk team
-  joins in M14.
+- Customers (anchor records, identical everywhere):
+
+  | Customer | id | Centre | Model | Vehicle ID | Registration | Phone (fictional) |
+  |---|---|---|---|---|---|---|
+  | Kavya Joshi | `CUS-0001` | Baner `PNQ-BNR` | Swift Pro | `PRVSP25A0000871` | `MH12ZZ0042` | `+91 98765 40001` |
+  | Arjun Rao | `CUS-0002` | Whitefield `BLR-WFD` | Swift | `PRVSW25A0001234` | `KA03ZZ0917` | `+91 98765 40002` |
+  | Farhan Ali | `CUS-0003` | Kondapur `HYD-KDP` | Swift Pro | `PRVSP25A0002210` | `TG07ZZ0311` | `+91 98765 40003` |
+
+  Kavya owns booking `PRV-PNQ-2027-004512` (periodic service, Baner). Other customers use ids
+  `CUS-0004` onwards. Email domains: `example.com` / `example.in` only.
+  Staff: service advisers at each centre; the Java service-desk team joins in M14.
 - Story beats: M3 monsoon water-ingress email backlog; M5 assistant launch; M6 wrong answers
   from the superseded warranty; M9 pre-Diwali booking rush; M11 injection planted in a dealer's
   service bulletin; M12 cost spike during a festive advertising weekend; M13 production launch;
