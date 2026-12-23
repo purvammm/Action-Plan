@@ -1,7 +1,525 @@
-# Draft: only the golden lesson so far.
 id: m06
 title: "Pods: lifecycle, probes and resources"
+intro: |
+  Two weeks before this year's Diwali sale, SeatSaathi moved `booking-api` into the `seatsaathi-prod` namespace on Kubernetes. The Pods had an image, two ports and nothing else: no probes, no resource settings, no shutdown hook. At 10:00 IST on the first sale morning Vikram shipped a hotfix, and the gateway started answering 502. Every deploy that week did the same. New Pods were sent traffic while the JVM was still starting, because a Pod without a readiness probe counts as ready the moment its container starts. Old Pods stopped accepting connections while proxies were still sending them requests. Kavya, booking BLR-PNQ festival seats from Indiranagar, saw "Something went wrong" twice and gave up.
+
+  Priya's post-incident review found more. The Pods requested no CPU or memory, so the scheduler had packed them onto one node and they were the first candidates for eviction, and each JVM sized its heap from the node's memory rather than from any limit. Her action items are this module: know what a Pod is made of and how it starts and stops; add probes and graceful shutdown; size requests and limits from measured usage; label everything the same way; and configure containers from outside the image.
+
+  The lab runs `booking-api` the way it should have run during the sale: a startup probe, readiness and liveness groups, an init container that waits for PostgreSQL, a native log sidecar, and requests sized from measurements. You restart it under load with zero failed requests, then inject a memory leak and watch the kernel end it with exit code 137.
+objectives:
+  - "Explain what the containers of a Pod share, and trace how the kubelet starts and stops a Pod: sandbox, init containers, native sidecars, app containers, phases, container states and restart back-off."
+  - "Debug a running Pod, including one built from a shell-less image, with ephemeral containers and `kubectl debug`, and choose between the sidecar, ambassador and adapter patterns."
+  - "Configure startup, readiness and liveness probes, a `preStop` hook and a grace period so that a deploy drops no requests."
+  - "Size requests and limits from measured usage, predict a Pod's QoS class, OOM kills and eviction order, and size a JVM heap to its container."
+  - "Apply LimitRanges and ResourceQuotas, use pod-level resources, and resize CPU and memory in place through the `resize` subresource."
+  - "Label and select objects with the `app.kubernetes.io` conventions, well-known labels and field selectors, and state what a namespace isolates and what it does not."
+  - "Set a container's command, arguments and environment from literals, ConfigMaps, Secrets and the downward API."
 lessons:
+  - id: l6.1
+    n: "6.1"
+    title: "Pod anatomy"
+    minutes: 60
+    label: Core
+    prereqs: [l5.2, l1.3]
+    domains: [CKAD-BUILD, CKAD-OBS, CKA-TS]
+    keywords: [Pod, "pause container", sandbox, "init container", "native sidecar", "sidecar container", "restartPolicy: Always", "ephemeral container", "kubectl debug", ambassador, adapter, shareProcessNamespace, "Pod phase", "container state", lastState, CrashLoopBackOff, "back-off", PodReadyToStartContainers, restartPolicyRules, "multi-container Pod"]
+
+    simple: |
+      A Pod is one or more containers that Kubernetes always runs together, on one node, as a single unit. They share an IP address, talk to each other over `localhost` and can share files through volumes. Helper containers can run once before the app starts or stay beside it for its whole life, and you can add a temporary debugging container to a Pod that is already running.
+
+    analogy: |
+      Think of one SeatSaathi sleeper bus on the BLR-PNQ night route. The bus has one registration number and one seat map, whoever is on board: one IP address and one port space for every container. Before departure, the cleaner and then the mechanic each finish their job in turn (init containers). The conductor boards before the passengers, stays for the whole trip and gets off after the last passenger (a native sidecar), while the driver does the actual work (the app container). At a checkpoint near Kolhapur an inspector can board to look around (an ephemeral container), and his name stays on the trip sheet until the trip ends.
+
+    analogyLimit: |
+      A real bus can change its driver mid-route; a Pod's list of containers is fixed when it is created, and only ephemeral containers can be added later.
+
+    how: |
+      A **Pod** is the smallest thing Kubernetes schedules: one or more containers that are placed on one node together, start and stop under one set of rules, and share some of the Linux namespaces from lesson 1.3. Kubernetes never splits a Pod across nodes and never moves a running Pod. When a node dies, a controller creates a *new* Pod somewhere else (module 7).
+
+      | Shared by every container in the Pod | Separate for each container |
+      |---|---|
+      | Network namespace: one IP address, one port space, `localhost` between containers | Root filesystem (mount namespace), built from its own image |
+      | IPC namespace: System V shared memory and POSIX message queues | cgroup, so each container has its own requests and limits |
+      | UTS namespace: the hostname, which is the Pod name | Process namespace, unless the Pod sets `shareProcessNamespace: true` |
+      | Volumes, mounted wherever each container chooses | Restart count, state and logs |
+
+      Two consequences catch people out: two containers in one Pod cannot both listen on port 8080, and containers in the same Pod reach each other at `localhost:<port>`, never through a Service name.
+
+      ### The sandbox and the pause container
+
+      To start a Pod, the kubelet first asks the container runtime, through the CRI (lesson 5.2), for a **Pod sandbox**. containerd starts a tiny `pause` container (`registry.k8s.io/pause`, version 3.10.2 on kubeadm 1.38 clusters) whose only job is to hold the Pod's namespaces open, and the CNI plugin gives that network namespace its IP address. When the sandbox, its network and its volumes are ready, the kubelet sets the Pod condition `PodReadyToStartContainers` to `True`. Every other container joins the sandbox's namespaces. So an app container can crash and restart many times while the Pod keeps its IP address; only if the sandbox itself is lost does the kubelet recreate every container, and then the Pod may get a new IP. With `shareProcessNamespace: true`, the pause process is PID 1 for the whole Pod and reaps zombie processes.
+
+      {{diagram:d6.1-anatomy}}
+
+      ### Start-up order: init containers, sidecars, then the app
+
+      `spec.initContainers` is an ordered list. A **regular init container** must run to completion and exit 0 before the next entry starts. Typical jobs: wait until PostgreSQL accepts connections, render a configuration file into a shared volume, or register with another system. While they run, `kubectl get pods` shows `Init:0/2`, `Init:1/2` and so on, and a failing one shows `Init:Error` and then `Init:CrashLoopBackOff`. A failed init container is retried with back-off when the Pod's `restartPolicy` is `Always` or `OnFailure`; with `Never`, the whole Pod fails. Init containers can run more than once (for example when the sandbox is recreated), so make them idempotent. They may not have probes or lifecycle hooks; the API server rejects a `readinessProbe` on one, as the worked example shows.
+
+      A **native sidecar** is an init container with `restartPolicy: Always` (stable since 1.33). It starts in its place in the init list, but the kubelet does not wait for it to exit: it moves on to the next entry as soon as the sidecar has started, or once the sidecar's `startupProbe` has succeeded if it has one. From then on it runs for the Pod's whole life and is restarted whenever it exits, whatever the Pod's `restartPolicy`. Unlike a regular init container it may have probes and lifecycle hooks, and its readiness counts towards the Pod's `Ready` condition and the `READY` column: a Pod with one app container and one sidecar shows `2/2`. At shutdown the kubelet stops sidecars only after every app container has stopped, in reverse order of the list, so a log shipper still captures the app's last lines and a proxy still carries traffic while the app drains. In a Job, a native sidecar no longer keeps the Pod running after the main container has finished.
+
+      Once every regular init container has completed and every sidecar has started, the `Initialized` condition becomes `True` and the kubelet starts the app containers in `spec.containers`, in list order but without waiting for one to be ready before starting the next.
+
+      {{diagram:d6.1-lifecycle}}
+
+      Before native sidecars existed, a sidecar was just another entry in `containers`. Nothing guaranteed that it started first, it could be stopped before the app during shutdown, and it kept a Job's Pod running for ever. Older Helm charts still do this; converting one is a Try it task below.
+
+      ### Sidecar, ambassador and adapter
+
+      | Pattern | What the extra container does | SeatSaathi example |
+      |---|---|---|
+      | Sidecar | Extends the app without changing its code | `log-shipper` tails `booking-api`'s log file from a shared `emptyDir` volume and ships it |
+      | Ambassador | Stands in for a remote service on `localhost`, handling TLS, credentials or retries | The app connects to `localhost:5432`; a database proxy beside it handles TLS and token authentication to a managed PostgreSQL |
+      | Adapter | Translates the app's output into a standard form | An exporter turns a legacy status page into Prometheus metrics on port 9102 |
+
+      All three are built the same way, as sidecars; the names describe their purpose. Put containers in one Pod only when they must share a node, a life cycle and a network namespace. Anything that scales or fails on its own, such as the database itself or another service, belongs in its own Pod.
+
+      ### Ephemeral containers and kubectl debug
+
+      Hardened images (lesson 2.6) often have no shell, so `kubectl exec ... -- sh` fails. An **ephemeral container** is a temporary container that you add to a *running* Pod:
+
+      ```bash
+      kubectl debug -it booking-api-1 -n seatsaathi-dev --image=busybox:1.37 --target=booking-api
+      ```
+
+      kubectl adds an entry to `spec.ephemeralContainers` through the Pod's `ephemeralcontainers` subresource, and the kubelet starts it inside the existing sandbox, so it shares the Pod's network namespace. `--target` also puts it into the target container's process namespace (containerd supports this), so `ps` shows the Java process and `/proc/<pid>/root` exposes that container's filesystem. Ephemeral containers have no ports, probes or resources, are never restarted and cannot be removed: the entry stays in the spec until the Pod is deleted.
+
+      | Command | Use it when |
+      |---|---|
+      | `kubectl debug POD --image=IMAGE --target=CONTAINER` | The container runs, but its image has no tools |
+      | `kubectl debug POD --copy-to=POD-debug --container=CONTAINER -- sh` | The container crashes at start: debug a copy with a different command. The copy drops labels and probes, so no Service sends it traffic |
+      | `kubectl debug node/ss-local-worker --image=busybox:1.37` | You need the node itself: the Pod runs in the host's namespaces with the node's filesystem at `/host` |
+
+      kubectl's default profile, `--profile=general`, adds the `SYS_PTRACE` capability, so `/proc/<pid>/root`, `strace` and similar tools work on processes that belong to another user. Pod Security Admission checks ephemeral containers like any other, so a namespace that enforces `baseline` or `restricted` (lesson 12.4) rejects that capability; use `--profile=baseline` or `--profile=restricted` there. The permission to add ephemeral containers is `patch` (or `update`) on the `pods/ephemeralcontainers` subresource, and it is deliberately left out of the built-in `edit` and `admin` roles. Treat it like `exec`: whoever has it can read everything the app can.
+
+      ### Phases, conditions and container states
+
+      | Phase | What it really means |
+      |---|---|
+      | `Pending` | Accepted, but not every container is running yet: waiting for a node, pulling images or running init containers |
+      | `Running` | Bound to a node and all containers created; at least one is running, starting or restarting. It says nothing about readiness |
+      | `Succeeded` | Every container exited 0 and none will be restarted (typical for Jobs) |
+      | `Failed` | Every container has stopped, and at least one failed and will not be restarted |
+      | `Unknown` | The control plane cannot get the Pod's state, usually because its node stopped reporting |
+
+      The `STATUS` column of `kubectl get pods` is not the phase. kubectl prints the most telling reason it can find: `Init:1/2`, `PodInitializing`, `ContainerCreating`, `CrashLoopBackOff`, `ImagePullBackOff`, `CreateContainerConfigError`, `OOMKilled`, `Error`, `Completed`, or `Terminating` once a deletion has started. Underneath, every container has exactly one **state** in `status.containerStatuses[]`:
+
+      - `waiting`, with a `reason` such as `ContainerCreating`, `CrashLoopBackOff`, `ErrImagePull` or `CreateContainerConfigError`;
+      - `running`, with `startedAt`;
+      - `terminated`, with `exitCode`, a `reason` (`Completed`, `Error`, `OOMKilled`), sometimes a `signal`, and `startedAt` and `finishedAt`.
+
+      `lastState` keeps the previous instance's `terminated` record. After a crash, `kubectl describe pod` shows `Last State: Terminated, Reason: OOMKilled, Exit Code: 137`, and `kubectl logs --previous` prints the dead instance's log. Pod **conditions** tell the start-up story in order: `PodScheduled`, `PodReadyToStartContainers`, `Initialized`, `ContainersReady`, `Ready`. Two more appear when relevant: `DisruptionTarget` before an eviction or preemption, and `PodResizePending` or `PodResizeInProgress` during an in-place resize (lesson 6.3).
+
+      The builder below explains every column of `kubectl get pods`, including `READY`, `STATUS` and `RESTARTS`, against recorded output.
+
+      {{widget:kubectl-builder:get-pods}}
+
+      ### Restart policy and back-off
+
+      `spec.restartPolicy` is `Always` (the default, and the only value a Deployment allows), `OnFailure` or `Never`. It applies to app containers and regular init containers; sidecars always restart. A restart happens in place: same Pod, same node, same IP address, and `restartCount` goes up by one. The kubelet never moves a Pod to another node; only a controller can replace it with a new Pod.
+
+      Restarts are delayed by an exponential **back-off**: 10 s, 20 s, 40 s and so on, capped at 300 s (5 minutes), and reset once a container has run for 10 minutes without trouble. `CrashLoopBackOff` is not a phase; it is the waiting reason while the kubelet sits out that delay. So a container that crashes after a few seconds spends most of its time waiting, and fixing the cause does not help straight away: wait for the next attempt, or delete the Pod so that its controller creates a fresh one.
+
+      Two newer controls are beta and on by default in 1.38. A container may set its own `restartPolicy` and `restartPolicyRules`, for example "restart only on exit code 42", or the `RestartAllContainers` action, which restarts the whole Pod in place. And a cluster administrator can lower the 300-second cap on a node with the kubelet setting `crashLoopBackOff.maxContainerRestartPeriod`.
+
+    diagrams:
+      - id: d6.1-anatomy
+        type: flow
+        title: "Inside the booking-api Pod"
+        alt: |
+          One Pod drawn as a solid outline labelled "booking-api Pod: one IP, shared localhost". Inside it, from left to right in start-up order: the pause container, which holds the network, IPC and UTS namespaces; the wait-for-postgres init container, which runs once and must exit 0; the log-shipper native sidecar, which has restartPolicy Always and runs for the Pod's whole life; and the booking-api app container on ports 8080 and 8081. Below them, inside the Pod, an emptyDir volume called logs: booking-api writes app.log into it and log-shipper tails it. Also inside the Pod, below and to the right of booking-api, an ephemeral debugger container added later with kubectl debug, which targets booking-api's process namespace. Outside the Pod, below the init container, PostgreSQL behind the postgres Service on port 5432, which the init container polls with pg_isready until it answers.
+        nodes:
+          - {id: pause, label: "pause", sub: "holds net, IPC, UTS", kind: container, at: [0, 0]}
+          - {id: init, label: "wait-for-postgres", sub: "init: runs once, exit 0", kind: container, at: [1, 0]}
+          - {id: side, label: "log-shipper", sub: "sidecar: whole Pod life", kind: container, at: [2, 0]}
+          - {id: app, label: "booking-api", sub: "app: ports 8080, 8081", kind: container, at: [3, 0]}
+          - {id: vol, label: "logs", sub: "emptyDir, shared", kind: volume, at: [2, 1]}
+          - {id: dbg, label: "debugger", sub: "ephemeral, added later", kind: container, at: [4, 1]}
+          - {id: pg, label: "PostgreSQL", sub: "Service postgres:5432", kind: store, at: [1, 2]}
+        groups:
+          - {label: "booking-api Pod: one IP, shared localhost", nodes: [pause, init, side, app, vol, dbg], kind: node}
+        edges:
+          - {from: init, to: pg, label: "pg_isready until OK", kind: request}
+          - {from: app, to: vol, label: "writes app.log", kind: data}
+          - {from: vol, to: side, label: "tail -F", kind: data}
+          - {from: dbg, to: app, label: "--target: shares PIDs", kind: watch}
+      - id: d6.1-lifecycle
+        type: sequence
+        title: "Starting and stopping a Pod with an init container and a sidecar"
+        alt: |
+          A sequence across five participants: the kubelet, containerd, the wait-for-postgres init container, the log-shipper sidecar and the booking-api app container. The kubelet asks containerd to run the Pod sandbox, which starts the pause container and gets an IP address from the CNI plugin. The kubelet then starts wait-for-postgres, which polls PostgreSQL and exits 0. Next it starts log-shipper; because it is a sidecar, the kubelet only waits for it to start, or for its startup probe to pass, not for it to exit. Then it starts booking-api, whose startup probe and then readiness probe must pass before the Pod is Ready. When the Pod is deleted, the kubelet runs booking-api's preStop hook and sends it SIGTERM; booking-api drains and exits. Only after the app container has stopped does the kubelet send SIGTERM to the log-shipper sidecar, so the last log lines are shipped.
+        actors:
+          - {id: kubelet, label: "kubelet"}
+          - {id: cri, label: "containerd"}
+          - {id: init, label: "wait-for-postgres"}
+          - {id: side, label: "log-shipper"}
+          - {id: app, label: "booking-api"}
+        steps:
+          - {from: kubelet, to: cri, label: "RunPodSandbox: pause + IP", kind: request}
+          - {from: kubelet, to: init, label: "start init container", kind: request}
+          - {from: init, to: init, label: "pg_isready OK, exit 0", kind: reply}
+          - {from: kubelet, to: side, label: "start sidecar", kind: request}
+          - {note: "The kubelet waits only for the sidecar to start (or its startupProbe), never for it to exit", over: [kubelet, side]}
+          - {from: kubelet, to: app, label: "start app container", kind: request}
+          - {from: app, to: app, label: "startup, then readiness probe", kind: reply}
+          - {note: "Pod deleted", over: [kubelet, app]}
+          - {from: kubelet, to: app, label: "preStop, then SIGTERM", kind: request}
+          - {from: app, to: app, label: "drain, exit 0", kind: reply}
+          - {from: kubelet, to: side, label: "SIGTERM after the app stops", kind: request}
+
+    example:
+      intro: |
+        Three views of the same ideas. The first tab sends a Pod with an init container, a native sidecar and an ephemeral debugger to a real Kubernetes 1.38 API server, and shows what it accepts, rejects and records. The second runs a small Pod on a real kind cluster so you can see the start-up order in the kubelet's events. The third debugs a container whose image has no shell.
+      tabs:
+        - label: "Spec and status (API server)"
+          run: kwok
+          setup: |
+            kubectl create namespace seatsaathi-dev
+          files:
+            - path: booking-api-pod.yaml
+              lang: yaml
+              content: |
+                apiVersion: v1
+                kind: Pod
+                metadata:
+                  name: booking-api
+                  namespace: seatsaathi-dev
+                  labels:
+                    app.kubernetes.io/name: booking-api
+                    app.kubernetes.io/part-of: seatsaathi
+                    app.kubernetes.io/component: api
+                  annotations:
+                    kubectl.kubernetes.io/default-container: booking-api   # logs and exec default to the app
+                spec:
+                  initContainers:
+                    - name: wait-for-postgres          # regular init container: must exit 0 first
+                      image: postgres:17.12
+                      command: ["sh", "-c", "until pg_isready -q -h postgres -p 5432; do echo waiting for postgres; sleep 2; done"]
+                    - name: log-shipper                # native sidecar: starts next, runs for the Pod's life
+                      image: busybox:1.37
+                      restartPolicy: Always
+                      command: ["sh", "-c", "touch /var/log/booking-api/app.log; exec tail -n +1 -F /var/log/booking-api/app.log"]
+                      startupProbe:                    # the app starts only after this passes
+                        exec: {command: ["test", "-f", "/var/log/booking-api/app.log"]}
+                        periodSeconds: 1
+                      volumeMounts:
+                        - {name: logs, mountPath: /var/log/booking-api}
+                  containers:
+                    - name: booking-api
+                      image: localhost:5001/seatsaathi/booking-api:2.3.0
+                      env:
+                        - {name: LOGGING_FILE_NAME, value: /var/log/booking-api/app.log}   # Spring Boot also logs to this file
+                      ports:
+                        - {name: http, containerPort: 8080}
+                        - {name: management, containerPort: 8081}
+                      volumeMounts:
+                        - {name: logs, mountPath: /var/log/booking-api}
+                  volumes:
+                    - name: logs
+                      emptyDir: {}
+            - path: init-with-probe.yaml
+              lang: yaml
+              content: |
+                # not-a-manifest: the API server rejects this on purpose
+                apiVersion: v1
+                kind: Pod
+                metadata:
+                  name: probe-on-init
+                  namespace: seatsaathi-dev
+                spec:
+                  initContainers:
+                    - name: wait-for-postgres
+                      image: postgres:17.12
+                      command: ["sh", "-c", "until pg_isready -q -h postgres; do sleep 2; done"]
+                      readinessProbe:                  # not allowed on a regular init container
+                        exec: {command: ["pg_isready", "-q", "-h", "postgres"]}
+                  containers:
+                    - name: booking-api
+                      image: localhost:5001/seatsaathi/booking-api:2.3.0
+          steps:
+            - cmd: kubectl apply -f booking-api-pod.yaml
+            - cmd: kubectl get pod booking-api -n seatsaathi-dev
+              sleep: 2
+            - cmd: |-
+                kubectl get pod booking-api -n seatsaathi-dev -o jsonpath='{range .status.initContainerStatuses[*]}{.name}{"  started="}{.started}{"  "}{.state}{"\n"}{end}'
+            - cmd: kubectl apply -f init-with-probe.yaml
+            - cmd: kubectl label namespace seatsaathi-dev pod-security.kubernetes.io/enforce=baseline && kubectl debug booking-api -n seatsaathi-dev --image=busybox:1.37 --target=booking-api -c debugger -- sh
+            - cmd: kubectl debug booking-api -n seatsaathi-dev --image=busybox:1.37 --target=booking-api -c debugger --profile=baseline -- sh
+            - cmd: |-
+                kubectl get pod booking-api -n seatsaathi-dev -o jsonpath='{range .spec.ephemeralContainers[*]}{.name}{"  target="}{.targetContainerName}{"  securityContext="}{.securityContext}{"\n"}{end}'
+            - cmd: |-
+                kubectl patch pod booking-api -n seatsaathi-dev --subresource ephemeralcontainers --type=json -p='[{"op":"remove","path":"/spec/ephemeralContainers/0"}]'
+          after: |
+            `READY 2/2` counts the sidecar as well as the app container. The init container statuses show the two kinds side by side: `wait-for-postgres` is `terminated` with reason `Completed` and exit code 0, while `log-shipper` is `running` with `started=true`. KWOK fills these statuses in the way a kubelet would, because there are no real containers here; the next tab shows a real kubelet doing it. The API server refuses a `readinessProbe` on a regular init container and names the rule: probes are allowed only on init containers with `restartPolicy=Always`.
+
+            Once the namespace enforces Pod Security `baseline`, the first `kubectl debug` is rejected, and the message shows why: the default `general` profile adds `SYS_PTRACE`. With `--profile=baseline` the same ephemeral container is accepted; it appears in the spec with its target and no extra capabilities. Removing it is forbidden: ephemeral containers stay until the Pod is deleted.
+
+        - label: "Start-up order (kind)"
+          run: kind
+          setup: |
+            kubectl create namespace seatsaathi-dev
+          files:
+            - path: startup-order.yaml
+              lang: yaml
+              content: |
+                apiVersion: v1
+                kind: Pod
+                metadata:
+                  name: startup-order
+                  namespace: seatsaathi-dev
+                spec:
+                  initContainers:
+                    - name: wait-for-db                # stands in for pg_isready: takes 3 s
+                      image: busybox:1.37
+                      command: ["sh", "-c", "echo waiting for postgres; sleep 3; echo postgres is ready"]
+                    - name: log-shipper                # native sidecar with a 2-second start-up
+                      image: busybox:1.37
+                      restartPolicy: Always
+                      command: ["sh", "-c", "sleep 2; touch /var/log/app/app.log; exec tail -n +1 -F /var/log/app/app.log"]
+                      startupProbe:
+                        exec: {command: ["test", "-f", "/var/log/app/app.log"]}
+                        periodSeconds: 1
+                        failureThreshold: 30
+                      volumeMounts:
+                        - {name: logs, mountPath: /var/log/app}
+                  containers:
+                    - name: app
+                      image: busybox:1.37
+                      command: ["sh", "-c", "for i in 1 2 3; do echo \"booking SS-BLR-2027-00048$i confirmed\" >> /var/log/app/app.log; sleep 1; done; exec sleep 3600"]
+                      volumeMounts:
+                        - {name: logs, mountPath: /var/log/app}
+                  volumes:
+                    - name: logs
+                      emptyDir: {}
+          steps:
+            - cmd: kubectl apply -f startup-order.yaml && kubectl wait pod/startup-order -n seatsaathi-dev --for=condition=Ready --timeout=120s
+            - cmd: kubectl get pod startup-order -n seatsaathi-dev
+            - cmd: kubectl get events -n seatsaathi-dev --field-selector involvedObject.name=startup-order --sort-by=.metadata.name -o custom-columns=REASON:.reason,CONTAINER:.involvedObject.fieldPath,MESSAGE:.message
+            - cmd: |-
+                kubectl get pod startup-order -n seatsaathi-dev -o jsonpath='{range .status.conditions[*]}{.type}={.status}{"\n"}{end}'
+            - cmd: |-
+                kubectl get pod startup-order -n seatsaathi-dev -o jsonpath='{range .status.initContainerStatuses[*]}{.name}{": started="}{.started}{" ready="}{.ready}{" "}{.state}{"\n"}{end}'
+            - cmd: kubectl logs startup-order -n seatsaathi-dev -c log-shipper
+              sleep: 3
+          after: |
+            The events are sorted by name, and an event's name ends in a hexadecimal timestamp, so this is their exact order. The `CONTAINER` column (the event's `involvedObject.fieldPath`) shows the sequence: `wait-for-db` is created and started, then `log-shipper` about 3 seconds later, and `app` only after the sidecar's startup probe has passed, about 2 seconds after that. The kubelet's messages are just `Container created` and `Container started`, so that column is the only place the container's name appears. The conditions now include `PodReadyToStartContainers`, which a real kubelet sets, and the init container statuses show `wait-for-db` terminated with `Completed` while `log-shipper` is still running and ready. The sidecar's log is the app's file, read through the shared `emptyDir`.
+        - label: "Debug a shell-less container (kind)"
+          run: kind
+          setup: |
+            kubectl create namespace seatsaathi-dev
+          files:
+            - path: receipts.yaml
+              lang: yaml
+              content: |
+                apiVersion: v1
+                kind: Pod
+                metadata:
+                  name: receipts
+                  namespace: seatsaathi-dev
+                  labels:
+                    app.kubernetes.io/name: receipts
+                    app.kubernetes.io/part-of: seatsaathi
+                spec:
+                  containers:
+                    - name: app
+                      # Distroless Python: the interpreter, no shell, no package manager. Runs as UID 65532.
+                      image: gcr.io/distroless/python3-debian13:nonroot@sha256:ea9e345788506e3b546f48ac256f461ab4c98bd08360878ae27fb1ec500304f0
+                      args: ["-m", "http.server", "8080"]
+                      ports:
+                        - {name: http, containerPort: 8080}
+          steps:
+            - cmd: kubectl apply -f receipts.yaml && kubectl wait pod/receipts -n seatsaathi-dev --for=condition=Ready --timeout=120s
+            - cmd: kubectl exec receipts -n seatsaathi-dev -- sh -c 'echo hello'
+            - cmd: kubectl debug receipts -n seatsaathi-dev --image=busybox:1.37 --target=app -c debugger -- sh -c 'ps -o pid,user,args; echo; ls /proc/1/root/usr/bin | grep python; echo; wget -qO- http://localhost:8080/ | head -n 4'
+            - cmd: |-
+                kubectl wait pod/receipts -n seatsaathi-dev --for=jsonpath='{.status.ephemeralContainerStatuses[0].state.terminated.reason}'=Completed --timeout=90s && kubectl logs receipts -n seatsaathi-dev -c debugger
+            - cmd: |-
+                kubectl get pod receipts -n seatsaathi-dev -o jsonpath='{range .spec.ephemeralContainers[*]}{.name}{" image="}{.image}{" target="}{.targetContainerName}{"\n"}{end}'
+          after: |
+            `kubectl exec` fails because the image has no `sh`, which is exactly what a hardened image is meant to do. The ephemeral container brings its own tools. Because of `--target=app` it shares the app container's process namespace: in its `ps` output, PID 1 is the Python server running as UID 65532, and the debugger's own shell runs beside it. `/proc/1/root` is the app container's filesystem, so you can read the Python binaries from a busybox image, and `wget` to `localhost:8080` reaches the app because every container in a Pod shares one network namespace. The last command shows that the `debugger` entry stays in the Pod's spec after its process has finished.
+
+    tryIt:
+      - id: t6.1a
+        type: predict
+        prompt: |
+          The `booking-api` Pod lists two init containers: `wait-for-postgres` (an `until pg_isready …; do sleep 2; done` loop) and then the `log-shipper` sidecar. The PostgreSQL Service has no ready endpoints. What does `kubectl get pod booking-api` show after two minutes?
+        options:
+          - text: "`0/2  Init:0/2`, phase Pending, 0 restarts"
+            correct: true
+            why: "The first init container is still looping, so nothing after it has started: not the sidecar, not the app. It has not exited, so it has not failed and there are no restarts. READY counts the sidecar and the app, so it shows 0/2."
+          - text: "`0/2  Init:CrashLoopBackOff`"
+            correct: false
+            why: "CrashLoopBackOff needs a container that exits and is restarted. An `until` loop never exits; it waits for ever, which is why a real init container should give up after a deadline."
+          - text: "`1/2  Running`, because the sidecar starts in parallel with the init container"
+            correct: false
+            why: "Sidecars start in their place in the init list. This one comes after `wait-for-postgres`, so it waits for that container to finish."
+          - text: "`0/2  CrashLoopBackOff`, because booking-api cannot reach the database"
+            correct: false
+            why: "The app container has not been started at all; init containers block it."
+      - id: t6.1b
+        type: yaml
+        prompt: |
+          This Pod comes from an old Helm chart: `log-shipper` is a second entry in `containers`, so it may start after the app and stop before it. Make it a **native sidecar** that shares the `logs` volume at `/var/log/booking-api`, and leave `booking-api` as the only app container.
+        starter: |
+          apiVersion: v1
+          kind: Pod
+          metadata:
+            name: booking-api
+            namespace: seatsaathi-dev
+          spec:
+            containers:
+              - name: booking-api
+                image: localhost:5001/seatsaathi/booking-api:2.3.0
+                env:
+                  - {name: LOGGING_FILE_NAME, value: /var/log/booking-api/app.log}
+                volumeMounts:
+                  - {name: logs, mountPath: /var/log/booking-api}
+              - name: log-shipper
+                image: busybox:1.37
+                command: ["sh", "-c", "touch /var/log/booking-api/app.log; exec tail -n +1 -F /var/log/booking-api/app.log"]
+                volumeMounts:
+                  - {name: logs, mountPath: /var/log/booking-api}
+            volumes:
+              - name: logs
+                emptyDir: {}
+        checks:
+          - {path: "spec.initContainers[name=log-shipper].restartPolicy", op: equals, value: "Always"}
+          - {path: "spec.initContainers[name=log-shipper].volumeMounts[0].mountPath", op: equals, value: "/var/log/booking-api"}
+          - {path: "spec.containers[name=log-shipper]", op: absent}
+          - {path: "spec.containers[name=booking-api].image", op: matches, value: "^localhost:5001/seatsaathi/booking-api:2\\.3\\.0$"}
+          - {path: "spec.volumes[name=logs].emptyDir", op: exists}
+        model: |
+          apiVersion: v1
+          kind: Pod
+          metadata:
+            name: booking-api
+            namespace: seatsaathi-dev
+          spec:
+            initContainers:
+              - name: log-shipper
+                image: busybox:1.37
+                restartPolicy: Always            # this line makes it a sidecar
+                command: ["sh", "-c", "touch /var/log/booking-api/app.log; exec tail -n +1 -F /var/log/booking-api/app.log"]
+                volumeMounts:
+                  - {name: logs, mountPath: /var/log/booking-api}
+            containers:
+              - name: booking-api
+                image: localhost:5001/seatsaathi/booking-api:2.3.0
+                env:
+                  - {name: LOGGING_FILE_NAME, value: /var/log/booking-api/app.log}
+                volumeMounts:
+                  - {name: logs, mountPath: /var/log/booking-api}
+            volumes:
+              - name: logs
+                emptyDir: {}
+        explain: |
+          Moving the container to `initContainers` and adding `restartPolicy: Always` is the whole change. The kubelet now starts `log-shipper` before `booking-api`, restarts it if it exits, and stops it only after `booking-api` has stopped, so the shutdown log lines are shipped too. A `startupProbe` on the sidecar would also hold back the app until the shipper is ready.
+      - id: t6.1c
+        type: order
+        prompt: "Put the start-up of the `booking-api` Pod in order."
+        items:
+          - "The kubelet asks containerd for a sandbox: the pause container starts and the CNI plugin assigns the Pod IP"
+          - "The kubelet sets PodReadyToStartContainers to True"
+          - "wait-for-postgres runs until PostgreSQL answers, then exits 0"
+          - "log-shipper starts and its startup probe passes"
+          - "The booking-api container starts"
+          - "booking-api's startup probe passes, then its readiness probe"
+          - "The Pod becomes Ready and is added to the Service's ready endpoints"
+        explain: |
+          Regular init containers run to completion one at a time; a sidecar only has to start (or pass its startup probe) before the kubelet moves on. Readiness is the last gate: until it passes, the Pod receives no Service traffic even though its phase has been `Running` for a while.
+      - id: t6.1d
+        type: command
+        prompt: |
+          `booking-api-1` in `seatsaathi-dev` runs a hardened image with no shell. Start an **interactive** `busybox:1.37` debugging container in that Pod that can see the processes of the `booking-api` container.
+        answers:
+          - "kubectl debug -it booking-api-1 -n seatsaathi-dev --image=busybox:1.37 --target=booking-api"
+          - '/^kubectl debug(?=.* (-it|-ti|-i -t|-t -i|--stdin --tty|--tty --stdin)( |$))(?=.* (-n |--namespace[ =])seatsaathi-dev( |$))(?=.* --image[ =]busybox:1\.37( |$))(?=.* --target[ =]booking-api( |$))(?=.* (pod\/)?booking-api-1( |$))( [^ ]+)+$/'
+        model: "kubectl debug -it booking-api-1 -n seatsaathi-dev --image=busybox:1.37 --target=booking-api"
+        explain: |
+          `-it` attaches your terminal, `--image` brings the tools, and `--target` joins the `booking-api` container's process namespace, so `ps` shows the JVM and `/proc/<pid>/root` shows its files. The ephemeral container stays in the Pod's spec afterwards. In a namespace that enforces `baseline` or `restricted`, add `--profile=baseline` or `--profile=restricted`.
+
+    mistakes:
+      - mistake: "Running PostgreSQL, Valkey or another service in the same Pod as the app."
+        fix: "Put containers together only when they must share a node, a life cycle and a network namespace. A database inside the app's Pod is restarted, rescheduled and multiplied with every app deploy and scale-out."
+      - mistake: "Declaring a log shipper or proxy as a second entry in `containers`."
+        fix: "Make it a native sidecar: an `initContainers` entry with `restartPolicy: Always`. It then starts before the app, stops after it, and does not keep a Job's Pod running."
+      - mistake: "Reading `Running` as healthy."
+        fix: "`Running` only means the containers exist and one is running or restarting. Check `READY`, `RESTARTS`, the `Ready` condition and each container's `lastState`."
+      - mistake: "Deleting a CrashLoopBackOff Pod again and again, or waiting for Kubernetes to move it to a healthier node."
+        fix: "Restarts happen in place on the same node with back-off of up to 5 minutes. Read `kubectl describe pod` (Last State, exit code) and `kubectl logs --previous` first, fix the cause, then let the next attempt run."
+      - mistake: "An init container that waits for a dependency for ever, silently."
+        fix: "Log every attempt and give up after a deadline with a non-zero exit, so the Pod shows `Init:Error` with a reason instead of sitting at `Init:0/1`. It only gates start-up: the app must still cope with the database disappearing later."
+      - mistake: "Planning to remove an ephemeral container once debugging is done."
+        fix: "It cannot be removed; it stays in `spec.ephemeralContainers` until the Pod is deleted. End its process when you finish, and let the next rollout replace a controller-managed Pod."
+
+    production: |
+      - **Init containers that wait for dependencies are a convenience, not a guarantee.** They delay the first start only; they do not run again when the app container restarts. Keep readiness, timeouts and retries in the app for the database going away at 2 a.m.
+      - **Sidecars cost requests on every replica.** A 50m CPU and 64 MiB log shipper on 200 `booking-api` replicas reserves 10 CPUs and 12.5 GiB. For logs, a node agent run as a DaemonSet (lesson 7.5) that reads `/var/log/pods` is usually cheaper; keep log sidecars for apps that can only write to files.
+      - **Name the default container.** With sidecars, set the annotation `kubectl.kubernetes.io/default-container: booking-api`, or every `kubectl logs` and `kubectl exec` during an incident needs `-c`.
+      - **Debug access is root-equivalent for that Pod.** Grant `patch` on `pods/ephemeralcontainers` only to the on-call group, pin debug images by tag or digest from a trusted registry, and expect Pod Security to reject the `general` profile in `baseline` and `restricted` namespaces. Ephemeral containers are recorded in the Pod spec and in the audit log, which helps the post-incident review.
+      - **Alert on restarts, not on phase.** Watch for increases in `kube_pod_container_status_restarts_total` and for `kube_pod_container_status_waiting_reason{reason="CrashLoopBackOff"}`. A Pod can sit in `Running` while one of its containers crash-loops.
+      - **Back-off stretches recovery.** After a dependency outage, crash-looping Pods can wait up to 5 minutes before their next try. Deleting them through their controller gets fresh Pods immediately; a node-level `maxContainerRestartPeriod` shortens the wait for every Pod.
+
+    deeper: |
+      - **postStart and start order.** The kubelet runs a container's `postStart` hook before starting the next container in the list. Before native sidecars, teams used a `postStart` that waited for a proxy to hold back the app; a sidecar with a `startupProbe` is now the supported way.
+      - **Shared process namespace.** With `shareProcessNamespace: true`, every container sees every process, signals can cross containers, and `/proc/<pid>/environ` exposes other containers' environment variables, secrets included. Use it for debugging copies, not by default.
+      - **Sidecar resource accounting.** Sidecars count towards the Pod's requests for its whole life, and an init container's request counts too, while it runs. The scheduler uses the larger of the two phases (lesson 6.3), so a large init container can make the whole Pod expensive.
+      - **Sandbox recreation.** If the sandbox has to be rebuilt (for example after a node reboot, when the kubelet restarts the Pod in place), all init containers run again and the Pod may get a new IP address. Its name and UID stay the same.
+      - **Static Pods cannot have ephemeral containers**, because the API only holds a read-only mirror of them. Use `kubectl debug node/…` or `crictl` on the node instead (lesson 14.4).
+      - **Dynamic containers.** Kubernetes 1.38 adds an alpha `pods/dynamic` subresource that can add and remove regular containers in a running Pod. It is off by default; do not plan on it yet.
+
+    interview:
+      answer: |
+        A Pod is the unit Kubernetes schedules: containers that land on one node together and share a network namespace, so one IP and localhost, plus IPC, the hostname and any volumes they mount. The kubelet first creates a sandbox, the pause container holding those namespaces, then runs init containers one by one to completion, then starts native sidecars, which are init containers with restartPolicy Always, and finally the app containers. Sidecars start first and stop last, which is why we ship logs and run proxies that way. A crashed container restarts in place with back-off up to five minutes, so I read lastState and logs --previous first. For shell-less images I add an ephemeral container with kubectl debug and --target.
+      followUps:
+        - q: "Why does a Pod need a pause container?"
+          a: "Something has to own the shared namespaces independently of the app containers. The pause process holds the network namespace and the IP address, so an app container can crash and restart without the Pod losing its address, and with a shared process namespace it reaps zombies as PID 1."
+        - q: "When would you not use a sidecar?"
+          a: "When the helper scales or fails on its own schedule, like a database or a shared cache, it gets its own Pod. For node-wide concerns such as log collection, one DaemonSet agent per node reading /var/log/pods is cheaper than a sidecar in every replica."
+
+    recall: "Sandbox first, then init containers in order, then sidecars started, then the app; crashed containers restart in place with back-off up to five minutes."
+
+    flashcards:
+      - q: "How do you declare a native sidecar container?"
+        a: "As an entry in spec.initContainers with restartPolicy: Always. It starts before the app containers, keeps running, restarts if it exits, and stops after the app containers."
+      - q: "What is the restart back-off for a crashing container?"
+        a: "10 s, then doubling (20 s, 40 s …) up to 300 s; it resets after the container has run for 10 minutes without trouble."
+      - q: "What can an ephemeral container not have, and can it be removed?"
+        a: "No ports, probes or resources, and it is never restarted. It cannot be removed: it stays in spec.ephemeralContainers until the Pod is deleted."
+      - q: "Which namespaces do the containers of a Pod share by default?"
+        a: "Network (one IP, localhost), IPC and UTS (hostname). Not the process namespace unless shareProcessNamespace: true; each container keeps its own filesystem and cgroup."
+
+    quick:
+      - id: k6.1.1
+        type: single
+        topic: l6.1
+        q: "A Pod's STATUS shows `Init:1/2`. What is happening?"
+        options:
+          - {text: "The first init container has finished and the second is running or being retried", correct: true, why: "The counter shows how many init containers have completed out of the total."}
+          - {text: "One of two app containers is running", correct: false, why: "App containers are counted in the READY column, and they only start after every init container has finished."}
+          - {text: "The Pod is being deleted", correct: false, why: "A deletion in progress shows as Terminating."}
+          - {text: "One image could not be pulled", correct: false, why: "A failed pull shows as ErrImagePull or ImagePullBackOff (Init:ImagePullBackOff for an init container)."}
+      - id: k6.1.2
+        type: multi
+        topic: l6.1
+        q: "Which statements about native sidecar containers are true? (Choose all that apply.)"
+        options:
+          - {text: "They start before the Pod's app containers", correct: true, why: "They are init containers, so they start in the init sequence, before spec.containers."}
+          - {text: "They are restarted when they exit, even if the Pod's restartPolicy is Never", correct: true, why: "Their own restartPolicy: Always wins over the Pod-level policy."}
+          - {text: "Their readiness counts towards the Pod's Ready condition", correct: true, why: "A sidecar's readiness probe feeds the Pod's Ready condition, and the READY column counts it."}
+          - {text: "They keep a Job's Pod running after the main container has finished", correct: false, why: "That was the problem with old-style sidecars; native sidecars are stopped once the main containers are done."}
+          - {text: "They are declared in spec.containers with restartPolicy: Always", correct: false, why: "Only an entry in spec.initContainers with restartPolicy: Always is a sidecar."}
+      - id: k6.1.3
+        type: text
+        topic: l6.1
+        q: "Which `kubectl debug` flag puts the ephemeral container into another container's process namespace?"
+        answers: ["--target", "target", "/^--target(=\\S+)?$/"]
+        explain: "`--target=booking-api` joins that container's process namespace, so ps shows its processes and /proc/<pid>/root shows its filesystem. The container runtime must support it; containerd does."
+
+    refs:
+      - {title: "Kubernetes docs: Pods", url: "https://kubernetes.io/docs/concepts/workloads/pods/"}
+      - {title: "Kubernetes docs: Sidecar containers", url: "https://kubernetes.io/docs/concepts/workloads/pods/sidecar-containers/"}
+      - {title: "Kubernetes docs: Debug running Pods (ephemeral containers)", url: "https://kubernetes.io/docs/tasks/debug/debug-application/debug-running-pod/"}
+
   - id: l6.2
     n: "6.2"
     title: Probes, hooks and graceful shutdown
@@ -23,7 +541,7 @@ lessons:
       - probe groups
       - graceful shutdown
     simple: |
-      Kubernetes cannot see inside your Java process, so it asks three questions on a timer. Has it started? Should it get traffic? Is it stuck beyond repair? Each probe answers one question, and getting them wrong is the most common cause of errors during deploys.
+      Kubernetes cannot see inside your Java process, so it asks three questions on a timer: has it started, should it get traffic, and is it stuck beyond repair? Each probe answers one question, and getting them wrong is the most common cause of errors during deploys.
     analogy: |
       Think of a bus depot in Hinjewadi. The start-up check is the mechanic saying the engine has warmed up. The readiness check is the conductor deciding whether to let passengers board right now. The liveness check is the depot manager deciding the bus is broken and must be towed and replaced. You would never tow a healthy bus because the toll plaza ahead is closed, which is exactly what a liveness probe that checks the database does.
     analogyLimit: |
