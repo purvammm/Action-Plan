@@ -1,0 +1,340 @@
+id: m04-l3
+num: "4.3"
+title: Nearest-neighbour search
+minutes: 60
+label: Core
+prereqs: [m04-l1]
+summary: Exact top-k with NumPy, then the approximate indexes (HNSW, IVF) and quantisation that trade a little recall for a lot of speed and memory.
+simple: |
+  To answer a question, a retriever finds the stored vectors closest to the question's vector.
+  Checking every vector gives the exact answer but gets slow as the collection grows.
+  Approximate indexes look at only a small, well-chosen part of the collection, so they are fast
+  but can miss a few true neighbours. Your job is to pick how much accuracy to trade for speed,
+  and to measure it.
+analogy:
+  text: |
+    Finding the nearest open pharmacy in Pune. The exact method phones every pharmacy in the city
+    and compares distances. The approximate method first picks the two or three neighbourhoods
+    closest to you (Baner, Aundh, Pashan) and only phones the shops there. You almost always get
+    the right answer in a fraction of the calls, but occasionally the true nearest shop sits just
+    across a neighbourhood border you did not check.
+  limit: |
+    Real embedding spaces have hundreds of dimensions, where "neighbourhoods" overlap in ways that
+    city maps do not, so the miss rate must be measured rather than guessed.
+how: |
+  ### Exact search is the baseline you measure against
+
+  With vectors normalised to length 1, cosine similarity is a dot product. For a query `q` and a
+  matrix `D` of `n` document vectors with `d` dimensions, `D @ q` gives all `n` scores in one
+  matrix-vector product, and `argpartition` picks the top `k` without sorting everything. The cost
+  is `n × d` multiply-adds per query: 400 FAQ entries is nothing; 10 million chunks at 768
+  dimensions is about 7.7 billion multiply-adds per query, too slow for an interactive assistant
+  on a CPU.
+
+  Exact search still matters in production for two reasons. First, it is the **ground truth** for
+  measuring an approximate index: *recall@k against exact search* is the share of the true top-k
+  that the index returns. Second, below roughly 50,000–100,000 vectors, a brute-force scan is often
+  fast enough and has no index to build, tune or rebuild.
+
+  {{diagram:ann-tradeoff}}
+
+  ### HNSW: a layered graph you walk greedily
+
+  **HNSW** (Hierarchical Navigable Small World) links every vector to some of its near neighbours,
+  forming a graph. A few vectors are also promoted to sparser upper layers, like express roads.
+  A search enters at the top layer, greedily moves to whichever neighbour is closest to the query,
+  drops a layer when it cannot improve, and repeats until the bottom layer, where it explores a
+  candidate list and returns the best `k`.
+
+  {{diagram:hnsw-layers}}
+
+  Three settings control the trade-off:
+
+  | Setting | When it applies | Raising it gives | Costs |
+  |---|---|---|---|
+  | `M` | build time | more links per node, better recall at the same search effort | more memory, slower builds |
+  | `ef_construction` | build time | a better-quality graph | slower builds |
+  | `ef_search` | query time | a longer candidate list, higher recall | higher latency |
+
+  `ef_search` is the knob you tune per query without rebuilding. HNSW gives excellent
+  recall-latency curves, but its graph lives in memory (vectors plus links), and many deletes and
+  updates degrade it until it is vacuumed or rebuilt.
+
+  ### IVF: cluster first, then scan a few clusters
+
+  **IVF** (inverted file index) runs k-means over a sample of the vectors to make `lists`
+  centroids, then files every vector under its nearest centroid. A query compares itself with the
+  centroids, scans only the `probes` closest lists, and ranks what it finds. More probes means
+  higher recall and more vectors scanned. IVF builds faster and uses less memory than HNSW, but it
+  needs representative data at build time; if your data drifts, the centroids go stale.
+
+  ### Quantisation: store fewer bits per dimension
+
+  A 768-dimension `float32` vector takes 3,072 bytes. Quantisation shrinks that:
+
+  - **Scalar** (for example `float16`, or int8 per dimension): 2× or 4× smaller, a small recall loss.
+  - **Binary**: one bit per dimension (32× smaller); compare with Hamming distance, then **re-rank**
+    the top few hundred candidates with full-precision vectors to recover most of the recall.
+  - **Product quantisation (PQ)**: split the vector into sub-vectors and store a short code for each;
+    very compact, a larger recall loss, common in IVF-PQ indexes for very large collections.
+
+  Memory estimate for raw vectors: `n × d × bytes per dimension`. One million 768-dimension
+  vectors are about 3.1 GB in `float32` and 1.5 GB in `float16`, before index overhead (HNSW adds
+  roughly `M × 2` links of 4–8 bytes per vector on the bottom layer).
+
+  ### Filters: pre-filter or post-filter
+
+  Real queries carry filters: `vehicle_model = 'Swift Pro'`, `language = 'hi'`, the customer's
+  access level. **Post-filtering** takes the index's top candidates and drops the rows that fail
+  the filter; if only 5% of rows match, a candidate list of 40 leaves about two results, so you
+  return too few. **Pre-filtering** restricts the search to matching rows first; exact but slow
+  if the filter matches many rows and the index cannot use it. Modern engines blend the two:
+  Qdrant uses payload indexes to filter during graph traversal, and pgvector's **iterative index
+  scans** keep fetching candidates until enough rows pass the filter. In pgvector 1.0 that
+  behaviour is on by default for HNSW ({{fact:pgvector.defaults}}).
+
+  > [!WATCH]
+  > Recall numbers from public benchmarks use random or academic datasets. Measure recall@k on
+  > your own vectors, with your own filters, at your own `k`.
+diagrams:
+  - id: ann-tradeoff
+    title: Exact versus approximate search
+    alt: >-
+      Two paths from a query vector. The exact path scans all vectors and returns the true top k.
+      The approximate path asks an index for a small candidate set, scores only those candidates,
+      and returns an approximate top k. Recall at k compares the two results.
+    type: flow
+    direction: lr
+    nodes:
+      - {id: q, label: Query vector, icon: model}
+      - {id: scan, label: Scan all n vectors, icon: db, sub: exact}
+      - {id: idx, label: "Index (HNSW / IVF)", icon: db, sub: approximate}
+      - {id: cand, label: Score candidates, icon: code}
+      - {id: exact, label: True top-k, icon: check}
+      - {id: approx, label: Approximate top-k, icon: chart}
+    edges:
+      - {from: q, to: scan}
+      - {from: scan, to: exact}
+      - {from: q, to: idx}
+      - {from: idx, to: cand, label: a few hundred}
+      - {from: cand, to: approx}
+      - {from: approx, to: exact, label: "recall@k", style: dotted}
+  - id: hnsw-layers
+    title: HNSW layers
+    alt: >-
+      Three stacked layers. The top layer holds a few vectors with long links, the middle layer more
+      vectors, and the bottom layer every vector with short links. A search enters at the top,
+      greedily moves closer to the query, then descends layer by layer and explores ef_search
+      candidates at the bottom.
+    type: stack
+    layers:
+      - {label: "Layer 2 · few nodes, long links", sub: entry point, tone: accent}
+      - {label: "Layer 1 · more nodes", sub: greedy hops toward the query}
+      - {label: "Layer 0 · every vector, M links each", sub: explore ef_search candidates, return top k, tone: muted}
+example:
+  intro: |
+    We measure the trade-off directly. The script builds 20,000 random unit vectors (a stand-in for
+    chunk embeddings), computes the exact top-10 for 50 queries, then builds a small IVF index with
+    scikit-learn's k-means and reports recall@10 and the share of vectors scanned at three probe
+    counts. Counting scanned vectors instead of timing keeps the result reproducible.
+  tabs:
+    - id: ivf-recall
+      label: NumPy + k-means IVF
+      lang: python
+      file: ivf_recall.py
+      run: python
+      deterministic: true
+      timeout: 300
+      code: |
+        import numpy as np
+        from sklearn.cluster import KMeans
+
+        rng = np.random.default_rng(42)
+        n, d, k = 20_000, 64, 10
+        # Clustered data looks more like real embeddings than uniform noise.
+        centres = rng.normal(size=(200, d))
+        docs = centres[rng.integers(0, 200, n)] + 1.0 * rng.normal(size=(n, d))
+        docs /= np.linalg.norm(docs, axis=1, keepdims=True)
+        queries = docs[rng.choice(n, 50, replace=False)] + 0.1 * rng.normal(size=(50, d))
+        queries /= np.linalg.norm(queries, axis=1, keepdims=True)
+
+        def exact_topk(q, matrix, k):
+            scores = matrix @ q                      # cosine, because rows are unit length
+            idx = np.argpartition(-scores, k)[:k]    # top k without a full sort
+            return idx[np.argsort(-scores[idx])]
+
+        truth = [set(exact_topk(q, docs, k)) for q in queries]
+
+        lists = 100
+        km = KMeans(n_clusters=lists, n_init=1, random_state=0).fit(docs[:5000])
+        assign = km.predict(docs)
+        members = [np.where(assign == c)[0] for c in range(lists)]
+        cents = km.cluster_centers_ / np.linalg.norm(km.cluster_centers_, axis=1, keepdims=True)
+
+        print(f"{'probes':>6} {'recall@10':>10} {'scanned':>8}")
+        for probes in (1, 4, 16):
+            hits, scanned = 0, 0
+            for q, t in zip(queries, truth):
+                nearest_lists = np.argsort(-(cents @ q))[:probes]
+                cand = np.concatenate([members[c] for c in nearest_lists])
+                scanned += len(cand)
+                top = cand[exact_topk(q, docs[cand], min(k, len(cand)))]
+                hits += len(t & set(top))
+            print(f"{probes:>6} {hits / (k * len(queries)):>10.3f} {scanned / (n * len(queries)):>8.1%}")
+  after: |
+    Read the table from top to bottom. With one probe the index scans about 1% of the vectors and
+    finds 79% of the true top-10, because a query near a cluster border has neighbours in the next
+    cluster. Four probes scan 4% and find 92%; sixteen probes scan 16% and find 98.6%. Each step
+    buys less recall for the same extra work. That is the whole game in one table: every
+    approximate index gives you a knob (`probes` for IVF, `ef_search` for HNSW) that buys recall
+    with work, with diminishing returns. In Lab 4 you draw the same curve for pgvector and Qdrant
+    on the Pravah FAQ, with real embeddings and p95 latency.
+tryit:
+  - id: mem
+    type: numeric
+    prompt: |
+      Pravah plans to index 2 million chunks with a 768-dimension embedding model, stored as
+      `float32` in an HNSW index. Estimate the memory for the **raw vectors alone**, in GB
+      (1 GB = 10⁹ bytes).
+    answer: 6.144
+    tolerance: 0.05
+    unit: GB
+    reveal: |
+      2,000,000 × 768 dimensions × 4 bytes = 6,144,000,000 bytes ≈ **6.1 GB**, before HNSW links and
+      table overhead. `halfvec` (float16) halves it to about 3.1 GB; binary quantisation with
+      re-ranking would keep the full vectors on disk and only about 0.19 GB of bit codes hot.
+  - id: knob
+    type: choose
+    prompt: |
+      Recall@10 on your labelled queries is 0.91 and you need 0.97. Latency has headroom. Which
+      change do you try first?
+    options:
+      - text: Raise `ef_search` for the query
+        why: Correct. It is a query-time setting, needs no rebuild, and directly enlarges the candidate list.
+      - text: Rebuild the index with a larger `M`
+        why: It can help, but it costs a rebuild and more memory. Try the query-time knob first.
+      - text: Switch to binary quantisation
+        why: That lowers recall unless you add re-ranking; it is a memory optimisation, not a recall fix.
+      - text: Reduce `k` from 10 to 5
+        why: That changes the question you are measuring rather than improving the index.
+    answer: 0
+    reveal: |
+      Change one knob at a time, starting with the cheapest and most reversible. `ef_search`
+      (HNSW) or `probes` (IVF) are query-time settings you can raise per request.
+  - id: postfilter
+    type: predict
+    prompt: |
+      An index returns 40 candidates per query, then the app post-filters to
+      `vehicle_model = 'Swift Pro' AND language = 'hi'`, which matches about 5% of chunks. Roughly how
+      many results reach the prompt when the app asked for 5?
+    options:
+      - text: About 2
+        why: Correct. 40 × 0.05 = 2 on average, so you usually return fewer than the 5 you asked for.
+      - text: Exactly 5
+        why: Only if the filter ran before or during the search, not after it.
+      - text: About 20
+        why: That would need half the candidates to match the filter.
+    answer: 0
+    reveal: |
+      Post-filtering silently shrinks results. Use filtered search in the engine (Qdrant payload
+      indexes, pgvector iterative scans) or raise the candidate count for selective filters, and
+      test retrieval per filter slice.
+mistakes:
+  - mistake: Reporting an index's recall from a benchmark instead of measuring it on your own data.
+    fix: Compute exact top-k for a labelled query set and report recall@k against it for every index setting you ship.
+  - mistake: Mixing distance metrics, for example building the index with L2 while the embedding model was trained for cosine.
+    fix: Normalise vectors and use cosine (or inner product on unit vectors) consistently in the index, the query and the evaluation.
+  - mistake: Tuning only on unfiltered queries, then shipping a filtered product.
+    fix: Include filtered queries (model, language, access level) in the evaluation and check result counts as well as recall.
+  - mistake: Building an IVF index on an empty or tiny table and loading data afterwards.
+    fix: Build IVF after the data is loaded (or on a representative sample) and rebuild when the distribution shifts.
+  - mistake: Forgetting that HNSW memory grows with `M` and that the graph must fit in RAM for good latency.
+    fix: Estimate vectors plus links before choosing `M`; consider `halfvec` or quantisation for large collections.
+production: |
+  Start with the simplest thing that meets the latency budget. For Pravah's few thousand chunks,
+  exact search or a default HNSW index in the PostgreSQL you already run is plenty; a dedicated
+  vector database earns its place at tens of millions of vectors, heavy filtering, or when you
+  need features such as multi-vector or tiered storage.
+
+  Treat index settings like any other production parameter: version them, record them next to
+  your evaluation results, and change one at a time. A typical runbook entry reads: "recall@10
+  0.97 at `ef_search` 80, p95 18 ms at 50 queries per second; at `ef_search` 40, recall 0.93 and
+  p95 11 ms."
+
+  Watch three operational costs. **Build time**: HNSW builds over millions of rows take minutes
+  to hours and need generous `maintenance_work_mem` in PostgreSQL. **Updates**: frequent deletes
+  leave tombstones that hurt recall until vacuum or rebuild. **Memory**: an index that spills
+  out of RAM can be ten times slower. For multi-tenant data, enforce tenancy with filters (or
+  row-level security) inside the database query, never by trusting the prompt.
+deeper: |
+  - **Why greedy graph search works.** Small-world graphs combine many short links with a few long
+    ones, so a greedy walk reaches any region in a few hops. The hierarchy makes the long hops
+    explicit, giving search cost that grows roughly logarithmically with `n` in practice.
+  - **Recall is not the whole story.** Two indexes with the same recall@10 can differ in *which*
+    neighbours they miss. Measure downstream retrieval quality (recall@k against your labelled
+    relevant chunks, M5) as well as recall against exact search.
+  - **Re-ranking with full vectors.** Quantised indexes often fetch 3–10× more candidates with
+    compressed codes, then re-score them with full-precision vectors. This two-stage pattern returns
+    in M6 with cross-encoder rerankers.
+  - **DiskANN and tiered storage.** For collections far larger than RAM, graph indexes designed for
+    SSDs keep compressed vectors in memory and full vectors on disk.
+interview:
+  answer: |
+    Exact search compares the query with every vector, so cost grows linearly with the collection.
+    Approximate indexes trade a little recall for big speed-ups. HNSW builds a layered proximity
+    graph and walks it greedily; `M` and `ef_construction` set graph quality at build time, and
+    `ef_search` sets the candidate list at query time, which is the knob I tune first. IVF clusters
+    vectors and scans only the nearest `probes` lists. I always measure recall@k against exact
+    search on our own queries, including filtered ones, and I pick the cheapest setting that meets
+    the recall target inside the latency budget.
+  followups:
+    - q: How would you handle a filter that matches only 1% of rows?
+      a: Post-filtering would return too few results, so I use the engine's filtered search (payload indexes in Qdrant, iterative scans in pgvector) or an exact scan over the filtered subset if it is small, and I test that slice's recall and result counts.
+    - q: When would you not use an approximate index at all?
+      a: For small collections, roughly under 100,000 vectors, or batch jobs where exact results matter more than latency; a brute-force scan is simple, exact and has nothing to tune or rebuild.
+recall:
+  line: Approximate indexes buy speed with recall; measure recall@k against exact search and tune `ef_search` or `probes` first.
+  cards:
+    - front: What does `ef_search` control in HNSW, and when can you change it?
+      back: The size of the candidate list explored at query time. Higher means better recall and more latency. It can be changed per query without rebuilding.
+    - front: How do you compute recall@k for an approximate index?
+      back: For a set of queries, compute the exact top-k by brute force; recall@k is the share of those true neighbours that the index returns in its top-k.
+    - front: Why can post-filtering return too few results?
+      back: The index returns a fixed number of candidates before the filter runs; a selective filter removes most of them, so fewer than k rows survive.
+quick:
+  - id: m04-l3-k1
+    type: single
+    q: Which statement about IVF indexes is true?
+    options:
+      - text: More probes scan more lists, raising recall and latency.
+        why: Correct. Probes are IVF's query-time recall knob.
+      - text: IVF needs no training step.
+        why: IVF runs k-means to create the centroids before vectors are filed.
+      - text: IVF keeps a multi-layer graph in memory.
+        why: That describes HNSW.
+    answer: 0
+  - id: m04-l3-k2
+    type: multi
+    q: Which reduce the memory of a vector index? (Choose all that apply.)
+    options:
+      - text: Storing vectors as float16 (`halfvec`)
+        why: Correct. Half the bytes per dimension.
+      - text: Binary quantisation with re-ranking
+        why: Correct. One bit per dimension for the hot index; full vectors only for re-ranking.
+      - text: Raising `M` in HNSW
+        why: More links per node increase memory.
+      - text: Using fewer embedding dimensions (for example a Matryoshka truncation)
+        why: Correct. Fewer dimensions, fewer bytes, usually some quality loss you must measure.
+    answer: [0, 1, 3]
+  - id: m04-l3-k3
+    type: short
+    q: Name the HNSW setting you change at query time to raise recall.
+    accept: [ef_search, "ef search", "hnsw.ef_search", efsearch]
+    why: "`ef_search` (in pgvector, `hnsw.ef_search`) sets the candidate list size during search."
+refs:
+  - title: pgvector README (HNSW, IVFFlat, iterative index scans)
+    url: https://github.com/pgvector/pgvector
+  - title: "Malkov and Yashunin, Efficient and robust approximate nearest neighbour search using HNSW graphs"
+    url: https://arxiv.org/abs/1603.09320
+  - title: Qdrant documentation, Indexing (HNSW and payload indexes)
+    url: https://qdrant.tech/documentation/concepts/indexing/
