@@ -577,7 +577,7 @@
     if (!spec) return;
     const fig = h('figure', { class: 'diagram-fig' });
     const draw = () => {
-      const narrow = (el.clientWidth || window.innerWidth) < 560;
+      const narrow = (el.clientWidth || window.innerWidth) < 700;
       if (GA.diagram && GA.diagram.render) {
         try { fig.innerHTML = GA.diagram.render(spec, { narrow }); }
         catch (e) { console.warn('diagram', e); fig.innerHTML = ''; fig.appendChild(h('p', null, spec.alt || '')); }
@@ -587,9 +587,9 @@
     el.innerHTML = '';
     el.appendChild(fig);
     draw();
-    let lastNarrow = (el.clientWidth || window.innerWidth) < 560;
+    let lastNarrow = (el.clientWidth || window.innerWidth) < 700;
     if (window.ResizeObserver) {
-      const ro = new ResizeObserver(() => { const n = el.clientWidth < 560; if (n !== lastNarrow) { lastNarrow = n; fig.innerHTML = ''; draw(); } });
+      const ro = new ResizeObserver(() => { const n = el.clientWidth < 700; if (n !== lastNarrow) { lastNarrow = n; fig.innerHTML = ''; draw(); } });
       ro.observe(el);
     }
   };
