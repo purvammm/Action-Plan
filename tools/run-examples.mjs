@@ -36,6 +36,7 @@ const MAX_OUT = 8000;
 const TODAY = new Date().toISOString().slice(0, 10);
 
 const C = loadContent({ withOutputs: true });
+for (const le of C._loadErrors || []) console.log(`warning: skipped ${le.file} (it failed to load)`);
 
 // ------------------------------------------------------------------ collect groups
 function collect(container, groupId, fileKey) {
@@ -69,7 +70,7 @@ for (const m of C.modules) {
   if (m.checkpoint) groups.push(collect(m.checkpoint, m.checkpoint.id, m.id));
   if (m.cheatsheet) groups.push(collect(m.cheatsheet, `${m.id}-cheatsheet`, m.id));
 }
-for (const c of C.cheatsheets) groups.push(collect(c, `cheatsheet-${c.id}`, 'reference'));
+for (const c of C.cheatsheets) groups.push(collect(c, `cheatsheet-${c.id}`, c.module || 'reference'));
 for (const p of C.pages) groups.push(collect(p, `page-${p.id}`, 'pages'));
 for (const d of C.designs) groups.push(collect(d, d.id, 'interview'));
 for (const d of C.drills) groups.push(collect(d, d.id, 'interview'));

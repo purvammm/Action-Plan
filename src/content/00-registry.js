@@ -26,10 +26,29 @@ var COURSE = {
 
 COURSE.setMeta = function (m) { Object.assign(COURSE.meta, m); };
 COURSE.addPhase = function (p) { COURSE.phases.push(p); };
-COURSE.addModule = function (m) { COURSE.modules.push(m); };
-COURSE.getModule = function (id) {
+COURSE.findModule = function (id) {
   for (var i = 0; i < COURSE.modules.length; i += 1) if (COURSE.modules[i].id === id) return COURSE.modules[i];
-  throw new Error('Module ' + id + ' is not registered yet (check the file name order in src/content/)');
+  return null;
+};
+COURSE.addModule = function (m) {
+  var existing = COURSE.findModule(m.id);
+  if (existing) {
+    // A later part of a split module was loaded first (it created a stub): merge, keeping lesson order.
+    var later = existing.lessons || [];
+    Object.assign(existing, m);
+    existing.lessons = (m.lessons || []).concat(later);
+    delete existing._stub;
+    return;
+  }
+  COURSE.modules.push(m);
+  COURSE.modules.sort(function (a, b) { return a.id < b.id ? -1 : a.id > b.id ? 1 : 0; });
+};
+// Returns the module, creating an empty stub if the file that registers it has not loaded
+// (so the second half of a split module can still be validated on its own).
+COURSE.getModule = function (id) {
+  var m = COURSE.findModule(id);
+  if (!m) { m = { id: id, lessons: [], _stub: true }; COURSE.modules.push(m); COURSE.modules.sort(function (a, b) { return a.id < b.id ? -1 : a.id > b.id ? 1 : 0; }); }
+  return m;
 };
 // Large modules can be split across files: the first file calls addModule, later files
 // (named so they sort after it, for example m07-b-dynamodb.js) append lessons or set parts.

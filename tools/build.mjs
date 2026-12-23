@@ -51,20 +51,31 @@ function addLabDir(dir) {
 }
 if (fs.existsSync(path.join(ROOT, 'labs'))) addLabDir(path.join(ROOT, 'labs'));
 
-// 3. scripts in load order
-const scriptFiles = [
+// 3. scripts in load order. The app is one <script>; every content file gets its own guarded
+// <script> so a broken content file is reported (window.__contentErrors) instead of stopping the app.
+const appFiles = [
   ...list(path.join(ROOT, 'src/lib'), '.js'),
   ...list(path.join(ROOT, 'src/widgets'), '.js'),
-  ...list(path.join(ROOT, 'src/app'), '.js'),
-  ...contentFiles()
+  ...list(path.join(ROOT, 'src/app'), '.js')
 ];
+const cFiles = contentFiles();
+const scriptFiles = appFiles.concat(cFiles);
 const outputs = loadOutputs();
-const parts = scriptFiles.map((f) => `/* ---- ${path.relative(ROOT, f)} ---- */\n${read(f)}`);
-parts.push(`/* ---- generated: example outputs ---- */\nCOURSE.addOutputs(${JSON.stringify(outputs)});`);
-parts.push(`/* ---- generated: lab files ---- */\nCOURSE.addLabFiles(${JSON.stringify(labFiles)});`);
-parts.push(`/* ---- generated: build info ---- */\nCOURSE.setMeta({ build: ${JSON.stringify({ at: new Date().toISOString(), files: scriptFiles.length, labFiles: Object.keys(labFiles).length })} });`);
-parts.push('if (typeof App !== "undefined" && App.boot) { if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", function () { App.boot(); }); else App.boot(); }');
-const js = parts.join('\n\n').replace(/<\/script/gi, '<\\/script').replace(/<!--/g, '<\\!--');
+const safe = (code) => code.replace(/<\/script/gi, '<\\/script').replace(/<!--/g, '<\\!--');
+const appJs = appFiles.map((f) => `/* ---- ${path.relative(ROOT, f)} ---- */\n${read(f)}`).join('\n\n');
+const contentScripts = cFiles.map((f) => {
+  const rel = path.relative(ROOT, f);
+  return `<script>\n/* ---- ${rel} ---- */\ntry {\n${read(f)}\n} catch (e) { (window.__contentErrors = window.__contentErrors || []).push({ file: ${JSON.stringify(rel)}, message: String(e && e.message || e) }); if (window.console) console.error('${rel}', e); }\n</script>`;
+});
+const tail = [
+  `/* ---- generated: example outputs ---- */\nCOURSE.addOutputs(${JSON.stringify(outputs)});`,
+  `/* ---- generated: lab files ---- */\nCOURSE.addLabFiles(${JSON.stringify(labFiles)});`,
+  `/* ---- generated: build info ---- */\nCOURSE.setMeta({ build: ${JSON.stringify({ at: new Date().toISOString(), files: scriptFiles.length, labFiles: Object.keys(labFiles).length })} });`,
+  'window.addEventListener("error", function (e) { if (e && e.filename === "" && e.message && /SyntaxError/.test(e.message)) (window.__contentErrors = window.__contentErrors || []).push({ file: "inline script", message: e.message }); });',
+  'if (typeof App !== "undefined" && App.boot) { if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", function () { App.boot(); }); else App.boot(); }'
+].join('\n\n');
+const scriptsHtml = [`<script>\n${safe(appJs)}\n</script>`].concat(contentScripts.map((c) => c.replace(/^<script>\n([\s\S]*)\n<\/script>$/, (all, body) => `<script>\n${safe(body)}\n</script>`))).concat([`<script>\n${safe(tail)}\n</script>`]).join('\n');
+const js = appJs + contentScripts.join('') + tail;
 
 // 4. styles
 const css = list(path.join(ROOT, 'src/styles'), '.css').map((f) => `/* ---- ${path.relative(ROOT, f)} ---- */\n${read(f)}`).join('\n\n');
@@ -74,7 +85,7 @@ const tplPath = path.join(ROOT, 'src/template.html');
 if (!fs.existsSync(tplPath)) { console.error('src/template.html is missing'); process.exit(1); }
 let html = read(tplPath);
 if (!html.includes('<!-- @styles -->') || !html.includes('<!-- @scripts -->')) { console.error('template needs <!-- @styles --> and <!-- @scripts --> markers'); process.exit(1); }
-html = html.replace('<!-- @styles -->', () => `<style>\n${css}\n</style>`).replace('<!-- @scripts -->', () => `<script>\n${js}\n</script>`);
+html = html.replace('<!-- @styles -->', () => `<style>\n${css}\n</style>`).replace('<!-- @scripts -->', () => scriptsHtml);
 fs.writeFileSync(OUT, html);
 
 const kb = (n) => `${(n / 1024).toFixed(0)} KB`;

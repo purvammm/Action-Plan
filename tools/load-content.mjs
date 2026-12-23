@@ -33,24 +33,30 @@ export function loadOutputs() {
   return all;
 }
 
-export function loadContent({ withOutputs = true, quiet = false } = {}) {
+// A file that fails to load (syntax error, or a throw) is skipped and reported in
+// COURSE._loadErrors, so one agent's half-written file does not block everyone else.
+// Pass { strict: true } to throw instead (the final build does).
+export function loadContent({ withOutputs = true, strict = false } = {}) {
   const context = vm.createContext({ console });
   const files = contentFiles();
+  const loadErrors = [];
   for (const file of files) {
     const code = fs.readFileSync(file, 'utf8');
+    const where = path.relative(ROOT, file);
     try {
-      vm.runInContext(code, context, { filename: path.relative(ROOT, file) });
+      // Every file except the registry runs inside a block, as in the browser build (try { … }),
+      // so top-level const/let in two files never collide.
+      vm.runInContext(where.endsWith('00-registry.js') ? code : `{${code}\n}`, context, { filename: where });
     } catch (err) {
-      const where = path.relative(ROOT, file);
-      const e = new Error(`Content file failed to load: ${where}\n${err.stack || err.message}`);
-      e.file = where;
-      throw e;
+      const msg = `Content file failed to load: ${where}\n${String(err.stack || err.message).split('\n').slice(0, 6).join('\n')}`;
+      if (strict || where.endsWith('00-registry.js')) { const e = new Error(msg); e.file = where; throw e; }
+      loadErrors.push({ file: where, message: msg });
     }
   }
   const COURSE = context.COURSE;
   if (!COURSE) throw new Error('src/content/00-registry.js did not define COURSE');
+  COURSE._loadErrors = loadErrors;
   if (withOutputs) COURSE.addOutputs(loadOutputs());
-  if (!quiet) { /* reserved */ }
   return COURSE;
 }
 

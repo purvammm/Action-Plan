@@ -36,7 +36,7 @@ Content file names (they sort into load order):
 | `x-*.js` | interview writer | interview bank, drills, design exercises, mocks, behavioural prompts |
 | `p-*.js` | projects writer | projects, ADRs, extra pages |
 
-Every content file is plain ES5-compatible JavaScript that only calls `COURSE.*` functions. No other globals, no functions in data, no `window`. Strings use template literals (backticks) where they span lines. Validate with `node tools/validate.mjs --module mNN` or `--part <name>`.
+Every content file is plain JavaScript that only calls `COURSE.*` functions. Each file runs inside its own block (the build wraps it in `try { … }`), so `const`/`let` helpers stay local to the file; never rely on a variable from another file. No other globals, no functions in data, no `window`. Strings use template literals (backticks) where they span lines. Validate with `node tools/validate.mjs --module mNN` or `--part <name>`.
 
 ## 2. Writing rules (all content)
 
@@ -248,10 +248,12 @@ COURSE.addModule({
   checkpoint: { … },      // only in m02, m05, m07, m11, m13
   quiz: [ question × 10–15 ],
   summary: 'md: the one-screen summary',
-  cheatsheet: { title: 'VPC connectivity decisions', blocks },     // printable
+  cheatsheet: { title: 'Account setup checklist', blocks } | { ref: 'vpc' },   // printable; see "Cheat sheets" below
   references: [ { title, url }, … ]                                // 2–5 authoritative module references
 });
 ```
+
+**Cheat sheets.** The brief (A11) names eleven reference cheat sheets. The module that teaches the topic writes it with `COURSE.addCheatsheet({ id, title, module, blocks })` in its own content file and points its module at it with `cheatsheet: { ref: id }`: `iam` (m02, part a), `vpc` (m03), `ec2` (m05), `s3` (m06), `db-select` (m07, part a), `dynamodb` (m07, part b, registered as an extra reference sheet; the module ref points at `db-select`), `lambda-apigw` (m08), `messaging` (m09), `dr` and `cost-traps` (m13), `cli` (the reference writer). Modules without one of these (m01, m04, m10, m11, m12) write `cheatsheet: { title, blocks }` inline. Cheat sheets are dense and printable: tables, decision rules, limits, commands.
 
 **Lab** (`id: 'mNN-lab'`, 60 minutes, folder `labs/mNN-<slug>/`):
 

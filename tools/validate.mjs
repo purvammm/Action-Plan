@@ -24,14 +24,19 @@ function argVal(name) { const i = args.indexOf(name); return i >= 0 ? args[i + 1
 const errors = [];
 const warnings = [];
 const err = (where, msg) => errors.push(`${where}: ${msg}`);
+// (load errors are pushed right after loading, below)
 const warn = (where, msg) => warnings.push(`${where}: ${msg}`);
 
 let C;
 try {
-  C = loadContent();
+  C = loadContent({ strict: FINAL });
 } catch (e) {
   console.error(e.message);
   process.exit(1);
+}
+for (const le of C._loadErrors || []) {
+  const mod = (/src\/content\/(m\d\d)/.exec(le.file) || [])[1];
+  errors.push(`${mod ? `module ${mod}` : 'load'} (${le.file}): ${le.message}`);
 }
 
 // ---------------------------------------------------------------- expectations
@@ -413,6 +418,7 @@ function checkCheckpoint(cp, m, where) {
 
 function checkModule(m) {
   const where = `module ${m.id}`;
+  if (m._stub) err(where, 'only later parts of this split module are loaded; the file that calls COURSE.addModule is missing or failed to load');
   claimId(m.id, where);
   const exp = EXPECT[m.id];
   if (!exp) { err(where, 'unknown module id (expected m01–m13)'); return; }
@@ -436,7 +442,11 @@ function checkModule(m) {
     const types = new Set(m.quiz.map((q) => q.type));
     if (types.size < 3) warn(where, `module quiz should mix question types (single, multi, order, match, short); found ${[...types].join(', ')}`);
   }
-  if (!m.cheatsheet || !m.cheatsheet.blocks) err(where, 'needs cheatsheet { title, blocks }'); else checkBlocks(m.cheatsheet.blocks, `${m.id}.cheatsheet`);
+  if (!m.cheatsheet || (!m.cheatsheet.blocks && !m.cheatsheet.ref)) err(where, 'needs cheatsheet { title, blocks } or { ref: "<reference cheat sheet id>" }');
+  else if (m.cheatsheet.ref) {
+    const cs = C.cheatsheets.find((c) => c.id === m.cheatsheet.ref);
+    if (!cs) (FINAL ? err : warn)(where, `cheatsheet ref "${m.cheatsheet.ref}" is not registered with COURSE.addCheatsheet`);
+  } else { needStr(m.cheatsheet, 'title', where); checkBlocks(m.cheatsheet.blocks, `${m.id}.cheatsheet`); }
   if (!Array.isArray(m.references) || m.references.length < 2 || m.references.length > 5) err(where, 'needs 2–5 module references');
   else m.references.forEach((r, i) => { if (!isStr(r.title) || !isUrl(r.url)) err(`${m.id}.references[${i}]`, 'reference needs title and https url'); });
   // sessions per module
@@ -657,6 +667,7 @@ const plan = checkPlan();
 function inScope(line) {
   if (doAll) return true;
   if (onlyModule) return line.startsWith(`${onlyModule}.`) || line.startsWith(`module ${onlyModule}`) || line.includes(`modules.${C.modules.findIndex((m) => m.id === onlyModule)}.`) || line.startsWith('facts') || line.startsWith('modules');
+  if (line.startsWith('load (')) return true;
   if (onlyPart === 'interview') return /^(interview|drills|designs|mocks|behavioural)/.test(line);
   if (onlyPart === 'saa') return /^saa/.test(line);
   if (onlyPart === 'reference') return /^(glossary|serviceMap|cheatsheets|commands)/.test(line);
