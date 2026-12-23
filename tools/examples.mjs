@@ -113,7 +113,7 @@ async function execTab(ex) {
   else if (tab.run === 'host') argv = ['sudo', '-E', 'bash', join(work, 'run.sh')];
   else if (tab.run === 'kubeadm') argv = ['bash', '-c', `sudo -E bash ${JSON.stringify(join(ROOT, 'labs/infra/ci-kubeadm-up.sh'))} >/dev/null 2>&1; sudo -E bash ${JSON.stringify(join(work, 'run.sh'))}`];
   const t0 = Date.now();
-  const r = await run(argv, { cwd: dir, env }, 300000);
+  const r = await run(argv, { cwd: dir, env }, Number(process.env.EXAMPLE_TIMEOUT_MS || 300000));
   const raw = strip(r.out);
   const steps = [];
   const re = /@@STEP (\d+)@@\n([\s\S]*?)@@EXIT \1 (\d+)@@/g;

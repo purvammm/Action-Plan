@@ -1,0 +1,98 @@
+# Records the real outputs shown in the course: worked examples that need Docker, a Linux
+# host, a kind cluster or a kubeadm cluster, which cannot run in the authoring sandbox.
+# Results are uploaded as artifacts; the course lead commits them under research/recordings/.
+#
+# It runs only when this file or tools/record/ci-trigger.txt changes on this branch, so
+# ordinary content pushes do not start it. Actions are pinned to full commit SHAs.
+name: record-outputs
+on:
+  push:
+    branches: [docker-kubernetes-course]
+    paths:
+      - .github/workflows/record.yml
+      - tools/record/ci-trigger.txt
+permissions:
+  contents: read
+concurrency:
+  group: record-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  RECORD_CI: "1"
+  EXAMPLE_TIMEOUT_MS: "900000"
+jobs:
+  examples-docker-host:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+      - run: npm ci --no-audit --no-fund
+      - run: bash tools/record/ci-setup.sh docker tools
+      - name: Record docker examples
+        run: |
+          export RECORD_ENV_INFO="Ubuntu 24.04 (GitHub Actions runner); Docker Engine $(docker version -f '{{.Server.Version}}') with the containerd image store; Compose $(docker compose version --short); buildx $(docker buildx version | awk '{print $2}')"
+          node tools/examples.mjs run --env docker | tee docker.log
+      - name: Record host examples
+        run: |
+          export RECORD_ENV_INFO="Ubuntu 24.04 (GitHub Actions runner); Linux $(uname -r); cgroup v2; root shell"
+          node tools/examples.mjs run --env host | tee host.log
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rec-docker-host
+          path: |
+            research/recordings/examples/
+            *.log
+          retention-days: 7
+
+  examples-kind:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+      - run: npm ci --no-audit --no-fund
+      - run: bash tools/record/ci-setup.sh docker tools
+      - name: Start ss-local and push the SeatSaathi images
+        run: |
+          bash labs/infra/kind-up.sh --metrics-server
+          if [ -f labs/apps/build-images.sh ]; then bash labs/apps/build-images.sh; else echo "labs/apps/build-images.sh not written yet; skipping image build"; fi
+          kubectl get nodes -o wide
+      - name: Record kind examples
+        run: |
+          export RECORD_ENV_INFO="kind $(kind version | awk '{print $2}') cluster ss-local (1 control plane, 2 workers); Kubernetes $(kubectl version -o json | jq -r .serverVersion.gitVersion); kube-proxy nftables; kindnet; Docker Engine $(docker version -f '{{.Server.Version}}')"
+          node tools/examples.mjs run --env kind | tee kind.log
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rec-kind
+          path: |
+            research/recordings/examples/
+            *.log
+          retention-days: 7
+
+  examples-kubeadm:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+      - run: npm ci --no-audit --no-fund
+      - name: Record kubeadm examples
+        run: |
+          export RECORD_ENV_INFO="Single-node kubeadm cluster on Ubuntu 24.04 (GitHub Actions runner); Kubernetes v1.37.4; containerd 2.x; Calico 3.33.1"
+          node tools/examples.mjs run --env kubeadm | tee kubeadm.log
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rec-kubeadm
+          path: |
+            research/recordings/examples/
+            *.log
+          retention-days: 7
