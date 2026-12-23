@@ -203,6 +203,9 @@ function cleanOutput(raw, ctx) {
 export function normalise(s) {
   return String(s || '')
     .replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi, '<uuid>')
+    .replace(/\b\d{8}T\d{6}Z\b/g, '<amzdate>')
+    .replace(/\/\d{8}\/([a-z]{2}-[a-z]+-\d)\//g, '/<yyyymmdd>/$1/')
+    .replace(/\b(AIDA|AROA|AKIA|ASIA|EMULATOR)[A-Z0-9]{8,24}\b/g, '<id>')
     .replace(/\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:?\d{2})?/g, '<time>')
     .replace(/\b\d{4}-\d{2}-\d{2}\b/g, '<date>')
     .replace(/\b\d{10}(\.\d+)?\b/g, '<epoch>')

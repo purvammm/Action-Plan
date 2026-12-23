@@ -141,6 +141,7 @@ function checkDiagram(d, where) {
     if (!isArr(d.actors)) err(where, 'sequence diagram needs actors');
     for (const [i, s] of (d.steps || []).entries()) {
       const n = (d.actors || []).length;
+      if (s.note !== undefined) { if (!isStr(s.note) || !(s.at >= 0 && s.at < n)) err(`${where}.steps[${i}]`, 'note needs text and an actor index "at"'); continue; }
       if (!(s.from >= 0 && s.from < n && s.to >= 0 && s.to < n)) err(`${where}.steps[${i}]`, 'step from/to must be actor indexes');
       if (!isStr(s.label)) err(`${where}.steps[${i}]`, 'step needs label');
     }

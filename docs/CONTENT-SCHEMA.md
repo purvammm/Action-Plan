@@ -371,7 +371,7 @@ Module `m01`…`m13`; lesson `m03-l1`…; lab `m03-lab`; review `m03-review`; ch
 |---|---|
 | Tags (every resource) | `project=kiranaloop`, `lab=mNN`, `owner=purvam`, `expires=YYYY-MM-DD` |
 | Budgets (M1) | `kl-zero-spend` (USD 0.01 threshold) and `kl-monthly` (USD 10, alerts at 50%, 80%, 100% actual and 100% forecast) |
-| Identity Center (M1, M2) | user `purvam`; permission sets `KlDeveloper`, `KlReadOnlyAuditor`; CLI profile `kl-dev` |
+| Identity (M1, M2) | On the Free plan IAM Identity Center cannot grant account access without an AWS organization, and creating an organization moves the account to the Paid plan (credits end). So: IAM user `purvam` with console access and MFA, **no access keys**; CLI through `aws login --profile kl-dev` (CLI 2.32.0+, short-lived credentials). Roles `kl-developer` and `kl-readonly-auditor` (assumed by `purvam`, MFA required) stand in for the permission sets `KlDeveloper` and `KlReadOnlyAuditor`, which are taught as the organization (Paid plan) equivalent with `aws configure sso` |
 | Roles (M2) | `kl-github-deploy` (GitHub Actions OIDC, repo `purvammm/kiranaloop-platform`, branch `main`), `kl-app-role` |
 | KMS and secrets (M2) | key alias `alias/kl-app`; secret `kl/orders/db` |
 | VPC (M3) | `kl-vpc` `10.20.0.0/16` in `ap-south-1a` and `ap-south-1b`: public `10.20.0.0/24`, `10.20.1.0/24`; private (app) `10.20.10.0/24`, `10.20.11.0/24`; isolated (data) `10.20.20.0/24`, `10.20.21.0/24` |
