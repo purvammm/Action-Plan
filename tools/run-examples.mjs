@@ -127,6 +127,7 @@ async function startEmulator(home) {
   }
   const env = {
     AWS_ENDPOINT_URL: `https://127.0.0.1:${port}`,
+    EMULATOR_PORT: String(port),
     AWS_SHARED_CREDENTIALS_FILE: path.join(dir, 'emulator_credentials'),
     AWS_CONFIG_FILE: path.join(dir, 'config'),
     AWS_CA_BUNDLE: path.join(dir, 'ca.pem'),
