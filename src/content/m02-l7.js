@@ -98,7 +98,7 @@ public class SecretCache {
       System.out.println("requests served: 1000, calls to Secrets Manager: " + cache.fetches);
       sm.putSecretValue(r -> r.secretId("kl/orders/db-java-demo").secretString("{\\"password\\":\\"Rotated-5678\\"}"));
       cache.refresh();                                 // e.g. after the database rejected the old password
-      System.out.println("after rotation, calls: " + cache.fetches + ", password length now " + cache.get().length());
+      System.out.println("after rotation, calls: " + cache.fetches + ", secret JSON now " + cache.get().length() + " characters");
     }
   }
 }`, run: { id: 'm02-l7-cache', env: 'java', emulator: true } }
