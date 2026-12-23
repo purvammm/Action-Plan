@@ -148,6 +148,7 @@ function splitCommands(code) {
   let cur = [];
   let heredoc = null;
   let quoteOpen = false;
+  let depth = 0; // open for/while/until/if/case/{ blocks: keep them in one chunk
   for (const line of lines) {
     if (!cur.length && !heredoc && (/^\s*$/.test(line) || /^\s*#/.test(line))) { chunks.push({ text: line, comment: true }); continue; }
     cur.push(line);
@@ -156,7 +157,13 @@ function splitCommands(code) {
     if (hd && !heredoc && cur.length && line.trim() !== hd[1]) { heredoc = hd[1]; continue; }
     const singles = (line.replace(/\\'/g, '').match(/'/g) || []).length;
     if (singles % 2 === 1) quoteOpen = !quoteOpen;
-    if (quoteOpen || /\\\s*$/.test(line)) continue;
+    if (!quoteOpen) {
+      const code = line.replace(/'[^']*'/g, "''").replace(/"[^"]*"/g, '""').replace(/#.*$/, '');
+      const opens = (code.match(/(^|[;&|(\s])(for|while|until|select|if|case)\s/g) || []).length + (/\{\s*$/.test(code) ? 1 : 0);
+      const closes = (code.match(/(^|[;&\s])(done|fi|esac)(\s|;|$)/g) || []).length + (/^\s*\}/.test(code) ? 1 : 0);
+      depth = Math.max(0, depth + opens - closes);
+    }
+    if (quoteOpen || depth > 0 || /\\\s*$/.test(line)) continue;
     chunks.push({ text: cur.join('\n') });
     cur = [];
   }
