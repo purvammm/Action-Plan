@@ -1,0 +1,18 @@
+// Wrong version w2 of P0033: One pass with a strict comparison (generated from the reference by tools/run-java.mjs)
+class Solution {
+    public int search(int[] nums, int target) {
+        int lo = 0, hi = nums.length - 1;
+        while (lo <= hi) {
+            int mid = lo + (hi - lo) / 2;
+            if (nums[mid] == target) return mid;
+            if (nums[lo] < nums[mid]) {                    // the left half nums[lo..mid] is sorted
+                if (nums[lo] <= target && target < nums[mid]) hi = mid - 1;
+                else lo = mid + 1;
+            } else {                                       // otherwise the right half nums[mid..hi] is sorted
+                if (nums[mid] < target && target <= nums[hi]) lo = mid + 1;
+                else hi = mid - 1;
+            }
+        }
+        return -1;
+    }
+}

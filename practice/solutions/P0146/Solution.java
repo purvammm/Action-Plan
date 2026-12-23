@@ -37,6 +37,7 @@ class LRUCache {
             node.value = value;
             unlink(node);
             pushFront(node);
+            Trace.row("call", "put(" + key + ", " + value + ")", "returns", null, "keys, most recent first", order()); // @trace
             return;
         }
         if (map.size() == capacity) {
@@ -47,7 +48,7 @@ class LRUCache {
         Node fresh = new Node(key, value);
         map.put(key, fresh);
         pushFront(fresh);
-        Trace.row("call", "put(" + key + ", " + value + ")", "returns", "", "keys, most recent first", order()); // @trace
+        Trace.row("call", "put(" + key + ", " + value + ")", "returns", null, "keys, most recent first", order()); // @trace
     }
 
     private List<Integer> order() { List<Integer> o = new ArrayList<>(); for (Node n = head.next; n != tail; n = n.next) o.add(n.key); return o; } // @trace
