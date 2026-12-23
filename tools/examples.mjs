@@ -33,7 +33,7 @@ export const ENV_INFO = {
 };
 
 export function tabHash(tab) {
-  const h = { run: tab.run, nodes: tab.nodes || null, metrics: !!tab.metrics, setup: tab.setup || '', files: (tab.files || []).map((f) => [f.path, f.content]), steps: tab.steps.map((s) => [s.cmd, s.sleep || 0]) };
+  const h = { run: tab.run, nodes: tab.nodes || null, metrics: !!tab.metrics, ...(tab.audit ? { audit: true } : {}), setup: tab.setup || '', files: (tab.files || []).map((f) => [f.path, f.content]), steps: tab.steps.map((s) => [s.cmd, s.sleep || 0]) };
   return createHash('sha256').update(JSON.stringify(h)).digest('hex').slice(0, 16);
 }
 export const recPath = (lessonId, i) => join(REC_DIR, `${lessonId}.${i}.json`);
@@ -106,7 +106,7 @@ async function execTab(ex) {
     let nodesArg = 'kind';
     if (Array.isArray(tab.nodes)) { writeFileSync(join(work, 'nodes.yaml'), nodesYaml(tab.nodes)); nodesArg = join(work, 'nodes.yaml'); }
     else if (tab.nodes === 'none') nodesArg = 'none';
-    argv = ['bash', join(ROOT, 'tools/kwok/with-cluster.sh'), '--nodes', nodesArg, ...(tab.metrics ? ['--metrics'] : []), '--', 'bash', join(work, 'run.sh')];
+    argv = ['bash', join(ROOT, 'tools/kwok/with-cluster.sh'), '--nodes', nodesArg, ...(tab.metrics ? ['--metrics'] : []), ...(tab.audit ? ['--audit'] : []), '--', 'bash', join(work, 'run.sh')];
   } else if (tab.run === 'tools') argv = ['bash', join(work, 'run.sh')];
   else if (tab.run === 'kind') argv = ['bash', '-c', `bash ${JSON.stringify(join(ROOT, 'labs/infra/reset-cluster.sh'))} >/dev/null 2>&1; bash ${JSON.stringify(join(work, 'run.sh'))}`];
   else if (tab.run === 'docker') argv = ['bash', '-c', `bash ${JSON.stringify(join(ROOT, 'labs/infra/reset-docker.sh'))} >/dev/null 2>&1; bash ${JSON.stringify(join(work, 'run.sh'))}`];
@@ -119,7 +119,7 @@ async function execTab(ex) {
   const re = /@@STEP (\d+)@@\n([\s\S]*?)@@EXIT \1 (\d+)@@/g;
   let m;
   while ((m = re.exec(raw))) steps[Number(m[1])] = { cmd: tab.steps[Number(m[1])].cmd, out: m[2].replace(/\n$/, '').split(dir).join('~/seatsaathi').split(ROOT).join('~/seatsaathi-course'), exit: Number(m[3]) };
-  rmSync(work, { recursive: true, force: true });
+  try { rmSync(work, { recursive: true, force: true }); } catch { await run(['sudo', 'rm', '-rf', work], {}, 60000); } // host examples may leave root-owned files
   const ok = steps.length === tab.steps.length && steps.every(Boolean) && !raw.includes('@@SETUP-FAILED@@');
   return {
     ok, ms: Date.now() - t0,

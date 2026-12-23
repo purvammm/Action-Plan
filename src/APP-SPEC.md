@@ -15,7 +15,8 @@ Hard rules:
 | Files | Owner | Contents |
 |---|---|---|
 | `src/app/00-core.js`, `src/styles/00-tokens.css`, `src/template.html` | course lead | helpers `App.h`, `App.util`, data `App.C`, event bus, store base, router, widget registry, design tokens, diagram styles |
-| `src/app/01-store.js` … `src/app/29-*.js`, `src/app/99-main.js`, `src/styles/10-*.css` … `src/styles/29-*.css`, `src/styles/90-print.css` | **shell-core** | full store, plan engine, flashcard scheduler, layout/router rendering, UI kit, code highlighter, search, Welcome, Today, Session, Plan, Progress, Notes, Settings, Versions & sources, boot |
+| `src/app/01-*.js` … `src/app/19-*.js`, `src/app/99-main.js`, `src/styles/10-*.css` … `src/styles/19-*.css`, `src/styles/90-print.css` | **shell-core** (infrastructure) | full store, plan engine, flashcard scheduler, progress API, layout (sidebar, top bar, bottom tabs, More sheet), router rendering, UI kit, code highlighter and terminal blocks, global search, themes, boot |
+| `src/app/20-*.js` … `src/app/29-*.js`, `src/styles/20-*.css` … `src/styles/29-*.css` | **shell-screens** | Welcome, Today, Session, Plan (calendar and agenda), Progress, Notes, Settings, Versions & sources |
 | `src/app/30-*.js` … `src/app/39-*.js`, `src/styles/30-*.css` … `src/styles/39-*.css` | **shell-learn** | Learn (modules, lessons, labs), quiz and try-it engine, YAML checks, flashcard review screen, weekly reviews, checkpoints, zip/download |
 | `src/app/40-*.js` … `src/app/49-*.js`, `src/styles/40-*.css` … `src/styles/49-*.css` | **shell-pages** | Practice hub, Projects, Interview, Reference (cheat sheets, glossary, commands, extra pages), practice exams |
 | `src/app/50-*.js` … `src/app/79-*.js`, `src/styles/50-*.css` … `src/styles/79-*.css`, `src/content/widgets/*.yaml`, `research/recordings/widgets/`, `tools/record/` | **widget authors** (one number range each, see below) | simulators |
@@ -77,7 +78,7 @@ versions    src/content/versions.yaml               files {"labs/…/path": "tex
 
 ## Shared services (implemented by the owner, called by everyone)
 
-Core (`01`–`29`):
+Core (`01`–`19`, shell-core; the screens in `20`–`29` use these):
 - `App.store.update(fn, {what})`, `App.store.state`, `App.store.save()`; `App.store.exportJson()`, `App.store.importJson(text, mode: 'replace'|'merge')`, `App.store.undo()`, `App.store.reset()`.
 - `App.progress.completeLesson(lid, {tested})` (adds the lesson's flashcards to the deck, emits `lesson-complete`, celebrates when a module or phase completes), `App.progress.uncompleteLesson(lid)`, `App.progress.recordAnswer(qid, correct)`, `App.progress.moduleStats(mid)` → `{lessonsDone, lessonsTotal, pct, accuracy}`, `App.progress.lessonDone(lid)`.
 - `App.plan.capacity(dayKey)`, `.schedule()` → `[{session, date, status}]`, `.next()`, `.dueToday()`, `.finishDate()`, `.dayStatus(dayKey)` → `done|partial|missed|rest|today|future|before`, `.streak()` → `{current, best}`, `.completeSession(sid, minutes)`, `.logMinutes(n, sid)`.
@@ -99,7 +100,7 @@ Pages (`40`–`49`): routes only.
 
 | Route | Owner |
 |---|---|
-| `#/welcome`, `#/today`, `#/session/:id`, `#/plan`, `#/progress`, `#/notes`, `#/settings`, `#/settings/versions` | core |
+| `#/welcome`, `#/today`, `#/session/:id`, `#/plan`, `#/progress`, `#/notes`, `#/settings`, `#/settings/versions` | shell-screens |
 | `#/learn`, `#/learn/:module`, `#/learn/:module/:item` (lesson or lab id), `#/quiz/:kind/:ref` (`module/m06`, `lesson/l6.2`, `mixed/rev2`, `retry/all`, `placement/m05`), `#/review/:id`, `#/checkpoint/:id`, `#/practice/cards` | learn |
 | `#/practice`, `#/practice/labs`, `#/practice/drills`, `#/practice/drills/:id`, `#/practice/sim`, `#/practice/sim/:widget`, `#/projects`, `#/projects/:id`, `#/interview`, `#/interview/q/:id`, `#/interview/mock`, `#/interview/mock/:format`, `#/interview/star`, `#/interview/drills/:id`, `#/interview/design/:id`, `#/reference`, `#/reference/cheatsheets`, `#/reference/cheatsheets/:id`, `#/reference/glossary`, `#/reference/glossary/:term`, `#/reference/commands`, `#/reference/page/:id`, `#/exams`, `#/exams/:id` | pages |
 

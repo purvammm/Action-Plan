@@ -1,0 +1,234 @@
+# .github/workflows/images.yml: build, scan, gate and sign every SeatSaathi image.
+#
+# - Every action is pinned to a full commit SHA; the version is in the comment so
+#   Dependabot or Renovate can propose updates.
+# - The workflow default token is read-only. Jobs widen it only where they must,
+#   and only the sign job may request an OIDC token.
+# - Pull requests (including forks) build and scan with no secrets and push nothing.
+# - Tools are installed at pinned versions and verified before they run.
+name: images
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: images-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  TRIVY_VERSION: "0.77.0"
+  GRYPE_VERSION: "v0.124.0"
+  COSIGN_VERSION: "v3.1.7"
+
+jobs:
+  # Pull requests: build locally and gate, with a read-only token and no secrets.
+  check:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        service: [seat-search, booking-api, payment-adapter, ticket-pdf-worker, notifier, settlement, web]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: labs/apps/${{ matrix.service }}
+          load: true
+          push: false
+          tags: pr-check/${{ matrix.service }}:${{ github.sha }}
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: ${{ env.COSIGN_VERSION }}
+      - name: Install Trivy (checksum and signature verified)
+        run: |
+          set -euo pipefail
+          base="https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}"
+          cd "$RUNNER_TEMP"
+          for f in "trivy_${TRIVY_VERSION}_checksums.txt" "trivy_${TRIVY_VERSION}_checksums.txt.sigstore.json" "trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"; do
+            curl -sSfLO "${base}/${f}"
+          done
+          cosign verify-blob "trivy_${TRIVY_VERSION}_checksums.txt" \
+            --bundle "trivy_${TRIVY_VERSION}_checksums.txt.sigstore.json" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            --certificate-identity "https://github.com/aquasecurity/trivy/.github/workflows/reusable-release.yaml@refs/tags/v${TRIVY_VERSION}"
+          sha256sum --ignore-missing -c "trivy_${TRIVY_VERSION}_checksums.txt"
+          tar -xzf "trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz" trivy
+          sudo install -m 0755 trivy /usr/local/bin/trivy
+      - name: Gate on fixable Criticals
+        env:
+          IMAGE: pr-check/${{ matrix.service }}:${{ github.sha }}
+        run: trivy image --quiet --scanners vuln --severity CRITICAL --ignore-unfixed --exit-code 1 "$IMAGE"
+
+  # main: build and push by digest. This job can write packages, so it runs only
+  # first-party and Docker steps, never a scanner.
+  build:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {service: seat-search, version: "1.4.2"}
+          - {service: booking-api, version: "2.3.0"}
+          - {service: payment-adapter, version: "1.1.0"}
+          - {service: ticket-pdf-worker, version: "0.9.1"}
+          - {service: notifier, version: "1.0.3"}
+          - {service: settlement, version: "1.2.0"}
+          - {service: web, version: "3.0.1"}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Image name (GHCR needs a lowercase owner)
+        env:
+          SERVICE: ${{ matrix.service }}
+        run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/seatsaathi/${SERVICE}" >> "$GITHUB_ENV"
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: labs/apps/${{ matrix.service }}
+          push: true
+          # A new tag per commit: release tags are promoted later and never re-pushed.
+          tags: ${{ env.IMAGE }}:${{ matrix.version }}-${{ github.sha }}
+          sbom: true
+          provenance: mode=max   # safe only because no secret is ever a build argument
+      - name: Record the digest for the next jobs
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: echo "${IMAGE}@${DIGEST}" > image-ref.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image-ref-${{ matrix.service }}
+          path: image-ref.txt
+          retention-days: 1
+
+  # Scan the pushed digest with two scanners. Read-only: a compromised scanner
+  # here can read the image and nothing else.
+  scan:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: read
+    strategy:
+      fail-fast: false
+      matrix:
+        service: [seat-search, booking-api, payment-adapter, ticket-pdf-worker, notifier, settlement, web]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: image-ref-${{ matrix.service }}
+      - run: echo "IMAGE_REF=$(cat image-ref.txt)" >> "$GITHUB_ENV"
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: ${{ env.COSIGN_VERSION }}
+      - name: Install Trivy (checksum and signature verified)
+        run: |
+          set -euo pipefail
+          base="https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}"
+          cd "$RUNNER_TEMP"
+          for f in "trivy_${TRIVY_VERSION}_checksums.txt" "trivy_${TRIVY_VERSION}_checksums.txt.sigstore.json" "trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"; do
+            curl -sSfLO "${base}/${f}"
+          done
+          cosign verify-blob "trivy_${TRIVY_VERSION}_checksums.txt" \
+            --bundle "trivy_${TRIVY_VERSION}_checksums.txt.sigstore.json" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            --certificate-identity "https://github.com/aquasecurity/trivy/.github/workflows/reusable-release.yaml@refs/tags/v${TRIVY_VERSION}"
+          sha256sum --ignore-missing -c "trivy_${TRIVY_VERSION}_checksums.txt"
+          tar -xzf "trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz" trivy
+          sudo install -m 0755 trivy /usr/local/bin/trivy
+      - name: Trivy gate (fixable Criticals, team VEX applied)
+        env:
+          VEX: security/vex/${{ matrix.service }}.openvex.json
+        run: |
+          set -euo pipefail
+          args=(--quiet --scanners vuln --severity CRITICAL --ignore-unfixed --exit-code 1)
+          if [ -f "$VEX" ]; then args+=(--vex "$VEX"); fi
+          trivy image "${args[@]}" "$IMAGE_REF"
+      - name: Grype gate with VEX
+        if: hashFiles(format('security/vex/{0}.openvex.json', matrix.service)) != ''
+        uses: anchore/scan-action@11983a512817154c80a9db660c1a184be7513ed6 # v7.4.3
+        with:
+          image: ${{ env.IMAGE_REF }}
+          grype-version: ${{ env.GRYPE_VERSION }}
+          by-cve: true
+          only-fixed: true
+          severity-cutoff: critical
+          fail-build: true
+          output-format: table
+          vex: security/vex/${{ matrix.service }}.openvex.json
+      - name: Grype gate
+        if: hashFiles(format('security/vex/{0}.openvex.json', matrix.service)) == ''
+        uses: anchore/scan-action@11983a512817154c80a9db660c1a184be7513ed6 # v7.4.3
+        with:
+          image: ${{ env.IMAGE_REF }}
+          grype-version: ${{ env.GRYPE_VERSION }}
+          by-cve: true
+          only-fixed: true
+          severity-cutoff: critical
+          fail-build: true
+          output-format: table
+
+  # Sign only what passed the gate. The only job that may request an OIDC token.
+  sign:
+    needs: scan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write   # push the signature bundle next to the image
+      id-token: write   # keyless signing: the certificate names this workflow and ref
+    strategy:
+      fail-fast: false
+      matrix:
+        service: [seat-search, booking-api, payment-adapter, ticket-pdf-worker, notifier, settlement, web]
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: image-ref-${{ matrix.service }}
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: ${{ env.COSIGN_VERSION }}
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Sign the digest (keyless)
+        run: cosign sign --yes "$(cat image-ref.txt)"
+      - name: Verify with the exact identity clusters will trust
+        run: |
+          cosign verify "$(cat image-ref.txt)" \
+            --certificate-identity "https://github.com/${GITHUB_REPOSITORY}/.github/workflows/images.yml@${GITHUB_REF}" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com > /dev/null

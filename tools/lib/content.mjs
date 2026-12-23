@@ -200,6 +200,7 @@ function validateExample(ex, where, errs, warn) {
     }
     for (const f of t.files || []) if (!f.path || f.content == null) e(`tab ${i + 1}: each file needs path and content`);
     if (t.nodes && t.run !== 'kwok') e(`tab ${i + 1}: nodes only applies to run: kwok`);
+    if ((t.audit || t.metrics) && t.run !== 'kwok') e(`tab ${i + 1}: audit and metrics only apply to run: kwok`);
   });
 }
 

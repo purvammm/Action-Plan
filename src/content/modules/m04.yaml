@@ -1,0 +1,1658 @@
+id: m04
+title: "Image supply-chain security"
+intro: |
+  An image is software you ship to production, so it needs the same discipline as code: you should know exactly what is inside it, who built it from which source, and whether anyone changed it on the way. This module treats every SeatSaathi image as a traceable artefact: addressed by digest, inventoried with an SBOM, scanned by two scanners whose disagreements you can explain, signed, and admitted to the registry's "release" side only through a gate.
+
+  The story starts with an awkward discovery. Last February, while chasing an unrelated bug, Neha ran `docker history --no-trunc` on an old `booking-api:2.2.9` image and saw `COPY config/application-prod.properties` in an early layer and `RUN rm /app/config/application-prod.properties` two layers later. The `rm` only hid the file. The production PostgreSQL password was still in the earlier layer, readable by anyone who could pull the image, and the image had sat in the registry for eight months. The team rotated the password that night.
+
+  A month later came the March 2026 Trivy compromise. Attackers repointed the version tags of the `aquasecurity/trivy-action` GitHub Action at code that stole CI secrets, and SeatSaathi's nightly image build at 00:30 IST on 20 March used that action by tag. Nobody could say which commit had actually run. Priya's post-incident review asked for one thing: the next time a tool we depend on is compromised, it should hit a pinned SHA, a verified signature and a token that can do almost nothing. That is the pipeline you build here.
+objectives:
+  - Resolve image references to digests and pin images, base images and CI actions so they cannot change under you.
+  - Scan an image with Trivy and Grype, explain why their findings differ, and prioritise with fix state, EPSS and CISA KEV.
+  - Record a justified exploitability decision as an OpenVEX statement that both scanners honour.
+  - Generate SPDX and CycloneDX SBOMs and BuildKit attestations, and read build provenance.
+  - Sign and verify images by digest with cosign, using a key pair locally and keyless identities in CI.
+  - Describe the March 2026 Trivy compromise accurately and turn its lessons into pipeline controls.
+lessons:
+  - id: l4.1
+    n: "4.1"
+    title: "Registries, tags and digests"
+    minutes: 30
+    label: Core
+    prereqs: [l2.2]
+    domains: [CKAD-BUILD]
+    keywords: [digest, tag, "image index", manifest, referrers, "OCI artifact", "OCI artefact", crane, "pull rate limit", "credential helper", credsStore, "immutable tags", GHCR, "Docker Hub", "registry:3", retention, "garbage collection"]
+    simple: |
+      An image reference is an address: which registry, which repository and which version. A tag is a label that anyone with push rights can move to different content. A digest is the SHA-256 hash of the image's manifest, so it can only ever mean those exact bytes. Run, scan and sign by digest, and keep tags for humans.
+    analogy: |
+      A tag is the display board at Bengaluru's Majestic bus stand that says "Bay 7: Volvo to Pune, 10:00". The depot can park a different bus in bay 7 at any moment and the board still reads the same. A digest is the bus's registration number: it names one physical vehicle. The fitness certificate and the insurance papers are filed against the registration number, not the bay, just as signatures and SBOMs are filed against the digest.
+    analogyLimit: |
+      Nobody assigns a digest: it is computed from the content, so changing a single byte gives a different digest.
+    how: |
+      ### Anatomy of a reference
+
+      | Part | Example | If you leave it out |
+      |---|---|---|
+      | Registry host and port | `localhost:5001`, `ghcr.io`, `docker.io` | `docker.io` |
+      | Repository | `seatsaathi/booking-api` | On Docker Hub a single name means `library/<name>` (official images) |
+      | Tag | `:2.3.0` | `:latest` |
+      | Digest | `@sha256:` followed by 64 hex characters | Nothing: the tag is resolved at pull time |
+
+      If a reference has both a tag and a digest, the runtime pulls the digest and the tag is only a reminder for humans. Repository names must be lowercase on every registry, which matters when a GitHub owner name has capitals.
+
+      ### What a registry stores
+
+      A registry is a content-addressed store with a thin naming layer on top:
+
+      - **Blobs**: the layers (usually gzip-compressed tar files) and the image **config** (JSON with the environment, user, entrypoint and history). Each blob is stored and fetched by its digest.
+      - **Manifest**: a small JSON document that lists one config and the layers for one platform, such as `linux/amd64`.
+      - **Image index** (Docker calls it a manifest list): lists the per-platform manifests, and sometimes attestation manifests (lesson 4.3).
+      - **Tag**: a name in a repository that points at one manifest or index digest. Pushing the same tag again just moves the pointer.
+
+      The digest of a manifest or index is the SHA-256 of its exact bytes, so it changes when any layer, the config or the platform list changes. The digest you normally pin is the **index** digest: every node still picks its own platform from it. A platform manifest digest pins one architecture everywhere.
+
+      {{diagram:d4.1-reference}}
+
+      ### Docker Hub, GHCR and a local registry
+
+      | Registry | Address | Signing in | Worth knowing |
+      |---|---|---|---|
+      | Docker Hub | `docker.io/<namespace>/<repo>` | `docker login` (a device-code browser flow by default) or an access token | Anonymous pulls: 100 per 6 hours per IPv4 address or IPv6 /64. Authenticated Personal accounts: 200 per 6 hours. Paid plans: unlimited. A `HEAD` request for a manifest (a digest check) does not count. Answers the referrers API. Repositories can make all tags, or tags matching a regular expression, immutable. |
+      | GitHub Container Registry | `ghcr.io/<owner>/<image>` | In GitHub Actions, `GITHUB_TOKEN` with `packages: write`; on a laptop, a token with the `write:packages` scope | Did not answer the referrers API when this lesson was recorded, so tools fall back to tags (below). |
+      | Local `registry:3` (CNCF Distribution; the course pins `registry:3.1.5`, older guides use `registry:2`) | `localhost:5001/<repo>` | None in the lab | Plain HTTP is accepted on `localhost`. Deleting manifests needs `REGISTRY_STORAGE_DELETE_ENABLED=true`. Garbage collection must run while the registry is read-only or stopped. Version 3.1.5 has no referrers API. |
+
+      Unauthenticated CI runners behind one NAT address share Docker Hub's anonymous limit, which is why a busy cluster suddenly reports `ImagePullBackOff` with `toomanyrequests` in the event.
+
+      ### Credentials
+
+      `docker login` stores credentials in `~/.docker/config.json` as base64, which is an encoding, not encryption, unless a credential store is configured. `"credsStore": "pass"` (or `secretservice`, `osxkeychain`, `wincred`) keeps them in the operating system's keychain, and `"credHelpers"` names a helper per registry, such as `ecr-login`. On a CI runner, prefer short-lived tokens (`GITHUB_TOKEN` scoped with `permissions:`, or OIDC federation to a cloud registry) and pass them with `--password-stdin`, so they never appear in the process list or shell history.
+
+      ### Tags move; digests do not
+
+      By default every registry lets anyone with push rights overwrite a tag. Some can lock tags: Docker Hub has a per-repository tag-mutability setting, and Amazon ECR and Harbor have equivalents. Git tags behave the same way, which is how the March 2026 attack worked: 76 of 77 version tags of `aquasecurity/trivy-action` were force-pushed to malicious commits (lesson 4.4), and every workflow that said `@<version>` ran whatever the tag pointed to that day.
+
+      Pin what you run. In a Dockerfile, keep the tag for readability and add the digest:
+
+      ```dockerfile
+      FROM python:3.13.18-slim@sha256:8ecf205d1da0963036b80808e1d91b2a92c6eb305ecf9e663b5b4934e33d0f1f
+      ```
+
+      In Kubernetes, the same reference goes in `image:`:
+
+      ```yaml
+      apiVersion: v1
+      kind: Pod
+      metadata:
+        name: valkey-pinned
+        namespace: seatsaathi-dev
+        labels:
+          app.kubernetes.io/name: valkey
+          app.kubernetes.io/part-of: seatsaathi
+          app.kubernetes.io/component: cache
+      spec:
+        containers:
+          - name: valkey
+            # The tag is for humans; the kubelet pulls the digest.
+            image: valkey/valkey:9.2.2-alpine3.25@sha256:63acba13b60aa26caba528dd1db935fc635607daf043cd49f76162187059784c
+            ports:
+              - {name: valkey, containerPort: 6379}
+      ```
+
+      A pin also freezes whatever vulnerabilities that digest contains. Pins only work with a bot (Renovate or Dependabot) that proposes digest updates as reviewed pull requests, which lesson 4.2 covers.
+
+      ### OCI artefacts and the referrers API
+
+      Version 1.1 of the OCI image and distribution specifications lets a manifest carry an `artifactType` and a `subject` field that names another manifest's digest. That is how a signature, an SBOM or a provenance statement attaches to an image **without changing the image's digest**. `GET /v2/<repository>/referrers/<digest>` returns an index of every manifest whose `subject` is that digest, with each entry's `artifactType` and annotations, so a client can find "the signatures for this digest" in one request.
+
+      A registry without the API still works. The client writes a fallback tag named `sha256-<digest>` (the digest with `:` replaced by `-`) that holds the same index, and readers look for that tag. cosign 3 stores its signatures this way, as Sigstore bundles. BuildKit's own attestations take a third route: they sit inside the image index next to the platform manifests (lesson 4.3).
+
+      ### Retention
+
+      Registries grow without limit unless you prune them. Deleting a tag removes only the pointer; the blobs stay until garbage collection runs. For `registry:3` that is `registry garbage-collect [--dry-run] [--delete-untagged] /etc/distribution/config.yml`, run while the registry is read-only or stopped, because a push during the sweep can lose blobs. Write retention rules around **digests in use**: everything a running workload or a rollback might pull, plus those digests' signatures and SBOMs. A rule such as "keep the last 10 tags" can delete the digest that the previous ReplicaSet needs, and then `kubectl rollout undo` fails with `ImagePullBackOff` at the worst possible moment.
+    diagrams:
+      - id: d4.1-reference
+        type: flow
+        title: "What one image reference resolves to"
+        alt: |
+          A flow from left to right. The tag "1.4.2" is a movable pointer to an image index, which has its own digest. The index lists two platform manifests, linux/amd64 and linux/arm64, each with its own digest. The amd64 manifest points to a config blob (environment, user, history) and to layer blobs stored by digest. Below the index, a signature bundle and an SBOM attestation are separate artefacts whose subject field names the index digest; they are found through the referrers API or a sha256-digest fallback tag.
+        nodes:
+          - {id: tag, label: "tag 1.4.2", sub: "movable pointer", kind: note, at: [0, 0]}
+          - {id: index, label: "image index", sub: "digest sha256:6c90…", kind: registry, at: [1, 0]}
+          - {id: amd64, label: "manifest linux/amd64", sub: "its own digest", kind: container, at: [2, 0]}
+          - {id: arm64, label: "manifest linux/arm64", sub: "its own config, layers", kind: container, at: [2, 1]}
+          - {id: config, label: "config blob", sub: "env, user, history", kind: volume, at: [3, 0]}
+          - {id: layers, label: "layer blobs", sub: "tar.gz, by digest", kind: volume, at: [3, 1]}
+          - {id: sig, label: "signature bundle", sub: "subject = index digest", kind: note, at: [0, 1]}
+          - {id: sbom, label: "SBOM attestation", sub: "found via referrers", kind: note, at: [1, 1]}
+        edges:
+          - {from: tag, to: index, label: "points to", kind: request}
+          - {from: index, to: amd64, kind: request}
+          - {from: index, to: arm64, kind: request}
+          - {from: amd64, to: config, kind: data}
+          - {from: amd64, to: layers, kind: data}
+          - {from: sig, to: index, label: "subject", kind: watch}
+          - {from: sbom, to: index, label: "subject", kind: watch}
+    example:
+      intro: |
+        The first tab looks at the real Trivy 0.77.0 image on two public registries with `crane` (a registry client) and `curl`. It shows that a digest is the same everywhere, what an index contains, and how the same signatures are found on a registry that answers the referrers API (Docker Hub) and on one that does not (GHCR). The second tab runs a local `registry:3.1.5` and shows a tag moving under a fixed digest.
+      tabs:
+        - label: "Digests and referrers on public registries"
+          run: tools
+          steps:
+            - cmd: crane digest aquasec/trivy:0.77.0
+            - cmd: crane digest ghcr.io/aquasecurity/trivy:0.77.0
+            - cmd: |
+                crane manifest aquasec/trivy:0.77.0 \
+                  | jq -r '.mediaType, (.manifests[] | "\(.platform.os)/\(.platform.architecture)  \(.digest)")'
+            - cmd: crane digest --platform linux/amd64 aquasec/trivy:0.77.0
+            - cmd: |
+                TOKEN=$(curl -s "https://auth.docker.io/token?service=registry.docker.io&scope=repository:aquasec/trivy:pull" | jq -r .token)
+                curl -s -H "Authorization: Bearer $TOKEN" -H "Accept: application/vnd.oci.image.index.v1+json" \
+                  "https://registry-1.docker.io/v2/aquasec/trivy/referrers/$(crane digest aquasec/trivy:0.77.0)" \
+                  | jq -c '.manifests[] | {artifactType, predicateType: .annotations["dev.sigstore.bundle.predicateType"]}'
+            - cmd: |
+                TOKEN=$(curl -s "https://ghcr.io/token?scope=repository:aquasecurity/trivy:pull" | jq -r .token)
+                curl -s -o /dev/null -w "GHCR referrers API: HTTP %{http_code}\n" -H "Authorization: Bearer $TOKEN" \
+                  "https://ghcr.io/v2/aquasecurity/trivy/referrers/$(crane digest ghcr.io/aquasecurity/trivy:0.77.0)"
+            - cmd: |
+                D=$(crane digest ghcr.io/aquasecurity/trivy:0.77.0)
+                crane ls ghcr.io/aquasecurity/trivy | grep -x "sha256-${D#sha256:}"
+                crane manifest "ghcr.io/aquasecurity/trivy:sha256-${D#sha256:}" \
+                  | jq -c '.manifests[] | {artifactType, predicateType: .annotations["dev.sigstore.bundle.predicateType"]}'
+          after: |
+            The first two digests are identical: the digest is computed from the content, so the same index pushed to Docker Hub and to GHCR has the same name on both. The index lists one manifest per platform, each with its own digest; `--platform linux/amd64` returns one of those, which is the digest you should **not** pin unless you mean one architecture. The `unknown/unknown` entries are not platforms: they are the BuildKit attestation manifests that travel inside the index (lesson 4.3). Docker Hub answers the referrers API with the Sigstore bundles that sign this digest (`predicateType` `https://sigstore.dev/cosign/sign/v1`). GHCR answers 404, so cosign stored the same kind of bundles under the fallback tag `sha256-<digest>`, and `crane manifest` on that tag shows the index a client would have got from the API.
+        - label: "A tag moves on a local registry (Docker)"
+          run: docker
+          setup: |
+            curl -fsS http://localhost:5001/v2/ >/dev/null 2>&1 || docker run -d --name ss-registry -p 127.0.0.1:5001:5000 registry:3.1.5
+            for i in $(seq 1 30); do curl -fsS http://localhost:5001/v2/ >/dev/null 2>&1 && break; sleep 1; done
+          files:
+            - path: Dockerfile
+              lang: dockerfile
+              content: |
+                # syntax=docker/dockerfile:1
+                FROM busybox:1.37.0@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028
+                ARG RELEASE=first
+                RUN echo "notifier build: $RELEASE" > /release.txt
+                CMD ["cat", "/release.txt"]
+            - path: digest-of.sh
+              lang: bash
+              content: |
+                #!/usr/bin/env bash
+                # Print the digest a tag points to, using only the registry API (HEAD, no pull).
+                curl -sI \
+                  -H "Accept: application/vnd.oci.image.index.v1+json" \
+                  -H "Accept: application/vnd.oci.image.manifest.v1+json" \
+                  -H "Accept: application/vnd.docker.distribution.manifest.list.v2+json" \
+                  -H "Accept: application/vnd.docker.distribution.manifest.v2+json" \
+                  "http://localhost:5001/v2/$1/manifests/$2" | tr -d '\r' | awk -F': ' 'tolower($1) == "docker-content-digest" {print $2}'
+          steps:
+            - cmd: docker build -q --build-arg RELEASE=first -t localhost:5001/seatsaathi/notifier:1.0.3 . >/dev/null && docker push -q localhost:5001/seatsaathi/notifier:1.0.3
+            - cmd: bash digest-of.sh seatsaathi/notifier 1.0.3 | tee first-digest.txt
+            - cmd: docker build -q --build-arg RELEASE=hotfix -t localhost:5001/seatsaathi/notifier:1.0.3 . >/dev/null && docker push -q localhost:5001/seatsaathi/notifier:1.0.3
+            - cmd: bash digest-of.sh seatsaathi/notifier 1.0.3
+            - cmd: docker run --rm localhost:5001/seatsaathi/notifier:1.0.3
+            - cmd: docker run --rm "localhost:5001/seatsaathi/notifier@$(cat first-digest.txt)"
+            - cmd: curl -s http://localhost:5001/v2/_catalog; curl -s http://localhost:5001/v2/seatsaathi/notifier/tags/list
+            - cmd: |
+                curl -s -o /dev/null -w "referrers API on registry:3.1.5: HTTP %{http_code}\n" \
+                  "http://localhost:5001/v2/seatsaathi/notifier/referrers/$(cat first-digest.txt)"
+          after: |
+            The same tag, `1.0.3`, returned two different digests a minute apart, and the tag list still shows a single `1.0.3`: nothing in the registry records that it moved. Running by tag now gives the hotfix build, while running by the first digest still gives the first build, because that manifest and its blobs are still stored. This is exactly the situation a Deployment that uses tags gets into after a re-push: nodes that cached the old image and nodes that pull fresh run different code under one name. The last command shows that `registry:3.1.5` does not implement the referrers endpoint, so signing tools fall back to `sha256-<digest>` tags here too.
+    tryIt:
+      - id: t4.1a
+        type: predict
+        prompt: |
+          On Monday `seat-search:1.4.2` was rolled out to six Pods with `imagePullPolicy: IfNotPresent`. On Wednesday Vikram rebuilt the code with a hotfix and pushed it as `1.4.2` again. On Thursday the cluster autoscaler adds a node and two of the Pods are rescheduled there. What runs?
+        options:
+          - text: "The four Pods on the old nodes run Monday's build; the two on the new node run Wednesday's build."
+            correct: true
+            why: "The old nodes already have an image tagged 1.4.2 and IfNotPresent does not pull again. The new node has nothing cached, so it resolves the tag, which now points at the hotfix digest. One name, two builds; `kubectl get pod -o jsonpath='{..imageID}'` shows the two digests."
+          - text: "All six Pods run Wednesday's build, because the kubelet re-resolves the tag whenever a Pod starts."
+            correct: false
+            why: "That is the behaviour of `imagePullPolicy: Always` (which checks the digest on every container start). IfNotPresent uses any cached image with that name."
+          - text: "All six Pods keep Monday's build, because the Deployment stored the digest it resolved on Monday."
+            correct: false
+            why: "The Deployment stores the reference exactly as written. Each Pod's status records the imageID it actually got, but that does not pin later pulls."
+          - text: "The two new Pods fail with ImagePullBackOff because the tag was overwritten."
+            correct: false
+            why: "Overwriting a tag is allowed by default, so the pull succeeds; it just gets different content."
+      - id: t4.1b
+        type: command
+        prompt: |
+          Print the digest that `localhost:5001/seatsaathi/booking-api:2.3.0` points to with `crane`, without pulling the image.
+        answers:
+          - "crane digest localhost:5001/seatsaathi/booking-api:2.3.0"
+          - "/^crane digest (--insecure )?localhost:5001\\/seatsaathi\\/booking-api:2\\.3\\.0( --insecure)?$/"
+        model: "crane digest localhost:5001/seatsaathi/booking-api:2.3.0"
+        explain: |
+          `crane digest` sends one `HEAD` request for the manifest and prints the `Docker-Content-Digest` response header. No layers are downloaded, and on Docker Hub a `HEAD` does not count towards the pull limit. `docker buildx imagetools inspect <ref>` shows the same digest on its `Digest:` line.
+      - id: t4.1c
+        type: choose
+        prompt: |
+          Your registry implements OCI distribution 1.1. Which request lists the signatures and SBOMs attached to `seatsaathi/booking-api@sha256:…`?
+        options:
+          - {text: "GET /v2/seatsaathi/booking-api/referrers/<digest>", correct: true, why: "The referrers API returns an index of every manifest whose subject is that digest, with its artifactType, so you can filter for signatures or SBOMs."}
+          - {text: "GET /v2/seatsaathi/booking-api/tags/list", correct: false, why: "That lists tags. On a registry without the referrers API you would find the sha256-<digest> fallback tag here, but it does not list artefacts by itself."}
+          - {text: "GET /v2/_catalog", correct: false, why: "The catalogue lists repositories, not artefacts attached to a digest."}
+          - {text: "HEAD /v2/seatsaathi/booking-api/manifests/2.3.0", correct: false, why: "That returns the digest a tag points to, not the artefacts that refer to it."}
+    mistakes:
+      - mistake: "Re-pushing a release tag after a fix, so `1.4.2` means different code on different days."
+        fix: "Treat release tags as immutable: publish `1.4.3`, and switch on tag immutability where the registry offers it. Deploy by digest so a moved tag cannot change what runs."
+      - mistake: "Pinning a platform manifest digest copied from `docker buildx imagetools inspect` or `crane digest --platform`."
+        fix: "Pin the index digest (the top-level `Digest:`). A platform manifest digest forces one architecture, and nodes of the other architecture fail at start-up with `exec format error`."
+      - mistake: "Pinning base images by digest and never updating them."
+        fix: "A pin freezes the vulnerabilities as well as the content. Let Renovate or Dependabot open pull requests that bump the digest, and rebuild at least weekly."
+      - mistake: "Running `docker login -u ci -p \"$TOKEN\"` on a shared CI runner."
+        fix: "The token shows up in the process list and shell history, then sits in `config.json` as base64. Use `--password-stdin` with a short-lived token, or a credential helper."
+      - mistake: "A retention rule that keeps only the last N tags of each repository."
+        fix: "Rollbacks pull older digests. Keep every digest referenced by a live ReplicaSet or release, together with its signatures and SBOMs, and run garbage collection with `--dry-run` first."
+    production: |
+      - **Mirror what you depend on.** A pull-through cache (Distribution's `proxy.remoteurl` setting, a Harbor proxy project, or a cloud registry's pull-through rules) turns a node pool's worth of `python:3.13-slim` pulls into one pull from Docker Hub, and keeps deploys working when Hub rate-limits you or is down.
+      - **Promote digests, not rebuilds.** Copy the exact digest you tested from the staging repository to the production one (`crane copy` or `docker buildx imagetools create`), so production runs the bytes that passed the tests. Signatures and SBOMs live in separate manifests, so copy them too (`cosign copy`).
+      - **Cost.** Storage grows with every build of a fat Java image, and cross-region pulls cost egress. Shared base layers are stored once per registry, which is another reason to standardise bases. Garbage collection is the only thing that returns disk space.
+      - **Security.** Make repositories private by default, give each pipeline its own scoped token, keep registry audit logs, and (module 12) admit only images from your registry whose signature verifies against the digest the Pod uses.
+      - **At 2 a.m.** `ImagePullBackOff` with `toomanyrequests` in `kubectl describe pod` is a Docker Hub limit: point the image at your mirror. `manifest unknown` right after a retention job means a digest you still needed was deleted; you can restore it from a registry backup, but rebuilding gives a new digest, not the old one.
+    deeper: |
+      - **Why digests are fragile to copy.** A digest covers the manifest bytes exactly as stored. Re-serialising the JSON (different whitespace or key order) changes the digest, which is why `crane copy` and `cosign copy` move manifests byte for byte.
+      - **The fallback tag has a race.** Two clients attaching artefacts to the same digest at the same moment both rewrite the `sha256-<digest>` index; the OCI spec asks clients to use conditional requests where the registry supports them. Registries with the referrers API do this bookkeeping server-side.
+      - **Re-tag without pulling.** `docker buildx imagetools create -t localhost:5001/seatsaathi/booking-api:2.3.0-rc1 localhost:5001/seatsaathi/booking-api@sha256:…` writes a new tag on the registry for an existing digest.
+      - **The local image store.** Since Docker Engine 29 the containerd image store is the default on fresh installs, so `docker images` can keep the full index (all platforms and attestations) instead of a single platform's image.
+      - Read the [OCI distribution specification](https://github.com/opencontainers/distribution-spec/blob/main/spec.md) for the exact referrers and fallback-tag rules.
+    interview:
+      answer: |
+        A tag is a mutable pointer and a digest is the SHA-256 of the manifest, so a digest names exact bytes. If we deploy by tag, the same YAML can run different code on different nodes after someone re-pushes, and we cannot prove afterwards what ran. So in CI I resolve the tag to a digest once, then scan, sign and deploy that digest. Base images are pinned the same way in the Dockerfile, with Renovate opening pull requests to bump them, because a pin without updates freezes the vulnerabilities. GitHub Actions get the same treatment: a full commit SHA, because in March 2026 attackers force-pushed trivy-action's version tags and every workflow that used them ran malware.
+      followUps:
+        - q: "How do you get a digest without pulling the image?"
+          a: "`crane digest` or `docker buildx imagetools inspect` send a HEAD request for the manifest and read the `Docker-Content-Digest` header. On Docker Hub a HEAD request does not count against the pull limit."
+        - q: "Doesn't pinning everything create a lot of toil?"
+          a: "Only without automation. Renovate or Dependabot keep the version comment and the digest current through reviewed pull requests, and the gate rescans each bump. That is far less work than an incident where nobody can say which image ran."
+    recall: "Tags are pointers anyone with push rights can move; digests are content hashes. Pin, scan, sign and deploy by digest."
+    flashcards:
+      - {q: "What exactly does an image digest identify?", a: "The SHA-256 of the manifest or index bytes, so one exact image. Changing any layer, the config or the platform list changes the digest."}
+      - {q: "How does a signature attach to an image without changing the image's digest?", a: "As a separate OCI artefact whose `subject` names the image digest, found with the referrers API or, on registries without it, the `sha256-<digest>` fallback tag."}
+      - {q: "What are Docker Hub's pull limits for anonymous and Personal users?", a: "100 pulls per 6 hours per IPv4 address or IPv6 /64 anonymously, 200 per 6 hours for an authenticated Personal account. HEAD requests do not count."}
+    quick:
+      - id: k4.1.1
+        type: single
+        topic: l4.1
+        q: "A Pod spec uses `localhost:5001/seatsaathi/booking-api:2.3.0@sha256:9f…`. Someone re-pushes `2.3.0` with different code. What does a new node pull?"
+        options:
+          - {text: "The image with digest sha256:9f…", correct: true, why: "When a reference has a digest, the runtime pulls the digest and ignores the tag."}
+          - {text: "The new image that 2.3.0 now points to", correct: false, why: "The tag would only be used if there were no digest in the reference."}
+          - {text: "Nothing: the pull fails because the tag and digest disagree", correct: false, why: "The runtime does not cross-check them; the digest wins."}
+      - id: k4.1.2
+        type: multi
+        topic: l4.1
+        q: "Which of these change an image's digest? (Choose all that apply.)"
+        options:
+          - {text: "Rebuilding after changing one file in a layer", correct: true, why: "The layer digest changes, so the manifest that lists it changes too."}
+          - {text: "Changing USER in the Dockerfile", correct: true, why: "The config blob changes, and the manifest records the config's digest."}
+          - {text: "Adding a second tag to the same image", correct: false, why: "A tag is a pointer kept outside the manifest; the manifest bytes are untouched."}
+          - {text: "Signing the image with cosign", correct: false, why: "The signature is a separate artefact that refers to the digest through its subject; the image manifest does not change."}
+      - id: k4.1.3
+        type: text
+        topic: l4.1
+        q: "Which HTTP response header carries the digest when you send a HEAD request for a manifest?"
+        answers: ["Docker-Content-Digest", "/^docker-content-digest:?$/i"]
+        explain: "Registries return `Docker-Content-Digest` on manifest requests. `crane digest` and `docker buildx imagetools inspect` read it."
+    refs:
+      - {title: "OCI distribution specification (referrers API and fallback tags)", url: "https://github.com/opencontainers/distribution-spec/blob/main/spec.md"}
+      - {title: "Docker docs: Docker Hub usage and limits", url: "https://docs.docker.com/docker-hub/usage/"}
+      - {title: "Docker docs: docker login and credential stores", url: "https://docs.docker.com/reference/cli/docker/login/"}
+  - id: l4.2
+    n: "4.2"
+    title: "Vulnerability scanning and its limits"
+    minutes: 30
+    label: Core
+    prereqs: [l4.1]
+    domains: []
+    keywords: [Trivy, Grype, "Docker Scout", CVE, CVSS, EPSS, KEV, "known exploited", VEX, OpenVEX, "false positive", "rebuild to patch", Renovate, Dependabot, "--ignore-unfixed", "--only-fixed", "--by-cve", "--fail-on", linux-libc-dev]
+    simple: |
+      A scanner lists every package it can find in an image and looks each one up in databases of known vulnerabilities. It can only find what it can identify, and it cannot tell whether your code ever reaches the vulnerable function. Two scanners on the same image disagree, so you need to know why before you trust a number. Exploitation data (EPSS, KEV) and recorded decisions (VEX) turn a long list into a short one.
+    analogy: |
+      A scanner works like the recall check at a car service centre in Hinjewadi. The mechanic reads the make and part number off each component and compares them with the manufacturers' recall lists. A part with no label never gets checked, a recall for a part that is fitted but never used still shows up on the report, and two service centres that subscribe to different recall lists hand you different reports for the same car.
+    analogyLimit: |
+      A car recall usually comes with a replacement part; many image findings have no fixed version yet, and some never will.
+    how: |
+      ### How a scanner reaches a verdict
+
+      1. **Inventory.** The scanner reads OS packages from the package database (`/var/lib/dpkg/status` on Debian and Ubuntu, `/lib/apk/db/installed` on Alpine, the RPM database), language packages from their metadata (`pom.properties` inside a JAR, Python `METADATA`, `package-lock.json`, the build information inside Go binaries), and, for some tools, binaries by fingerprint. This inventory is an SBOM (lesson 4.3), whether or not it is written to a file.
+      2. **Match.** OS packages are matched against the distribution's own security tracker (Debian, Ubuntu, Alpine secdb, Red Hat), keyed by the source package and the distribution's patched versions, which matters because Debian and Ubuntu backport fixes without changing the upstream version number. Language packages are matched against ecosystem advisories such as the GitHub Advisory Database. Grype 0.124 uses broad CPE (Common Platform Enumeration) matching only for JVMs and unpackaged binaries by default; Docker Scout matches with package URLs (purls) for the same reason: CPE matching produces false positives.
+      3. **Severity.** Scanners prefer the vendor's severity (Debian's rating for a Debian package) and fall back to NVD's CVSS score. That alone makes the same CVE "High" in one report and "Critical" in another.
+      4. **Filters.** Fix state (`trivy --ignore-unfixed`, `grype --only-fixed`), ignore rules, and VEX statements remove findings.
+      5. **Verdict.** The exit code is what CI acts on: `trivy image --severity CRITICAL --ignore-unfixed --exit-code 1` or `grype --only-fixed --fail-on critical` (exit code 2).
+
+      {{diagram:d4.2-pipeline}}
+
+      ### Why two scanners disagree
+
+      The first example tab scans one old image, `python:3.11.4-slim` from July 2023, with both tools. The gap has causes you can name:
+
+      | Cause | What you see |
+      |---|---|
+      | Different defaults | Debian files every Linux kernel CVE against its `linux` source package, which also builds `linux-libc-dev` (kernel header files). Trivy reports them all; Grype ignores those matches by default. No kernel runs inside a container, so these findings are noise. |
+      | Different inventory | Grype fingerprints the CPython interpreter compiled into `/usr/local` and matches it by CPE; Trivy reports only the pip, setuptools and wheel packages in the Python layer. |
+      | Different identifiers | Grype reports GitHub advisory IDs (`GHSA-…`) for language packages unless you pass `--by-cve`; Trivy reports CVE IDs. |
+      | Different fix states and severities | For the same Debian SQLite CVE, Trivy says `affected` and Grype says `wont-fix`; vendor and NVD severities differ. |
+
+      Reconcile on normalised CVE IDs and package names, then make one decision per finding, not one per tool.
+
+      ### Severity is not exploitability
+
+      - **CVSS** base score (0–10) says how bad a vulnerability would be if exploited.
+      - **EPSS** (Exploit Prediction Scoring System, published daily by FIRST) estimates the probability that a CVE will be exploited in the wild in the next 30 days, as a number from 0 to 1 with a percentile.
+      - **CISA KEV** (Known Exploited Vulnerabilities catalogue) lists CVEs with evidence of exploitation in the wild.
+
+      On the old Python image, the only finding in KEV is CVE-2023-4911 in glibc, which is rated High, not Critical. A gate that sorts by severity alone puts it behind dozens of Criticals. A sensible order:
+
+      | Priority | Finding | Action |
+      |---|---|---|
+      | 1 | In KEV, or high EPSS, in a reachable component | Fix within days; patch or rebuild now |
+      | 2 | Critical or High with a fix available | Fix this sprint; usually a base-image rebuild |
+      | 3 | Critical with no fix | Assess; mitigate; VEX if you can show it is not exploitable; otherwise a dated exception |
+      | 4 | Everything else | Batch through routine base updates |
+
+      ### VEX: recording a decision
+
+      **VEX** (Vulnerability Exploitability eXchange) is a machine-readable statement that a product is or is not affected by a vulnerability. OpenVEX is a compact JSON form of it that both Trivy (`--vex <file>`, still marked experimental in 0.77) and Grype (`--vex <file>`) read. A statement has a vulnerability, the product it covers, a status (`not_affected`, `affected`, `fixed`, `under_investigation`) and, for `not_affected`, one of five justifications: `component_not_present`, `vulnerable_code_not_present`, `vulnerable_code_not_in_execute_path`, `vulnerable_code_cannot_be_controlled_by_adversary` or `inline_mitigations_already_exist`.
+
+      The rules that make VEX trustworthy:
+
+      - **Name the product by digest** (`pkg:oci/python@sha256:…`), not by tag. A tag can move to an image the statement was never about, and Grype's documentation calls tag-based products less reliable.
+      - **Match the identifier the scanner reports.** With Grype, use `--by-cve` or list the `GHSA-…` ID in the statement's `aliases`.
+      - **Write the reason down** in `impact_statement`, review the file like code, and revisit it whenever the image is rebuilt.
+      - **VEX removes a decided finding; it does not fix anything.** The second example tab shows a VEX statement suppressing one finding while the gate still fails on others.
+
+      ### Rebuild to patch
+
+      Most image fixes come from rebuilding the same Dockerfile on a refreshed base. Pin the base by digest (lesson 4.1) and let Renovate (`pinDigests`) or Dependabot (the `docker` ecosystem) open a pull request when the base tag moves, so every update is reviewed, scanned and signed like any other change. Rebuild on a schedule even when the code has not changed, and rescan images that are already running (or their stored SBOMs) every night, because new CVEs are published every day against images that have not changed at all. Smaller bases (distroless, Docker Hardened Images, Wolfi-based images) leave fewer packages to patch.
+    diagrams:
+      - id: d4.2-pipeline
+        type: flow
+        title: "How a scanner reaches a verdict"
+        alt: |
+          A left-to-right flow. An image, referenced by digest, is turned into an inventory of OS packages, language packages and fingerprinted binaries. The matcher compares the inventory with advisory feeds (distribution trackers, the GitHub Advisory Database, NVD) that are downloaded as a database. Matches pass through filters for fix state, ignore rules and VEX statements; a VEX document feeds into the filters. The result is a gate verdict expressed as an exit code.
+        nodes:
+          - {id: image, label: "image by digest", sub: "sha256:…", kind: container, at: [0, 0]}
+          - {id: inv, label: "inventory", sub: "dpkg, apk, JARs, binaries", kind: process, at: [1, 0]}
+          - {id: feeds, label: "advisory database", sub: "distro trackers, GHSA, NVD", kind: store, at: [2, 1]}
+          - {id: match, label: "matcher", sub: "package + version", kind: process, at: [2, 0]}
+          - {id: filter, label: "filters", sub: "fix state, ignores, VEX", kind: process, at: [3, 0]}
+          - {id: vex, label: "VEX document", sub: "reviewed decisions", kind: note, at: [3, 1]}
+          - {id: verdict, label: "gate verdict", sub: "exit code 0 or 1/2", kind: note, at: [4, 0]}
+        edges:
+          - {from: image, to: inv, kind: request}
+          - {from: inv, to: match, kind: request}
+          - {from: feeds, to: match, label: "daily DB", kind: data}
+          - {from: match, to: filter, kind: request}
+          - {from: vex, to: filter, kind: data}
+          - {from: filter, to: verdict, kind: request}
+    example:
+      intro: |
+        Both tabs use `python:3.11.4-slim`, the base the first `ticket-pdf-worker` build used in July 2023, before the worker moved to Python 3.13. Nobody rebuilt that image for over three years, which is exactly what a forgotten image looks like. The first tab runs Trivy and Grype side by side; the second uses Grype's exploitation data, records one VEX decision and compares the old base with today's.
+      tabs:
+        - label: "Trivy and Grype on one image (Docker)"
+          run: docker
+          setup: |
+            docker pull -q python:3.11.4-slim >/dev/null
+            trivy image --download-db-only --quiet >/dev/null 2>&1 || true
+            grype db update >/dev/null 2>&1 || true
+          steps:
+            - cmd: |
+                trivy image --quiet --scanners vuln --format json --output trivy.json python:3.11.4-slim
+                jq '[.Results[].Vulnerabilities[]?.Severity] | group_by(.) | map({(.[0]): length}) | add' trivy.json
+            - cmd: |
+                grype python:3.11.4-slim --by-cve -q -o json --file grype.json
+                jq '[.matches[].vulnerability.severity] | group_by(.) | map({(.[0]): length}) | add' grype.json
+            - cmd: |
+                echo "Trivy, findings per package:"
+                jq -r '[.Results[].Vulnerabilities[]?.PkgName] | group_by(.) | map("\(length)\t\(.[0])") | .[]' trivy.json | sort -rn | head -4
+                echo "Grype, findings per package:"
+                jq -r '[.matches[].artifact.name] | group_by(.) | map("\(length)\t\(.[0])") | .[]' grype.json | sort -rn | head -4
+                echo "Grype, ignored by its default rules:"
+                jq -r '[.ignoredMatches[]?.artifact.name] | group_by(.) | map("\(length)\t\(.[0])") | .[]' grype.json | sort -rn | head -3
+            - cmd: |
+                jq -r '.Results[].Vulnerabilities[]? | select(.Severity == "CRITICAL") | .VulnerabilityID' trivy.json | sort -u > trivy-critical.txt
+                jq -r '.matches[] | select(.vulnerability.severity == "Critical") | .vulnerability.id' grype.json | sort -u > grype-critical.txt
+                echo "critical in both:        $(comm -12 trivy-critical.txt grype-critical.txt | wc -l)"
+                echo "critical only in Trivy:  $(comm -23 trivy-critical.txt grype-critical.txt | wc -l)"
+                echo "critical only in Grype:  $(comm -13 trivy-critical.txt grype-critical.txt | wc -l)"
+            - cmd: |
+                comm -13 trivy-critical.txt grype-critical.txt > only-grype.txt
+                jq -r '.matches[] | select(.vulnerability.severity == "Critical") | [.vulnerability.id, .artifact.name, .artifact.version, .artifact.type] | @tsv' grype.json \
+                  | sort -u | grep -wF -f only-grype.txt
+            - cmd: |
+                jq -r '.Results[].Vulnerabilities[]? | select(.VulnerabilityID == "CVE-2025-7458") | "Trivy: \(.PkgName)  \(.Severity)  status=\(.Status)"' trivy.json
+                jq -r '.matches[] | select(.vulnerability.id == "CVE-2025-7458") | "Grype: \(.artifact.name)  \(.vulnerability.severity)  fix-state=\(.vulnerability.fix.state)"' grype.json
+          after: |
+            Compare the two totals first, then look at where they come from. The per-package counts show the biggest single cause: Trivy's list is dominated by `linux-libc-dev`, and Grype reports the same matches under "ignored by its default rules". Among the Criticals, most CVEs appear in both reports; the ones only Grype reports belong to the `python` binary it fingerprints in `/usr/local`, which Trivy does not inventory. The last step shows one finding getting two different fix states. None of these differences is a bug in either tool, which is why a team writes down how it reconciles them.
+        - label: "Exploitability, VEX and a rebuilt base (Grype)"
+          run: tools
+          setup: |
+            export GRYPE_DB_CACHE_DIR="$SS_WORK/.cache/grype" XDG_CACHE_HOME="$SS_WORK/.cache" TMPDIR="$SS_WORK/.tmp"
+            export GRYPE_CHECK_FOR_APP_UPDATE=false SYFT_CHECK_FOR_APP_UPDATE=false
+            mkdir -p "$TMPDIR"
+            grype db update
+          files:
+            - path: vex/ticket-pdf-worker-2023.openvex.json
+              lang: json
+              content: |
+                {
+                  "@context": "https://openvex.dev/ns/v0.2.0",
+                  "@id": "https://seatsaathi.test/vex/ticket-pdf-worker/2023-base",
+                  "author": "SeatSaathi platform team",
+                  "timestamp": "2026-12-23T10:30:00+05:30",
+                  "version": 1,
+                  "statements": [
+                    {
+                      "vulnerability": {"name": "CVE-2025-7458"},
+                      "products": [
+                        {
+                          "@id": "pkg:oci/python@sha256:17d62d681d9ecef20aae6c6605e9cf83b0ba3dc247013e2f43e1b5a045ad4901",
+                          "subcomponents": [{"@id": "pkg:deb/debian/libsqlite3-0@3.40.1-2?arch=amd64&distro=debian-12.1"}]
+                        }
+                      ],
+                      "status": "not_affected",
+                      "justification": "vulnerable_code_not_in_execute_path",
+                      "impact_statement": "The 2023 ticket-pdf-worker never imports sqlite3 or opens an SQLite database, and exploiting this CVE requires running attacker-chosen SQL. Review when the image is rebuilt."
+                    }
+                  ]
+                }
+          steps:
+            - cmd: |
+                grype python:3.11.4-slim --by-cve --fail-on critical -q -o json --file old.json
+                echo "grype exit code: $?"
+            - cmd: |
+                jq -r '[.matches[] | select(.vulnerability.severity == "Critical") | {id: .vulnerability.id, state: .vulnerability.fix.state}] | unique | group_by(.state) | map("\(.[0].state): \(length) critical CVEs") | .[]' old.json
+            - cmd: |
+                echo "In CISA KEV:"
+                jq -r '.matches[] | select(.vulnerability.knownExploited != null) | "  \(.vulnerability.id)  \(.vulnerability.severity)  \(.artifact.name)  fixed in \(.vulnerability.fix.versions | join(","))"' old.json | sort -u
+                echo "Highest EPSS (probability of exploitation in the next 30 days):"
+                jq -r '[.matches[] | {id: .vulnerability.id, sev: .vulnerability.severity, epss: (.vulnerability.epss[0].epss // 0)}] | unique_by(.id) | sort_by(-.epss) | .[:5][] | "  \(.id)  \(.sev)  \(.epss * 100 | floor)%"' old.json
+            - cmd: |
+                grype python:3.11.4-slim --by-cve -q --vex vex/ticket-pdf-worker-2023.openvex.json -o json --file vexed.json
+                jq -c '.ignoredMatches[] | select(.vulnerability.id == "CVE-2025-7458") | {id: .vulnerability.id, package: .artifact.name, rules: .appliedIgnoreRules}' vexed.json
+            - cmd: |
+                echo "critical CVEs still reported after VEX: $(jq '[.matches[] | select(.vulnerability.severity == "Critical") | .vulnerability.id] | unique | length' vexed.json)"
+            - cmd: |
+                grype python:3.13.18-slim --by-cve -q -o json --file new.json
+                for f in old.json new.json; do printf '%-9s' "$f"; jq -c '[.matches[].vulnerability.severity] | group_by(.) | map({(.[0]): length}) | add' "$f"; done
+          after: |
+            Exit code 2 is Grype's "found something at or above `--fail-on`". The fix-state breakdown separates Criticals you can fix by rebuilding from those you cannot. The KEV list is the part to read first: CVE-2023-4911 is a High, yet it is the finding with evidence of real attacks. The EPSS list is led by Highs too, and even a Negligible makes the top five, because EPSS measures how likely attacks are, not how much damage they do. A severity-only gate would have queued all of them behind every Critical. The VEX statement moves exactly one finding, CVE-2025-7458, into `ignoredMatches` with the rule `vex`/`not_affected`, while the remaining Criticals still fail the gate. The last command is the real fix: the same scan on today's `python:3.13.18-slim` base reports a small fraction of the findings.
+    tryIt:
+      - id: t4.2a
+        type: predict
+        prompt: |
+          On an old Debian-based image, Trivy reports more than ten times as many findings as Grype. Almost all of the difference comes from one package that contains no code that ever runs in the container. Which package is it most likely to be?
+        options:
+          - text: "linux-libc-dev"
+            correct: true
+            why: "It holds kernel header files and is built from Debian's `linux` source package, so every kernel CVE is filed against it. Trivy reports those matches; Grype ignores them by default. Containers use the host's kernel, so none of these apply."
+          - text: "libc6"
+            correct: false
+            why: "glibc's CVEs are real for a container (the C library runs in every process), and both scanners report them."
+          - text: "perl-base"
+            correct: false
+            why: "perl-base is present in Debian images and both tools report its CVEs; it is not a source of a ten-fold gap."
+          - text: "python"
+            correct: false
+            why: "The CPython interpreter creates a gap in the other direction: Grype fingerprints it and Trivy does not."
+      - id: t4.2b
+        type: choose
+        prompt: |
+          A vendor's reporting agent bundles `log4j-core-2.14.1.jar`, and the vendor cannot ship an upgrade this month. Following Apache's 2021 mitigation, the team deletes `org/apache/logging/log4j/core/lookup/JndiLookup.class` from the JAR. Which OpenVEX justification fits a `not_affected` statement for CVE-2021-44228 on that image?
+        options:
+          - {text: "vulnerable_code_not_present", correct: true, why: "The class that performs the JNDI lookup has been removed from the JAR, so the vulnerable code is not in the image at all. Scanners still flag the JAR because they match on its version."}
+          - {text: "component_not_present", correct: false, why: "log4j-core is still present; only one class was removed."}
+          - {text: "vulnerable_code_not_in_execute_path", correct: false, why: "That claims the code is present but never called. Here it has been deleted, which is a stronger and easier claim to prove."}
+          - {text: "inline_mitigations_already_exist", correct: false, why: "That suits a control in front of the code (for example a WAF rule or a JVM flag); deleting the class removes the code itself."}
+      - id: t4.2c
+        type: order
+        prompt: "Put these four findings in the order you would fix them, first to last."
+        items:
+          - "CVE in CISA KEV, fix available, in the internet-facing booking-api image"
+          - "Critical with a fix available and EPSS in the top 5%, in the payment-adapter base image"
+          - "Critical with no fix, in a library the notifier never loads (decide: VEX or a dated exception)"
+          - "Medium with a fix, in the web image's base"
+        explain: |
+          Known exploitation beats a high score: the KEV entry is being used by attackers now. A fixable Critical with high EPSS comes next and is usually closed by a rebuild. An unfixable Critical needs analysis rather than a patch, so record a decision. Mediums ride along with the next routine base update.
+    mistakes:
+      - mistake: "Gating only on CVSS severity."
+        fix: "Also block anything in CISA KEV whatever its severity, and use EPSS to order the rest. On the old Python image the only KEV entry is a High."
+      - mistake: "Reading \"0 vulnerabilities\" as \"secure\"."
+        fix: "Scanners only see what they can identify. A binary copied in without package metadata, a vendored library or a stripped static binary on `scratch` can carry CVEs that no scanner reports, and vulnerability scanning does not look for leaked secrets or bad configuration."
+      - mistake: "Silencing findings with a broad ignore file that never expires."
+        fix: "Record each decision as a VEX statement for one digest, with a justification and a review date, and keep it in Git so changes are reviewed."
+      - mistake: "Writing VEX products as tags such as `python:3.11.4-slim`."
+        fix: "Use `pkg:oci/<name>@sha256:…`. The tag can move to an image the statement was never about."
+      - mistake: "Scanning only when the image is built."
+        fix: "New CVEs land every day against images that have not changed. Rescan running images, or their stored SBOMs, every night and alert on new Criticals and KEV entries."
+      - mistake: "Comparing scanners by their totals."
+        fix: "Normalise first (Grype `--by-cve`), then compare by CVE and package. Most of the gap is usually one or two causes you can name, such as kernel headers or a fingerprinted interpreter."
+    production: |
+      - **Database size and freshness.** When this lesson was written, Grype's database took about 4 GB on disk and Trivy's vulnerability and Java databases about 3.5 GB together. Runners that start empty download them on every job unless you cache them (Trivy `--cache-dir`, Grype `GRYPE_DB_CACHE_DIR`) or mirror them (Trivy's `--db-repository` and `--java-db-repository` default to `mirror.gcr.io` with GHCR as fallback). Grype refuses a database built more than 120 hours ago by default (`db.max-allowed-built-age`); keep that check, because a stale database turns the gate into a rubber stamp.
+      - **Service levels and owners.** Write targets down, for example KEV within 48 hours, fixable Criticals within 7 days and Highs within 30, and give every image an owning team. Measure the time from a finding's first appearance to the rebuilt, signed digest in production.
+      - **Noise budget.** Decide the recurring false positives once per base image (kernel headers, interpreters you do not use) rather than once per service, and prefer small bases: Docker Hardened Images have been free under Apache 2.0 since December 2025, and distroless or Wolfi-based images carry far fewer packages.
+      - **Cost of a scan.** A Java service image takes tens of seconds per scanner on a warm cache; a cold cache adds the multi-gigabyte database downloads. Scan once per digest and store the result next to the SBOM instead of rescanning on every deploy.
+      - **Scanners are supply chain too.** In CI a scanner reads every layer and often runs next to registry credentials. Lesson 4.4 is the reason to pin and verify it like any other dependency.
+    deeper: |
+      - **Backports.** Debian may ship `openssl 3.0.9-1+deb12u5` that contains a fix released upstream in 3.0.14. Version comparison against upstream advisories would call it vulnerable; distribution trackers know better, which is why OS packages must be matched against vendor data.
+      - **CSAF VEX and vendor feeds.** Grype also reads CSAF VEX, the richer OASIS format that Red Hat and SUSE publish for their products; Trivy can also take VEX from repositories and OCI artefacts (`--vex repo`, `--vex oci`).
+      - **Reachability.** Some tools go further and check whether your code calls the vulnerable function. Treat the result as evidence for a VEX justification, not as a substitute for patching.
+      - **Docker Scout** aggregates distribution trackers, the GitHub Advisory Database, NVD, KEV and EPSS, prefers vendor severity and CVSS v4 when both exist, and matches with purls; `docker scout cves <image>` gives a third opinion when Trivy and Grype disagree.
+    interview:
+      answer: |
+        I expect two scanners to disagree, so I treat each report as evidence, not a verdict. First I normalise: Grype with --by-cve, then compare by CVE and package. The gap usually has a nameable cause, such as Trivy reporting kernel-header CVEs that Grype ignores, or Grype fingerprinting the Python interpreter. Then I prioritise by exploitation, not just severity: anything in CISA KEV first, then fixable Criticals and high EPSS. Most fixes are a rebuild on a refreshed base, which Renovate proposes as a pull request. When a finding genuinely doesn't apply, I write a VEX statement for that exact digest with a justification, so the next person sees the decision instead of a silent ignore.
+      followUps:
+        - q: "What is VEX, and when would you not use it?"
+          a: "A machine-readable statement that a product is or is not affected by a CVE, with a justification. I would not use it to hide a fixable finding I simply haven't got round to; that needs a fix or a dated exception with an owner."
+        - q: "Should CI fail on every Critical?"
+          a: "Fail on Criticals with a fix and on anything in KEV. Unfixable Criticals should be tracked and decided, not block every release, or teams learn to bypass the gate."
+    recall: "Scanners match an inventory against advisories: normalise IDs, prioritise by KEV, EPSS and fixability, record decisions as VEX per digest, and rebuild to patch."
+    flashcards:
+      - {q: "What does EPSS estimate?", a: "The probability, from 0 to 1, that a CVE will be exploited in the wild in the next 30 days. FIRST publishes it daily with a percentile."}
+      - {q: "Why does Trivy often report thousands more findings than Grype on Debian images?", a: "Trivy reports kernel CVEs filed against `linux-libc-dev` (kernel headers); Grype ignores those matches by default. No kernel runs in a container."}
+      - {q: "Name the five OpenVEX justifications for `not_affected`.", a: "component_not_present, vulnerable_code_not_present, vulnerable_code_not_in_execute_path, vulnerable_code_cannot_be_controlled_by_adversary, inline_mitigations_already_exist."}
+    quick:
+      - id: k4.2.1
+        type: single
+        topic: l4.2
+        q: "What does CISA KEV tell you that CVSS does not?"
+        options:
+          - {text: "That there is evidence the CVE is being exploited in the wild", correct: true, why: "KEV is a catalogue of CVEs with known exploitation; CVSS only scores impact and ease of exploitation in theory."}
+          - {text: "How severe the CVE is on a 0–10 scale", correct: false, why: "That is the CVSS base score."}
+          - {text: "Whether a fix is available in your distribution", correct: false, why: "Fix availability comes from the distribution's tracker, reported as the fix state."}
+      - id: k4.2.2
+        type: multi
+        topic: l4.2
+        q: "Which commands fail CI only when there is a Critical with a fix available? (Choose all that apply.)"
+        options:
+          - {text: "trivy image --severity CRITICAL --ignore-unfixed --exit-code 1 <image>", correct: true, why: "Only fixable Criticals are reported, and any reported finding sets exit code 1."}
+          - {text: "grype <image> --only-fixed --fail-on critical", correct: true, why: "Unfixed findings are filtered out first, then Grype exits 2 if a Critical remains."}
+          - {text: "trivy image --severity CRITICAL <image>", correct: false, why: "Without --exit-code, Trivy exits 0 even when it finds something, so CI never fails."}
+          - {text: "grype <image> --fail-on high", correct: false, why: "That fails on fixable and unfixable Highs as well as Criticals."}
+      - id: k4.2.3
+        type: text
+        topic: l4.2
+        q: "Which Grype flag makes it report CVE IDs instead of GitHub advisory (GHSA) IDs?"
+        answers: ["--by-cve", "by-cve"]
+        explain: "With `--by-cve`, Grype reports the CVE alias of each GHSA advisory, so its IDs line up with Trivy's and with CVE-based VEX statements."
+    refs:
+      - {title: "Grype docs: filter results (fail-on, fix states, VEX)", url: "https://oss.anchore.com/docs/guides/vulnerability/filter-results/"}
+      - {title: "FIRST: Exploit Prediction Scoring System (EPSS)", url: "https://www.first.org/epss/"}
+      - {title: "OpenVEX specification", url: "https://github.com/openvex/spec"}
+  - id: l4.3
+    n: "4.3"
+    title: "SBOMs, signatures and provenance"
+    minutes: 30
+    label: Core
+    prereqs: [l4.1, l2.4]
+    domains: [CKAD-BUILD]
+    keywords: [SBOM, SPDX, CycloneDX, Syft, "in-toto", attestation, provenance, SLSA, cosign, Sigstore, Fulcio, Rekor, keyless, OIDC, "--sbom", "--provenance", "verify-attestation", "signing-config", "rekor-threshold"]
+    simple: |
+      An SBOM is the ingredients list of an image. Provenance records who built it, from which source and with which steps. A signature proves that one specific digest was approved by one specific identity and has not changed since. You check all three by digest before you run anything.
+    analogy: |
+      Think of a sealed box of Dharwad pedas from a sweet shop in Hubballi. The ingredients label is the SBOM. The batch card saying which kitchen made it, from which recipe, on which day, is the provenance. The tamper-evident seal printed with the shop's name is the signature.
+    analogyLimit: |
+      A paper seal can be faked; a cosign signature over a digest cannot be forged without the signer's key or identity, but, like the seal, it says nothing about whether the contents are any good.
+    how: |
+      ### Two SBOM formats
+
+      An **SBOM** (software bill of materials) lists the components in a piece of software, with versions and identifiers such as package URLs (`pkg:deb/debian/libssl3@3.5.4-1`). Two formats dominate:
+
+      | | SPDX | CycloneDX |
+      |---|---|---|
+      | Steward | Linux Foundation; SPDX 2.2.1 is the ISO/IEC 5962:2021 standard | OWASP; standardised by Ecma as ECMA-424 |
+      | Versions you will meet | 2.3 (Syft 1.58's default), 3.0 | 1.6, 1.7 (Syft 1.58's default) |
+      | Strong at | licences and compliance, file-level detail | security use: dependencies, services and VEX in the same format |
+
+      Scanners read both. Pick the one your consumers ask for; Syft writes both in one run.
+
+      ### Making SBOMs
+
+      - **After the build**, from the image: `syft <image>@sha256:… -o spdx-json=sbom.spdx.json -o cyclonedx-json=sbom.cdx.json`.
+      - **During the build**, with BuildKit: `docker buildx build --sbom=true …` runs the BuildKit Syft scanner over the final stage. Add `ARG BUILDKIT_SBOM_SCAN_STAGE=true` to a build stage to include the tools that built your artefact as well.
+
+      An SBOM is only as good as the inventory behind it: a binary copied in with `COPY` and no package metadata appears as a file at best. Keep the SBOM with the image (as an attestation, below) so you can rescan it when a new CVE appears without pulling the image again.
+
+      ### Attestations and provenance
+
+      An **attestation** is a signed statement about an artefact. The common shape is the in-toto Statement: a `subject` (the digests it is about), a `predicateType` (what kind of claim) and the `predicate` (the claim itself, for example an SPDX document).
+
+      BuildKit writes two attestations when asked, wraps them in in-toto statements and stores them as an extra manifest **inside the image index** (platform `unknown/unknown`), so `--push` carries them with the image. The default `docker` driver needs the containerd image store for this; the `docker-container` driver always supports it.
+
+      - `--sbom=true`: an SPDX SBOM.
+      - `--provenance=mode=min` (the default since BuildKit made provenance automatic): frontend, base images and other materials, source repository and revision, timestamps.
+      - `--provenance=mode=max`: everything in `min` plus the full build definition, the Dockerfile source and the **values of build arguments**. A secret passed with `--build-arg` therefore sits in plain text in the provenance as well as in `docker history`; secrets belong in `RUN --mount=type=secret` (lesson 2.4), which never reaches either.
+
+      **SLSA** (Supply-chain Levels for Software Artifacts) grades build provenance in levels on its Build track:
+
+      | Level | Requirement | Stops |
+      |---|---|---|
+      | Build L1 | Provenance exists and describes the build | Mistakes, such as releasing from an unknown commit |
+      | Build L2 | Provenance is generated and signed by a hosted build platform | Tampering after the build |
+      | Build L3 | The platform is hardened: builds cannot influence each other and cannot reach the signing material | Tampering during the build |
+
+      Simplified: a GitHub-hosted runner that produces BuildKit provenance and signs it with the workflow's identity has the shape of Build L2; L3 depends on guarantees of the build platform, not on a flag you set. SLSA 1.2 adds a separate Source track for how source revisions are produced.
+
+      ### Signing with cosign
+
+      **cosign** signs and verifies OCI artefacts. There are two ways to hold the signing identity:
+
+      - **A key pair.** `cosign generate-key-pair` writes `cosign.key` (encrypted with the password in `COSIGN_PASSWORD`) and `cosign.pub`. In production the private key lives in a KMS (`awskms://`, `gcpkms://`, `azurekms://`, `hashivault://`), never in Git.
+      - **Keyless, with Sigstore.** The CI job proves who it is with an OIDC token; **Fulcio**, Sigstore's certificate authority, issues an X.509 certificate valid for 10 minutes that binds a throwaway key to that identity; the signature and certificate are recorded in **Rekor**, a public append-only transparency log; the resulting bundle is pushed to the registry as an OCI referrer. There is no long-lived key to leak or rotate.
+
+      {{diagram:d4.3-keyless}}
+
+      Verification checks four things: the signature matches the digest; the certificate chains to Fulcio's root (distributed through Sigstore's TUF trusted root); the certificate's identity and issuer are exactly what you expect; and the transparency log (or a signed timestamp) proves the signature was made while the certificate was valid. For a GitHub Actions signer the identity is the workflow file and ref:
+
+      ```bash
+      cosign verify ghcr.io/seatsaathi/booking-api@sha256:… \
+        --certificate-identity https://github.com/seatsaathi/platform/.github/workflows/images.yml@refs/heads/main \
+        --certificate-oidc-issuer https://token.actions.githubusercontent.com
+      ```
+
+      Pin the identity exactly. `--certificate-identity-regexp '.*'` with the GitHub issuer accepts a signature from **any** GitHub workflow in the world. The extra flags `--certificate-github-workflow-repository` and `--certificate-github-workflow-trigger` narrow it further.
+
+      Sign and verify **by digest**. Admission policies in module 12 verify the digest a Pod actually runs, so a signature on a tag that later moved protects nothing.
+
+      > [!WATCH]
+      > Three cosign 3 behaviours that catch people out:
+      > - Signatures are stored as Sigstore bundles through OCI referrers (or the `sha256-<digest>` fallback tag), and `cosign verify` looks only for those by default. Images signed the older way, with `sha256-<digest>.sig` tags (registry.k8s.io's images still are), need the deprecated `--new-bundle-format=false` flag.
+      > - Signing with a key still uploads to the public Rekor log by default. For a private lab key, sign with a signing config that has no log (`cosign signing-config create --out signing-config.json`) and verify with `--rekor-threshold=0`.
+      > - `--tlog-upload=false` is deprecated and is rejected while the default signing config is in use.
+
+      ### What a signature does not tell you
+
+      A valid signature means "the holder of this key or identity approved this digest". It says nothing about vulnerabilities, and it does not stop a compromised pipeline from signing malware. The malicious Trivy v0.69.4 in lesson 4.4 was produced by triggering Trivy's own release pipeline, which is why the advisory tells you to check **when** an artefact was signed as well as by whom.
+    diagrams:
+      - id: d4.3-keyless
+        type: sequence
+        title: "Keyless signing from a CI job"
+        alt: |
+          A sequence across five participants: the CI job, GitHub's OIDC provider, Fulcio, Rekor and the registry. The job requests an identity token with the audience sigstore and receives a signed token naming the repository, workflow and ref. It creates a throwaway key pair and sends the token and public key to Fulcio, which returns a certificate valid for 10 minutes. The job signs the image digest, sends the signature and certificate to Rekor and receives an inclusion proof and timestamp. Finally it pushes the bundle to the registry as an OCI referrer of the image digest. A note says the private key is discarded and only the bundle remains.
+        actors:
+          - {id: job, label: "CI job"}
+          - {id: oidc, label: "GitHub OIDC"}
+          - {id: fulcio, label: "Fulcio CA"}
+          - {id: rekor, label: "Rekor log"}
+          - {id: reg, label: "Registry"}
+        steps:
+          - {from: job, to: oidc, label: "ID token, aud=sigstore", kind: request}
+          - {from: oidc, to: job, label: "JWT: workflow and ref", kind: reply}
+          - {from: job, to: fulcio, label: "token + public key", kind: request}
+          - {from: fulcio, to: job, label: "certificate, 10 minutes", kind: reply}
+          - {from: job, to: job, label: "sign the image digest", kind: request}
+          - {from: job, to: rekor, label: "signature + certificate", kind: request}
+          - {from: rekor, to: job, label: "inclusion proof, time", kind: reply}
+          - {from: job, to: reg, label: "bundle as OCI referrer", kind: request}
+          - {note: "The private key is thrown away; only the bundle and the log entry remain", over: [job, reg]}
+    example:
+      intro: |
+        Three views of the same ideas. The first tab makes an SBOM of SeatSaathi's cache image in both formats with Syft. The second checks the signed SLSA provenance of the real Kubernetes 1.38 API server image, keylessly, with the identity that kubernetes.io documents. The third builds a small `notifier` image with BuildKit attestations, signs it with a lab key pair on a local registry and shows what an unsigned image looks like to the verifier.
+      tabs:
+        - label: "SBOM in two formats (Syft)"
+          run: tools
+          setup: |
+            export SYFT_CACHE_DIR="$SS_WORK/.cache/syft" XDG_CACHE_HOME="$SS_WORK/.cache" TMPDIR="$SS_WORK/.tmp" SYFT_CHECK_FOR_APP_UPDATE=false
+            mkdir -p "$TMPDIR"
+          steps:
+            - cmd: syft -q valkey/valkey:9.2.2-alpine3.25 -o spdx-json=valkey.spdx.json -o cyclonedx-json=valkey.cdx.json && wc -c valkey.*.json
+            - cmd: |
+                jq '{spdxVersion, name, creators: .creationInfo.creators, packages: (.packages | length), files: (.files | length)}' valkey.spdx.json
+            - cmd: |
+                jq '{bomFormat, specVersion, image: .metadata.component.name, tag: .metadata.component.version, components: (.components | length)}' valkey.cdx.json
+            - cmd: |
+                jq -r '[.packages[].externalRefs[]? | select(.referenceType == "purl") | .referenceLocator | capture("^pkg:(?<type>[^/]+)/").type] | group_by(.) | map("\(.[0]): \(length)") | .[]' valkey.spdx.json
+            - cmd: |
+                jq -r '.packages[] | select(.name | test("^(valkey|openssl|musl)$")) | "\(.name) \(.versionInfo)  \(.externalRefs[] | select(.referenceType == "purl") | .referenceLocator)"' valkey.spdx.json
+          after: |
+            One scan, two documents: SPDX 2.3 and CycloneDX 1.7 from Syft 1.58. The SPDX `packages` count is the inventory a scanner works from: Alpine packages (`apk`), one `generic` package for the Valkey server binary that Syft recognised by fingerprint, and one `oci` package for the image itself. CycloneDX's component count is larger because Syft also lists files as components there. Look at the package URLs: `distro=alpine-3.25.1` is the qualifier a scanner uses to pick the right security tracker, and that is why an SBOM without such qualifiers scans badly.
+        - label: "Verify a public image's provenance (cosign)"
+          run: tools
+          setup: |
+            export TUF_ROOT="$SS_WORK/.sigstore"
+          steps:
+            - cmd: cosign tree registry.k8s.io/kube-apiserver-amd64:v1.38.0
+            - cmd: |
+                cosign verify-attestation registry.k8s.io/kube-apiserver-amd64:v1.38.0 --type slsaprovenance1 \
+                  --certificate-identity krel-staging@k8s-releng-prod.iam.gserviceaccount.com \
+                  --certificate-oidc-issuer https://accounts.google.com > provenance.json
+            - cmd: |
+                jq -r '.payload | @base64d | fromjson | .predicate | "builder: \(.runDetails.builder.id)", (.buildDefinition.resolvedDependencies[] | "source:  \(.uri) \(.digest.gitCommit)")' provenance.json | sort -u
+            - cmd: |
+                echo "registry digest:   $(crane digest registry.k8s.io/kube-apiserver-amd64:v1.38.0)"
+                jq -r '.payload | @base64d | fromjson | .subject[] | select(.name | endswith("/kube-apiserver-amd64")) | "provenance names: sha256:\(.digest.sha256)  (\(.name))"' provenance.json | sort -u
+            - cmd: |
+                cosign verify-attestation registry.k8s.io/kube-apiserver-amd64:v1.38.0 --type slsaprovenance1 \
+                  --certificate-identity release-bot@example.com \
+                  --certificate-oidc-issuer https://accounts.google.com > /dev/null
+            - cmd: |
+                cosign verify registry.k8s.io/kube-apiserver-amd64:v1.38.0 \
+                  --certificate-identity krel-trust@k8s-releng-prod.iam.gserviceaccount.com \
+                  --certificate-oidc-issuer https://accounts.google.com > /dev/null
+            - cmd: |
+                cosign verify registry.k8s.io/kube-apiserver-amd64:v1.38.0 --new-bundle-format=false \
+                  --certificate-identity krel-trust@k8s-releng-prod.iam.gserviceaccount.com \
+                  --certificate-oidc-issuer https://accounts.google.com | jq -r '.[0].critical.image."docker-manifest-digest"'
+          after: |
+            `cosign tree` shows both storage styles on one image: an older `.sig` tag holding signatures, and OCI referrers holding SLSA provenance, a promotion record and a verification summary. `verify-attestation` checked the signature, the certificate chain, the exact identity `krel-staging@…` with Google as issuer, and the transparency log before printing anything. The decoded provenance names the builder and the exact Kubernetes source tag and commit, and its subjects include the digest the registry serves. With a different identity the same command fails, and the error lists the identities it did find (`krel-trust`, `krel-staging` and `promoter-summaries` sign different artefacts of this one image), which is the whole point of pinning the one you expect. The last two steps show the cosign 3 trap from the lesson: the image signature uses the older `.sig` format, so the plain `cosign verify` from the documentation finds nothing, and the deprecated `--new-bundle-format=false` flag finds it.
+        - label: "Attest and sign your own image (Docker)"
+          run: docker
+          setup: |
+            curl -fsS http://localhost:5001/v2/ >/dev/null 2>&1 || docker run -d --name ss-registry -p 127.0.0.1:5001:5000 registry:3.1.5
+            for i in $(seq 1 30); do curl -fsS http://localhost:5001/v2/ >/dev/null 2>&1 && break; sleep 1; done
+            docker buildx inspect ss-attest >/dev/null 2>&1 || docker buildx create --name ss-attest --driver docker-container --driver-opt network=host >/dev/null
+            docker buildx inspect --bootstrap ss-attest >/dev/null
+            export COSIGN_PASSWORD=lab-only-not-a-real-secret
+          files:
+            - path: Dockerfile
+              lang: dockerfile
+              content: |
+                # syntax=docker/dockerfile:1
+                FROM python:3.13.18-slim@sha256:8ecf205d1da0963036b80808e1d91b2a92c6eb305ecf9e663b5b4934e33d0f1f
+                ARG APP_VERSION=dev
+                LABEL org.opencontainers.image.version=$APP_VERSION
+                WORKDIR /app
+                COPY notify.py .
+                USER 10001:10001
+                CMD ["python", "/app/notify.py"]
+            - path: notify.py
+              lang: python
+              content: |
+                print("notifier ready: booking SMS and email senders are fakes in the lab", flush=True)
+          steps:
+            - cmd: |
+                docker buildx build --builder ss-attest --sbom=true --provenance=mode=max --build-arg APP_VERSION=1.0.3 \
+                  -t localhost:5001/seatsaathi/notifier:1.0.3 --metadata-file build.json --push --progress=quiet . >/dev/null
+                jq -r '."containerimage.digest"' build.json | tee digest.txt
+            - cmd: docker buildx imagetools inspect localhost:5001/seatsaathi/notifier:1.0.3
+            - cmd: |
+                docker buildx imagetools inspect localhost:5001/seatsaathi/notifier:1.0.3 --format '{{ json .SBOM.SPDX }}' \
+                  | jq '{spdxVersion, creators: .creationInfo.creators, packages: (.packages | length)}'
+            - cmd: |
+                docker buildx imagetools inspect localhost:5001/seatsaathi/notifier:1.0.3 --format '{{ json .Provenance.SLSA }}' \
+                  | jq '{buildType: .buildDefinition.buildType, buildArgs: .buildDefinition.externalParameters.request.args, materials: [.buildDefinition.resolvedDependencies[]?.uri]}'
+            - cmd: cosign generate-key-pair && ls cosign.*
+            - cmd: |
+                cosign signing-config create --out signing-config.json
+                cosign sign --yes --key cosign.key --signing-config signing-config.json "localhost:5001/seatsaathi/notifier@$(cat digest.txt)"
+            - cmd: cosign verify --key cosign.pub --rekor-threshold=0 "localhost:5001/seatsaathi/notifier@$(cat digest.txt)" | jq -c '.[].critical'
+            - cmd: cosign tree "localhost:5001/seatsaathi/notifier@$(cat digest.txt)"
+            - cmd: |
+                docker buildx build --builder ss-attest --build-arg APP_VERSION=1.0.4 -t localhost:5001/seatsaathi/notifier:1.0.4 --push --progress=quiet . >/dev/null
+                cosign verify --key cosign.pub --rekor-threshold=0 localhost:5001/seatsaathi/notifier:1.0.4
+                echo "cosign exit code: $?"
+          after: |
+            `imagetools inspect` shows the index BuildKit pushed: one `linux/amd64` manifest and one `unknown/unknown` attestation manifest that refers to it. The SBOM inside lists the Debian and Python packages of the base. The provenance records the base image with its digest among the materials and, because this was `mode=max`, the build arguments in plain text: `APP_VERSION` is harmless, but a password passed the same way would be sitting there too. cosign then signs the index digest with the lab key and no transparency log, `verify` with `--rekor-threshold=0` checks it (and warns that skipping the log is only acceptable for a private key), and `cosign tree` shows the signature attached as a referrer. The 1.0.4 build has a new digest and no signature, so verification fails with a non-zero exit code: signatures belong to digests, not to repositories or tags.
+    tryIt:
+      - id: t4.3a
+        type: fill
+        prompt: |
+          SeatSaathi's images are built and signed keylessly by `.github/workflows/images.yml` on the `main` branch of `github.com/seatsaathi/platform`. Complete the verification:
+
+          `cosign verify ghcr.io/seatsaathi/booking-api@sha256:… --certificate-identity ___ --certificate-oidc-issuer ___`
+        blanks:
+          - ["https://github.com/seatsaathi/platform/.github/workflows/images.yml@refs/heads/main"]
+          - ["https://token.actions.githubusercontent.com"]
+        explain: |
+          For GitHub Actions the certificate identity is the URL of the workflow file plus the ref it ran from, and the issuer is GitHub's OIDC endpoint. Pinning the exact file and branch means a signature from another workflow, a fork or a feature branch fails verification.
+      - id: t4.3b
+        type: predict
+        prompt: |
+          Vikram builds `booking-api` with `docker buildx build --build-arg DB_PASSWORD=… --provenance=mode=max --push` and the Dockerfile has `ARG DB_PASSWORD` followed by a `RUN` that uses it. Where can someone with pull access read the password?
+        options:
+          - text: "In the image config's history (`docker history --no-trunc`) and in the provenance attestation."
+            correct: true
+            why: "Build arguments in scope are recorded on the RUN line in the history, and `mode=max` provenance records every build argument's value. Neither is removed by later instructions."
+          - text: "Nowhere: ARG values are not stored in the image."
+            correct: false
+            why: "ARG values do not persist as environment variables in the final container, but they do appear in history and in max-mode provenance."
+          - text: "Only in the provenance, because history records only ENV values."
+            correct: false
+            why: "History records the build arguments used by each RUN, so the value is there as well."
+          - text: "Only in the build cache on Vikram's laptop."
+            correct: false
+            why: "The cache is one more place it leaks, but the pushed image and its attestations carry it to everyone who can pull."
+      - id: t4.3c
+        type: choose
+        prompt: "A keyless `cosign verify` with an exact identity and issuer succeeds. Which of these has it **not** checked?"
+        options:
+          - {text: "That the image has no critical vulnerabilities", correct: true, why: "A signature proves who approved a digest, not what the digest contains. Scanning and the gate answer that question."}
+          - {text: "That the signature matches the image digest", correct: false, why: "That is the first thing verification checks."}
+          - {text: "That the certificate was issued by Fulcio for that identity and issuer", correct: false, why: "cosign checks the chain to Fulcio's root and compares the certificate's identity and issuer with your flags."}
+          - {text: "That the signature was recorded in the transparency log", correct: false, why: "With the default `--rekor-threshold=1`, a log entry (or signed timestamp) is required."}
+    mistakes:
+      - mistake: "Signing a tag (`cosign sign …:1.0.3`)."
+        fix: "Sign the digest (`cosign sign …@sha256:…`) taken from the build output. A tag can move between the build and the signing step, and you would sign whatever it points to then."
+      - mistake: "Verifying with a broad identity regular expression, or only the issuer."
+        fix: "Use `--certificate-identity` with the exact workflow file and ref, and the exact issuer. Any GitHub workflow can obtain a certificate from the same issuer."
+      - mistake: "Passing secrets with `--build-arg` while provenance is `mode=max`."
+        fix: "Use `RUN --mount=type=secret`. Build arguments appear in history and in max-mode provenance."
+      - mistake: "Treating the SBOM as a one-off file in the CI workspace."
+        fix: "Attach it to the digest as a signed attestation (BuildKit `--sbom=true` or `cosign attest`) and keep it as long as the image, so you can rescan it when new CVEs appear."
+      - mistake: "Reading a valid signature as \"this image is safe\"."
+        fix: "A signature says who approved the digest. Still scan and gate, and after a pipeline compromise check when artefacts were signed, not only by whom."
+      - mistake: "Committing `cosign.key` or echoing `COSIGN_PASSWORD` in CI logs."
+        fix: "Use keyless signing in CI or a KMS-held key, and pass any password from the secret store."
+    production: |
+      - **Keyless or keys?** Keyless removes key storage and rotation and ties each signature to a workflow identity, but it depends on the public Sigstore services and writes an entry to a public log that reveals the repository and workflow names. Private repositories that cannot accept that use a KMS key with a private log or a self-hosted Sigstore. Either way, rotation and revocation must be planned before you need them.
+      - **Store attestations with images.** SBOMs and provenance are only useful if they survive retention (lesson 4.1) and travel with promotions (`cosign copy` copies signatures and attestations).
+      - **Enforce at admission.** A signature nobody checks is decoration. Module 12 adds an admission policy that rejects Pods whose image digest lacks a valid signature from the expected identity.
+      - **Cost.** Syft on a large Java image takes seconds to a minute; BuildKit SBOM generation adds a scanner image pull and a scan to every build. Sigstore's public services are free, and signing adds a few seconds per image.
+      - **At 2 a.m.** If the public Sigstore services are unreachable, keyless signing in CI fails; decide in advance whether releases wait or fall back to a KMS key, and test the fallback.
+    deeper: |
+      - **The bundle.** A Sigstore bundle (format v0.3) packs the signature, the certificate or public key, and the log or timestamp evidence into one JSON document, which is what cosign 3 stores as a referrer and what Trivy ships as `<asset>.sigstore.json` next to each release file.
+      - **Signing configs and Rekor v2.** cosign 3 reads the list of services (Fulcio, Rekor, timestamp authorities) from a signing config distributed through Sigstore's TUF root; `cosign signing-config create --with-default-rekor-v2` opts into Rekor v2, which relies on signed timestamps.
+      - **Attesting your own SBOM.** `cosign attest --key cosign.key --type spdxjson --predicate sbom.spdx.json <image>@sha256:…` and `cosign verify-attestation --type spdxjson …` do for any SBOM what BuildKit does for its own.
+      - **GitHub artifact attestations.** `actions/attest-build-provenance` produces signed SLSA provenance on GitHub-hosted runners using Sigstore; it is another way to reach the same shape of provenance.
+      - **Reproducible builds.** If two independent builds of the same commit give the same digest (with `SOURCE_DATE_EPOCH`, lesson 2.4), provenance can be checked by rebuilding, not only by trusting the signer.
+    interview:
+      answer: |
+        They answer three different questions. The SBOM says what is inside the image, so when a new CVE lands I can query every image's inventory without pulling it. Provenance says how it was built: which source commit, which builder, which base digests. I generate both with BuildKit and keep them attached to the digest. The signature says who approved this exact digest; in CI I sign keylessly with cosign, so the identity is the workflow file and branch and there is no key to leak. At deploy time admission verifies the signature against that exact identity. None of them says the image is safe: that is still the scanner's job, and a compromised pipeline can sign malware.
+      followUps:
+        - q: "SPDX or CycloneDX?"
+          a: "Whichever your consumers and tools want; both carry package URLs, which is what scanners need. CycloneDX is handier for security use because VEX fits in the same format, SPDX for licence compliance. Syft writes both from one scan."
+        - q: "Why keyless rather than a key pair?"
+          a: "No long-lived private key to store, rotate or leak, and each signature names the workflow that made it. The trade-off is depending on the public Sigstore services and writing repository names to a public log."
+    recall: "SBOM = what is inside, provenance = how it was built, signature = who approved this digest; verify all three by digest with an exact identity."
+    flashcards:
+      - {q: "Where does BuildKit store the SBOM and provenance attestations it creates?", a: "As an extra manifest inside the image index, with platform `unknown/unknown`, referring to the platform manifest it describes."}
+      - {q: "What does `--provenance=mode=max` add over `mode=min`?", a: "The full build definition, the Dockerfile source and the values of build arguments, which is why secrets must never be build arguments."}
+      - {q: "How long is a Fulcio certificate valid, and why is that safe?", a: "10 minutes. The transparency log or a signed timestamp proves the signature was made inside that window, so the certificate does not need to stay valid."}
+    quick:
+      - id: k4.3.1
+        type: single
+        topic: l4.3
+        q: "What does SLSA Build L2 add to Build L1?"
+        options:
+          - {text: "The provenance is generated and signed by a hosted build platform", correct: true, why: "L1 only needs provenance to exist; L2 requires the platform to produce and sign it, which prevents tampering after the build."}
+          - {text: "The build platform is hardened against tampering during the build", correct: false, why: "That is Build L3."}
+          - {text: "Every dependency is reviewed by two people", correct: false, why: "SLSA's Build track does not require code review; that belongs to source controls."}
+      - id: k4.3.2
+        type: multi
+        topic: l4.3
+        q: "Which of these does a successful keyless `cosign verify` with `--certificate-identity` and `--certificate-oidc-issuer` check? (Choose all that apply.)"
+        options:
+          - {text: "The signature matches the image digest", correct: true, why: "The signature covers a payload that names the digest."}
+          - {text: "The certificate was issued by Fulcio for the expected identity and issuer", correct: true, why: "cosign checks the chain to Fulcio's root and compares the SAN and issuer with your flags."}
+          - {text: "A transparency log entry exists for the signature", correct: true, why: "The default --rekor-threshold of 1 requires it."}
+          - {text: "The image passed a vulnerability scan", correct: false, why: "A signature says nothing about content; scanning is a separate gate."}
+      - id: k4.3.3
+        type: text
+        topic: l4.3
+        q: "Which cosign 3 verify flag accepts a signature that was deliberately not uploaded to a transparency log, as with a private lab key?"
+        answers: ["--rekor-threshold=0", "--rekor-threshold 0", "/^--rekor-threshold[ =]0$/"]
+        explain: "`--rekor-threshold=0` replaces the deprecated `--insecure-ignore-tlog=true`. Use it only for keys and images that are never meant to be publicly verifiable."
+    refs:
+      - {title: "Sigstore docs: verifying signatures with cosign", url: "https://docs.sigstore.dev/cosign/verifying/verify/"}
+      - {title: "Docker docs: build attestations", url: "https://docs.docker.com/build/metadata/attestations/"}
+      - {title: "SLSA specification: Build track basics", url: "https://slsa.dev/spec/latest/build-track-basics"}
+  - id: l4.4
+    n: "4.4"
+    title: "The March 2026 Trivy compromise"
+    minutes: 30
+    label: High priority
+    prereqs: [l4.1, l4.3]
+    domains: []
+    keywords: [Trivy, "trivy-action", "setup-trivy", "GHSA-69fq-xp46-6x23", "CVE-2026-33634", "pull_request_target", "pwn request", "pin by SHA", "verify-blob", "sigstore.json", "permissions", "id-token", "GITHUB_TOKEN", "secret rotation", "immutable releases", "actions.lock"]
+    simple: |
+      In March 2026 attackers used stolen credentials to publish a malicious Trivy release and to repoint the version tags of Trivy's GitHub Actions at code that stole CI secrets. Pipelines that pinned exact commits, checked signatures or pulled images by digest were not affected. The lessons are concrete: pin, verify, give CI tokens almost no power, and when secrets leak, revoke them all at once.
+    analogy: |
+      Picture the courier company your office in Koramangala has used for years. A thief copies the depot's keys, and the depot changes its locks one door at a time over several days. Still holding a key that works, the thief swaps parcels at the counter. Offices that checked each parcel's tamper seal and serial number noticed at once; offices that only looked for the courier's logo on the box opened the parcels.
+    analogyLimit: |
+      A swapped parcel harms whoever opens it; a swapped CI action runs inside the pipeline with every secret that job can reach, so one bad run can leak credentials for systems far beyond the pipeline.
+    how: |
+      ### What happened
+
+      Aqua Security's advisory [GHSA-69fq-xp46-6x23](https://github.com/aquasecurity/trivy/security/advisories/GHSA-69fq-xp46-6x23) (CVE-2026-33634) describes the incident. Times are UTC, as in the advisory.
+
+      | When | What |
+      |---|---|
+      | Late February 2026 | The supply-chain attack begins. As incident write-ups report, the entry point was a misconfigured `pull_request_target` workflow in the Trivy repository that ran code from a fork's pull request while repository secrets were available, and a token was stolen. |
+      | 1 March | Initial disclosure. Credentials were rotated, but the advisory says the rotation **was not atomic**: not everything was revoked at the same time, and during a rotation window of a few days a still-valid token could have been used to read the newly issued secrets. The advisory names this as the root cause of what followed. |
+      | 19 March, from about 17:43 | 76 of the 77 version tags of `aquasecurity/trivy-action` were force-pushed to malicious commits (exposed for about 12 hours, until about 05:40 on 20 March), and all 7 tags of `aquasecurity/setup-trivy` were replaced (about 4 hours, until about 21:44). |
+      | 19 March, 18:22 to about 21:42 | A malicious **Trivy v0.69.4** release was published through the normal channels: GitHub releases, GHCR, ECR Public, Docker Hub (both `0.69.4` and `latest`), the deb and rpm repositories and `get.trivy.dev`. |
+      | 22 March 15:43 to 23 March about 01:40 | Malicious `aquasec/trivy:0.69.5` and `0.69.6` images were pushed straight to Docker Hub with separately compromised Docker Hub credentials; no matching GitHub release ever existed. |
+
+      For SeatSaathi in IST, the `trivy-action` window ran from 23:13 on 19 March to 11:10 on 20 March, so the 00:30 nightly build sat right inside it.
+
+      **How v0.69.4 was made.** The attacker pushed a commit that swapped the release workflow's `actions/checkout` reference for an imposter commit whose composite action downloaded malicious Go source from a typosquatted domain, added `--skip=validate` to the goreleaser step, and tagged the commit `v0.69.4`, which triggered Trivy's own release pipeline. The malicious code was never on the main branch.
+
+      **What the malicious actions did.** Before the real scan ran (so the output looked normal), the injected code read the GitHub runner's `Runner.Worker` process memory through `/proc/<pid>/mem` to extract secrets, swept more than 50 file paths for SSH keys, cloud credentials, Kubernetes tokens, Docker configs, `.env` files and database credentials, encrypted the haul with AES-256-CBC and RSA-4096, and sent it to an attacker-controlled domain. If that failed and an `INPUT_GITHUB_PAT` was available, it created a public `tpcp-docs` repository in the victim's GitHub account and uploaded the data there.
+
+      {{diagram:d4.4-attack}}
+
+      ### Who was not affected, and why
+
+      | What you used | Result (per the advisory) | The control that worked |
+      |---|---|---|
+      | Trivy v0.69.3 or earlier | Not affected | v0.69.3 was an immutable GitHub release (enabled on 3 March); v0.69.2 can be checked through its Sigstore signature |
+      | Trivy images referenced by digest | Not affected | Digest pinning |
+      | Trivy built from source, or Homebrew's official formula | Not affected | Building from reviewed source |
+      | `trivy-action@0.35.0` | Not affected | It was an immutable release (enabled on 4 March) |
+      | `trivy-action` pinned to a commit after 9 April 2025 | Not affected | SHA pinning |
+      | `trivy-action` pinned to a commit before 9 April 2025 | Safe action, but a malicious `setup-trivy` if it ran inside that window | Those older commits referenced `setup-trivy` by tag: a SHA pin is only as deep as the pinned code's own references |
+      | `setup-trivy` pinned to a safe commit SHA | Not affected | SHA pinning |
+      | Any of these by tag, or `version: latest`, during the windows | Affected | None |
+
+      The advisory's safe versions: Trivy v0.69.2 and v0.69.3, `trivy-action` v0.35.0 and `setup-trivy` v0.2.6. During clean-up the old `trivy-action` tags (0.0.1 to 0.34.2) were deleted and re-created with a `v` prefix pointing at the original commits (`v0.0.1` to `v0.34.2`), except `v0.0.10`, `v0.34.1` and `v0.34.2`, which had not been restored when the advisory was written. In December 2026 the current releases are Trivy 0.77.0, `trivy-action` v0.36.0 and `setup-trivy` v0.3.1. The advisory also says to treat every secret an affected workflow could reach as exposed, and to look for `tpcp-docs` repositories in your organisation.
+
+      ### Lesson 1: pin actions to full commit SHAs
+
+      ```yaml
+      - uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+      ```
+
+      - Resolve a tag with `gh api repos/aquasecurity/trivy-action/commits/v0.36.0 --jq .sha`, or with `git ls-remote`, taking the `^{}` line for annotated tags: the other line is the tag object, not the commit (the example shows both).
+      - Check the SHA belongs to the action's own repository. GitHub resolves commits across a fork network, which is how the imposter `actions/checkout` commit above could be referenced.
+      - Read the action's `action.yml`. A composite action that `uses:` other actions by tag passes their risk on to you. GitHub's workflow dependency lockfile (`.github/workflows/actions.lock`, written by the `gh actions-lock` extension) records transitive dependencies too, with the source repository's ID.
+      - Let Dependabot or Renovate update pins, keeping the version comment, and consider the organisation policy that requires full-length SHA pins.
+
+      ### Lesson 2: verify what you download
+
+      Trivy's documentation for v0.77.0 gives the steps: every release asset has a Sigstore bundle (`<asset>.sigstore.json`), and the checksum file is signed too.
+
+      ```bash
+      VERSION=0.77.0
+      BASE="https://github.com/aquasecurity/trivy/releases/download/v${VERSION}"
+      curl -sSfLO "${BASE}/trivy_${VERSION}_checksums.txt"
+      curl -sSfLO "${BASE}/trivy_${VERSION}_checksums.txt.sigstore.json"
+      curl -sSfLO "${BASE}/trivy_${VERSION}_Linux-64bit.tar.gz"
+      cosign verify-blob "trivy_${VERSION}_checksums.txt" \
+        --bundle "trivy_${VERSION}_checksums.txt.sigstore.json" \
+        --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+        --certificate-identity "https://github.com/aquasecurity/trivy/.github/workflows/reusable-release.yaml@refs/tags/v${VERSION}"
+      sha256sum --ignore-missing -c "trivy_${VERSION}_checksums.txt"
+      tar -xzf "trivy_${VERSION}_Linux-64bit.tar.gz" trivy
+      ```
+
+      - The signature proves the checksum file came from Trivy's release workflow for that exact tag; the checksum proves the tarball matches the file. Together they form one chain.
+      - Use the exact identity, including the tag. The advisory's broader `--certificate-identity-regexp 'https://github\.com/aquasecurity/'` accepts any workflow in the organisation, including one an attacker controls.
+      - A valid signature from the real workflow does not prove a release is benign when the release pipeline itself was abused, as with v0.69.4. Check when it was signed (the bundle's `integratedTime`) against known incident windows, prefer releases marked **Immutable** on GitHub (their tag and assets cannot change), and pin container images by digest: `aquasec/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36`.
+
+      ### Lesson 3: least-privilege CI tokens
+
+      ```yaml
+      permissions:
+        contents: read            # the default for every job in this workflow
+      jobs:
+        scan:
+          runs-on: ubuntu-24.04   # third-party scanner: no write token, no cloud credentials
+          steps: []
+        sign:
+          needs: scan
+          runs-on: ubuntu-24.04
+          permissions:
+            contents: read
+            packages: write       # push the signature to GHCR
+            id-token: write       # only this job may request an OIDC token
+          steps: []
+      ```
+
+      - The default permissions of `GITHUB_TOKEN` depend on repository and organisation settings, so set them explicitly at the top of every workflow and widen them per job.
+      - Never hand long-lived personal access tokens to third-party actions; the malware's fallback used exactly that.
+      - Split jobs so the job that runs a third-party scanner holds no registry write token and no cloud credentials, and the job that pushes and signs runs only first-party steps.
+      - Use `actions/checkout` with `persist-credentials: false`, so the token is not left in `.git/config` for later steps to read.
+      - Build untrusted pull requests with `pull_request`, which gets a read-only token and no secrets. A `pull_request_target` workflow must never check out and run the pull request's code. GitHub's documentation (checked 23 December 2026) now describes a default policy that blocks `pull_request_target` in public repositories and an `actions/checkout` protection that refuses fork pull-request refs unless you set `allow-unsafe-pr-checkout: true`.
+
+      ### Lesson 4: rotate atomically
+
+      Routine rotation can overlap old and new credentials to avoid downtime. Rotation after a compromise must not, because during the overlap the attacker's copy still works:
+
+      1. List every secret the affected workflows could reach: repository, environment and organisation secrets, cloud roles, registry tokens, kubeconfigs, package-registry tokens.
+      2. Revoke all of them in one change window, including sessions and tokens derived from them, and disable the compromised automation accounts first.
+      3. Issue new credentials only after the old ones fail, through a path the attacker cannot read (not the compromised pipeline).
+      4. Prove it: try the old credentials, check audit logs for any use after revocation, and hunt for the advisory's indicators.
+      5. Only then restore the pipelines, with pinned and verified tools.
+
+      SeatSaathi's leaked PostgreSQL password from this module's introduction got the same treatment: the old password was revoked first and the short booking outage was accepted, because an attacker might already hold it. Module 10 shows routine, zero-downtime rotation.
+
+      {{diagram:d4.4-pipeline}}
+    diagrams:
+      - id: d4.4-attack
+        type: flow
+        title: "How the compromise unfolded"
+        alt: |
+          Three rows. Top row, left to right: a fork pull request in late February reaches a pull_request_target workflow whose job had secrets; as write-ups report, a token was stolen; credential rotation from 1 March was not atomic; the attacker kept access with a still-valid token. From that access two arrows lead down: on 19 March, 76 of 77 trivy-action tags and all 7 setup-trivy tags were moved, and a malicious Trivy v0.69.4 was released. Both lead to victim CI jobs that referenced the action by tag or used the latest release, and those jobs had their secrets exfiltrated from runner memory and files.
+        nodes:
+          - {id: fork, label: "fork pull request", sub: "late Feb 2026", kind: client, at: [0, 0]}
+          - {id: prt, label: "pull_request_target", sub: "job had secrets", kind: process, at: [1, 0]}
+          - {id: token, label: "token stolen", sub: "per incident write-ups", kind: note, at: [2, 0]}
+          - {id: rotate, label: "rotation not atomic", sub: "from 1 Mar 2026", kind: process, at: [3, 0]}
+          - {id: access, label: "access kept", sub: "a valid token reused", kind: note, at: [4, 0]}
+          - {id: tags, label: "action tags moved", sub: "19 Mar: 76 of 77, all 7", kind: registry, at: [3, 1]}
+          - {id: release, label: "Trivy v0.69.4", sub: "19 Mar, about 3 hours", kind: registry, at: [4, 1]}
+          - {id: victim, label: "victim CI job", sub: "uses: …@tag or latest", kind: process, at: [3, 2]}
+          - {id: exfil, label: "secrets exfiltrated", sub: "runner memory and files", kind: store, at: [2, 2]}
+        edges:
+          - {from: fork, to: prt, kind: request}
+          - {from: prt, to: token, kind: request}
+          - {from: token, to: rotate, kind: request}
+          - {from: rotate, to: access, kind: request}
+          - {from: access, to: tags, kind: request}
+          - {from: access, to: release, kind: request}
+          - {from: tags, to: victim, kind: request}
+          - {from: release, to: victim, kind: request}
+          - {from: victim, to: exfil, kind: data}
+      - id: d4.4-pipeline
+        type: flow
+        title: "SeatSaathi's rebuilt image pipeline"
+        alt: |
+          A left-to-right pipeline. Checkout is pinned by SHA with persist-credentials false. The build job uses BuildKit to push the image by digest to GHCR with an SBOM and provenance. A scan job checks the digest with a checksum- and signature-verified Trivy and with Grype. The gate passes only if no fixable Critical or KEV finding remains after VEX. The signing job, the only job allowed an OIDC token, signs the digest keylessly and pushes the bundle to GHCR. In the cluster, admission verifies the signature of the digest before Pods run (module 12).
+        nodes:
+          - {id: checkout, label: "checkout@SHA", sub: "persist-credentials: false", kind: process, at: [0, 0]}
+          - {id: build, label: "build + push", sub: "by digest, SBOM, provenance", kind: process, at: [1, 0]}
+          - {id: scan, label: "scan the digest", sub: "verified Trivy, Grype", kind: process, at: [2, 0]}
+          - {id: gate, label: "gate", sub: "no fixable Critical, no KEV", kind: note, at: [3, 0]}
+          - {id: sign, label: "sign keyless", sub: "only job with id-token", kind: process, at: [4, 0]}
+          - {id: ghcr, label: "GHCR", sub: "image + referrers", kind: registry, at: [3, 1]}
+          - {id: admit, label: "cluster admission", sub: "verifies digest (M12)", kind: control, at: [4, 1]}
+        edges:
+          - {from: checkout, to: build, kind: request}
+          - {from: build, to: scan, kind: request}
+          - {from: scan, to: gate, kind: request}
+          - {from: gate, to: sign, label: "pass", kind: request}
+          - {from: build, to: ghcr, label: "push digest", kind: data}
+          - {from: sign, to: ghcr, label: "bundle", kind: data}
+          - {from: ghcr, to: admit, label: "pull + verify", kind: request}
+    example:
+      intro: |
+        This is the check the team now runs before any scanner binary touches the pipeline: verify Trivy 0.77.0's checksum file against its Sigstore bundle with the exact release-workflow identity, check the tarball against the checksum, and see what a wrong identity and a tampered file look like. The last two steps resolve an action tag to the commit you pin and get the digest of a verified Trivy image.
+      tabs:
+        - label: "Verify a Trivy release and pin it"
+          run: tools
+          setup: |
+            export TUF_ROOT="$SS_WORK/.sigstore"
+            # Ignore machine-wide Git URL rewrites so ls-remote talks to github.com directly.
+            export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+          steps:
+            - cmd: |
+                V=0.77.0; B="https://github.com/aquasecurity/trivy/releases/download/v${V}"
+                for f in "trivy_${V}_checksums.txt" "trivy_${V}_checksums.txt.sigstore.json" "trivy_${V}_Linux-64bit.tar.gz"; do curl -sSfLO "$B/$f"; done
+                wc -c trivy_${V}_*
+            - cmd: |
+                cosign verify-blob trivy_0.77.0_checksums.txt \
+                  --bundle trivy_0.77.0_checksums.txt.sigstore.json \
+                  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+                  --certificate-identity "https://github.com/aquasecurity/trivy/.github/workflows/reusable-release.yaml@refs/tags/v0.77.0"
+            - cmd: sha256sum --ignore-missing -c trivy_0.77.0_checksums.txt
+            - cmd: |
+                date -u -d "@$(jq -r '.verificationMaterial.tlogEntries[0].integratedTime' trivy_0.77.0_checksums.txt.sigstore.json)"
+            - cmd: |
+                cosign verify-blob trivy_0.77.0_checksums.txt \
+                  --bundle trivy_0.77.0_checksums.txt.sigstore.json \
+                  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+                  --certificate-identity "https://github.com/aquasecurity/trivy/.github/workflows/reusable-release.yaml@refs/tags/v0.69.4"
+            - cmd: |
+                cp trivy_0.77.0_checksums.txt tampered.txt && echo "0000000000000000000000000000000000000000000000000000000000000000  trivy_0.77.0_Linux-64bit.tar.gz" >> tampered.txt
+                cosign verify-blob tampered.txt \
+                  --bundle trivy_0.77.0_checksums.txt.sigstore.json \
+                  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+                  --certificate-identity "https://github.com/aquasecurity/trivy/.github/workflows/reusable-release.yaml@refs/tags/v0.77.0"
+            - cmd: git ls-remote https://github.com/aquasecurity/trivy-action refs/tags/v0.36.0 'refs/tags/v0.36.0^{}'
+            - cmd: |
+                cosign verify ghcr.io/aquasecurity/trivy:0.77.0 \
+                  --certificate-identity "https://github.com/aquasecurity/trivy/.github/workflows/reusable-release.yaml@refs/tags/v0.77.0" \
+                  --certificate-oidc-issuer https://token.actions.githubusercontent.com 2>/dev/null \
+                  | jq -r '"aquasec/trivy:0.77.0@" + .[0].critical.image."docker-manifest-digest"'
+          after: |
+            `Verified OK` means the checksum file was signed by Trivy's `reusable-release.yaml` workflow running for tag `v0.77.0`, and `sha256sum` then ties the 53 MB tarball to that signed file. The signing time from the bundle shows when the release workflow ran; after an incident, compare it with the advisory's windows. Asking for the `v0.69.4` identity fails with the identity that actually signed, and one added line in the checksum file breaks the signature. `git ls-remote` prints two lines for the annotated tag `v0.36.0`: the first is the tag object, the `^{}` line is the commit, and only the commit SHA works in `uses:`. The last step verifies the image keylessly with the same exact identity and prints the reference to pin.
+    tryIt:
+      - id: t4.4a
+        type: predict
+        prompt: |
+          A team pinned `aquasecurity/trivy-action` to a full commit SHA from January 2025 and ran it at 20:00 UTC on 19 March 2026. According to the advisory, what happened?
+        options:
+          - text: "The pinned trivy-action code was safe, but it fetched setup-trivy by tag, and setup-trivy's tags were malicious at that time."
+            correct: true
+            why: "trivy-action only began pinning setup-trivy by SHA in a pull request merged on 9 April 2025. Older commits reference it by tag, and all 7 setup-trivy tags were replaced from about 17:43 to 21:44 UTC on 19 March."
+          - text: "Nothing: a full commit SHA cannot be changed, so the workflow was safe."
+            correct: false
+            why: "The pin protected the trivy-action code itself, but not the actions that code referenced by tag."
+          - text: "The workflow failed because the attacker deleted the commit."
+            correct: false
+            why: "Commits were not deleted; the attack moved tags to new malicious commits."
+          - text: "It ran the malicious Trivy v0.69.4 binary because pins do not cover binaries."
+            correct: false
+            why: "Whether a malicious binary was downloaded depends on the version requested; the advisory lists `version: latest` during the binary's window as the risky case. The certain problem here is setup-trivy."
+      - id: t4.4b
+        type: order
+        prompt: "SeatSaathi suspects its CI secrets were exposed. Put the response in order."
+        items:
+          - "List every secret, token and role the affected workflows could reach"
+          - "Disable the compromised automation accounts and revoke every listed credential in one change window"
+          - "Issue new credentials through a path the attacker cannot read"
+          - "Confirm the old credentials fail and check audit logs for use after revocation"
+          - "Re-enable the pipelines with SHA-pinned actions and verified tools"
+        explain: |
+          Revocation comes before re-issue so there is no window in which the attacker's copy still works, which is the failure the advisory names. Proving that the old credentials fail closes the loop before trust is restored.
+      - id: t4.4c
+        type: fixbug
+        prompt: |
+          Harden this workflow. It builds pull requests from forks, scans the image and pushes it.
+        starter: |
+          on: pull_request_target
+          jobs:
+            build:
+              runs-on: ubuntu-latest
+              steps:
+                - uses: actions/checkout@v7
+                  with:
+                    ref: ${{ github.event.pull_request.head.sha }}
+                - run: docker build -t ghcr.io/seatsaathi/booking-api:pr .
+                - uses: aquasecurity/trivy-action@0.28.0
+                  with:
+                    image-ref: ghcr.io/seatsaathi/booking-api:pr
+                - run: echo "${{ secrets.GHCR_PAT }}" | docker login ghcr.io -u ci --password-stdin
+                - run: docker push ghcr.io/seatsaathi/booking-api:pr
+        model: |
+          - Trigger on `pull_request`, which gives fork pull requests a read-only token and no secrets, and stop checking out the head SHA explicitly.
+          - Add `permissions: contents: read` at the top; pull requests do not push images at all. Pushing and signing move to a separate workflow on `push` to `main`, with `packages: write` (and `id-token: write` for signing) only in that job, using `GITHUB_TOKEN` instead of a personal access token.
+          - Pin every action to a full commit SHA with a version comment, for example `actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1`, and replace the old scanner action with a current, SHA-pinned one or a checksum- and signature-verified Trivy binary.
+          - Use `persist-credentials: false` on checkout, and `runs-on: ubuntu-24.04` instead of the moving `ubuntu-latest` label.
+          - Scan the image by digest, and fail the job on fixable Criticals (`--ignore-unfixed --severity CRITICAL --exit-code 1`).
+        selfCheck:
+          - "Did you remove `pull_request_target` and the explicit checkout of the pull request head?"
+          - "Is every `uses:` pinned to a 40-character commit SHA?"
+          - "Does the workflow declare `permissions:` with `contents: read`, and does only a push-to-main job get `packages: write`?"
+          - "Did you remove the personal access token in favour of `GITHUB_TOKEN`?"
+    mistakes:
+      - mistake: "Copying the first `git ls-remote` line for an annotated tag and pinning it."
+        fix: "That SHA is the tag object, not a commit. Use the `^{}` line or `gh api repos/OWNER/REPO/commits/TAG --jq .sha`."
+      - mistake: "Verifying a release with a broad identity such as `--certificate-identity-regexp 'https://github\\.com/aquasecurity/'`."
+        fix: "Pin the exact workflow file and tag: `https://github.com/aquasecurity/trivy/.github/workflows/reusable-release.yaml@refs/tags/v0.77.0`."
+      - mistake: "Rotating exposed secrets one by one over several days."
+        fix: "That is the failure the advisory names. Revoke everything the workflow could reach in one change, then re-issue."
+      - mistake: "Running a third-party scanner in the same job that holds push or deploy credentials."
+        fix: "Split jobs: scanning gets a read-only token; pushing and signing run first-party steps only."
+      - mistake: "Using `pull_request_target` with a checkout of the pull request's head so tests can use secrets."
+        fix: "Use `pull_request`. If something privileged must react to a pull request, run it from a separate workflow that treats the pull request's artefacts as data, never as code."
+      - mistake: "Assuming a validly signed release is safe."
+        fix: "v0.69.4 was produced by the project's own pipeline. Also check signing times against advisories, prefer immutable releases, and pin by digest."
+    production: |
+      - **Map the blast radius per job.** For each job, list what it can reach: secrets, the token's scopes, cloud roles, network. A compromised step gets all of it. Keep that list in the repository next to the workflow and review it when the workflow changes.
+      - **Control egress from runners.** Self-hosted runners on a network that only allows your registries and package mirrors would have blocked the exfiltration to an unknown domain; on GitHub-hosted runners, tools such as StepSecurity's harden-runner can audit or block outbound connections.
+      - **Watch for the indicators.** Alert on new public repositories in your organisation (the `tpcp-docs` fallback), on token use from unexpected addresses, and on releases or tags created outside your release process.
+      - **Mirror and verify your tools.** Keep a verified copy of each scanner binary and image in your own registry by digest, and mirror the vulnerability databases, so a compromised upstream or an outage does not stop releases.
+      - **Cost of pinning.** Dependabot or Renovate pull requests for SHA pins add review noise; batch them weekly, and auto-merge only patch updates that pass the gate.
+      - **Practise the response.** Write the rotation runbook before you need it: who can revoke which credential, in what order, and how you prove the old ones are dead. Rehearse it once a quarter.
+    deeper: |
+      - **Immutable releases.** On GitHub, an immutable release locks its Git tag and assets, and generates a release attestation; the tag name cannot be reused even if the repository is deleted and re-created. That is why v0.69.3 and trivy-action 0.35.0 could not be tampered with.
+      - **Imposter commits.** A commit that exists only in a fork can still be fetched through the parent repository's name, so `uses: owner/repo@<sha>` can run code the owner never merged. GitHub's documentation says to confirm that a SHA comes from the action's own repository, and the lockfile rejects commits that are not reachable from the recorded tag or branch there.
+      - **Follow-on attacks.** Write-ups such as SafeDep's describe stolen tokens being used for further attacks, including malicious npm package versions, within days. Rotation speed matters because a stolen token is a ladder to the next target.
+      - **Reusable workflows.** `jobs.<id>.uses: org/repo/.github/workflows/build.yml@<sha>` pins a reusable workflow; Trivy's own release runs from `reusable-release.yaml`, which is why that file name appears in its certificate identity.
+    interview:
+      answer: |
+        I'd start from what the advisory says went wrong. Attackers repointed the version tags of trivy-action and setup-trivy at credential-stealing code and shipped a malicious v0.69.4, and the root cause was a credential rotation that wasn't atomic. So: every action is pinned to a full commit SHA, and I check its own references, because old trivy-action pins still pulled setup-trivy by tag. Tool binaries are verified with the checksum file and its Sigstore bundle against the exact release-workflow identity, and images are pinned by digest. The scan job gets a read-only token; only the signing job gets id-token write. If secrets are exposed, we revoke everything the workflow could reach in one change, then re-issue.
+      followUps:
+        - q: "Isn't SHA pinning enough on its own?"
+          a: "No. It protects the action you pinned, not the actions it uses by tag, and not binaries it downloads. You also need verification of downloaded tools, least-privilege tokens and egress limits, so a compromised step can do little."
+        - q: "How do you know whether you were affected?"
+          a: "Check workflow runs from 19 to 20 March for the affected actions and versions, compare pinned SHAs and image digests with the advisory's indicators, look for tpcp-docs repositories, and if anything matches, treat every secret those jobs could reach as exposed."
+    recall: "Tags and tokens were the weak points: pin by SHA and digest, verify checksums and signatures with exact identities, give each CI job the least power, and revoke exposed secrets all at once."
+    flashcards:
+      - {q: "What does advisory GHSA-69fq-xp46-6x23 (CVE-2026-33634) name as the root cause?", a: "Credential rotation after the late-February breach was not atomic, so the attacker could use a still-valid token to obtain the newly rotated secrets."}
+      - {q: "Which versions did the advisory list as safe?", a: "Trivy v0.69.2 and v0.69.3, trivy-action v0.35.0 and setup-trivy v0.2.6."}
+      - {q: "How do you verify a Trivy release binary?", a: "cosign verify-blob the checksums file with its .sigstore.json bundle, the issuer https://token.actions.githubusercontent.com and the exact identity …/reusable-release.yaml@refs/tags/vX.Y.Z, then sha256sum -c the tarball."}
+    quick:
+      - id: k4.4.1
+        type: single
+        topic: l4.4
+        q: "Which statement about the entry point of the Trivy compromise matches the sources?"
+        options:
+          - {text: "Incident write-ups report a misconfigured pull_request_target workflow that ran fork code with secrets available", correct: true, why: "The advisory describes the late-February breach and the non-atomic rotation; write-ups such as SafeDep's identify the pull_request_target workflow as the entry point."}
+          - {text: "The advisory says a maintainer's laptop was infected by a malicious npm package", correct: false, why: "Neither the advisory nor the cited write-ups say this."}
+          - {text: "Docker Hub was breached and Trivy's source code was changed there", correct: false, why: "Docker Hub images 0.69.5 and 0.69.6 were pushed with separately compromised Docker Hub credentials; source code is not stored on Docker Hub."}
+      - id: k4.4.2
+        type: multi
+        topic: l4.4
+        q: "According to the advisory, which of these were not affected? (Choose all that apply.)"
+        options:
+          - {text: "Trivy images referenced by digest", correct: true, why: "A digest cannot be repointed, so pulls by digest got the original images."}
+          - {text: "trivy-action@0.35.0", correct: true, why: "It was an immutable release and its tag could not be moved."}
+          - {text: "trivy-action@0.34.2", correct: false, why: "That tag was among the 76 force-pushed to malicious commits."}
+          - {text: "setup-trivy pinned to a safe commit SHA", correct: true, why: "The advisory lists SHA pinning to a safe commit as not affected."}
+      - id: k4.4.3
+        type: text
+        topic: l4.4
+        q: "Which `permissions:` entry must a GitHub Actions job have to request an OIDC token for keyless cosign signing?"
+        answers: ["id-token: write", "id-token:write", "/^id-token:\\s*write$/i"]
+        explain: "Grant `id-token: write` only to the job that signs; every other job keeps the workflow default of `contents: read`."
+    refs:
+      - {title: "GitHub advisory GHSA-69fq-xp46-6x23 (CVE-2026-33634)", url: "https://github.com/aquasecurity/trivy/security/advisories/GHSA-69fq-xp46-6x23"}
+      - {title: "Trivy v0.77.0 docs: signature verification", url: "https://github.com/aquasecurity/trivy/blob/v0.77.0/docs/getting-started/signature-verification.md"}
+      - {title: "GitHub docs: secure use reference for Actions", url: "https://docs.github.com/en/actions/reference/security/secure-use"}
+labs:
+  - id: lab04
+    title: "Sign, scan and gate every SeatSaathi image"
+    minutes: 60
+    folder: labs/m04-supply-chain
+    env: docker
+    project: P1
+    goal: |
+      Turn Priya's post-incident review into a working pipeline on your laptop. For all seven SeatSaathi images you will pin the base images by digest, generate SBOMs, scan with Trivy and Grype and reconcile what they report, fix or VEX the Critical findings, sign every image with cosign and put a gate in front of the registry that refuses anything unsigned or carrying a fixable Critical. You finish by hardening the GitHub Actions workflow that will do the same job in CI and by writing the one-page image policy the team will follow.
+    done: |
+      - Every SeatSaathi image (`seat-search`, `booking-api`, `payment-adapter`, `ticket-pdf-worker`, `notifier`, `settlement`, `web`) has an SPDX and a CycloneDX SBOM, a Trivy report and a Grype report under `work/out/`, and `work/out/reconcile.md` compares them.
+      - Every base image in `work/out/pinned/*.Dockerfile` is pinned by digest, and every `uses:` in `work/ci/images.yml` is pinned to a full commit SHA, with `permissions: contents: read` at the top and `id-token: write` only in the signing job.
+      - Every image you run verifies with `cosign verify --key work/keys/cosign.pub`.
+      - `work/gate.sh` **refuses** `seat-search:1.4.2-cve` (planted log4j-core 2.14.1, CVE-2021-44228) and the unsigned `notifier:1.0.3-hotfix`, **admits** the fixed, signed `seat-search:1.4.2`, and admits the mitigated `seat-search:1.4.2-mitigated` only with your VEX file.
+      - `work/IMAGE-POLICY.md` is a one-page policy with every section filled in.
+      - `./verify.sh` ends with `PASS`.
+    peakMemory: "about 3 GB, mostly Trivy and Grype loading their databases on the host (estimate; CI measures it)"
+    setup: |
+      You need Docker Engine 29 in WSL 2 (or on Linux or macOS) with BuildKit, about 15 GB of free disk (the seven images plus roughly 4 GB for Grype's database and 3.5 GB for Trivy's), and internet access for the first run. The lab uses the shared registry at `localhost:5001` and the images from `labs/apps`, so no cloud account is needed.
+
+      ```bash
+      cd ~/seatsaathi-course/labs/m04-supply-chain
+      ./setup.sh
+      ```
+
+      `setup.sh` installs pinned, checksum- and signature-verified `trivy`, `syft`, `grype` and `cosign` with `../infra/install-tools.sh`, starts the registry if it is not already running, builds and pushes every image with `../apps/build-images.sh`, and copies `starter/` to `work/` (your working copy; `work/` is git-ignored because it will hold a private key).
+    steps:
+      - title: "Check what you are starting from"
+        body: |
+          List the images and their digests, straight from the registry API:
+
+          ```bash
+          source lab.env
+          for item in $SERVICES; do
+            svc=${item%%:*}; ver=${item##*:}
+            echo "$svc:$ver  $(./work/digest-of.sh "seatsaathi/$svc" "$ver")"
+          done
+          ```
+
+          Then read `work/gate.sh` and `work/ci/images.yml`. They are the pipeline as Priya found it: the gate scans by tag and admits everything, and the workflow runs on `pull_request_target`, checks out the pull request's code and uses actions by tag.
+        expect: |
+          seat-search:1.4.2  sha256:…
+          booking-api:2.3.0  sha256:…
+          (seven lines, one digest each)
+      - title: "Pin the base images by digest"
+        body: |
+          `pin-bases.sh` reads each `labs/apps/<service>/Dockerfile`, resolves every base image to its index digest and writes a pinned copy to `work/out/pinned/<service>.Dockerfile`, keeping the tag for humans. Read the diff for one service, then prove the pinned copy still builds:
+
+          ```bash
+          ./work/pin-bases.sh
+          diff ../apps/notifier/Dockerfile work/out/pinned/notifier.Dockerfile
+          docker build -q -f work/out/pinned/notifier.Dockerfile -t localhost:5001/seatsaathi/notifier:1.0.3-pinned ../apps/notifier
+          ```
+
+          When you are happy, apply the pins to the real Dockerfiles in your own copy of the repository and let Renovate or Dependabot keep them current.
+        expect: |
+          pinned notifier: FROM python:3.13…-slim@sha256:…
+      - title: "Generate SBOMs for every image"
+        body: |
+          Scan each image by digest from the registry (the `registry:` prefix makes Syft read the registry, not your local image store), in both formats:
+
+          ```bash
+          mkdir -p work/out/sbom
+          for item in $SERVICES; do
+            svc=${item%%:*}; ver=${item##*:}
+            d=$(./work/digest-of.sh "seatsaathi/$svc" "$ver")
+            syft -q "registry:$REGISTRY/seatsaathi/$svc@$d" \
+              -o spdx-json="work/out/sbom/$svc.spdx.json" -o cyclonedx-json="work/out/sbom/$svc.cdx.json"
+            echo "$svc: $(jq '.packages | length' "work/out/sbom/$svc.spdx.json") packages"
+          done
+          ```
+      - title: "Scan with two scanners and reconcile"
+        body: |
+          ```bash
+          mkdir -p work/out/scan
+          for item in $SERVICES; do
+            svc=${item%%:*}; ver=${item##*:}
+            d=$(./work/digest-of.sh "seatsaathi/$svc" "$ver")
+            trivy image --quiet --image-src remote --scanners vuln --format json \
+              --output "work/out/scan/$svc.trivy.json" "$REGISTRY/seatsaathi/$svc@$d"
+            grype "registry:$REGISTRY/seatsaathi/$svc@$d" --by-cve -q -o json --file "work/out/scan/$svc.grype.json"
+          done
+          ./work/reconcile.sh > work/out/reconcile.md && cat work/out/reconcile.md
+          ```
+
+          The first run downloads both scanners' databases. For each image, explain every difference in the Critical columns before you move on: a fingerprinted binary, a kernel-headers package, a GHSA ID without a CVE alias, or a different fix state.
+      - title: "Plant a critical, a mitigation and an unsigned build"
+        body: |
+          Build three test images on top of the real ones. The planted image adds a vendor "reporting agent" that bundles log4j-core 2.14.1 (downloaded with `ADD --checksum`, so even the bad JAR is the one you expect). The mitigated twin applies Apache's 2021 mitigation by deleting `JndiLookup.class`. The hotfix image is a laptop rebuild of `notifier` that never went through signing.
+
+          ```bash
+          SS=$(./work/digest-of.sh seatsaathi/seat-search 1.4.2)
+          NO=$(./work/digest-of.sh seatsaathi/notifier 1.0.3)
+          docker build -q --build-arg BASE_IMAGE="$REGISTRY/seatsaathi/seat-search@$SS" -t "$REGISTRY/seatsaathi/seat-search:1.4.2-cve" work/planted
+          docker build -q --build-arg BASE_IMAGE="$REGISTRY/seatsaathi/seat-search@$SS" -t "$REGISTRY/seatsaathi/seat-search:1.4.2-mitigated" work/mitigated
+          docker build -q --build-arg BASE_IMAGE="$REGISTRY/seatsaathi/notifier@$NO" -t "$REGISTRY/seatsaathi/notifier:1.0.3-hotfix" work/unsigned
+          for t in seat-search:1.4.2-cve seat-search:1.4.2-mitigated notifier:1.0.3-hotfix; do docker push -q "$REGISTRY/seatsaathi/$t"; done
+          ```
+      - title: "Fix or VEX the criticals"
+        body: |
+          Work through the Critical rows in `reconcile.md`:
+
+          - **Fixable** (a fixed version exists): fix it. For the planted image the fix is to remove the agent, which gives you back `seat-search:1.4.2`. For a Critical in a real image, rebuild on a refreshed base (`docker pull` the base, then `../apps/build-images.sh <service>`) and scan again.
+          - **Not exploitable in this image**: write an OpenVEX statement for that exact digest. Do it for the mitigated image, whose JAR no longer contains the vulnerable class:
+
+          ```bash
+          ./work/digest-of.sh seatsaathi/seat-search 1.4.2-mitigated
+          ```
+
+          Create `work/vex/seat-search-mitigated.openvex.json` with two `not_affected` statements (CVE-2021-44228 with alias `GHSA-jfh8-c2jp-5v3q`, CVE-2021-45046 with alias `GHSA-7rjr-3q55-vv33`), product `pkg:oci/seat-search@<that digest>`, subcomponent `pkg:maven/org.apache.logging.log4j/log4j-core@2.14.1`, justification `vulnerable_code_not_present` and an `impact_statement` that says what was removed. `work/vex/README.md` has the skeleton.
+          - **Neither**: record a dated exception, with an owner, in the policy you write in step 10.
+      - title: "Sign every image you will run"
+        body: |
+          Create a lab key pair and a signing config with no transparency log (the key is private, so nothing should go to the public Rekor log), then sign by digest:
+
+          ```bash
+          export COSIGN_PASSWORD='choose-a-lab-password'
+          mkdir -p work/keys && (cd work/keys && cosign generate-key-pair)
+          cosign signing-config create --out work/keys/signing-config.json
+          for t in seat-search:1.4.2 booking-api:2.3.0 payment-adapter:1.1.0 ticket-pdf-worker:0.9.1 notifier:1.0.3 settlement:1.2.0 web:3.0.1 seat-search:1.4.2-cve seat-search:1.4.2-mitigated; do
+            d=$(./work/digest-of.sh "seatsaathi/${t%%:*}" "${t##*:}")
+            cosign sign --yes --key work/keys/cosign.key --signing-config work/keys/signing-config.json "$REGISTRY/seatsaathi/${t%%:*}@$d"
+          done
+          ```
+
+          The planted image is signed on purpose, so the gate has to refuse it for its CVE, not for a missing signature. Leave `notifier:1.0.3-hotfix` unsigned.
+      - title: "Make the gate strict"
+        body: |
+          Rewrite `work/gate.sh` to the specification at the top of the file: resolve the tag to a digest once; refuse unless `cosign verify --key work/keys/cosign.pub --rekor-threshold=0` passes; scan that digest with Trivy (`--severity CRITICAL --ignore-unfixed`) and Grype (`--by-cve --only-fixed`), passing the optional VEX file to both; refuse if either reports a Critical, naming the CVEs and the scanner; exit 0 to admit, 1 to refuse, 2 on errors. Then run it:
+
+          ```bash
+          ./work/gate.sh localhost:5001/seatsaathi/seat-search:1.4.2-cve; echo "exit $?"
+          ./work/gate.sh localhost:5001/seatsaathi/notifier:1.0.3-hotfix; echo "exit $?"
+          ./work/gate.sh localhost:5001/seatsaathi/seat-search:1.4.2; echo "exit $?"
+          ./work/gate.sh localhost:5001/seatsaathi/seat-search:1.4.2-mitigated work/vex/seat-search-mitigated.openvex.json; echo "exit $?"
+          ```
+        expect: |
+          REFUSED: Trivy reports fixable Critical: CVE-2021-44228 CVE-2021-45046
+          exit 1
+          REFUSED: no valid signature from the team key
+          exit 1
+          ADMITTED: localhost:5001/seatsaathi/seat-search@sha256:…
+          exit 0
+          ADMITTED: localhost:5001/seatsaathi/seat-search@sha256:…
+          exit 0
+      - title: "Pin and lock down the CI workflow"
+        body: |
+          Edit `work/ci/images.yml` so CI does the same job safely: trigger on `push` to `main` and on `pull_request` (never `pull_request_target`); `permissions: contents: read` at the top; every `uses:` pinned to a full commit SHA with the version in a comment; `persist-credentials: false` on every checkout; Trivy installed from its release with `cosign verify-blob` against `…/reusable-release.yaml@refs/tags/v0.77.0` and `sha256sum -c`; and a separate signing job that alone has `id-token: write` and signs keylessly by digest. Resolve SHAs like this:
+
+          ```bash
+          gh api repos/actions/checkout/commits/v7.0.1 --jq .sha
+          git ls-remote https://github.com/aquasecurity/trivy-action refs/tags/v0.36.0 'refs/tags/v0.36.0^{}'
+          ```
+      - title: "Write the team image policy"
+        body: |
+          Fill in `work/IMAGE-POLICY.md`: allowed base images, pinning and update rules, scanning and gate thresholds, VEX and exception rules (who approves, how long they last), signing and verification, CI pipeline rules, and ownership and review. Keep it to one page (the verifier accepts 250 to 800 words) and delete every `> Write:` prompt as you answer it.
+      - title: "Run the verifier"
+        body: |
+          ```bash
+          ./verify.sh
+          ```
+
+          It re-runs the gate against the four test images, so it takes a few minutes.
+    verify: |
+      Run `./verify.sh` (or `.\verify.ps1` from PowerShell, which runs it inside WSL). It checks the registry, the SBOMs, scan reports and signatures of all seven images, the reconciliation report, the pinned Dockerfiles, the gate's four verdicts, the VEX file, the workflow and the policy, printing one line per check:
+
+      ```text
+      PASS: registry answers at localhost:5001
+      PASS: seat-search: SPDX and CycloneDX SBOMs
+      PASS: seat-search: Trivy and Grype reports
+      PASS: seat-search: signature verifies with work/keys/cosign.pub
+      …
+      PASS: gate refuses the planted critical (CVE-2021-44228)
+      PASS: gate refuses the unsigned notifier:1.0.3-hotfix
+      PASS: gate admits the fixed, signed seat-search:1.4.2
+      PASS: gate admits seat-search:1.4.2-mitigated only with the VEX file
+      PASS: workflow: every uses: is pinned to a full commit SHA
+      PASS: workflow: id-token: write only in the sign job
+      PASS: policy: one page, all sections answered
+      PASS
+      ```
+
+      `expected-output.txt` in the lab folder has the full list.
+    failures:
+      - symptom: "The gate refuses the fixed `seat-search:1.4.2` with a Critical you did not plant."
+        cause: "A Critical with a fix was published against the base image or a Spring Boot dependency after the base was last rebuilt."
+        fix: "That is the gate working. Pull the refreshed base, rebuild with `../apps/build-images.sh seat-search`, sign the new digest and rerun; use a VEX statement only if you can justify `not_affected` for that digest."
+      - symptom: "`cosign verify` says `not enough verified log entries from transparency log: 0 < 1`."
+        cause: "The image was signed with the no-log signing config, and cosign 3 requires one log entry unless told otherwise."
+        fix: "Verify lab-key signatures with `--rekor-threshold=0`. For CI's keyless signatures keep the default threshold."
+      - symptom: "The gate still refuses the mitigated image even with your VEX file."
+        cause: "The statement does not match: the product names a tag or another digest, the vulnerability ID differs from what the scanner reports, or the JSON is invalid."
+        fix: "Use `pkg:oci/seat-search@<digest>` with the digest from `./work/digest-of.sh seatsaathi/seat-search 1.4.2-mitigated`, include the GHSA aliases, run Grype with `--by-cve`, and check the file with `jq . work/vex/seat-search-mitigated.openvex.json`."
+    cleanup: |
+      ```bash
+      ./cleanup.sh
+      ```
+
+      It removes `work/` (including the lab key pair), the local test images and the buildx builder the lab created. It leaves the shared registry and the SeatSaathi images, which later labs use; `../infra/kind-down.sh --registry` removes the registry when you are finished with the course. The scanner databases stay in `~/.cache` (about 7.5 GB); delete `~/.cache/trivy` and `~/.cache/grype` if you need the space. Everything runs locally, so there is no cloud cost.
+    reflection: "Which of today's controls would have protected SeatSaathi's secrets on 20 March 2026, and which would only have helped you find out afterwards?"
+quiz:
+  - id: q4.01
+    type: single
+    topic: l4.1
+    q: "Why do teams usually pin the image index digest rather than a platform manifest digest?"
+    options:
+      - {text: "The index digest still lets every node pick the manifest for its own architecture", correct: true, why: "An index lists per-platform manifests; pinning it fixes the content without forcing one architecture."}
+      - {text: "Platform manifest digests change every time the image is pulled", correct: false, why: "Every digest is stable; it changes only when the content changes."}
+      - {text: "Registries reject pulls by platform manifest digest", correct: false, why: "They accept them; you just get one architecture everywhere."}
+      - {text: "Only the index digest can be signed", correct: false, why: "Any manifest can be signed; cosign can even sign each platform manifest with --recursive."}
+  - id: q4.02
+    type: multi
+    topic: l4.1
+    q: "A nightly retention job cleans the registry. What must it keep? (Choose all that apply.)"
+    options:
+      - {text: "Every digest referenced by a ReplicaSet that still exists, including old ones kept for rollback", correct: true, why: "`kubectl rollout undo` re-creates Pods from the old ReplicaSet, which pulls the old digest."}
+      - {text: "The signatures and SBOMs that refer to the digests it keeps", correct: true, why: "Admission and audits need them; they are separate manifests and are not protected by the image's tag."}
+      - {text: "The sha256-<digest> fallback tags of kept digests on registries without the referrers API", correct: true, why: "Those tags are how clients find the artefacts; deleting them orphans the signatures."}
+      - {text: "Every tag ever pushed", correct: false, why: "Old tags no workload references can go; keeping everything is how registries fill their disks."}
+  - id: q4.03
+    type: match
+    topic: l4.1
+    q: "Match each item to the fact that belongs to it."
+    pairs:
+      - ["Docker Hub, anonymous", "100 pulls per 6 hours per IPv4 address or IPv6 /64"]
+      - ["GHCR from GitHub Actions", "push with GITHUB_TOKEN and `packages: write`"]
+      - ["registry:3.1.5", "no referrers API; garbage collection while read-only"]
+      - ["`credsStore` in config.json", "keeps docker login credentials in the OS keychain instead of base64"]
+    explain: |
+      Docker Hub's limits apply per address, so a NAT gateway shares one budget. GHCR authenticates Actions with the job's token, scoped by `permissions:`. The lab registry is plain Distribution: it lacks the referrers endpoint and needs read-only mode for garbage collection. Without a credential store, `docker login` writes base64 credentials into `config.json`.
+  - id: q4.04
+    type: single
+    topic: l4.2
+    q: "An image has 23 fixable Criticals and one High that is in CISA KEV. Which do you fix first?"
+    options:
+      - {text: "The High in KEV", correct: true, why: "KEV means there is evidence of exploitation in the wild; severity only scores potential impact."}
+      - {text: "The Critical with the highest CVSS score", correct: false, why: "CVSS ranks impact, not likelihood of attack; known exploitation comes first."}
+      - {text: "Whichever is in the largest package", correct: false, why: "Package size has nothing to do with risk."}
+      - {text: "None until both scanners agree", correct: false, why: "Disagreement is normal and explainable; waiting for agreement just delays the fix."}
+  - id: q4.05
+    type: order
+    topic: l4.2
+    q: "Put the steps a scanner goes through in order."
+    items:
+      - "Build an inventory of OS packages, language packages and fingerprinted binaries"
+      - "Match each package and version against the advisory database"
+      - "Assign a severity, preferring the vendor's rating"
+      - "Apply filters: fix state, ignore rules and VEX"
+      - "Report and set the exit code the CI gate acts on"
+    explain: |
+      Inventory comes first, which is why a scanner cannot report what it cannot identify. Severity sources differ between tools, and filters such as `--ignore-unfixed` or VEX run before the exit code is decided.
+  - id: q4.06
+    type: multi
+    topic: l4.2
+    q: "Which properties make a VEX statement trustworthy? (Choose all that apply.)"
+    options:
+      - {text: "The product is identified by digest, not by tag", correct: true, why: "A digest cannot move to different content; a tag can."}
+      - {text: "It carries a justification and an impact statement someone can check", correct: true, why: "The reason is the part a reviewer or auditor needs."}
+      - {text: "It is reviewed in Git and revisited when the image is rebuilt", correct: true, why: "A rebuild changes the digest and possibly the facts behind the statement."}
+      - {text: "It marks every Critical in the image as not affected at once", correct: false, why: "That is a blanket ignore with extra steps; each statement must be a specific, defensible decision."}
+  - id: q4.07
+    type: single
+    topic: l4.2
+    q: "For the same JAR, Grype reports GHSA-jfh8-c2jp-5v3q and Trivy reports CVE-2021-44228. What is going on?"
+    options:
+      - {text: "It is the same vulnerability under two identifiers; run Grype with --by-cve to compare", correct: true, why: "Grype reports GitHub advisory IDs for language packages by default; --by-cve switches to the CVE alias."}
+      - {text: "Grype found a second, unrelated vulnerability", correct: false, why: "GHSA-jfh8-c2jp-5v3q is GitHub's advisory for CVE-2021-44228."}
+      - {text: "Trivy is using an outdated database", correct: false, why: "Both are reporting the same, long-known vulnerability."}
+      - {text: "One of the scanners is reading a different image", correct: false, why: "Both identified log4j-core 2.14.1; only the ID format differs."}
+  - id: q4.08
+    type: match
+    topic: l4.3
+    q: "Match each artefact to the question it answers."
+    pairs:
+      - ["SBOM", "What is inside this image?"]
+      - ["Provenance", "Which source, builder and inputs produced it?"]
+      - ["Signature", "Who approved this exact digest?"]
+      - ["VEX statement", "Does a known CVE actually affect this image?"]
+    explain: |
+      They complement each other: none of them replaces scanning, and a signature on its own says nothing about content.
+  - id: q4.09
+    type: single
+    topic: l4.3
+    q: "A build uses `--build-arg NPM_TOKEN=…` and `--provenance=mode=max`, then pushes. Where is the token exposed?"
+    options:
+      - {text: "In the image history and in the provenance attestation that travels with the image", correct: true, why: "Max-mode provenance records build-argument values, and RUN lines record build arguments in history."}
+      - {text: "Nowhere, because ARG values are not kept in the final image", correct: false, why: "They are not environment variables in the container, but they are recorded in history and in max-mode provenance."}
+      - {text: "Only in the local build cache", correct: false, why: "The pushed image and attestation carry it to everyone who can pull."}
+      - {text: "Only if the Dockerfile also uses ENV", correct: false, why: "ENV would make it worse, but ARG alone already leaks it."}
+  - id: q4.10
+    type: text
+    topic: l4.3
+    q: "Which `docker buildx build` flag adds an SPDX SBOM attestation to the image?"
+    answers: ["--sbom=true", "--sbom", "--attest type=sbom", "/^--sbom(=true)?$/"]
+    explain: "`--sbom=true` (shorthand for `--attest type=sbom`) runs the BuildKit Syft scanner and stores the SBOM in the image index."
+  - id: q4.11
+    type: order
+    topic: l4.4
+    q: "Put the events of the Trivy compromise in order, as the advisory describes them."
+    items:
+      - "Late February 2026: the initial breach of Trivy's GitHub organisation"
+      - "1 March: disclosure and a credential rotation that was not atomic"
+      - "19 March: trivy-action and setup-trivy tags force-pushed and a malicious v0.69.4 released"
+      - "22 March: malicious 0.69.5 and 0.69.6 images pushed to Docker Hub"
+    explain: |
+      The advisory treats March 19 as a continuation of the February attack: the attacker kept access through credentials that were still valid during the rotation window.
+  - id: q4.12
+    type: single
+    topic: l4.4
+    q: "What does the advisory name as the root cause that allowed the 19 March attack?"
+    options:
+      - {text: "Credential rotation after the earlier breach was not atomic", correct: true, why: "Not all credentials were revoked at once, so a still-valid token could be used to obtain the newly rotated secrets."}
+      - {text: "A vulnerability in Trivy's scanning engine", correct: false, why: "No scanner vulnerability was involved; the release and tags were tampered with."}
+      - {text: "A compromised Go module in Trivy's dependencies", correct: false, why: "Malicious Go source was downloaded by the imposter action during the build, but the advisory's root cause is the rotation."}
+      - {text: "Docker Hub storing images without signatures", correct: false, why: "Signed images existed; the problem was access to the publishing credentials."}
+  - id: q4.13
+    type: multi
+    topic: l4.4
+    q: "A workflow ran `aquasecurity/trivy-action` during the attack window. Which controls would have stopped the theft or limited what was stolen? (Choose all that apply.)"
+    options:
+      - {text: "Pinning the action to a full commit SHA from after April 2025", correct: true, why: "The advisory lists such pins as not affected; the moved tags never ran."}
+      - {text: "A read-only GITHUB_TOKEN and no other secrets in the scanning job", correct: true, why: "The malware could only steal what the job could reach."}
+      - {text: "An egress allow-list on the runner", correct: true, why: "Exfiltration to an unknown domain would have been blocked."}
+      - {text: "Adding Grype as a second scanner in the same job", correct: false, why: "A second scanner does not stop the first action's code from running with the job's secrets."}
+  - id: q4.14
+    type: single
+    topic: l4.4
+    q: "Why is `--certificate-identity-regexp 'https://github\\.com/aquasecurity/'` a weak way to verify a Trivy release?"
+    options:
+      - {text: "Any workflow in that organisation, including one an attacker controls, can produce a matching certificate", correct: true, why: "Pin the exact workflow file and tag: …/reusable-release.yaml@refs/tags/v0.77.0."}
+      - {text: "cosign does not support regular expressions", correct: false, why: "It does, through --certificate-identity-regexp; the problem is how much this one accepts."}
+      - {text: "The issuer cannot be checked when a regexp is used", correct: false, why: "The issuer is still checked with --certificate-oidc-issuer."}
+      - {text: "Regexps make verification slower", correct: false, why: "Speed is not the issue; breadth is."}
+summary: |
+  - **A tag is a pointer; a digest is a content hash.** Run, scan, sign and deploy by digest. Pin the index digest unless you mean one architecture.
+  - **Pins need automation.** Digest-pinned bases and SHA-pinned actions stay current only through reviewed Renovate or Dependabot pull requests and scheduled rebuilds.
+  - **Registries:** know your pull limits (Docker Hub: 100 anonymous pulls per 6 hours per address), keep credentials out of `config.json` with credential stores and short-lived tokens, and write retention around digests in use, with their signatures and SBOMs.
+  - **Artefacts attach by `subject`.** Signatures and SBOMs are separate OCI manifests found through the referrers API or a `sha256-<digest>` fallback tag; BuildKit's attestations sit inside the index.
+  - **Scanners disagree for nameable reasons:** kernel-header packages, fingerprinted binaries, GHSA vs CVE IDs, vendor vs NVD severity. Normalise with `--by-cve` and decide per CVE.
+  - **Prioritise by exploitation:** KEV first, then fixable Criticals and high EPSS; most fixes are a rebuild on a refreshed base.
+  - **VEX records decisions:** per digest, with a justification, read by both Trivy and Grype; it never fixes anything.
+  - **SBOM, provenance, signature:** what is inside, how it was built, who approved this digest. `mode=max` provenance records build-argument values.
+  - **Verify with exact identities.** Keyless signatures are only as strong as the identity you pin; cosign 3 stores bundles as referrers and needs `--rekor-threshold=0` for log-free private keys.
+  - **March 2026:** stolen credentials and a non-atomic rotation let attackers move trivy-action and setup-trivy tags and ship v0.69.4. Pin by SHA and digest, verify checksums and signatures, give CI jobs the least power, and revoke exposed secrets all at once.
+cheatsheet: |
+  ### Registries and digests
+
+  | Task | Command |
+  |---|---|
+  | Digest of a tag (HEAD, no pull) | `crane digest localhost:5001/seatsaathi/booking-api:2.3.0` |
+  | Same with Docker | `docker buildx imagetools inspect <ref> --format '{{json .Manifest}}' \| jq -r .digest` |
+  | Platforms in an index | `crane manifest <ref> \| jq -r '.manifests[] \| "\(.platform.os)/\(.platform.architecture) \(.digest)"'` |
+  | Artefacts attached to a digest | `curl -H "Accept: application/vnd.oci.image.index.v1+json" https://<registry>/v2/<repo>/referrers/<digest>` |
+  | Fallback tag for referrers | `crane ls <repo> \| grep sha256-<hex>` |
+  | Copy a digest between registries | `crane copy <src>@sha256:… <dst>:<tag>` and `cosign copy` for signatures |
+  | Registry garbage collection | `registry garbage-collect --dry-run /etc/distribution/config.yml` (read-only first) |
+
+  ### Scanning
+
+  ```bash
+  trivy image --quiet --scanners vuln --format json --output trivy.json <image>@sha256:…
+  trivy image --severity CRITICAL --ignore-unfixed --exit-code 1 --vex vex.json <image>@sha256:…
+  grype <image>@sha256:… --by-cve -o json --file grype.json
+  grype <image>@sha256:… --by-cve --only-fixed --fail-on critical --vex vex.json
+  ```
+
+  | Flag | Effect |
+  |---|---|
+  | `trivy --ignore-unfixed` / `grype --only-fixed` | Report only findings with a fixed version |
+  | `grype --by-cve` | CVE IDs instead of GHSA IDs |
+  | `trivy --exit-code 1` / `grype --fail-on <severity>` | Make CI fail (Grype exits 2) |
+  | `--show-suppressed` | Show what VEX or ignore rules removed |
+
+  ### SBOMs and attestations
+
+  ```bash
+  syft <image>@sha256:… -o spdx-json=sbom.spdx.json -o cyclonedx-json=sbom.cdx.json
+  docker buildx build --sbom=true --provenance=mode=max -t <ref> --push .
+  docker buildx imagetools inspect <ref> --format '{{ json .SBOM.SPDX }}'
+  docker buildx imagetools inspect <ref> --format '{{ json .Provenance.SLSA }}'
+  ```
+
+  ### cosign 3
+
+  ```bash
+  cosign generate-key-pair                                   # password from COSIGN_PASSWORD
+  cosign signing-config create --out signing-config.json     # no transparency log: private keys only
+  cosign sign --yes --key cosign.key --signing-config signing-config.json <image>@sha256:…
+  cosign verify --key cosign.pub --rekor-threshold=0 <image>@sha256:…
+  cosign verify <image>@sha256:… \
+    --certificate-identity https://github.com/<owner>/<repo>/.github/workflows/<file>@refs/heads/main \
+    --certificate-oidc-issuer https://token.actions.githubusercontent.com
+  cosign verify-attestation --type slsaprovenance1 --certificate-identity … --certificate-oidc-issuer … <image>
+  cosign verify-blob <file> --bundle <file>.sigstore.json --certificate-identity … --certificate-oidc-issuer …
+  cosign tree <image>@sha256:…
+  ```
+
+  ### GitHub Actions hardening
+
+  ```yaml
+  permissions:
+    contents: read                       # workflow default
+  jobs:
+    sign:
+      permissions: {contents: read, packages: write, id-token: write}   # only here
+      steps:
+        - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+          with: {persist-credentials: false}
+  ```
+
+  | Rule | Why |
+  |---|---|
+  | Full commit SHA in every `uses:` (the `^{}` line for annotated tags) | Tags can be force-pushed |
+  | `pull_request`, never `pull_request_target` with a checkout of PR code | Fork code must not run with secrets |
+  | Verify tool downloads: checksum file + Sigstore bundle + exact identity | A moved release or tag fails verification |
+  | Revoke all exposed secrets in one change, then re-issue | A non-atomic rotation was the root cause in March 2026 |
+
+  ### OpenVEX skeleton
+
+  ```json
+  {"@context": "https://openvex.dev/ns/v0.2.0", "@id": "https://seatsaathi.test/vex/<id>", "author": "SeatSaathi platform team",
+   "timestamp": "2026-12-23T10:30:00+05:30", "version": 1,
+   "statements": [{"vulnerability": {"name": "CVE-…", "aliases": ["GHSA-…"]},
+     "products": [{"@id": "pkg:oci/<name>@sha256:…", "subcomponents": [{"@id": "pkg:…"}]}],
+     "status": "not_affected", "justification": "vulnerable_code_not_present", "impact_statement": "…"}]}
+  ```
+refs:
+  - {title: "GitHub advisory GHSA-69fq-xp46-6x23: Trivy ecosystem supply chain compromise", url: "https://github.com/aquasecurity/trivy/security/advisories/GHSA-69fq-xp46-6x23"}
+  - {title: "Sigstore docs: cosign signing and verification", url: "https://docs.sigstore.dev/cosign/verifying/verify/"}
+  - {title: "OCI distribution specification", url: "https://github.com/opencontainers/distribution-spec/blob/main/spec.md"}
+  - {title: "OpenVEX specification", url: "https://github.com/openvex/spec"}
+  - {title: "Docker docs: build attestations (SBOM and provenance)", url: "https://docs.docker.com/build/metadata/attestations/"}

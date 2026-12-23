@@ -116,6 +116,7 @@ example:
       run: kwok               # kwok | tools | kind | docker | host | kubeadm | none
       nodes: kind             # kwok only: kind (default) | none | list (see below)
       metrics: false          # kwok only: start metrics-server (simulated usage)
+      audit: false            # kwok only: API server audit log at $KWOK_CLUSTER_DIR/logs/audit.log (Metadata level; reads by the scheduler and controllers omitted)
       setup: |                # optional hidden bash run first (not shown on the page)
       files:                  # optional files written to the working directory and shown as code
         - path: booking-api-pod.yaml

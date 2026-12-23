@@ -1,0 +1,1918 @@
+id: m03
+title: "Running containers and Docker Compose"
+intro: |
+  SeatSaathi does not run on Kubernetes yet. Every service runs on one VM, `ss-vm-01`, started by a Compose file that Vikram wrote two years ago and nobody has reviewed since. It mostly works. Then the 10:00 IST festival sale opens: after a reboot `booking-api` cannot reach its database, ticket PDFs quietly stop appearing, and every deploy takes ten seconds longer than it should while the PDF worker loses the ticket it was rendering. Priya hands you the Compose file. "Three faults hide in here. Find each one with evidence, then fix it."
+
+  This module teaches what Docker does at run time: limits and privileges (3.1), networking (3.2), storage (3.3) and Docker Compose (3.4). Each of these becomes a Kubernetes field or object later (resources, `securityContext`, Services, PersistentVolumeClaims, probes), so every lesson says what carries over and what does not. In the lab you run the whole SeatSaathi stack with Compose, find the three faults and prove the fixes with `verify.sh`.
+objectives:
+  - "Run a container with memory, CPU and PID limits and prove each limit in its cgroup file and in `docker inspect`, `docker stats` and `docker events`."
+  - "Harden a container with a non-root user, dropped capabilities, `no-new-privileges` and a read-only root, and explain why `--privileged` or a mounted Docker socket hands over the host."
+  - "Trace a request from a Windows browser through WSL 2, a published port, NAT rules and a bridge network to a container, and resolve service names with Docker's embedded DNS."
+  - "Choose between named volumes, bind mounts and tmpfs, fix a UID mismatch and back up a volume with a helper container."
+  - "Write a Compose file with healthchecks, `depends_on` conditions, profiles, an internal network and `.env` interpolation, and start it with `docker compose up --wait`."
+  - "Explain which Compose features map onto Kubernetes objects and which have to be redesigned."
+lessons:
+  - id: l3.1
+    n: "3.1"
+    title: "Running containers safely"
+    minutes: 60
+    label: Core
+    prereqs: [l1.1, l1.4, l2.3]
+    domains: [CKAD-ENV, CKAD-BUILD]
+    keywords: [docker run, docker exec, docker logs, docker inspect, docker stats, docker events, restart policy, "--init", tini, memory.max, cpu.max, pids.max, OOMKilled, "--read-only", "--cap-drop", no-new-privileges, seccomp, rootless, "--privileged", docker.sock]
+    simple: |
+      A container is an ordinary Linux process that Docker starts inside namespaces and a cgroup. The flags on `docker run` decide how much memory, CPU and how many processes it may use, which kernel powers it keeps, and what happens when it stops or crashes. A few flags make a container far safer at no cost, and two flags hand the whole host to whoever controls the container.
+    analogy: |
+      Think of a food stall at a Koramangala market. The market gives each stall a fixed plot, a power socket with a fuse and a limit on helpers (memory, CPU and PIDs). The stall owner gets a badge that opens only their own shutter, not the market's office (capabilities and a non-root user). At closing time a bell rings and stalls have ten minutes to pack up before the lights go off (SIGTERM, then SIGKILL). Handing a stall the master key to the market office is what `--privileged` or a mounted Docker socket does.
+    analogyLimit: |
+      Unlike a market, every stall shares one electrical system underneath: all containers share the host kernel, so a kernel bug can cross every boundary at once.
+    how: |
+      `docker run` is two API calls glued together. **Create** asks the daemon to prepare the container: a root filesystem snapshot, the namespace and cgroup settings and the mounts. **Start** asks containerd and runc to launch the process. From then on the container moves through states that `docker ps -a` and `docker inspect` show: `created`, `running`, `paused`, `restarting`, `exited` and `dead`.
+
+      ### Six commands you use every day
+
+      | Command | What it does | Flags that matter |
+      |---|---|---|
+      | `docker run` | create + start (+ attach to the output) | `-d`, `--name`, `--rm`, `-e`, `-p`, `--mount`, and the limit and security flags below |
+      | `docker exec` | start an extra process inside a running container's namespaces | `-it` for a shell, `-u` for a user; it needs a binary to run, so shell-less images need the tools in 3.3 |
+      | `docker logs` | read what the container's main process wrote to stdout and stderr | `-f`, `--tail 100`, `--since 10m`, `-t` |
+      | `docker inspect` | the full JSON record of a container, image, network or volume | `--format '{{.State.ExitCode}}'`, `--format '{{json .HostConfig}}'` |
+      | `docker stats` | live CPU, memory, PIDs and I/O per container, read from cgroups | `--no-stream`, `--format` |
+      | `docker events` | the daemon's event stream: `create`, `start`, `die`, `oom`, `kill`, `health_status` | `--since`, `--until`, `--filter container=…` |
+
+      `docker logs` only shows what goes to stdout and stderr through the logging driver. The default driver, `json-file`, **does not rotate** its files, so a chatty container can fill a VM's disk; Docker recommends the `local` driver, or `json-file` with `max-size` and `max-file`. An application that writes its log to a file inside the container shows nothing in `docker logs` at all.
+
+      ### Limits are cgroup files
+
+      Every limit flag becomes a value in the container's cgroup v2 directory (lesson 1.4). With the default private cgroup namespace, the container sees its own cgroup at `/sys/fs/cgroup`:
+
+      | Flag | cgroup v2 file | Value for `--memory 256m --cpus 0.5 --pids-limit 100` | What happens at the limit |
+      |---|---|---|---|
+      | `--memory` | `memory.max` | `268435456` | the kernel's OOM killer ends a process; Docker records `OOMKilled: true` and exit code 137 |
+      | `--memory-swap` | `memory.swap.max` (the swap part of the total) | unset: up to as much swap as memory | set it equal to `--memory` to forbid swap |
+      | `--memory-reservation` | `memory.low` | unset | a soft floor that the kernel protects under memory pressure |
+      | `--cpus` | `cpu.max` | `50000 100000` (quota and period in microseconds) | throttling: the cgroup waits for the next 100 ms period; nothing is killed |
+      | `--cpu-shares` | `cpu.weight` | unset | a relative weight that only matters when the CPUs are busy |
+      | `--pids-limit` | `pids.max` | `100` | `fork()` and new threads fail with "Resource temporarily unavailable" |
+
+      Two details catch Java teams. Every JVM thread is a Linux task, so threads count towards `pids.max`: a Tomcat with 200 request threads needs a PID limit well above 200. And a JVM sizes its default heap from `memory.max`; without `--memory` it sizes the heap from the whole VM's RAM.
+
+      ### Stopping: PID 1, signals and `--init`
+
+      `docker stop` sends the image's `STOPSIGNAL` (default `SIGTERM`) to the container's PID 1, waits 10 seconds (`docker stop -t`, or `--stop-timeout` on `docker run`), then sends `SIGKILL`. The kernel treats PID 1 specially: signals whose action is the default are ignored (lesson 1.1). So a process that never installed a `SIGTERM` handler, or a shell that runs your program as a child and does not pass signals on, sits out the full 10 seconds and dies with exit code 137 instead of 143. Every deploy waits, and the job in flight is cut off.
+
+      {{diagram:d3.1-stop}}
+
+      `--init` puts Docker's `docker-init` (a build of tini) at PID 1. It forwards signals to its child and reaps zombie processes, which matters when your program starts helpers, such as a PDF worker that runs a renderer as a subprocess. It does not fix a program that ignores `SIGTERM`: tini delivers the signal, and the program still has to act on it.
+
+      ### Restart policies
+
+      | `--restart` | Restarts the container when it exits | After you `docker stop` it and the daemon or VM restarts |
+      |---|---|---|
+      | `no` (default) | never | stays stopped |
+      | `on-failure[:N]` | with a non-zero exit code, at most N times | stays stopped (the policy only reacts to failures) |
+      | `always` | on any exit | started again |
+      | `unless-stopped` | on any exit | stays stopped |
+
+      Between attempts the daemon waits 100 ms, then 200 ms, 400 ms and so on, doubling up to one minute; a container that stays up for 10 seconds resets the delay. `docker inspect -f '{{.RestartCount}}'` counts the attempts. Plain Docker never restarts a container just because its healthcheck says `unhealthy`: only an exit triggers the policy. On a single VM nobody is paged for a crash loop unless something watches `docker events` or the health status.
+
+      ### Security defaults, and how to tighten them
+
+      {{diagram:d3.1-layers}}
+
+      Out of the box a container gets its own namespaces, 14 Linux capabilities (such as `CAP_CHOWN`, `CAP_NET_BIND_SERVICE` and `CAP_KILL`, far fewer than root on the host), the default seccomp profile (an allowlist that blocks about 44 system calls, including `mount`, `unshare`, `keyctl` and the `io_uring` calls) and, on Ubuntu, the `docker-default` AppArmor profile. It does **not** get a non-root user unless the image sets `USER`, a read-only filesystem or `no-new-privileges`. These flags close the gaps:
+
+      | Flag | Effect | What it can break |
+      |---|---|---|
+      | `--user 10001:10001` | the process runs as a non-root UID | entrypoints that expect root, files only root can read |
+      | `--cap-drop ALL` (then `--cap-add` one at a time if proven necessary) | empties the effective and bounding capability sets | binding ports below 1024 (listen on 8080 instead), `chown` in entrypoint scripts |
+      | `--security-opt no-new-privileges` | sets the kernel's `no_new_privs` flag, so setuid programs such as `sudo` and file capabilities cannot raise privileges | scripts that call `sudo` or `su` |
+      | `--read-only` | mounts the root filesystem read-only | anything that writes PID files, caches or temp files; add `--tmpfs /tmp` |
+      | `--tmpfs /tmp` | a RAM-backed `/tmp`, mounted `noexec,nosuid,nodev` by default | Java libraries that unpack a native `.so` into `/tmp` and load it; use `--tmpfs /tmp:exec` or point `java.io.tmpdir` elsewhere |
+      | the default seccomp profile | leave it on | nothing; never "fix" an error with `--security-opt seccomp=unconfined` |
+
+      **Rootless mode** goes further: the daemon and every container run as your user inside a user namespace, so root in a container maps to an unprivileged UID on the host. You install it per user with `dockerd-rootless-setuptool.sh install` (it needs the `uidmap` package and ranges in `/etc/subuid` and `/etc/subgid`). The trade-offs are real: resource limits need cgroup v2 with systemd, and by default only the `memory` and `pids` controllers are delegated to users, so `--cpus` is ignored until you add a systemd `Delegate=` drop-in; ports below 1024 need a sysctl or a capability on `rootlesskit`; and container traffic goes through a user-space network stack (slirp4netns or pasta), which is slower.
+
+      ### Two ways to hand over the host
+
+      - `--privileged` gives the container every capability, switches off seccomp and AppArmor, exposes all host devices and makes `/sys` and the cgroup mounts writable. A process inside can mount the host's disk or load kernel modules. Treat it as root on the host.
+      - A mounted Docker socket (`-v /var/run/docker.sock:/var/run/docker.sock`, or the newer `--use-api-socket` flag, which also passes your registry credentials) gives the container the whole Docker API. Anything that can call the API can start a new privileged container with the host's `/` mounted and take over the machine; no exploit is needed, and `:ro` on the mount does not stop API calls. Membership of the `docker` group is the same power. CI runners, "Docker dashboard" containers and log shippers are where this usually hides. This course describes the risk and never runs it.
+    diagrams:
+      - id: d3.1-stop
+        type: sequence
+        title: "docker stop with --init"
+        alt: |
+          A sequence across four participants: the docker stop command, the Docker daemon with containerd, docker-init running as PID 1, and the worker process. docker stop asks the daemon to stop the container with a 10-second timeout. The daemon sends SIGTERM, the image's stop signal, to PID 1. docker-init forwards SIGTERM to the worker, which finishes its current job and exits with code 0, so the container stops. A note explains that without --init the worker itself is PID 1, and a signal it has no handler for is ignored. Only if the timeout runs out does the daemon send SIGKILL, which gives exit code 137.
+        actors:
+          - {id: cli, label: "docker stop"}
+          - {id: dockerd, label: "dockerd + containerd"}
+          - {id: init, label: "PID 1: docker-init"}
+          - {id: app, label: "ticket-pdf-worker"}
+        steps:
+          - {from: cli, to: dockerd, label: "stop, timeout 10 s", kind: request}
+          - {from: dockerd, to: init, label: "SIGTERM (STOPSIGNAL)", kind: request}
+          - {from: init, to: app, label: "forward SIGTERM", kind: request}
+          - {from: app, to: app, label: "finish the job, exit 0", kind: reply}
+          - {from: init, to: dockerd, label: "child exited: container stops", kind: reply}
+          - {note: "Without --init the worker is PID 1: a signal it has no handler for is ignored", over: [init, app]}
+          - {from: dockerd, to: init, label: "SIGKILL only after 10 s (exit 137)", kind: request}
+      - id: d3.1-layers
+        type: stack
+        title: "What stands between a container process and the host"
+        alt: |
+          A stack of eight layers, read from the bottom up. At the bottom is the host Linux kernel, shared by every container. Above it are namespaces and cgroups, which decide what the process can see and how much it can use. Next is the seccomp filter, whose default profile blocks about 44 system calls. Then AppArmor, the docker-default profile on Ubuntu. Then capabilities: 14 by default and none when all are dropped. Then no-new-privileges, which stops setuid programs from raising privileges. Then a non-root user such as UID 10001. At the top, closest to the application, a read-only root filesystem with tmpfs where writes are allowed. The text explains that --privileged removes most of these layers and a mounted Docker socket goes around all of them.
+        layers:
+          - {label: "Host Linux kernel", sub: "shared by every container", kind: kernel}
+          - {label: "Namespaces + cgroups", sub: "what it sees, what it may use", kind: cgroup}
+          - {label: "seccomp filter", sub: "default blocks about 44 calls", kind: layer}
+          - {label: "AppArmor", sub: "docker-default on Ubuntu", kind: layer}
+          - {label: "Capabilities", sub: "14 by default, 0 with ALL dropped", kind: layer}
+          - {label: "no-new-privileges", sub: "setuid cannot raise rights", kind: layer}
+          - {label: "Non-root user", sub: "UID 10001, not 0", kind: upper}
+          - {label: "Read-only root + tmpfs", sub: "writes only where allowed", kind: merged}
+    example:
+      intro: |
+        Four views of the same idea. The first three tabs run on Docker Engine 29 and show what the kernel actually records: cgroup values, capability masks and how long `docker stop` takes. The fourth applies the same controls to a real Kubernetes 1.38 API server, so you can see where each `docker run` flag lives in a Pod spec.
+      tabs:
+        - label: "Limits become cgroup files"
+          run: docker
+          setup: |
+            # Pre-pull, so pull progress does not clutter the recorded output
+            for i in busybox:1.37; do docker pull -q "$i"; done
+          steps:
+            - cmd: |-
+                docker run --rm --memory 256m --cpus 0.5 --pids-limit 100 busybox:1.37 cat /sys/fs/cgroup/memory.max /sys/fs/cgroup/cpu.max /sys/fs/cgroup/pids.max
+            - cmd: |-
+                docker run -d --name ss-limits --memory 256m --cpus 0.5 --pids-limit 100 busybox:1.37 sleep 300 >/dev/null
+                docker inspect ss-limits --format 'Memory={{.HostConfig.Memory}} NanoCpus={{.HostConfig.NanoCpus}} PidsLimit={{.HostConfig.PidsLimit}}'
+            - cmd: |-
+                docker stats --no-stream --format 'table {{.Name}}\t{{.MemUsage}}\t{{.CPUPerc}}\t{{.PIDs}}' ss-limits
+            - cmd: |-
+                docker run --name oom-demo --memory 64m --memory-swap 64m busybox:1.37 dd if=/dev/zero of=/dev/null bs=100M count=1
+                echo "docker run returned $?"
+            - cmd: |-
+                docker inspect oom-demo --format 'OOMKilled={{.State.OOMKilled}} ExitCode={{.State.ExitCode}}'
+                docker events --since 60s --until "$(date +%s)" --filter container=oom-demo --format '{{.Action}}' | tr '\n' ' '; echo
+          after: |
+            The three numbers inside the container are exactly the table above: `memory.max` is 256 MiB in bytes, `cpu.max` is a 50 ms quota in every 100 ms period, and `pids.max` is 100. `docker inspect` stores the same limits in `HostConfig` (`NanoCpus` is CPUs × 10⁹), and `docker stats` shows the memory limit next to current use. The `dd` command asks for a 100 MiB buffer inside a 64 MiB limit with no swap, so the kernel's OOM killer ends it: `docker run` returns 137, `OOMKilled` is `true`, and the event stream contains an `oom` event before `die`. `docker events --filter event=oom` is the cheapest OOM alarm you can run on a VM.
+        - label: "Hardening flags"
+          run: docker
+          setup: |
+            # Pre-pull, so pull progress does not clutter the recorded output
+            for i in alpine:3.25.1 busybox:1.37; do docker pull -q "$i"; done
+          steps:
+            - cmd: |-
+                docker run --rm alpine:3.25.1 grep -E '^(Uid|CapEff|CapBnd|NoNewPrivs|Seccomp):' /proc/self/status
+            - cmd: |-
+                docker run --rm --user 10001:10001 --cap-drop ALL --security-opt no-new-privileges --read-only --tmpfs /tmp alpine:3.25.1 grep -E '^(Uid|CapEff|CapBnd|NoNewPrivs|Seccomp):' /proc/self/status
+            - cmd: |-
+                docker run --rm --user 10001:10001 --read-only --tmpfs /tmp alpine:3.25.1 sh -c 'touch /etc/seatsaathi.conf; touch /tmp/hold.lock && echo "/tmp is writable"; grep " /tmp " /proc/mounts'
+            - cmd: |-
+                docker run --rm busybox:1.37 mount -t tmpfs none /mnt
+            - cmd: |-
+                docker info --format '{{json .SecurityOptions}}'
+          after: |
+            Read `/proc/self/status` as the kernel's view of the process. With defaults the process is UID 0, and `CapEff` and `CapBnd` hold the mask `00000000a80425fb`, which is Docker's 14 default capabilities. `Seccomp: 2` means a seccomp filter is active, and `NoNewPrivs: 0` means setuid programs could still raise privileges. With the hardening flags the UID is 10001, both capability masks are all zeros and `NoNewPrivs` is 1. The read-only root refuses the write to `/etc`, while `/tmp` works because it is a tmpfs mounted `nosuid,nodev,noexec`. Even with default capabilities, `mount` is refused, because mounting needs `CAP_SYS_ADMIN`, which Docker does not grant, and the seccomp profile blocks it too. `docker info` lists the security features the daemon applies (seccomp with the builtin profile, and AppArmor on Ubuntu).
+        - label: "PID 1, --init and restarts"
+          run: docker
+          setup: |
+            # Pre-pull, so pull progress does not clutter the recorded output
+            for i in busybox:1.37; do docker pull -q "$i"; done
+          steps:
+            - cmd: |-
+                docker run -d --name no-init busybox:1.37 sleep 300 >/dev/null
+                SECONDS=0; docker stop no-init >/dev/null
+                echo "docker stop took ${SECONDS}s, exit code $(docker inspect -f '{{.State.ExitCode}}' no-init)"
+            - cmd: |-
+                docker run -d --name with-init --init busybox:1.37 sleep 300 >/dev/null
+                docker exec with-init ps -o pid,comm
+            - cmd: |-
+                SECONDS=0; docker stop with-init >/dev/null
+                echo "docker stop took ${SECONDS}s, exit code $(docker inspect -f '{{.State.ExitCode}}' with-init)"
+            - cmd: |-
+                docker run -d --name flaky --restart on-failure:3 busybox:1.37 sh -c 'echo "booking-api: cannot reach postgres:5432"; exit 1' >/dev/null
+                sleep 8
+                docker inspect flaky --format 'RestartCount={{.RestartCount}} Status={{.State.Status}} ExitCode={{.State.ExitCode}}'
+            - cmd: docker logs flaky
+            - cmd: |-
+                docker events --since 60s --until "$(date +%s)" --filter container=flaky --format '{{.Action}}' | tr '\n' ' '; echo
+          after: |
+            `sleep` as PID 1 has no `SIGTERM` handler, so the kernel drops the signal: `docker stop` waits the full 10 seconds and the exit code is 137 (128 + 9, killed). With `--init`, `ps` shows `docker-init` as PID 1 and `sleep` as its child; tini forwards `SIGTERM`, `sleep` is not PID 1 any more, so the default action kills it at once, and the exit code is 143 (128 + 15). The crashing container is restarted three times and then left `exited`; its log keeps every attempt's line, and the event stream shows each start and each `die`. A restart policy hides a crash loop rather than fixing it.
+        - label: "The same controls in a Pod"
+          run: kwok
+          files:
+            - path: namespace.yaml
+              lang: yaml
+              content: |
+                apiVersion: v1
+                kind: Namespace
+                metadata:
+                  name: seatsaathi-dev
+                  labels:
+                    pod-security.kubernetes.io/enforce: restricted
+            - path: ticket-pdf-worker.yaml
+              lang: yaml
+              content: |
+                apiVersion: v1
+                kind: Pod
+                metadata:
+                  name: ticket-pdf-worker
+                  namespace: seatsaathi-dev
+                  labels:
+                    app.kubernetes.io/name: ticket-pdf-worker
+                    app.kubernetes.io/part-of: seatsaathi
+                    app.kubernetes.io/component: worker
+                spec:
+                  securityContext:
+                    runAsNonRoot: true
+                    runAsUser: 10001                 # --user 10001:10001
+                    runAsGroup: 10001
+                    seccompProfile: {type: RuntimeDefault}   # the runtime's default seccomp profile
+                  containers:
+                    - name: ticket-pdf-worker
+                      image: localhost:5001/seatsaathi/ticket-pdf-worker:0.9.1
+                      securityContext:
+                        allowPrivilegeEscalation: false    # --security-opt no-new-privileges
+                        readOnlyRootFilesystem: true       # --read-only
+                        capabilities: {drop: ["ALL"]}      # --cap-drop ALL
+                      resources:
+                        requests: {cpu: 250m, memory: 256Mi}
+                        limits: {cpu: 500m, memory: 256Mi}  # --cpus 0.5 --memory 256m
+                      volumeMounts:
+                        - {name: tmp, mountPath: /tmp}
+                  volumes:
+                    - name: tmp
+                      emptyDir: {medium: Memory, sizeLimit: 64Mi}  # --tmpfs /tmp
+            - path: debug-shell.yaml
+              lang: yaml
+              content: |
+                apiVersion: v1
+                kind: Pod
+                metadata:
+                  name: debug-shell
+                  namespace: seatsaathi-dev
+                spec:
+                  containers:
+                    - name: shell
+                      image: busybox:1.37
+                      command: ["sleep", "3600"]
+                      securityContext:
+                        privileged: true                   # the Kubernetes --privileged
+                      volumeMounts:
+                        - {name: runtime-sock, mountPath: /run/containerd/containerd.sock}
+                  volumes:
+                    - name: runtime-sock                   # the node's container runtime socket: the docker.sock of a node
+                      hostPath: {path: /run/containerd/containerd.sock, type: Socket}
+          steps:
+            - cmd: kubectl apply -f namespace.yaml -f ticket-pdf-worker.yaml
+            - cmd: kubectl apply -f debug-shell.yaml
+            - cmd: |-
+                kubectl get pod ticket-pdf-worker -n seatsaathi-dev -o jsonpath='{.spec.containers[0].securityContext}{"\n"}{.spec.containers[0].resources.limits}{"\n"}'
+            - cmd: kubectl explain pod.spec.containers.securityContext.allowPrivilegeEscalation
+          after: |
+            Every hardening flag has a Pod field: `--user` is `runAsUser`, `--cap-drop ALL` is `capabilities.drop`, `no-new-privileges` is `allowPrivilegeEscalation: false` (the `explain` text says it sets the same `no_new_privs` flag), `--read-only` is `readOnlyRootFilesystem`, `--tmpfs` is a memory-backed `emptyDir`, and `--memory`/`--cpus` are `resources.limits`. `--pids-limit` has no per-container field; the kubelet sets a PID limit per Pod. The privileged Pod with the node's runtime socket is rejected before it exists: the namespace enforces the `restricted` Pod Security level, and the error lists every violation. On a single Docker host nothing stops `--privileged`; in a cluster an admission check can (lesson 12.4).
+    tryIt:
+      - id: t3.1a
+        type: predict
+        prompt: |
+          Vikram starts the PDF worker with `docker run -d --name ticket-pdf-worker --memory 512m --cpus 1.5 localhost:5001/seatsaathi/ticket-pdf-worker:0.9.1`. What does `docker exec ticket-pdf-worker cat /sys/fs/cgroup/cpu.max` print?
+        options:
+          - {text: "`150000 100000`", correct: true, why: "`--cpus 1.5` becomes a quota of 150 000 µs in every 100 000 µs period: one and a half CPUs' worth of time per period."}
+          - {text: "`1.5`", correct: false, why: "cgroup v2 does not store a CPU count; `cpu.max` holds a quota and a period in microseconds."}
+          - {text: "`max 100000`", correct: false, why: "That is the value with no CPU limit at all."}
+          - {text: "`1500m`", correct: false, why: "Millicores are Kubernetes notation in a Pod spec; the kernel file never contains them."}
+      - id: t3.1b
+        type: fill
+        prompt: "In cgroup v2, `--pids-limit 200` is written to the file ___, and `--memory 768m` is written to ___."
+        blanks: [["pids.max", "/^\\/?(sys\\/fs\\/cgroup\\/)?pids\\.max$/i"], ["memory.max", "/^\\/?(sys\\/fs\\/cgroup\\/)?memory\\.max$/i"]]
+        explain: |
+          Docker writes `pids.max = 200` and `memory.max = 805306368` (768 MiB in bytes) in the container's cgroup. Remember that every JVM thread counts towards `pids.max`.
+      - id: t3.1c
+        type: command
+        prompt: |
+          `booking-api` exited with code 137. Write the one command that prints only whether the kernel's OOM killer ended it (`true` or `false`).
+        answers:
+          - "docker inspect --format '{{.State.OOMKilled}}' booking-api"
+          - "/^docker (container )?inspect (-f|--format)[ =]?['\"]?\\{\\{ ?\\.State\\.OOMKilled ?\\}\\}['\"]? booking-api$/"
+          - "/^docker (container )?inspect booking-api (-f|--format)[ =]?['\"]?\\{\\{ ?\\.State\\.OOMKilled ?\\}\\}['\"]?$/"
+        model: "docker inspect --format '{{.State.OOMKilled}}' booking-api"
+        explain: |
+          `true` means the memory limit was hit. `false` with exit code 137 means something sent `SIGKILL`: usually `docker stop` after its 10-second timeout, or `docker kill`. That difference sends you to the heap settings in one case and to the shutdown path in the other.
+      - id: t3.1d
+        type: predict
+        prompt: |
+          A team runs a "Docker dashboard" container on `ss-vm-01` with `--user 10001 --group-add 999 --cap-drop ALL --read-only -v /var/run/docker.sock:/var/run/docker.sock:ro` (group 999 owns the socket). Neha asks whether the host is safe if someone finds a bug in the dashboard. What do you answer?
+        options:
+          - {text: "No. Through the socket the attacker can ask the daemon to start a new privileged container with the host's `/` mounted, so the dashboard's own restrictions do not matter.", correct: true, why: "The flags restrict the dashboard's process, not what the daemon does on its behalf. `:ro` on a socket does not stop API calls."}
+          - {text: "Yes, because `:ro` makes the socket read-only.", correct: false, why: "A read-only mount stops you replacing the socket file, not connecting to it and sending requests."}
+          - {text: "Yes, because all capabilities are dropped.", correct: false, why: "Capabilities limit what this process can do in the kernel; the Docker daemon, running as root, creates the next container."}
+          - {text: "Only if the dashboard also runs with `--privileged`.", correct: false, why: "It does not need to be privileged itself; it can create a privileged container through the API."}
+    mistakes:
+      - mistake: "Running containers without `--memory` because \"the VM has plenty of RAM\"."
+        fix: "Set a memory limit on every container and size the JVM from it (lesson 2.5). Without one, a single leak can push the whole VM into the kernel OOM killer, which then picks a victim you did not choose."
+      - mistake: "Expecting `--cpus` to kill or reject a container that uses too much CPU."
+        fix: "CPU limits throttle; they never kill. Look for rising latency and `nr_throttled` in the container's `cpu.stat` instead of crashes."
+      - mistake: "\"Fixing\" a permission or system-call error with `--privileged` or `--security-opt seccomp=unconfined`."
+        fix: "Find the one capability or system call that is needed and add only that, or change the application (listen on 8080 instead of 80). Turning off the whole sandbox to silence one error is how hosts get taken over."
+      - mistake: "Assuming `--init` makes a program that ignores `SIGTERM` stop gracefully."
+        fix: "tini only forwards the signal. The program needs a handler. Measure: a stop that takes exactly the timeout and ends with exit code 137 means the process was killed, not stopped."
+      - mistake: "Using `--restart always` for a container that exits because of bad configuration."
+        fix: "Use `on-failure` with a retry limit (or `unless-stopped` plus monitoring) and watch `docker events` for `die` and `oom`. Otherwise the container loops quietly and `docker ps` shows it as `Up` most of the time."
+      - mistake: "Mounting `/var/run/docker.sock` into a CI or monitoring container \"just to read stats\"."
+        fix: "Treat raw socket access as root on the host. Put a socket proxy in front that allows only the read-only API calls it needs, use a rootless daemon for that workload, or collect metrics another way."
+    production: |
+      - **Limits on a shared VM are not optional.** One VM runs every SeatSaathi service, so a leaking `booking-api` without a memory limit takes PostgreSQL down with it. Set memory limits on every container, size the JVM heap from them, and alert on `oom` events.
+      - **CPU limits cost latency.** A JVM that bursts during start-up or garbage collection is throttled at its quota. Many teams set a generous CPU limit (or none) for latency-critical services and rely on memory limits and monitoring; whatever you choose, watch `cpu.stat`.
+      - **Logs fill disks.** Configure `"log-driver": "local"` or `json-file` with `max-size` and `max-file` in `/etc/docker/daemon.json` before the first incident, not after it.
+      - **Health is not self-healing.** Plain Docker does not restart an `unhealthy` container. On a VM you need an external check (monitoring, or a small watchdog) that acts on `docker events` health changes, or you accept that only crashes are restarted.
+      - **Security is cheap here.** Non-root, `--cap-drop ALL`, `no-new-privileges` and a read-only root cost nothing at run time; the cost is a short test to find what breaks. Audit who is in the `docker` group as carefully as you audit `sudo`. Rootless mode removes the root daemon at the price of weaker resource controls and slower networking, so it suits CI runners and shared build hosts more than a production VM.
+    deeper: |
+      - **The path of `docker run`.** The CLI calls the Engine API; `dockerd` asks containerd to create a container from an OCI runtime spec; containerd's shim runs `runc`, which sets up namespaces and cgroups and `exec`s your process. `docker inspect` shows Docker's view; `/proc/<pid>/status` and the cgroup files show the kernel's.
+      - **Throttling and OOM evidence.** `cpu.stat` has `nr_periods`, `nr_throttled` and `throttled_usec`; `memory.events` counts `oom` and `oom_kill` (lesson 1.4). Both disappear with the container, so read them while it runs or export them through monitoring.
+      - **The 14 default capabilities** are CHOWN, DAC_OVERRIDE, FSETID, FOWNER, MKNOD, NET_RAW, SETGID, SETUID, SETFCAP, SETPCAP, NET_BIND_SERVICE, SYS_CHROOT, KILL and AUDIT_WRITE. `NET_RAW` is the one most worth dropping for web services, because it allows raw packets on the container's network.
+      - **Custom seccomp profiles.** `--security-opt seccomp=profile.json` loads your own allowlist; the default lives in the `moby/profiles` repository. Narrowing it per service is possible but rarely worth the maintenance outside high-risk workloads.
+      - **`userns-remap` vs rootless.** `userns-remap` keeps a root daemon but maps container root to a range of unprivileged host UIDs; rootless runs the daemon itself without root. Kubernetes has its own per-Pod user namespaces (`hostUsers: false`), covered with the security model in M12.
+      - **Exit codes.** 128 + signal number: 130 is `SIGINT`, 137 `SIGKILL`, 143 `SIGTERM`. Exit code 125 means Docker itself failed (for example a bad flag), 126 that the command could not be executed, and 127 that it was not found.
+    interview:
+      answer: |
+        I treat every container as a process I have to fence in. First limits: memory, CPU and PIDs, which Docker writes straight into the cgroup files, so one leak cannot starve the VM, and for a JVM I size the heap from that memory limit. Then privileges: a non-root user, all capabilities dropped, no-new-privileges, a read-only root with a tmpfs for /tmp, and the default seccomp profile left on. For shutdown I make sure PID 1 handles SIGTERM, or add --init when it spawns children, because otherwise docker stop waits ten seconds and kills it with 137. And I never use --privileged or mount the Docker socket: either one is root on the host.
+      followUps:
+        - q: "Why is mounting /var/run/docker.sock dangerous even with :ro?"
+          a: "A read-only mount only stops you replacing the socket file; you can still connect and send API requests. Anyone who can call the API can start a privileged container with the host's / mounted, so it is root on the host without any exploit."
+        - q: "A container takes exactly ten seconds to stop, every time. What is going on?"
+          a: "docker stop sent SIGTERM, nothing acted on it, and SIGKILL followed after the 10-second timeout; exit code 137 confirms it. Usually PID 1 is a shell wrapper that does not forward signals, or a program without a SIGTERM handler. I switch to an exec-form entrypoint, handle SIGTERM in the code, and add --init if it starts child processes."
+    recall: "Limits are cgroup files, PID 1 must handle SIGTERM, drop privileges by default, and --privileged or the Docker socket is root on the host."
+    flashcards:
+      - q: "What do `--memory 256m --cpus 0.5 --pids-limit 100` write into cgroup v2?"
+        a: "`memory.max` = 268435456, `cpu.max` = `50000 100000`, `pids.max` = 100."
+      - q: "After `docker stop`, what do exit codes 143 and 137 tell you?"
+        a: "143 (128+15): the process ended on SIGTERM. 137 (128+9): it was SIGKILLed, either after ignoring SIGTERM for the whole timeout or by the OOM killer; `OOMKilled` in `docker inspect` tells the two apart."
+      - q: "What does `--security-opt no-new-privileges` do, and what is its Pod field?"
+        a: "It sets the kernel's no_new_privs flag, so setuid programs and file capabilities cannot raise privileges. In a Pod it is `allowPrivilegeEscalation: false`."
+      - q: "Why is a mounted Docker socket equivalent to root on the host?"
+        a: "Through the API you can create a privileged container with the host's `/` mounted. No exploit is needed, and `:ro` does not stop API calls."
+    quick:
+      - id: k3.1.1
+        type: single
+        topic: l3.1
+        q: "Which restart policy brings a container back after the VM reboots, but not if you had stopped it yourself before the reboot?"
+        options:
+          - {text: "`unless-stopped`", correct: true, why: "It restarts on any exit and after daemon restarts, except when you stopped the container manually."}
+          - {text: "`always`", correct: false, why: "`always` starts a manually stopped container again when the daemon restarts."}
+          - {text: "`on-failure`", correct: false, why: "It only reacts to non-zero exits and does not start containers when the daemon restarts."}
+          - {text: "`no`", correct: false, why: "`no` never restarts anything."}
+      - id: k3.1.2
+        type: multi
+        topic: l3.1
+        q: "Which of these does a container get from Docker by default, without any extra flag? (Choose all that apply.)"
+        options:
+          - {text: "The default seccomp profile", correct: true, why: "Docker applies its builtin seccomp allowlist unless you override it."}
+          - {text: "A reduced set of 14 capabilities", correct: true, why: "Docker grants 14 capabilities by default, far fewer than full root."}
+          - {text: "A read-only root filesystem", correct: false, why: "The root filesystem is writable unless you add `--read-only`."}
+          - {text: "A non-root user", correct: false, why: "The process runs as root unless the image sets `USER` or you pass `--user`."}
+          - {text: "`no-new-privileges`", correct: false, why: "It is off by default (`NoNewPrivs: 0`); you add it with `--security-opt no-new-privileges`."}
+      - id: k3.1.3
+        type: text
+        topic: l3.1
+        q: "Which cgroup v2 file holds the CPU quota and period that `--cpus` sets?"
+        answers: ["cpu.max", "/sys/fs/cgroup/cpu.max"]
+        explain: "`cpu.max` holds the quota and the period in microseconds, for example `50000 100000` for half a CPU."
+    refs:
+      - {title: "Docker docs: Resource constraints", url: "https://docs.docker.com/engine/containers/resource_constraints/"}
+      - {title: "Docker docs: docker container run reference", url: "https://docs.docker.com/reference/cli/docker/container/run/"}
+      - {title: "Docker docs: Docker Engine security", url: "https://docs.docker.com/engine/security/"}
+  - id: l3.2
+    n: "3.2"
+    title: "Container networking"
+    minutes: 30
+    label: Core
+    prereqs: [l3.1, l1.3]
+    domains: [CKAD-NET]
+    keywords: [bridge, docker0, veth, NAT, DNAT, MASQUERADE, docker-proxy, embedded DNS, "127.0.0.11", user-defined network, internal network, host network, "--network container:", port publishing, nftables, firewall-backend, DOCKER-USER, WSL 2, localhostForwarding, mirrored networking]
+    simple: |
+      Each container gets its own network stack, plugged into a virtual switch on the host. Containers on the same user-defined network find each other by name through a small DNS server that Docker runs for them. To reach a container from outside the host, you publish a port, and Docker adds a NAT rule that forwards the traffic to it.
+    analogy: |
+      Picture an office building in Madhapur. Each container is a desk phone with an internal extension (its IP address). The default bridge is an old switchboard without a directory: you can ring any extension if you know the number, but not by name. A user-defined network adds a receptionist (the embedded DNS server) who puts you through to "booking-api". Publishing a port lists one desk on the building's public number, and the front desk (NAT) forwards outside calls to it.
+    analogyLimit: |
+      Unlike one switchboard, separate Docker networks are walls: desks on different networks cannot ring each other at all unless a container joins both.
+    how: |
+      ### Bridges, veth pairs and NAT
+
+      The default `bridge` network is a Linux bridge called `docker0` (usually `172.17.0.0/16`). For each container Docker creates a **veth pair**, a virtual cable with two ends: one end becomes `eth0` inside the container's network namespace, the other is plugged into the bridge on the host. The bridge's address is the container's default gateway. Outgoing traffic is **masqueraded**: a `MASQUERADE` rule in the `nat` table's `POSTROUTING` chain rewrites the source address to the host's, so replies come back to the host and conntrack hands them to the right container.
+
+      A **user-defined network** (`docker network create`, and every network Compose creates) gets its own bridge, `br-<id>`, and its own subnet. Docker drops traffic between different bridge networks, and a container can join several networks (one veth pair each). An **internal** network (`--internal`, or `internal: true` in Compose) has no route out of the host and cannot publish ports: the right place for a database.
+
+      ### Names: the embedded DNS server at 127.0.0.11
+
+      On a user-defined network, the container's `/etc/resolv.conf` says `nameserver 127.0.0.11`. That is Docker's **embedded DNS server**: it answers for container names, Compose service names and network aliases, and forwards everything else to the host's DNS servers. (Firewall rules inside the container's namespace redirect port 53 on that address to a resolver that `dockerd` runs.) The default bridge has no embedded DNS: its containers get a copy of the host's resolver settings and cannot find each other by name. That is the whole reason for the rule "always use a user-defined network".
+
+      ### Network modes
+
+      | `--network` | What the container gets | Use it for |
+      |---|---|---|
+      | `bridge` or a user-defined network | its own namespace, a veth pair, NAT for outgoing traffic | almost everything |
+      | `host` | the host's network namespace: no isolation, no port mapping, port clashes with host services | rare network tools; avoid for applications |
+      | `none` | only a loopback interface | batch jobs that must not talk to anything |
+      | `container:<name>` | another container's namespace: the same IP, the same `localhost`, the same ports | debugging sidecars (3.3); this is exactly how containers in a Kubernetes Pod share one network namespace, which the pause container holds |
+
+      ### Publishing a port
+
+      `-p 127.0.0.1:8080:8080` asks Docker to forward the host's `127.0.0.1:8080` to port 8080 in the container. With the default iptables firewall backend Docker adds a **DNAT** rule to the `nat` table's `DOCKER` chain, which rewrites the destination to the container's IP and port, and starts a small `docker-proxy` process listening on the host port for traffic that cannot take the NAT path (for example connections from the host itself to `localhost`). Two rules for production:
+
+      - `-p 8080:8080` without an address publishes on **every** host address, IPv4 and IPv6. On a cloud VM that can be the internet. Docker's rules act on the forwarding path before host firewalls such as `ufw` see the packet, so `ufw deny 8080` does not protect a published port. Bind to `127.0.0.1` behind a reverse proxy, or filter in the `DOCKER-USER` chain.
+      - Publish only the entry point. SeatSaathi publishes `web`; PostgreSQL and Valkey stay on an internal network with nothing published.
+
+      {{diagram:d3.2-path}}
+
+      ### The nftables firewall backend (experimental in Engine 29)
+
+      Docker Engine 29 can program nftables directly instead of iptables: set `"firewall-backend": "nftables"` in `/etc/docker/daemon.json` and restart the daemon. Docker then owns two tables, `ip docker-bridges` and `ip6 docker-bridges`. The feature is **experimental**: options and behaviour may change between releases. The differences that bite during a migration:
+
+      - There is no `DOCKER-USER` chain. You put your own rules in your own table, in a base chain whose priority runs before or after Docker's.
+      - Docker no longer enables IP forwarding for you; it reports an error if a network needs forwarding and it is off, so you set `net.ipv4.ip_forward=1` yourself and block unwanted forwarding.
+      - An iptables `FORWARD` policy of `DROP`, left behind by the old backend, still drops packets that Docker's nftables rules accepted.
+
+      `docker info --format '{{json .FirewallBackend}}'` shows which backend a daemon uses. On Ubuntu 24.04 the `iptables` command is itself `iptables-nft`, so the default backend's rules also appear in `nft list ruleset` as `table ip nat` and `table ip filter`. That is still the iptables backend; only `table ip docker-bridges` means the new one.
+
+      ### WSL 2: how Windows reaches your containers
+
+      Docker Engine runs inside the WSL 2 VM, so a request from a Windows browser crosses one more hop.
+
+      - **NAT mode** (the default). The WSL VM has its own IP address behind a virtual switch. With `localhostForwarding=true` (the default), ports bound to a wildcard or localhost address inside WSL are reachable from Windows at `localhost:PORT`. So `-p 127.0.0.1:8080:8080` in WSL, then `http://localhost:8080` in Edge. Other machines on your network cannot reach it without a `netsh interface portproxy` rule.
+      - **Mirrored mode** (Windows 11 22H2 or later). Set `networkingMode=mirrored` under `[wsl2]` in `%UserProfile%\.wslconfig`, then run `wsl --shutdown`. WSL mirrors the Windows network interfaces into Linux: `localhost` works in both directions (IPv4 `127.0.0.1`; `::1` is not supported), IPv6 and VPNs work better, and machines on the LAN can reach WSL directly, subject to the Hyper-V firewall. `localhostForwarding` is ignored in this mode.
+
+      ```ini
+      # %UserProfile%\.wslconfig
+      [wsl2]
+      memory=8GB
+      networkingMode=mirrored
+      ```
+
+      Docker Engine detects mirrored mode and adds firewall rules for it: Windows connections to a port published on `127.0.0.1` reach the container through `docker-proxy`, while connections from other machines to a loopback-published port are dropped. A port published on every address, by contrast, can be reached from the office Wi-Fi in mirrored mode, so keep binding published ports to `127.0.0.1` on a laptop.
+    diagrams:
+      - id: d3.2-path
+        type: flow
+        title: "From a Windows browser to booking-api"
+        alt: |
+          A request path drawn left to right. Edge on Windows requests http://localhost:8080. In WSL's default NAT mode, the localhost relay forwards it into the WSL 2 VM, which is the Docker host. There a DNAT rule in the nat table's DOCKER chain rewrites the destination to the web container's port 8080, and the bridge delivers the packet through web's veth pair. To reach the API, web asks Docker's embedded DNS server at 127.0.0.11 for the address of booking-api, then forwards the request to booking-api, which sits on both the frontend and the data networks. booking-api talks to PostgreSQL, which is only on the internal data network and publishes no port.
+        nodes:
+          - {id: browser, label: "Edge on Windows", sub: "GET localhost:8080/api", kind: client, at: [0, 0]}
+          - {id: relay, label: "WSL localhost relay", sub: "NAT mode: to 127.0.0.1:8080", kind: process, at: [1, 0]}
+          - {id: dnat, label: "DNAT rule", sub: "DOCKER chain: to web:8080", kind: process, at: [2, 0]}
+          - {id: web, label: "web", sub: "veth on the frontend bridge", kind: container, at: [3, 0]}
+          - {id: dns, label: "Embedded DNS", sub: "127.0.0.11", kind: process, at: [3, 1]}
+          - {id: api, label: "booking-api", sub: "frontend + data networks", kind: container, at: [4, 0]}
+          - {id: pg, label: "PostgreSQL", sub: "internal data network", kind: store, at: [4, 1]}
+        groups:
+          - {label: "WSL 2 VM (Docker host)", nodes: [dnat, web, dns, api, pg], kind: node}
+        edges:
+          - {from: browser, to: relay, kind: request}
+          - {from: relay, to: dnat, kind: request}
+          - {from: dnat, to: web, kind: request}
+          - {from: web, to: dns, label: "booking-api?", kind: data}
+          - {from: web, to: api, kind: request}
+          - {from: api, to: pg, label: "SQL", kind: data}
+    example:
+      intro: |
+        Two runs on Docker Engine 29. The first shows name resolution on a user-defined network, its absence on the default bridge, and two containers sharing one network namespace. The second publishes a port and shows the NAT rule, the proxy process and the firewall backend behind it.
+      tabs:
+        - label: "DNS and shared namespaces"
+          run: docker
+          setup: |
+            # Pre-pull, so pull progress does not clutter the recorded output
+            for i in valkey/valkey:9.2.2-alpine3.25 busybox:1.37; do docker pull -q "$i"; done
+          steps:
+            - cmd: |-
+                docker network create ss-frontend >/dev/null
+                docker run -d --name valkey --network ss-frontend valkey/valkey:9.2.2-alpine3.25 >/dev/null
+                docker run --rm --network ss-frontend busybox:1.37 sh -c 'cat /etc/resolv.conf; nslookup valkey'
+            - cmd: docker run --rm busybox:1.37 nslookup valkey
+            - cmd: |-
+                docker exec valkey ip -4 -o addr show eth0
+                docker run --rm --network container:valkey busybox:1.37 ip -4 -o addr show eth0
+            - cmd: docker run --rm --network container:valkey valkey/valkey:9.2.2-alpine3.25 valkey-cli -h 127.0.0.1 ping
+            - cmd: docker run --rm --network none busybox:1.37 ip -o link
+            - cmd: |-
+                ip -br link show type bridge
+                ip -br link show type veth
+          after: |
+            On `ss-frontend` the resolver is `127.0.0.11`, and `valkey` resolves to the container's address. The same lookup from the default bridge fails, because that container uses a copy of the host's resolver settings and nobody there knows the name. The `--network container:valkey` container reports the same `eth0` address as Valkey itself and reaches it on `127.0.0.1`: two containers, one network namespace, which is the Pod model. `--network none` leaves only `lo`. On the host, `ip` shows the bridges (`docker0` and a `br-…` for `ss-frontend`) and one veth end per running container.
+        - label: "Publishing and NAT rules"
+          run: docker
+          setup: |
+            # Pre-pull, so pull progress does not clutter the recorded output
+            for i in nginx/nginx-unprivileged:1.31.11-alpine; do docker pull -q "$i"; done
+          steps:
+            - cmd: |-
+                docker run -d --name web -p 127.0.0.1:8080:8080 nginx/nginx-unprivileged:1.31.11-alpine >/dev/null
+                docker port web
+            - cmd: |-
+                curl -s -o /dev/null -w 'HTTP %{http_code} from 127.0.0.1:8080\n' http://127.0.0.1:8080/
+              sleep: 2
+            - cmd: docker info --format '{{json .FirewallBackend}}'
+            - cmd: sudo iptables -t nat -S DOCKER
+            - cmd: sudo iptables -t nat -S OUTPUT
+            - cmd: sudo iptables -t nat -S POSTROUTING | grep -i masquerade
+            - cmd: pgrep -a docker-proxy
+            - cmd: sudo nft list tables
+          after: |
+            `docker port` confirms the mapping, and `curl` gets a 200. The daemon reports the iptables backend, the default in Engine 29. In the `DOCKER` chain, find the DNAT rule that matches TCP port 8080 on `127.0.0.1` and rewrites it to the container's IP and port 8080: that is the path for packets arriving from outside the host. The `OUTPUT` rule jumps to `DOCKER` only for destinations outside `127.0.0.0/8`, so the `curl` from the host itself to `127.0.0.1` skips NAT and is answered by the `docker-proxy` process that `pgrep` shows listening on the host port. `POSTROUTING` holds the `MASQUERADE` rules for each bridge subnet. `nft list tables` lists the tables that `iptables-nft` created (`ip nat`, `ip filter` and others): the same rules seen through nftables. With the experimental nftables backend you would see `table ip docker-bridges` instead.
+    tryIt:
+      - id: t3.2a
+        type: predict
+        prompt: |
+          Vikram starts two containers with plain `docker run -d --name booking-api …` and `docker run -d --name web …`, without `--network`. From inside `web`, what happens with `curl http://booking-api:8080/actuator/health`?
+        options:
+          - {text: "The name does not resolve, so `curl` fails before connecting.", correct: true, why: "Both containers are on the default bridge, which has no embedded DNS. They can reach each other's IP addresses, but not names."}
+          - {text: "It works, because all containers on a host share Docker's DNS.", correct: false, why: "Only containers on user-defined networks use the embedded DNS server at 127.0.0.11."}
+          - {text: "The connection is refused because the default bridge blocks traffic between containers.", correct: false, why: "Containers on the default bridge can reach each other by IP; the problem is the name."}
+          - {text: "It works only if booking-api publishes port 8080.", correct: false, why: "Publishing is for traffic from outside the host. Containers on one network talk to the container port directly."}
+      - id: t3.2b
+        type: fill
+        prompt: "Inside a container on a user-defined network, `/etc/resolv.conf` lists the nameserver ___."
+        blanks: [["127.0.0.11"]]
+        explain: |
+          127.0.0.11 is Docker's embedded DNS server. It answers for container names, Compose service names and aliases, and forwards other names to the host's DNS.
+      - id: t3.2c
+        type: choose
+        prompt: |
+          Your laptop runs WSL in mirrored mode and joins the office Wi-Fi in Hinjewadi. You want Edge on Windows to open SeatSaathi's `web`, and nobody else on the network to reach it. Which publish flag do you use?
+        options:
+          - {text: "`-p 127.0.0.1:8080:8080`", correct: true, why: "Mirrored mode shares localhost between Windows and WSL, and a loopback binding is not reachable from other machines."}
+          - {text: "`-p 8080:8080`", correct: false, why: "That binds every address. In mirrored mode the LAN can reach WSL directly, subject only to the Hyper-V firewall."}
+          - {text: "`--network host`", correct: false, why: "Host networking also listens on every interface the application binds, and it throws away the container's network isolation."}
+          - {text: "No `-p` at all", correct: false, why: "Without publishing, nothing outside Docker's networks, including Windows, can reach the container."}
+    mistakes:
+      - mistake: "Using `localhost` in one container to reach another container."
+        fix: "`localhost` is the container's own namespace. Put both on one user-defined network and use the container or Compose service name."
+      - mistake: "Running services on the default bridge and wondering why names do not resolve."
+        fix: "Create a user-defined network (Compose does this for you) so the embedded DNS server answers."
+      - mistake: "Publishing PostgreSQL with `-p 5432:5432` \"for debugging\" and trusting `ufw` to block it."
+        fix: "Docker's NAT rules run before `ufw`. Publish nothing for databases; use `docker exec`, or a client container on the same network, or bind to `127.0.0.1` at most."
+      - mistake: "Assuming `--network host` is a harmless speed-up."
+        fix: "It removes network isolation and causes port clashes with host services. Measure first; bridge networking overhead rarely matters for HTTP services."
+      - mistake: "Switching a production host to the nftables backend because Engine 29 supports it."
+        fix: "It is experimental. Test on a spare VM, move `DOCKER-USER` rules into your own nftables table, enable IP forwarding with forward filtering, and check the iptables `FORWARD` policy."
+      - mistake: "Expecting other laptops to reach a container in WSL's default NAT mode."
+        fix: "NAT mode only forwards Windows localhost. Use mirrored mode with a Hyper-V firewall rule, or a `netsh interface portproxy` rule, and only when you really mean to share it."
+    production: |
+      - **Expose one door.** On SeatSaathi's VM only `web` (or a TLS reverse proxy in front of it) is published, bound to `127.0.0.1` or to the VM's private address behind a cloud load balancer. Source filtering for anything else goes in `DOCKER-USER`, never in `ufw` alone.
+      - **Address pools clash with VPNs.** Docker picks bridge subnets from `172.17.0.0/16` upwards and `192.168.0.0/16`. If the office VPN or a cloud VPC uses those ranges, traffic to them disappears into a bridge. Set `default-address-pools` in `daemon.json` to a range nobody else uses.
+      - **MTU problems look like hangs.** A bridge uses MTU 1500; inside a VPN or some cloud overlays the real path is smaller, and large TLS handshakes stall while small requests work. Set the daemon's `mtu` or the network option `com.docker.network.driver.mtu` to match.
+      - **Proxies cache DNS.** nginx resolves upstream names once at start-up; when Compose recreates `booking-api` with a new IP, nginx keeps sending to the old one and returns 502s. Point nginx at `resolver 127.0.0.11 valid=10s` and use a variable in `proxy_pass` (the lab's `nginx.conf` does this).
+      - **Kubernetes is different.** Compose networks are isolation walls; a Kubernetes cluster is one flat Pod network where isolation comes from NetworkPolicies (M9). kube-proxy's nftables mode, which is generally available, is a separate component from Docker's experimental nftables backend.
+    deeper: |
+      - **Engine 28 and 29 iptables chains.** In the `filter` table Docker uses `DOCKER-USER` (your rules, evaluated first), `DOCKER-FORWARD`, `DOCKER`, `DOCKER-BRIDGE`, `DOCKER-CT` and `DOCKER-INTERNAL`; Engine 29 removed the old `DOCKER-ISOLATION-STAGE-1/2` chains. In the `nat` table, `DOCKER` holds the port mappings. A `raw` table rule drops packets that try to reach a container's IP directly from outside the host.
+      - **Gateway modes.** A bridge network's `com.docker.network.bridge.gateway_mode_ipv4` can be `nat` (default), `nat-unprotected`, `routed` (no NAT, but only published ports are open) or `isolated` (internal networks only).
+      - **`userland-proxy: false`.** Turning off `docker-proxy` saves a process per published port and uses extra NAT rules (hairpin NAT) instead; some loopback and IPv6 cases behave differently, so test before you change it.
+      - **Network aliases and round robin.** A Compose service scaled to three replicas resolves to three addresses; clients that cache the first answer will not spread load.
+      - **macvlan and ipvlan** give containers addresses on the physical LAN. They are useful for appliances and rarely for web services.
+    interview:
+      answer: |
+        Say web runs on a user-defined bridge network and I publish it with -p 127.0.0.1:8080:8080. The packet reaches the host, a DNAT rule in the nat table's DOCKER chain rewrites the destination to the container's IP and port 8080, and the bridge delivers it through web's veth pair to eth0. Conntrack translates the replies back. Inside, web finds booking-api by name because containers on user-defined networks use Docker's embedded DNS at 127.0.0.11. The database sits on an internal network with nothing published. On a VM I bind published ports to 127.0.0.1 behind a reverse proxy, because Docker's rules bypass ufw.
+      followUps:
+        - q: "Why can containers on the default bridge not resolve each other by name?"
+          a: "The default bridge has no embedded DNS server; its containers get a copy of the host's resolver settings. User-defined networks, including every Compose network, get the 127.0.0.11 resolver, which knows container and service names."
+        - q: "What does --network container: give you, and where have you seen the idea in Kubernetes?"
+          a: "The new container joins an existing network namespace: same IP, same localhost, same ports. That is how containers in a Pod share networking; the pause container owns the namespace and the application containers join it."
+    recall: "User-defined networks resolve names via 127.0.0.11; publishing is a DNAT rule plus docker-proxy, so bind to 127.0.0.1; the nftables backend is experimental in Engine 29."
+    flashcards:
+      - q: "Where is Docker's embedded DNS server, and which containers use it?"
+        a: "127.0.0.11, in containers on user-defined networks (including every Compose network). It answers for container and service names and forwards other names to the host's DNS."
+      - q: "What does `-p 8080:8080` bind to, and why is it risky on a VM?"
+        a: "Every host address, IPv4 and IPv6. Docker's NAT rules act before `ufw`, so the port can be open to the internet."
+      - q: "How do you enable Docker's nftables backend, and what is its status in Engine 29?"
+        a: "`\"firewall-backend\": \"nftables\"` in `daemon.json`. It is experimental; Docker uses the tables `ip docker-bridges` and `ip6 docker-bridges`, has no `DOCKER-USER` chain and does not enable IP forwarding."
+      - q: "WSL 2 NAT mode vs mirrored mode, for reaching a container from Windows?"
+        a: "NAT (default): `localhostForwarding` relays Windows `localhost` into WSL. Mirrored (Windows 11 22H2+, `networkingMode=mirrored`): interfaces are mirrored, localhost works both ways, and the LAN can reach WSL."
+    quick:
+      - id: k3.2.1
+        type: single
+        topic: l3.2
+        q: "Which network mode makes a container share another container's IP address and `localhost`?"
+        options:
+          - {text: "`--network container:<name>`", correct: true, why: "It joins the other container's network namespace, like containers in one Pod."}
+          - {text: "`--network host`", correct: false, why: "That shares the host's namespace, not another container's."}
+          - {text: "`--network none`", correct: false, why: "That gives only a private loopback interface."}
+          - {text: "A shared user-defined network", correct: false, why: "Containers on one network have separate namespaces and separate IP addresses; they only share a subnet."}
+      - id: k3.2.2
+        type: single
+        topic: l3.2
+        q: "You enable `\"firewall-backend\": \"nftables\"` on Engine 29. Where do Docker's bridge rules live now?"
+        options:
+          - {text: "In the nftables tables `ip docker-bridges` and `ip6 docker-bridges`", correct: true, why: "With the experimental backend Docker owns these two tables."}
+          - {text: "In the iptables `DOCKER-USER` chain", correct: false, why: "The nftables backend has no `DOCKER-USER` chain; you add your own table instead."}
+          - {text: "In `table ip nat`, as before", correct: false, why: "That table belongs to the iptables backend (seen through iptables-nft)."}
+          - {text: "In kube-proxy's nftables table", correct: false, why: "kube-proxy is a Kubernetes component and has nothing to do with Docker's rules."}
+      - id: k3.2.3
+        type: text
+        topic: l3.2
+        q: "What is the IP address of Docker's embedded DNS server?"
+        answers: ["127.0.0.11"]
+        explain: "Containers on user-defined networks have `nameserver 127.0.0.11` in `/etc/resolv.conf`."
+    refs:
+      - {title: "Docker docs: Networking overview", url: "https://docs.docker.com/engine/network/"}
+      - {title: "Docker docs: Docker with nftables", url: "https://docs.docker.com/engine/network/firewall-nftables/"}
+      - {title: "Microsoft Learn: Accessing network applications with WSL", url: "https://learn.microsoft.com/en-us/windows/wsl/networking"}
+  - id: l3.3
+    n: "3.3"
+    title: "Volumes, bind mounts and tmpfs"
+    minutes: 30
+    label: Core
+    prereqs: [l3.1, l1.2]
+    domains: [CKAD-BUILD, CKA-STO]
+    keywords: [named volume, bind mount, tmpfs, anonymous volume, copy-up, UID mismatch, permission denied, EACCES, read-only root, volume backup, helper container, WSL file system, "/mnt/c", docker cp, docker diff, netshoot, debug sidecar]
+    simple: |
+      A container's own filesystem is temporary: remove the container and everything it wrote is gone. A named volume keeps data in a place Docker manages, a bind mount shows a folder from the host inside the container, and tmpfs keeps scratch files in memory. Most "permission denied" errors come down to numbers: the container's user ID does not own the folder it writes to.
+    analogy: |
+      Think of a conductor's kit at the Shantinagar bus depot. The ticket machine's own memory (the container layer) is wiped when the machine is swapped. A depot locker (a named volume) belongs to the depot and outlives any machine, and the depot sets it up for whoever is assigned to it. Borrowing a passenger's bag (a bind mount) means you can only open the pockets its owner allows. A notepad you throw away at the end of the shift is tmpfs.
+    analogyLimit: |
+      Unlike a depot locker, a named volume lives on one host's disk and does not follow the container to another machine.
+    how: |
+      ### Three ways to give a container storage
+
+      | Mount | Where the data lives | Who owns it at first use | Survives `docker rm` | Use it for |
+      |---|---|---|---|---|
+      | none (the container layer) | the overlay upper directory under `/var/lib/docker` | the image's owners | no | nothing you need to keep; heavy writes are slow because of copy-up (lesson 1.2) |
+      | named volume, `--mount type=volume,src=tickets,dst=/data/tickets` | `/var/lib/docker/volumes/tickets/_data` | if the volume is empty, Docker copies the image directory's files, owner and mode into it | yes | databases, queues, generated files |
+      | bind mount, `--mount type=bind,src=./tickets,dst=/data/tickets` | the host path you name | exactly the host folder's owner and mode | yes, it is the host's folder | configuration files, source code during development |
+      | tmpfs, `--tmpfs /tmp` | RAM, charged to the container's memory limit | root, mode 1777 | no, gone when the container stops | scratch files, and the writable bits of a read-only root |
+
+      `-v` creates a missing bind-mount source on the host as a root-owned directory; `--mount type=bind` refuses instead, which is the safer behaviour. Images can also declare `VOLUME` (the `postgres:17.12` image declares `/var/lib/postgresql/data`). Every `docker run` without a mount for that path then creates a new **anonymous volume**, and those pile up on disk unless you name the volume or use `--rm`.
+
+      ### The UID mismatch
+
+      The kernel checks numbers, not names. In the SeatSaathi worker image the process runs as UID 10001 and the image's `/data/tickets` belongs to 10001. Mount an empty named volume there and Docker copies that ownership in, so the first PDF is written without trouble. Mount a host folder there instead and the folder keeps its host owner: your own UID in WSL (1000 for the first user) with mode `755`, or root if Docker created it. To the kernel, UID 10001 is just "other", and the write fails with `EACCES`, "Permission denied".
+
+      {{diagram:d3.3-mounts}}
+
+      Fixes, best first:
+
+      1. Use a named volume for data the container owns.
+      2. If the host really must see the files (development), run the container as your own UID with `--user "$(id -u):$(id -g)"` when the image allows it, or `chown` the folder to the container's UID once.
+      3. Share through a group: give the folder a group with write access and add it with `--group-add`.
+
+      Never `chmod 777` a folder on a shared VM. And be suspicious of "it works on my Mac": Docker Desktop's file sharing maps ownership for you, so the bug appears only on the Linux VM.
+
+      ### Read-only roots with tmpfs
+
+      `--read-only --tmpfs /tmp` (in Compose, `read_only: true` and `tmpfs: [/tmp]`) makes every unexpected write fail loudly, which flushes out applications that write inside their own image. Remember that tmpfs is mounted `noexec` by default and, unless you give it a size (`--tmpfs /tmp:size=64m`), may grow up to half the host's RAM while counting against the container's memory limit.
+
+      ### Backing up a volume with a helper container
+
+      There is no `docker volume export`. Mount the volume read-only into a throwaway container together with a host folder, and archive it:
+
+      ```bash
+      docker run --rm -v ss-m03_tickets:/data:ro -v "$PWD":/backup busybox:1.37 tar czf /backup/tickets.tgz -C /data .
+      docker run --rm -v ss-m03_tickets-restored:/data -v "$PWD":/backup:ro busybox:1.37 tar xzf /backup/tickets.tgz -C /data
+      ```
+
+      Copy the archive off the VM, and test a restore into a new volume. For PostgreSQL never tar a running data directory: the copy can be inconsistent. Use `pg_dump` (or a base backup), or stop the container first.
+
+      ### WSL 2: keep files on the Linux side
+
+      Docker in WSL reads bind mounts from the Linux filesystem (`~/seatsaathi`, on the VM's ext4 disk) at native speed. Paths under `/mnt/c` cross into Windows through a file-sharing layer that is much slower for builds with many small files, does not keep Linux owners and modes by default (so PostgreSQL refuses a data directory there), and does not deliver file-change notifications for edits made from Windows, so watchers such as `docker compose watch` miss them. Keep projects in your Linux home and open them from Windows through `\\wsl$` or `explorer.exe .`.
+
+      ### Debugging tools that need no shell in the image
+
+      - `docker cp CONTAINER:/path ./local` copies files out of a container, or into one, even a stopped container or a distroless image without a shell.
+      - `docker diff CONTAINER` lists what changed in the container layer: `A` added, `C` changed, `D` deleted. Run it on a "stateless" service to find writes that belong on a volume or a tmpfs.
+      - A **netshoot sidecar**: `docker run --rm -it --network container:web --pid container:web nicolaka/netshoot:v0.17` starts a toolbox (`dig`, `curl`, `ss`, `tcpdump`) inside `web`'s network and process namespaces without changing `web`'s image. Kubernetes has the same idea in `kubectl debug` with ephemeral containers (lesson 6.1).
+    diagrams:
+      - id: d3.3-mounts
+        type: flow
+        title: "Where the ticket worker's files can go"
+        alt: |
+          The ticket-pdf-worker container, running as UID 10001, is on the left with four possible destinations for its files. Writing to its own container layer works but the data is lost when the container is removed. Writing /data/tickets to a named volume works, because Docker copied the image directory's ownership, UID 10001, into the empty volume; the volume's data lives on the host disk under /var/lib/docker/volumes. Writing /data/tickets to a bind mount of the host folder ~/seatsaathi/tickets fails with permission denied, because the folder keeps its host owner, UID 1000. Writing /tmp to a tmpfs works, but the files live in RAM, count against the memory limit and vanish when the container stops.
+        nodes:
+          - {id: worker, label: "ticket-pdf-worker", sub: "process runs as UID 10001", kind: container, at: [0, 1]}
+          - {id: layer, label: "Container layer", sub: "lost on docker rm", kind: process, at: [2, 0]}
+          - {id: vol, label: "Named volume tickets", sub: "copy-up gives UID 10001", kind: volume, at: [2, 1]}
+          - {id: bind, label: "Bind mount ./tickets", sub: "host owner UID 1000 wins", kind: volume, at: [2, 2]}
+          - {id: tmp, label: "tmpfs /tmp", sub: "RAM, noexec, memory limit", kind: volume, at: [2, 3]}
+          - {id: hostdisk, label: "Host disk", sub: "/var/lib/docker/volumes", kind: node, at: [4, 1]}
+          - {id: hostdir, label: "Host folder", sub: "~/seatsaathi/tickets", kind: node, at: [4, 2]}
+        edges:
+          - {from: worker, to: layer, label: "works, but temporary", kind: data}
+          - {from: worker, to: vol, label: "/data/tickets: works", kind: data}
+          - {from: worker, to: bind, label: "/data/tickets: EACCES", kind: data}
+          - {from: worker, to: tmp, label: "/tmp: scratch only", kind: data}
+          - {from: vol, to: hostdisk, kind: data}
+          - {from: bind, to: hostdir, kind: data}
+    example:
+      intro: |
+        Three runs on Docker Engine 29. The first builds a tiny image with the same layout as SeatSaathi's worker and shows the UID mismatch. The second backs a volume up and restores it with a helper container. The third investigates a running nginx container without touching its image.
+      tabs:
+        - label: "Named volume vs bind mount"
+          run: docker
+          setup: |
+            # Pre-pull, so pull progress does not clutter the recorded output
+            for i in busybox:1.37; do docker pull -q "$i"; done
+          files:
+            - path: Dockerfile
+              lang: dockerfile
+              content: |
+                FROM busybox:1.37
+                # Same layout as the SeatSaathi worker: a non-root UID that owns its output folder
+                RUN mkdir -p /data/tickets && chown -R 10001:10001 /data
+                USER 10001:10001
+                WORKDIR /data/tickets
+          steps:
+            - cmd: docker build -q -t ss-pdf-writer:demo . >/dev/null && echo "built ss-pdf-writer:demo"
+            - cmd: |-
+                docker run --rm -v ss-tickets:/data/tickets ss-pdf-writer:demo sh -c 'id; ls -ldn /data/tickets; touch SS-BLR-2027-000481.pdf && echo "write OK on the named volume"'
+            - cmd: |-
+                mkdir -p host-tickets && ls -ldn host-tickets
+                docker run --rm -v "$PWD/host-tickets:/data/tickets" ss-pdf-writer:demo sh -c 'ls -ldn /data/tickets; touch SS-BLR-2027-000481.pdf'
+            - cmd: |-
+                docker run --rm --user "$(id -u):$(id -g)" -v "$PWD/host-tickets:/data/tickets" ss-pdf-writer:demo sh -c 'touch SS-BLR-2027-000481.pdf && ls -ln /data/tickets'
+            - cmd: docker volume inspect ss-tickets --format '{{.Name}} is stored at {{.Mountpoint}}'
+          after: |
+            In the image, `/data/tickets` belongs to UID 10001, and the new named volume `ss-tickets` shows the same owner inside the container because Docker copied it in, so the write works. The host folder keeps its host owner (the user who ran `mkdir`, with mode `755`), the container sees exactly that, and UID 10001 gets "Permission denied". Running the container as the host user's UID fixes the bind mount for development, and the file it creates belongs to that user on the host. `docker volume inspect` shows where the named volume really lives on the host.
+        - label: "Back up and restore a volume"
+          run: docker
+          setup: |
+            # Pre-pull, so pull progress does not clutter the recorded output
+            for i in busybox:1.37; do docker pull -q "$i"; done
+          steps:
+            - cmd: |-
+                docker volume create ss-tickets >/dev/null
+                docker run --rm -v ss-tickets:/data busybox:1.37 sh -c 'printf "SS-BLR-2027-000481 BLR-PNQ 2027-03-14 L12 Kavya\n" > /data/SS-BLR-2027-000481.txt' && echo "wrote one ticket"
+            - cmd: |-
+                docker run --rm -v ss-tickets:/data:ro -v "$PWD":/backup busybox:1.37 tar czf /backup/ss-tickets.tgz -C /data .
+                ls -ln ss-tickets.tgz
+                tar tzf ss-tickets.tgz
+            - cmd: |-
+                docker run --rm -v ss-tickets-restored:/data -v "$PWD":/backup:ro busybox:1.37 tar xzf /backup/ss-tickets.tgz -C /data
+                docker run --rm -v ss-tickets-restored:/data:ro busybox:1.37 cat /data/SS-BLR-2027-000481.txt
+            - cmd: docker volume ls --filter name=ss-tickets
+          after: |
+            The helper container mounts the volume read-only, so the backup cannot change it, and writes the archive into the bind-mounted working folder. Note the owner of `ss-tickets.tgz`: UID 0, because `tar` ran as root inside the helper. The restore goes into a brand-new volume, which Docker creates on first use, and the ticket comes back intact. Both volumes outlive the helper containers, which were removed with `--rm`.
+        - label: "docker diff, docker cp and netshoot"
+          run: docker
+          setup: |
+            # Pre-pull, so pull progress does not clutter the recorded output
+            for i in nginx/nginx-unprivileged:1.31.11-alpine nicolaka/netshoot:v0.17; do docker pull -q "$i"; done
+          steps:
+            - cmd: |-
+                docker run -d --name ss-web nginx/nginx-unprivileged:1.31.11-alpine >/dev/null
+                sleep 2
+                docker diff ss-web
+            - cmd: |-
+                docker cp ss-web:/etc/nginx/conf.d/default.conf ./default.conf
+                grep -n listen default.conf
+            - cmd: |-
+                docker run --rm --network container:ss-web nicolaka/netshoot:v0.17 sh -c 'ss -ltn; curl -s -o /dev/null -w "HTTP %{http_code} from localhost:8080\n" http://127.0.0.1:8080/'
+            - cmd: docker run --rm --pid container:ss-web nicolaka/netshoot:v0.17 ps -o pid,user,args
+          after: |
+            Even a "static" web server writes to its container layer: `docker diff` lists the PID file and temporary directories nginx creates under `/tmp` and, usually, a changed `/etc/nginx/conf.d/default.conf`. The image's entrypoint script `touch`es that file at start-up to find out whether it may edit it, and even a touch copies the file up into the container layer. Those are exactly the paths a read-only root needs as tmpfs or must stop touching. `docker cp` copies the file out without a shell. The netshoot container sees `web`'s listening socket and reaches it on `127.0.0.1`, because it shares the network namespace. With `--pid container:` it also sees nginx's master and worker processes. They run as UID 101; `ps` prints whatever name netshoot's own `/etc/passwd` gives that number, a reminder that the kernel only knows numbers.
+    tryIt:
+      - id: t3.3a
+        type: predict
+        prompt: |
+          The worker image runs as UID 10001 and owns `/data/tickets`. Neha starts it on the VM with `docker run -d -v /srv/seatsaathi/tickets:/data/tickets localhost:5001/seatsaathi/ticket-pdf-worker:0.9.1`. The folder `/srv/seatsaathi/tickets` does not exist yet. What happens when the worker writes its first PDF?
+        options:
+          - {text: "Permission denied: Docker created `/srv/seatsaathi/tickets` as a root-owned directory, and UID 10001 cannot write to it.", correct: true, why: "`-v` creates a missing source as root with mode 755, and a bind mount keeps the host's ownership."}
+          - {text: "It works, because Docker copies the image's ownership into the new folder.", correct: false, why: "Copy-up of contents and ownership happens only for empty named volumes, never for bind mounts."}
+          - {text: "`docker run` fails at start because the source folder is missing.", correct: false, why: "That is the behaviour of `--mount type=bind`; `-v` creates the folder instead."}
+          - {text: "The PDF is written into the container layer, because the mount failed.", correct: false, why: "The mount succeeds; the write into it is what fails."}
+      - id: t3.3b
+        type: command
+        prompt: |
+          The worker container `ticket-pdf-worker` has stopped. Copy `/data/tickets/SS-BLR-2027-000481.pdf` out of it into your current directory, without starting it.
+        answers:
+          - "docker cp ticket-pdf-worker:/data/tickets/SS-BLR-2027-000481.pdf ."
+          - "/^docker (container )?cp ticket-pdf-worker:\\/data\\/tickets\\/SS-BLR-2027-000481\\.pdf (\\.|\\.\\/|\\.\\/SS-BLR-2027-000481\\.pdf)$/"
+        model: "docker cp ticket-pdf-worker:/data/tickets/SS-BLR-2027-000481.pdf ."
+        explain: |
+          `docker cp` works on stopped containers and needs nothing inside the image. Its Kubernetes cousin `kubectl cp` is weaker: it runs `tar` inside the container, so it fails on images without `tar`.
+      - id: t3.3c
+        type: choose
+        prompt: |
+          Where should SeatSaathi's PostgreSQL data live when you run the stack in Docker inside WSL 2?
+        options:
+          - {text: "A named volume such as `pgdata:/var/lib/postgresql/data`", correct: true, why: "It lives on the VM's ext4 disk, gets the image's ownership on first use and survives container removal."}
+          - {text: "A bind mount of `/mnt/c/Users/purvam/pgdata`", correct: false, why: "The Windows file-sharing layer is slow and does not keep Linux owners and modes, so PostgreSQL refuses to start or runs badly."}
+          - {text: "The container layer, because it is simplest", correct: false, why: "It disappears with `docker rm`, and copy-up makes database writes slow."}
+          - {text: "A tmpfs, because it is fast", correct: false, why: "It is RAM: gone when the container stops, and it counts against the memory limit."}
+    mistakes:
+      - mistake: "Bind-mounting a host folder for database data, then running `chmod 777` to silence permission errors."
+        fix: "Use a named volume. If you must use a host folder, `chown` it to the container's UID and keep the mode tight."
+      - mistake: "Keeping projects and bind mounts under `/mnt/c` in WSL."
+        fix: "Work in `~/seatsaathi` on the Linux side; open it from Windows with `\\\\wsl$` or `explorer.exe .`."
+      - mistake: "Taking a `tar` of a running PostgreSQL data directory as the backup."
+        fix: "Use `pg_dump` or a base backup, or stop the container first, and test the restore."
+      - mistake: "Forgetting that tmpfs is `noexec` and uses RAM."
+        fix: "Give it a size, count it in the memory limit, and add `exec` only for the path that needs it."
+      - mistake: "Running `docker compose down -v` on the VM out of habit."
+        fix: "`-v` deletes named volumes, which on SeatSaathi's VM means bookings. Use `down` without `-v`, and back up before any clean-up."
+      - mistake: "Letting images with `VOLUME` leave a new anonymous volume behind on every `docker run`."
+        fix: "Name the volume, use `--rm` for throwaway runs, and check `docker volume ls -f dangling=true` before pruning."
+    production: |
+      - **A volume is only as safe as one disk.** Named volumes live on the VM's disk; lose the VM and they go with it. Back them up off the VM on a schedule, snapshot the disk, and watch `docker system df -v`.
+      - **Consistent backups need the application.** For PostgreSQL, a nightly `pg_dump` (or continuous WAL archiving) beats any file copy; for Valkey, take an RDB snapshot or rely on AOF and copy the files after a `BGSAVE`.
+      - **Bind mounts for configuration only.** Mount config files read-only (`:ro`), owned by root with mode `644`, and keep secrets in files with mode `400` (Compose `secrets:`), not in environment variables that `docker inspect` prints.
+      - **Read-only roots catch drift.** Run `docker diff` on every "stateless" service in CI; any unexpected write is a future incident on a full disk.
+      - **Host paths are a security boundary.** Bind-mounting `/`, `/etc` or the Docker socket gives the container the host. In Kubernetes the Pod Security `baseline` level forbids `hostPath` volumes for this reason.
+    deeper: |
+      - **Copy-up rules.** Docker copies image content into a volume only when the volume is empty and only for volumes (named or anonymous), never for bind mounts; `volume-nocopy` turns it off. `--mount type=volume,…,volume-subpath=reports` mounts one sub-directory of a volume.
+      - **SELinux hosts.** On Fedora or RHEL, add `:z` (shared) or `:Z` (private) to a bind mount so Docker relabels it; otherwise permission errors appear even with correct UIDs.
+      - **Volume drivers** such as `local` with NFS options or plugins store data off the host. Databases on network file systems are a common source of corruption and latency; prefer block storage.
+      - **User namespaces** (rootless Docker or `userns-remap`) shift container UIDs, so host folders show owners like 100999. Idmapped mounts can translate ownership for bind mounts on recent kernels.
+      - **Kubernetes mapping.** tmpfs is `emptyDir: {medium: Memory}`; a named volume is a PersistentVolumeClaim; a bind mount is `hostPath` (avoid it); the chown fix becomes `securityContext.fsGroup`; `docker cp` becomes `kubectl cp`; the netshoot sidecar becomes an ephemeral container from `kubectl debug` (M6 and M10).
+    interview:
+      answer: |
+        I use a named volume for data the container owns, like PostgreSQL's data directory or ticket PDFs, and bind mounts for files the host must provide, like configuration, mounted read-only. Permission errors almost always come from UIDs: a bind mount keeps the host folder's owner and mode, so a container running as UID 10001 cannot write to a folder owned by 1000 or by root. An empty named volume instead copies the image directory's ownership in, which is why it just works. For scratch space I use a sized tmpfs, remembering it is RAM and noexec. On WSL I keep everything on the Linux filesystem, never under /mnt/c.
+      followUps:
+        - q: "How do you back up a Docker volume?"
+          a: "Mount it read-only into a helper container together with a host folder, tar it, copy the archive off the machine and test a restore. For a database I use the database's own tool, pg_dump or a base backup, because a file copy of a live data directory can be inconsistent."
+        - q: "Why can a bind mount work on a Mac and fail on the Linux VM?"
+          a: "Docker Desktop runs containers in a VM and shares host files through a layer that maps ownership, so the container user can write almost anywhere. On a Linux host the kernel checks the real UIDs and modes, and the mismatch shows up."
+    recall: "Named volumes copy the image's ownership in, bind mounts keep the host's, tmpfs is RAM and noexec, and you back up volumes with a helper container."
+    flashcards:
+      - q: "Why does a named volume avoid the \"permission denied\" that a bind mount causes?"
+        a: "When an empty named volume is mounted over an image directory, Docker copies the directory's files, owner and mode into it, so the image's non-root UID owns it. A bind mount keeps the host folder's owner and mode."
+      - q: "What do `A`, `C` and `D` mean in `docker diff` output?"
+        a: "Added, changed and deleted, compared with the image. It shows every path the container wrote to in its own layer."
+      - q: "How do you debug the network of a shell-less container?"
+        a: "Run a toolbox in its namespaces: `docker run --rm -it --network container:NAME nicolaka/netshoot:v0.17`, plus `--pid container:NAME` to see its processes."
+    quick:
+      - id: k3.3.1
+        type: single
+        topic: l3.3
+        q: "What does `docker run -v /srv/tickets:/data/tickets …` do when `/srv/tickets` does not exist on the host?"
+        options:
+          - {text: "Creates `/srv/tickets` on the host as a directory owned by root", correct: true, why: "With `-v`, a missing bind-mount source is created by the daemon, as root."}
+          - {text: "Fails with \"bind source path does not exist\"", correct: false, why: "That is what `--mount type=bind` does."}
+          - {text: "Creates a named volume called `/srv/tickets`", correct: false, why: "A source starting with `/` is always a host path, so this is a bind mount."}
+          - {text: "Mounts an empty tmpfs instead", correct: false, why: "Docker never silently substitutes a tmpfs."}
+      - id: k3.3.2
+        type: multi
+        topic: l3.3
+        q: "Which statements about `--tmpfs /tmp` are true? (Choose all that apply.)"
+        options:
+          - {text: "Its files are held in RAM and count against the container's memory limit", correct: true, why: "tmpfs pages are charged to the container's memory cgroup."}
+          - {text: "It is mounted `noexec,nosuid,nodev` by default", correct: true, why: "Docker adds these options unless you override them, for example with `exec`."}
+          - {text: "Its contents survive a container restart", correct: false, why: "A tmpfs is created empty each time the container starts."}
+          - {text: "Two containers can share it like a named volume", correct: false, why: "Each container gets its own tmpfs; use a volume to share files."}
+      - id: k3.3.3
+        type: text
+        topic: l3.3
+        q: "Which Docker command lists the files a container has added, changed or deleted in its writable layer?"
+        answers: ["docker diff", "docker container diff", "/^docker (container )?diff( \\S+)?$/"]
+        explain: "`docker diff CONTAINER` prints `A`, `C` and `D` lines relative to the image."
+    refs:
+      - {title: "Docker docs: Volumes", url: "https://docs.docker.com/engine/storage/volumes/"}
+      - {title: "Docker docs: Bind mounts", url: "https://docs.docker.com/engine/storage/bind-mounts/"}
+      - {title: "Microsoft Learn: Working across file systems", url: "https://learn.microsoft.com/en-us/windows/wsl/filesystems"}
+  - id: l3.4
+    n: "3.4"
+    title: "Docker Compose in depth"
+    minutes: 60
+    label: Core
+    prereqs: [l3.2, l3.3]
+    domains: [CKAD-BUILD, CKAD-DEPLOY]
+    keywords: [compose.yaml, Compose Specification, version obsolete, depends_on, service_healthy, service_completed_successfully, healthcheck, start_interval, profiles, COMPOSE_PROFILES, ".env", interpolation, env_file, include, compose.override.yaml, develop.watch, "up --wait", Bake, "build --print", configs, secrets, Kompose]
+    simple: |
+      Docker Compose describes a whole application in one YAML file: the services, the networks and volumes they use, and which ones must be healthy before others start. One command, `docker compose up --wait`, creates everything in the right order and returns only when every service reports healthy. It is a good way to run a small system on one VM, and a useful map of what Kubernetes later does with separate objects.
+    analogy: |
+      A Compose file is the depot manager's morning run sheet in Hinjewadi: which buses go out, which routes they serve, which ones wait until the fuel truck has finished (a healthy dependency), and which extra buses run only on festival days (profiles).
+    analogyLimit: |
+      A run sheet is read once each morning, and Compose likewise acts only when you run a command; it does not keep watching and repairing things the way Kubernetes controllers do.
+    how: |
+      ### The Compose Specification and Compose v5
+
+      `docker compose` is the Compose CLI plugin (5.8.1 in this course). It reads files written to the **Compose Specification**, a single schema with no file versions. A top-level `version:` is obsolete: Compose prints a warning and ignores it. The CLI's own version jumped from 2 to 5, skipping 3 and 4 so that nobody confuses it with the old 2.x and 3.x file formats. The preferred file name is `compose.yaml`, and a `compose.override.yaml` beside it is merged in automatically.
+
+      The project name comes from the top-level `name:`, `-p`, `COMPOSE_PROJECT_NAME` or the folder name, and it prefixes everything Compose creates: container `ss-m03-booking-api-1`, network `ss-m03_data`, volume `ss-m03_pgdata`. The top-level elements you use most are `services`, `networks`, `volumes`, `configs` and `secrets` (files mounted read-only into containers). Recent releases also added experimental top-level `jobs` for one-shot work (Compose 5.6) and scheduled work (5.8, which also needs an opt-in Engine extension); this module does not need them.
+
+      ### One SeatSaathi service, field by field
+
+      ```yaml
+      services:
+        booking-api:
+          image: localhost:5001/seatsaathi/booking-api:2.3.0
+          pull_policy: never              # built locally by labs/apps/build-images.sh
+          profiles: [core]
+          environment:
+            SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/${POSTGRES_DB}   # a service name, never localhost
+            SPRING_DATASOURCE_USERNAME: ${POSTGRES_USER}
+            SPRING_DATASOURCE_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+            SPRING_DATA_REDIS_HOST: valkey
+          networks: [frontend, data]
+          depends_on:
+            postgres: {condition: service_healthy}
+            valkey: {condition: service_healthy}
+          healthcheck:
+            test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8081/actuator/health/readiness"]
+            interval: 10s
+            timeout: 3s
+            retries: 3
+            start_period: 120s
+            start_interval: 2s
+          deploy:
+            resources:
+              limits: {cpus: "1.0", memory: 1G}
+          restart: unless-stopped
+          stop_grace_period: 30s
+      ```
+
+      Every field maps to something from 3.1 to 3.3: `deploy.resources.limits` become cgroup limits, `networks` become veth pairs on user-defined bridges, `restart` is the restart policy and `stop_grace_period` is the `docker stop` timeout (default 10 s).
+
+      ### Healthchecks and `depends_on`
+
+      A **healthcheck** runs a command inside the container on a timer, exactly like a Dockerfile `HEALTHCHECK` (which it overrides). `test` is either `["CMD", …]` (run directly) or `["CMD-SHELL", "…"]` (run by `/bin/sh`, so the image needs a shell). The defaults are slow: `interval` 30 s, `timeout` 30 s, `retries` 3 and no start period, so the first check runs only after 30 seconds. During `start_period`, checks run every `start_interval` (default 5 s, Engine 25 or later) and failures do not count, which suits a JVM that needs a minute to start.
+
+      `depends_on` comes in two forms:
+
+      - The short form (`depends_on: [postgres]`) only orders container **starts**. PostgreSQL may still be initialising when `booking-api` connects.
+      - The long form adds a `condition`: `service_started`, `service_healthy` (wait until the dependency's healthcheck passes) or `service_completed_successfully` (wait for a one-shot container, such as a migration, to exit with 0). `restart: true` restarts the dependent service when Compose restarts the dependency, and `required: false` turns a missing dependency into a warning.
+
+      Two limits matter at 2 a.m. First, `depends_on` is checked only while Compose is starting things. If PostgreSQL restarts an hour later, Compose does nothing to `booking-api`, so the application must reconnect with retries and timeouts. Second, Docker never restarts a container because it became `unhealthy`; only an exit triggers the restart policy.
+
+      Healthcheck commands have traps of their own. The `postgres` image initialises a new database with a temporary server that listens only on its Unix socket, so `pg_isready` without `-h` can pass during initialisation; check over TCP with `pg_isready -h 127.0.0.1`. Write `$$` when you want a literal `$` to reach the container's shell instead of being interpolated by Compose.
+
+      {{diagram:d3.4-wait}}
+
+      ### `docker compose up --wait`
+
+      `docker compose up --wait` creates and starts the services in dependency order and exits with 0 once every started service is running and, if it has a healthcheck, healthy. It exits non-zero if a service exits or becomes unhealthy, and `--wait-timeout 90` caps the wait. Since Compose 5.7.2 it streams the services' logs while it waits, unless you add `--detach`. That makes it the command for scripts, CI jobs and the lab's `verify.sh`: no `sleep 30` and hope.
+
+      ### Networks, volumes, configs and secrets
+
+      Give each service only the networks it needs. In the lab, `web` sits on `frontend`; `seat-search` and `booking-api` join `frontend` and `data`; PostgreSQL, Valkey and the PDF worker are only on `data`, which is `internal: true`, so they have no route out and cannot be published. Services find each other by service name through the embedded DNS server (3.2). Named volumes declared under `volumes:` survive `docker compose down` and are deleted only by `down -v`. `configs:` and `secrets:` mount files read-only, such as `nginx.conf` or a password file under `/run/secrets/`, without baking them into images.
+
+      {{diagram:d3.4-stack}}
+
+      ### Profiles and `.env`
+
+      A service with `profiles: [obs]` starts only when that profile is active; a service with no `profiles` always starts. You activate profiles with `--profile obs` or `COMPOSE_PROFILES=core,obs`. Any `--profile` flag **replaces** `COMPOSE_PROFILES` instead of adding to it, so list every profile you want. `docker compose config --profiles` shows the profiles a file defines.
+
+      The `.env` file in the project folder feeds **interpolation** of the Compose file: `${VAR}`, `${VAR:-default}` (default when unset or empty) and `${VAR:?message}` (stop with an error). Values from your shell win over `.env`, and `--env-file` picks another file. `.env` can also set Compose's own variables, such as `COMPOSE_PROFILES` and `COMPOSE_PROJECT_NAME`. It is **not** the containers' environment: a value reaches a container only through `environment:` or `env_file:`. `docker compose config` prints the fully resolved model, passwords included, so never paste its output into a ticket.
+
+      ### Overrides, `include`, watch and builds
+
+      - **Merging:** `compose.override.yaml`, or several `-f` files, merge into the first file: mappings merge, most lists are appended, and the `!reset` and `!override` tags replace a value instead.
+      - **`include`:** a top-level `include:` loads another Compose file as its own model, with paths relative to that file and its own `.env`, then adds its resources to your project. A name that clashes is an error, not a silent merge, which suits "the observability team owns `obs/compose.yaml`".
+      - **`develop.watch`:** with `docker compose watch` or `up --watch`, Compose follows rules for services that have a `build:` section: `sync` copies changed files into the running container, `rebuild` rebuilds the image and recreates the container, and `sync+restart` copies then restarts. The image needs `stat`, `mkdir` and `rmdir`, and the container user must be able to write the target path.
+      - **Builds go through Bake:** Compose v5 removed its internal builder. For services with `build:` it writes a Docker Bake definition and runs `docker buildx bake` with it, so you get the same BuildKit cache, secrets and multi-platform support as `docker build`. `docker compose build --print` shows that definition, which you can commit for CI. Without the buildx plugin, Compose warns and falls back to the classic builder, without BuildKit-only features.
+
+      ### What does not translate to Kubernetes
+
+      | Compose | Kubernetes | What changes |
+      |---|---|---|
+      | a service | a Deployment (or StatefulSet) plus a Service | the controller keeps the replicas running and replaces them; the Service gives a stable name |
+      | `healthcheck` | readiness, liveness and startup probes | three questions instead of one; the kubelet does HTTP, TCP and gRPC probes itself, so no `wget` in the image |
+      | `depends_on`, any condition | **nothing** | Pods start in any order; readiness gates traffic, the application retries, and an init container can wait if it must |
+      | `ports: ["127.0.0.1:8080:8080"]` | a Service, then a Gateway and HTTPRoute | traffic enters through Services and Gateways, not host port mappings |
+      | `networks`, `internal: true` | one flat Pod network | isolation comes from NetworkPolicies (M9), and only if the CNI enforces them |
+      | named volume | a PersistentVolumeClaim and StorageClass | the volume can follow a Pod to another node, depending on the storage |
+      | bind mount | `hostPath` | avoid it; Pod Security `baseline` forbids it |
+      | `.env` interpolation, `profiles` | Kustomize overlays or Helm values (M13) | `kubectl` does no client-side templating |
+      | `restart: unless-stopped` | `restartPolicy: Always` under a controller | a crash loop is visible as `CrashLoopBackOff` |
+      | `deploy.resources.limits` | `resources.limits`, plus `requests` | requests drive scheduling; Compose has no equivalent (M6) |
+      | `read_only`, `cap_drop`, `no-new-privileges`, `tmpfs` | `securityContext` fields and `emptyDir` with `medium: Memory` | the same controls, checked by Pod Security admission |
+      | `build:`, `develop.watch` | nothing | the cluster only pulls images; CI builds them, and dev-loop tools handle live sync |
+
+      Compose on one VM is a legitimate production choice for a small system: simple, cheap and easy to reason about. Its limits are what SeatSaathi hits next: one VM is one failure domain, `up` replaces a container by stopping the old one first (a short outage), and nothing reschedules work when the VM dies.
+    diagrams:
+      - id: d3.4-wait
+        type: sequence
+        title: "What docker compose up --wait does"
+        alt: |
+          A sequence between the Compose CLI, PostgreSQL, booking-api and web. Compose creates and starts PostgreSQL, then polls its healthcheck, pg_isready over TCP, until PostgreSQL reports healthy. Only then does it start booking-api, whose depends_on condition is service_healthy, and polls its readiness endpoint until it is healthy. Then it starts web and waits for web to report healthy. A note says that up --wait now exits with 0, and that if any service exits or becomes unhealthy, or the wait timeout passes, it exits non-zero instead.
+        actors:
+          - {id: compose, label: "docker compose"}
+          - {id: pg, label: "postgres"}
+          - {id: api, label: "booking-api"}
+          - {id: web, label: "web"}
+        steps:
+          - {from: compose, to: pg, label: "create + start", kind: request}
+          - {from: compose, to: pg, label: "poll pg_isready (TCP)", kind: watch}
+          - {from: pg, to: compose, label: "healthy", kind: reply}
+          - {from: compose, to: api, label: "start (service_healthy met)", kind: request}
+          - {from: compose, to: api, label: "poll /actuator/health/readiness", kind: watch}
+          - {from: api, to: compose, label: "healthy", kind: reply}
+          - {from: compose, to: web, label: "start", kind: request}
+          - {from: web, to: compose, label: "healthy", kind: reply}
+          - {note: "--wait exits 0 now; an exit, an unhealthy service or the timeout makes it exit non-zero", over: [compose, api]}
+      - id: d3.4-stack
+        type: flow
+        title: "SeatSaathi on one VM with Docker Compose"
+        alt: |
+          The lab's Compose project. A browser or curl reaches web, the only published service, on 127.0.0.1:8080. web is on the frontend network together with seat-search and booking-api, and proxies /api/seats to seat-search and /api/bookings to booking-api. seat-search and booking-api also join the data network, which is internal, so it has no route out and publishes nothing. On the data network, seat-search caches seats in Valkey; booking-api stores bookings in PostgreSQL and queues tickets in Valkey; ticket-pdf-worker takes tickets from Valkey and writes PDFs to the named volume tickets. PostgreSQL keeps its data in the named volume pgdata.
+        nodes:
+          - {id: client, label: "Browser or curl", sub: "127.0.0.1:8080", kind: client, at: [0, 0]}
+          - {id: web, label: "web", sub: "the only published port", kind: container, at: [1, 0]}
+          - {id: seat, label: "seat-search", sub: "frontend + data", kind: container, at: [2, 0]}
+          - {id: booking, label: "booking-api", sub: "frontend + data", kind: container, at: [2, 1]}
+          - {id: valkey, label: "Valkey", sub: "holds, cache, ticket queue", kind: store, at: [3, 0]}
+          - {id: pg, label: "PostgreSQL", sub: "volume pgdata", kind: store, at: [3, 1]}
+          - {id: worker, label: "ticket-pdf-worker", sub: "pops tickets:pending", kind: container, at: [4, 0]}
+          - {id: tickets, label: "Volume tickets", sub: "PDFs, owned by UID 10001", kind: volume, at: [4, 1]}
+        groups:
+          - {label: "frontend network", nodes: [web, seat, booking], kind: zone}
+          - {label: "data network (internal)", nodes: [valkey, pg, worker, tickets], kind: zone}
+        edges:
+          - {from: client, to: web, kind: request}
+          - {from: web, to: seat, kind: request}
+          - {from: web, to: booking, kind: request}
+          - {from: seat, to: valkey, kind: data}
+          - {from: booking, to: pg, kind: data}
+          - {from: booking, to: valkey, kind: data}
+          - {from: worker, to: valkey, kind: data}
+          - {from: worker, to: tickets, kind: data}
+    example:
+      intro: |
+        Three runs. The first starts a cut-down SeatSaathi stack made only of public images, with healthchecks, an internal network and an `obs` profile, on Docker Engine 29 with Compose 5.8. The second shows how Compose reads files: the obsolete `version`, `include`, an override, interpolation and the Bake definition behind a build. The third tries to carry `depends_on` to a real Kubernetes 1.38 API server, then applies what a translation actually looks like.
+      tabs:
+        - label: "Health, profiles and --wait"
+          run: docker
+          setup: |
+            # Pre-pull, so pull progress does not clutter the recorded output
+            for i in valkey/valkey:9.2.2-alpine3.25 postgres:17.12 nginx/nginx-unprivileged:1.31.11-alpine busybox:1.37; do docker pull -q "$i"; done
+          files:
+            - path: compose.yaml
+              lang: yaml
+              content: |
+                # A cut-down SeatSaathi stack built only from public images.
+                name: ss-demo
+                services:
+                  valkey:
+                    image: valkey/valkey:9.2.2-alpine3.25
+                    networks: [data]
+                    healthcheck:
+                      test: ["CMD-SHELL", "valkey-cli ping | grep -q PONG"]
+                      interval: 2s
+                      timeout: 2s
+                      retries: 10
+                  postgres:
+                    image: postgres:17.12
+                    environment:
+                      POSTGRES_DB: seatsaathi
+                      POSTGRES_USER: seatsaathi
+                      POSTGRES_PASSWORD: ${DB_PASSWORD:?set DB_PASSWORD in .env}
+                    networks: [data]
+                    volumes:
+                      - pgdata:/var/lib/postgresql/data
+                    healthcheck:
+                      # TCP, so the image's temporary init server cannot pass the check
+                      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U seatsaathi -d seatsaathi"]
+                      interval: 2s
+                      timeout: 3s
+                      retries: 20
+                  api:
+                    # Stands in for booking-api: nginx serving its welcome page
+                    image: nginx/nginx-unprivileged:1.31.11-alpine
+                    depends_on:
+                      postgres: {condition: service_healthy}
+                      valkey: {condition: service_healthy}
+                    networks: [frontend, data]
+                    ports:
+                      - "127.0.0.1:${API_PORT:-18080}:8080"
+                    healthcheck:
+                      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/"]
+                      interval: 2s
+                      timeout: 2s
+                      retries: 10
+                  scraper:
+                    # Stands in for the obs profile: starts only when obs is active
+                    image: busybox:1.37
+                    profiles: [obs]
+                    networks: [frontend]
+                    command: ["sh", "-c", "while true; do wget -q -O /dev/null http://api:8080/ && echo scraped api; sleep 2; done"]
+                networks:
+                  frontend: {}
+                  data:
+                    internal: true
+                volumes:
+                  pgdata: {}
+            - path: .env
+              lang: text
+              content: |
+                # Lab-only value for interpolation; never commit real secrets.
+                DB_PASSWORD=lab-only-not-a-secret
+          steps:
+            - cmd: |-
+                docker compose config --profiles
+                docker compose config --services | sort
+            - cmd: docker compose --profile obs config --services | sort
+            - cmd: docker compose up --detach --wait --wait-timeout 90
+            - cmd: docker compose ps --format 'table {{.Service}}\t{{.Status}}\t{{.Ports}}'
+            - cmd: |-
+                docker network inspect ss-demo_data --format '{{.Name}} internal={{.Internal}}'
+                docker compose exec -T valkey sh -c 'wget -q -T 3 -O /dev/null http://example.com && echo "internet reachable" || echo "no route to the internet from the data network"'
+            - cmd: |-
+                curl -s -o /dev/null -w 'api answers HTTP %{http_code} on 127.0.0.1:18080\n' http://127.0.0.1:18080/
+            - cmd: |-
+                docker compose --profile obs up --detach --wait
+                sleep 5
+                docker compose logs scraper --no-log-prefix | tail -n 2
+            - cmd: docker compose --profile obs down --volumes
+          after: |
+            `config --profiles` lists `obs`, and `scraper` appears in the service list only when that profile is active. `up --wait` prints each container's progress and returns only after `postgres` and `valkey` turned healthy, then `api`; no `sleep` was needed. `ps` shows every service as healthy, and only `api` has a published port, bound to `127.0.0.1`; `postgres` shows its exposed port without a host mapping. The data network is internal, so `valkey` cannot reach the internet. Activating `obs` later adds `scraper` without touching the running services, and `down --volumes` removes containers, networks and the `pgdata` volume. On the SeatSaathi VM you would almost never pass `--volumes`.
+        - label: "How Compose reads files"
+          run: docker
+          files:
+            - path: compose.yaml
+              lang: yaml
+              content: |
+                version: "3.8"          # obsolete: Compose warns and ignores it
+                include:
+                  - path: ./obs/compose.yaml   # owned by another team, with its own relative paths
+                services:
+                  ticket-pdf-worker:
+                    image: localhost:5001/seatsaathi/ticket-pdf-worker:${WORKER_TAG:-dev}
+                    build:
+                      context: ./worker
+                      args:
+                        PYTHON_VERSION: "3.13"
+                    environment:
+                      VALKEY_HOST: ${VALKEY_HOST:-valkey}
+                    develop:
+                      watch:
+                        - action: sync+restart
+                          path: ./worker/app
+                          target: /app
+                        - action: rebuild
+                          path: ./worker/requirements.txt
+            - path: compose.override.yaml
+              lang: yaml
+              content: |
+                # Merged automatically on a developer laptop
+                services:
+                  ticket-pdf-worker:
+                    environment:
+                      LOG_LEVEL: debug
+            - path: obs/compose.yaml
+              lang: yaml
+              content: |
+                services:
+                  prometheus:
+                    image: prom/prometheus:v3.17.0
+                    profiles: [obs]
+            - path: worker/Dockerfile
+              lang: dockerfile
+              content: |
+                # A stand-in for the real worker image, so the example builds in seconds
+                FROM busybox:1.37
+                ARG PYTHON_VERSION=3.13
+                LABEL org.opencontainers.image.description="ticket-pdf-worker stand-in (Python ${PYTHON_VERSION})"
+                COPY app/ /app/
+                CMD ["sh", "-c", "echo worker started; sleep 3600"]
+            - path: worker/app/worker.py
+              lang: python
+              content: |
+                print("ticket-pdf-worker stand-in: the real code lives in labs/apps/ticket-pdf-worker")
+            - path: worker/requirements.txt
+              lang: text
+              content: |
+                valkey==6.2.0
+                reportlab==5.2.0
+          steps:
+            - cmd: docker compose config --services
+            - cmd: docker compose --profile obs config --services 2>/dev/null | sort
+            - cmd: WORKER_TAG=0.9.1 docker compose config --images 2>/dev/null
+            - cmd: docker compose config 2>/dev/null
+              lang: yaml
+              trim: 40
+            - cmd: docker compose build --print 2>/dev/null
+              lang: json
+          after: |
+            The first command prints Compose's warning that `version` is obsolete and will be ignored, then the one active service; `prometheus` from the included file appears only with `--profile obs`. Shell variables beat defaults: `WORKER_TAG=0.9.1` turns the image tag from `dev` into `0.9.1`. The resolved model shows the override merged in (`LOG_LEVEL` next to `VALKEY_HOST`), the default network Compose adds, absolute paths and the normalised `develop.watch` rules. `build --print` does not build anything: it prints the Bake definition Compose would hand to `docker buildx bake`, with a target for the service, its context, Dockerfile, build arguments and tag.
+        - label: "No depends_on in Kubernetes"
+          run: kwok
+          files:
+            - path: wishful-depends-on.yaml
+              lang: yaml
+              content: |
+                # not-a-manifest: deliberately invalid, to show that Kubernetes has no depends_on
+                apiVersion: apps/v1
+                kind: Deployment
+                metadata:
+                  name: booking-api
+                  namespace: seatsaathi-dev
+                spec:
+                  selector:
+                    matchLabels: {app.kubernetes.io/name: booking-api}
+                  template:
+                    metadata:
+                      labels: {app.kubernetes.io/name: booking-api}
+                    spec:
+                      dependsOn: [postgres]
+                      containers:
+                        - name: booking-api
+                          image: localhost:5001/seatsaathi/booking-api:2.3.0
+            - path: booking-api.yaml
+              lang: yaml
+              content: |
+                apiVersion: apps/v1
+                kind: Deployment
+                metadata:
+                  name: booking-api
+                  namespace: seatsaathi-dev
+                  labels:
+                    app.kubernetes.io/name: booking-api
+                    app.kubernetes.io/part-of: seatsaathi
+                    app.kubernetes.io/component: api
+                    app.kubernetes.io/version: "2.3.0"
+                spec:
+                  replicas: 2
+                  selector:
+                    matchLabels:
+                      app.kubernetes.io/name: booking-api
+                  template:
+                    metadata:
+                      labels:
+                        app.kubernetes.io/name: booking-api
+                        app.kubernetes.io/part-of: seatsaathi
+                        app.kubernetes.io/component: api
+                        app.kubernetes.io/version: "2.3.0"
+                    spec:
+                      terminationGracePeriodSeconds: 30        # stop_grace_period
+                      containers:
+                        - name: booking-api
+                          image: localhost:5001/seatsaathi/booking-api:2.3.0
+                          ports:
+                            - {name: http, containerPort: 8080}
+                            - {name: management, containerPort: 8081}
+                          env:                                  # environment:, with a Service name for the database
+                            - {name: SPRING_DATASOURCE_URL, value: "jdbc:postgresql://postgres:5432/seatsaathi"}
+                            - {name: SPRING_DATA_REDIS_HOST, value: valkey}
+                          readinessProbe:                       # replaces the healthcheck; the kubelet does the HTTP call
+                            httpGet: {path: /actuator/health/readiness, port: management}
+                            periodSeconds: 5
+                          resources:
+                            requests: {cpu: 250m, memory: 512Mi}
+                            limits: {memory: 1Gi}               # deploy.resources.limits
+                ---
+                apiVersion: v1
+                kind: Service
+                metadata:
+                  name: booking-api
+                  namespace: seatsaathi-dev
+                  labels:
+                    app.kubernetes.io/name: booking-api
+                    app.kubernetes.io/part-of: seatsaathi
+                spec:
+                  selector:
+                    app.kubernetes.io/name: booking-api
+                  ports:
+                    - {name: http, port: 80, targetPort: http}
+          steps:
+            - cmd: kubectl create namespace seatsaathi-dev
+            - cmd: kubectl apply -f wishful-depends-on.yaml
+            - cmd: kubectl apply -f booking-api.yaml
+            - cmd: kubectl get deployment,service -n seatsaathi-dev
+              sleep: 2
+            - cmd: kubectl get endpointslices -n seatsaathi-dev -l kubernetes.io/service-name=booking-api
+          after: |
+            The API server rejects `dependsOn` with a strict decoding error: the field does not exist anywhere in the Pod spec, so start-up order has to come from readiness, retries and, at most, init containers. The translated Deployment and Service are accepted. The `env` entries keep the Compose idea of reaching PostgreSQL by name, which in Kubernetes is a Service name, and the readiness probe replaces the Compose healthcheck without needing `wget` in the image. The EndpointSlice lists the ready Pods behind the Service; in this simulated cluster they become ready at once (the database password would come from a Secret, M10).
+    tryIt:
+      - id: t3.4a
+        type: yaml
+        prompt: |
+          Priya's review of this Compose excerpt found four problems. Fix them: remove the obsolete `version`, make `booking-api` wait until PostgreSQL is **healthy**, give `postgres` a healthcheck that runs `pg_isready` over TCP, stop publishing the database, make the `data` network internal, and point the JDBC URL at the `postgres` service instead of `localhost`.
+        starter: |
+          version: "3.8"
+          services:
+            postgres:
+              image: postgres:17.12
+              environment:
+                POSTGRES_DB: seatsaathi
+                POSTGRES_USER: seatsaathi
+                POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set it in .env}
+              ports:
+                - "5432:5432"
+              networks: [data]
+            booking-api:
+              image: localhost:5001/seatsaathi/booking-api:2.3.0
+              environment:
+                SPRING_DATASOURCE_URL: jdbc:postgresql://localhost:5432/seatsaathi
+              depends_on:
+                - postgres
+              networks: [frontend, data]
+          networks:
+            frontend: {}
+            data: {}
+        checks:
+          - {path: "version", op: absent}
+          - {path: "services.booking-api.depends_on.postgres.condition", op: equals, value: "service_healthy"}
+          - {path: "services.postgres.healthcheck.test", op: exists}
+          - {path: "services.postgres.ports", op: absent}
+          - {path: "networks.data.internal", op: equals, value: true}
+          - {path: "services.booking-api.environment.SPRING_DATASOURCE_URL", op: matches, value: "^jdbc:postgresql://postgres:5432/"}
+        model: |
+          services:
+            postgres:
+              image: postgres:17.12
+              environment:
+                POSTGRES_DB: seatsaathi
+                POSTGRES_USER: seatsaathi
+                POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set it in .env}
+              networks: [data]
+              healthcheck:
+                test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U seatsaathi -d seatsaathi"]
+                interval: 5s
+                timeout: 3s
+                retries: 5
+                start_period: 30s
+                start_interval: 1s
+            booking-api:
+              image: localhost:5001/seatsaathi/booking-api:2.3.0
+              environment:
+                SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/seatsaathi
+              depends_on:
+                postgres:
+                  condition: service_healthy
+              networks: [frontend, data]
+          networks:
+            frontend: {}
+            data:
+              internal: true
+        explain: |
+          The short `depends_on` list only orders starts, so it must become the long form with `condition: service_healthy`, and that condition needs a healthcheck on `postgres`. `-h 127.0.0.1` makes `pg_isready` use TCP, which the image's temporary initialisation server does not listen on. Inside a container `localhost` is the container itself; the service name resolves through Docker's embedded DNS. Dropping `ports` and setting `internal: true` keeps the database off the host's addresses entirely.
+      - id: t3.4b
+        type: order
+        prompt: "Put what `docker compose up --wait` does for this stack in order (booking-api depends on postgres with `service_healthy`; web depends on booking-api with `service_healthy`)."
+        items:
+          - "Compose reads `compose.yaml` and `.env` and interpolates the `${…}` values"
+          - "Compose creates the project's networks and volumes"
+          - "postgres starts, and its healthcheck runs until it passes"
+          - "booking-api starts, because its `service_healthy` condition is now met"
+          - "web starts once booking-api reports healthy"
+          - "`up --wait` exits with 0 because every service is running and healthy"
+        explain: |
+          Interpolation happens before anything is created, which is why a missing `${POSTGRES_PASSWORD:?…}` stops Compose immediately. Each `service_healthy` condition holds back the next service until the healthcheck passes, and `--wait` adds a final wait for the last services' health.
+      - id: t3.4c
+        type: predict
+        prompt: |
+          The lab's `.env` contains `POSTGRES_PASSWORD=ss-lab-only-2027`. Vikram adds a debug service `psql-shell` to `compose.yaml` with no `environment:` and no `env_file:`, then runs `docker compose run --rm psql-shell env | grep POSTGRES`. What does he see?
+        options:
+          - {text: "Nothing: `.env` values are used for interpolating the Compose file, not passed into containers.", correct: true, why: "A variable reaches a container only through `environment:` or `env_file:`; `.env` feeds `${…}` and `COMPOSE_*` settings."}
+          - {text: "`POSTGRES_PASSWORD=ss-lab-only-2027`, because every service inherits `.env`.", correct: false, why: "That is the most common misunderstanding of `.env`. It is not an `env_file`."}
+          - {text: "An error, because `.env` must be listed under `env_file`.", correct: false, why: "Compose loads `.env` automatically for interpolation; nothing has to list it."}
+          - {text: "The password, but only if the service has a profile.", correct: false, why: "Profiles decide whether a service runs, not what environment it gets."}
+      - id: t3.4d
+        type: choose
+        prompt: "You are moving SeatSaathi from Compose to Kubernetes. Which Compose feature has no Kubernetes equivalent at all, so the application itself must change?"
+        options:
+          - {text: "`depends_on` with `condition: service_healthy`", correct: true, why: "Kubernetes does not order start-up between Pods. The application must retry, readiness must gate traffic, and an init container can wait for a dependency if really needed."}
+          - {text: "The `healthcheck` block", correct: false, why: "It becomes readiness, liveness and startup probes."}
+          - {text: "A named volume for PostgreSQL", correct: false, why: "It becomes a PersistentVolumeClaim backed by a StorageClass."}
+          - {text: "`deploy.resources.limits`", correct: false, why: "It becomes `resources.limits`, and you add `requests` as well."}
+    mistakes:
+      - mistake: "Keeping `version: \"3.8\"` and believing it selects or limits features."
+        fix: "Delete it. Compose always validates against the latest Compose Specification and only warns about the field."
+      - mistake: "Using short-form `depends_on` and expecting the database to be ready."
+        fix: "Use `condition: service_healthy` with a real healthcheck, and still make the application retry its connections."
+      - mistake: "Leaving healthcheck timings at their defaults."
+        fix: "With defaults the first check runs after 30 seconds. Set `interval`, `start_period` and `start_interval` so `up --wait` reacts in seconds."
+      - mistake: "Putting real secrets in a committed `.env`, or expecting `.env` to reach the containers."
+        fix: "`.env` is for interpolation only. Pass values explicitly with `environment:`, keep real secrets in files outside Git and mount them with `secrets:`."
+      - mistake: "Running `docker compose --profile obs up` and losing the `core` services that `COMPOSE_PROFILES` in `.env` selected."
+        fix: "`--profile` replaces `COMPOSE_PROFILES`. Pass every profile (`--profile core --profile obs`) or set `COMPOSE_PROFILES=core,obs`."
+      - mistake: "Treating `docker compose up` as a zero-downtime deploy."
+        fix: "Recreating a container stops the old one before the new one starts. For zero downtime you need two instances behind a proxy, or Kubernetes rolling updates (M7)."
+    production: |
+      - **Deploying with Compose on a VM.** Pin image tags (or digests, M4), then `docker compose pull && docker compose up --detach --wait`. Each recreated service has a short gap; schedule deploys outside the 10:00 IST rush and keep the previous tag ready for a rollback. With `restart: unless-stopped` and the Docker service enabled at boot, the stack comes back after a VM reboot.
+      - **Healthchecks cost a process each.** Every check forks a command inside the container. A `wget` every 10 seconds is nothing; a JVM-based check every 5 seconds is a real CPU and memory cost. Keep checks cheap and never let them query the database.
+      - **Secrets and config.** Use `secrets:` files with tight permissions (PostgreSQL reads `POSTGRES_PASSWORD_FILE`), keep `.env` to non-secret settings, and remember that `docker compose config` and `docker inspect` print environment variables in clear text.
+      - **Logs and disk.** Set a `logging:` block per service (`driver: local`, or `json-file` with `max-size`) or a daemon default. A full disk takes PostgreSQL down first.
+      - **Cost and risk.** One VM is far cheaper than a managed Kubernetes cluster, and the trade is availability: one failure domain, manual recovery and no autoscaling for the 10:00 spike. That trade is what pushes SeatSaathi to Kubernetes in M5.
+    deeper: |
+      - **How Compose decides to recreate.** Compose labels every container (`com.docker.compose.project`, `.service`, `.config-hash` and others). `up` compares the hash of the current configuration with the label and recreates only what changed; since Compose 5.2 this runs as an explicit reconciliation plan. `--force-recreate`, `--no-deps` and `--renew-anon-volumes` change that behaviour.
+      - **Lifecycle hooks and init steps.** `post_start` and `pre_stop` run commands inside a service's container. Compose 5.3 (July 2026) added `pre_start`: init-container steps that run to completion, in order, before the service starts, for example a schema migration or a `chown` of a volume. They are the closest Compose gets to Kubernetes init containers.
+      - **`extends` vs `include` vs merging.** `extends` copies one service's settings into another; merging layers files over one model; `include` composes separate models and refuses conflicts. Prefer `include` across teams and overrides for local tweaks.
+      - **Converting to Kubernetes.** Kompose can turn a Compose file into a first draft of manifests. Expect to rewrite probes, resources, Services, Secrets and storage by hand: the draft cannot invent what Compose never expressed, such as requests or a readiness strategy.
+      - **Compose as an SDK.** Compose v5 can be embedded as a Go library, so tools can load and run Compose projects without the CLI.
+    interview:
+      answer: |
+        Compose gives me the whole stack in one file: services, networks, volumes and their dependencies. For start-up order I don't rely on short depends_on, which only orders container starts. I give each dependency a real healthcheck, PostgreSQL with pg_isready over TCP for example, use depends_on with condition service_healthy, and run docker compose up --wait, which returns only when everything is healthy. The application still retries its connections, because Compose stops watching dependencies once they have started. On Kubernetes there is no depends_on at all: readiness probes gate traffic, the application retries, and an init container can wait if it must. So I design services to start in any order.
+      followUps:
+        - q: "Does service_healthy guarantee booking-api never sees PostgreSQL down?"
+          a: "No. It only holds during start-up. If PostgreSQL restarts later, Compose does nothing to booking-api, so connection pools need retries and timeouts, and the readiness signal should reflect whether the application can serve."
+        - q: "What is the difference between .env and env_file?"
+          a: ".env feeds interpolation of the Compose file and COMPOSE_* settings such as COMPOSE_PROFILES. env_file loads variables into a container's environment. A value in .env reaches a container only if environment: or env_file refers to it."
+    recall: "Compose Specification without version; healthcheck plus service_healthy plus up --wait for start-up; profiles for optional parts; .env is interpolation; v5 builds through Bake; Kubernetes has no depends_on."
+    flashcards:
+      - q: "What does `docker compose up --wait` do?"
+        a: "Starts the services in dependency order and exits 0 only when all are running and healthy; it exits non-zero if one exits or becomes unhealthy, and `--wait-timeout` caps the wait."
+      - q: "Name the three `depends_on` conditions."
+        a: "`service_started`, `service_healthy` and `service_completed_successfully`."
+      - q: "How do `--profile` and `COMPOSE_PROFILES` combine?"
+        a: "They don't: any `--profile` flag replaces `COMPOSE_PROFILES`, even one set in `.env`. List every profile you want."
+      - q: "What changed about builds in Compose v5?"
+        a: "The internal builder was removed. Compose generates a Bake definition and runs `docker buildx bake`; `docker compose build --print` shows the definition."
+    quick:
+      - id: k3.4.1
+        type: single
+        topic: l3.4
+        q: "What does Compose 5.8 do with `version: \"3.8\"` at the top of `compose.yaml`?"
+        options:
+          - {text: "Prints a warning that the attribute is obsolete and ignores it", correct: true, why: "The Compose Specification has no file versions; the field is informative only."}
+          - {text: "Restricts the file to Compose file format 3.8 features", correct: false, why: "Compose always validates against the latest specification."}
+          - {text: "Refuses to load the file", correct: false, why: "It still loads; you only get a warning."}
+          - {text: "Selects the Compose v3 CLI behaviour", correct: false, why: "There is no Compose v3 CLI; the version jumped from 2 to 5."}
+      - id: k3.4.2
+        type: multi
+        topic: l3.4
+        q: "booking-api has `depends_on: {postgres: {condition: service_healthy}}`. Which statements are true? (Choose all that apply.)"
+        options:
+          - {text: "Compose starts booking-api only after postgres's healthcheck has passed", correct: true, why: "That is exactly what the condition means."}
+          - {text: "`up --wait` fails if postgres never becomes healthy", correct: true, why: "The dependent cannot start, and `--wait` reports the failure with a non-zero exit."}
+          - {text: "If postgres restarts an hour later, Compose restarts booking-api automatically", correct: false, why: "`depends_on` is only evaluated by Compose commands; Docker does nothing to booking-api on its own."}
+          - {text: "Docker restarts postgres when its healthcheck reports unhealthy", correct: false, why: "Plain Docker never acts on health status; only exits trigger restart policies."}
+      - id: k3.4.3
+        type: text
+        topic: l3.4
+        q: "Which top-level Compose element loads another team's Compose file as its own model, with paths relative to that file?"
+        answers: ["include", "include:"]
+        explain: "`include:` loads each listed file as a separate model and adds its resources, failing on name conflicts instead of merging silently."
+    refs:
+      - {title: "Docker docs: Compose file reference", url: "https://docs.docker.com/reference/compose-file/"}
+      - {title: "Docker docs: Control startup and shutdown order in Compose", url: "https://docs.docker.com/compose/how-tos/startup-order/"}
+      - {title: "Docker Compose v5.0.0 release notes", url: "https://github.com/docker/compose/releases/tag/v5.0.0"}
+labs:
+  - id: lab03
+    title: "Run SeatSaathi with Compose"
+    minutes: 60
+    folder: labs/m03-compose
+    env: docker
+    project: P1
+    goal: |
+      Run the SeatSaathi stack (`seat-search`, `booking-api`, PostgreSQL, Valkey, `ticket-pdf-worker` and `web`) on one host with Docker Compose, the way it runs on `ss-vm-01`. Then find and fix the three faults hidden in the team's Compose file, each with evidence before the fix: a database URL that points at `localhost`, a ticket folder the worker cannot write to, and a worker that ignores `SIGTERM`.
+    done: |
+      Done when, from a clean clone:
+
+      - `docker compose up --wait` brings the `core` profile up healthy within 90 seconds, and every core service has a healthcheck;
+      - the file defines `core` and `obs` profiles and has no top-level `version`;
+      - PostgreSQL is attached only to an internal network, and only `web` publishes a port (on `127.0.0.1`);
+      - a seat is booked end to end through `web`: `POST /api/bookings`, then `GET /api/bookings/<id>`;
+      - `docker compose stop ticket-pdf-worker` finishes in under 5 seconds;
+      - `./verify.sh` prints `PASS`.
+    peakMemory: "about 1.6 GB with the core and obs profiles running (estimate; CI measures it with labs/infra/peak-mem.sh)"
+    setup: |
+      - Docker Engine 29 with the Compose plugin 5.8 and buildx, inside WSL 2 Ubuntu (Linux and macOS work too). `docker compose version` should print v5.8.x.
+      - `jq` and `curl` on the host: `sudo apt-get install -y jq curl`.
+      - The course repository cloned on the Linux side, for example `~/seatsaathi-course`, never under `/mnt/c`.
+      - About 6 GB of free disk for the images and 2 GB of free memory.
+      - Use Docker Engine, not Docker Desktop, for this lab: Desktop's file sharing maps file ownership and can hide the second fault.
+
+      ```bash
+      cd ~/seatsaathi-course/labs/m03-compose
+      docker compose version
+      ```
+    steps:
+      - title: "Build the SeatSaathi images"
+        body: |
+          The Compose file uses `pull_policy: never`, so the images must exist locally. Build them once with the shared script (it skips the push to the local registry):
+
+          ```bash
+          ../apps/build-images.sh --no-push
+          docker image ls 'localhost:5001/seatsaathi/*'
+          ```
+        expect: |
+          localhost:5001/seatsaathi/booking-api:2.3.0
+          localhost:5001/seatsaathi/seat-search:1.4.2
+          localhost:5001/seatsaathi/ticket-pdf-worker:0.9.1
+          localhost:5001/seatsaathi/web:3.0.1
+          (plus the other SeatSaathi images, each with its ID and size;
+           Engine 29's default view shows name and tag in one column)
+      - title: "Plant the faults and read the file"
+        body: |
+          `break.sh` copies the team's Compose project, with its three faults, into `work/`. Read `work/compose.yaml` before running anything: the project name, the profiles, the two networks and which services join which.
+
+          ```bash
+          ./break.sh
+          cd work
+          docker compose config --profiles
+          docker compose config --services
+          ```
+
+          `.env` sets `COMPOSE_PROFILES=core`, so a plain `docker compose up` starts the six core services and not Prometheus.
+        expect: |
+          core
+          obs
+      - title: "Start the core profile and read the failure"
+        body: |
+          ```bash
+          docker compose up --wait --wait-timeout 60
+          docker compose ps -a
+          ```
+
+          Within about a minute `up --wait` fails: Compose reports that a dependency failed to start, or that the application is not healthy. `ps -a` shows `booking-api` exiting or restarting, `ticket-pdf-worker` unhealthy, and `web` never started, because it waits for healthy APIs. Do not guess; collect evidence for each service in turn.
+      - title: "Fault 1: localhost is the container itself"
+        body: |
+          ```bash
+          docker compose logs booking-api --tail 40
+          docker run --rm --network ss-m03_data nicolaka/netshoot:v0.17 dig +short postgres
+          ```
+
+          The log shows the JDBC driver refusing `localhost:5432`. Inside `booking-api`'s network namespace, `localhost` is `booking-api` itself, where nothing listens on 5432. The netshoot container on the same network proves that the service name `postgres` resolves through Docker's embedded DNS. Fix the URL in `compose.yaml`:
+
+          ```yaml
+          SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/${POSTGRES_DB:-seatsaathi}
+          ```
+        expect: |
+          ... Connection to localhost:5432 refused ...
+          172.x.y.z    (the address of the postgres container)
+      - title: "Fault 2: the ticket folder belongs to the wrong UID"
+        body: |
+          ```bash
+          docker inspect --format '{{json .State.Health.Log}}' ss-m03-ticket-pdf-worker-1 | jq -r '.[-1].Output'
+          docker compose exec -T ticket-pdf-worker id
+          ls -ldn tickets
+          ```
+
+          (If the worker keeps restarting, `docker compose run --rm --no-deps --entrypoint id ticket-pdf-worker` shows the same UID from a fresh container.) The healthcheck says the worker cannot write to `/data/tickets`. The worker runs as UID 10001, but `./tickets` is a bind mount that Docker created on the host as a root-owned folder with mode 755. Replace the bind mount with a named volume, which copies the image's ownership of `/data/tickets` on first use, and declare it under the top-level `volumes:`. Then remove the root-owned folder with a helper container, so you do not need `sudo`:
+
+          ```yaml
+          # under ticket-pdf-worker
+          volumes:
+            - tickets:/data/tickets
+          # at the top level
+          volumes:
+            tickets: {}
+          ```
+
+          ```bash
+          docker run --rm -v "$PWD:/w" busybox:1.37 rm -rf /w/tickets
+          ```
+        expect: |
+          cannot write to /data/tickets as UID 10001
+          uid=10001 ...
+          drwxr-xr-x ... 0 0 ... tickets
+      - title: "Bring the stack up healthy"
+        body: |
+          ```bash
+          docker compose up --wait --wait-timeout 90
+          docker compose ps
+          ```
+
+          Compose recreates only the services whose configuration changed. All six containers should now show `(healthy)`.
+      - title: "Book a seat end to end"
+        body: |
+          Everything goes through `web`, the only published service:
+
+          ```bash
+          curl -s "http://127.0.0.1:8080/api/seats?route=BLR-PNQ&date=2027-03-14" | jq . | head -20
+          curl -s -X POST http://127.0.0.1:8080/api/bookings \
+            -H 'Content-Type: application/json' \
+            -d '{"route":"BLR-PNQ","date":"2027-03-14","seat":"L12","customer":"Kavya"}' | tee booking.json | jq .
+          id=$(jq -r '.id // .bookingId' booking.json)
+          curl -s "http://127.0.0.1:8080/api/bookings/$id" | jq .
+          docker compose exec -T ticket-pdf-worker ls -l /data/tickets
+          ```
+
+          The booking ID looks like `SS-BLR-2027-000001`. If `booking-api` queues a ticket for it, the worker's PDF appears in the volume a few seconds later.
+      - title: "Fault 3: the worker that will not stop"
+        body: |
+          ```bash
+          time docker compose stop ticket-pdf-worker
+          docker compose ps -a ticket-pdf-worker --format '{{.Service}}: {{.Status}}'
+          docker compose start ticket-pdf-worker
+          docker compose top ticket-pdf-worker
+          ```
+
+          The stop takes the full 10-second grace period and the worker exits with 137: it was killed, and the ticket it was rendering is lost. `docker compose top` shows why. PID 1 is `/bin/sh -c "python … | tee …"`, a shell that runs the worker as a child and does not pass signals on, and on top of that `SS_IGNORE_SIGTERM=true` makes the worker itself ignore `SIGTERM`. Fix both: delete the `entrypoint:` override so the image's exec-form entrypoint runs, delete `SS_IGNORE_SIGTERM`, and add `init: true` so tini forwards signals and reaps any child processes. Then recreate the service and measure again:
+
+          ```bash
+          docker compose up -d --wait ticket-pdf-worker
+          docker compose top ticket-pdf-worker
+          time docker compose stop ticket-pdf-worker
+          docker compose start ticket-pdf-worker
+          ```
+        expect: |
+          real  0m10.4s        (before the fix)
+          ticket-pdf-worker: Exited (137) ...
+          real  0m0.6s         (after the fix; under 5 s is the target)
+      - title: "Check the network design"
+        body: |
+          ```bash
+          docker compose ps --format json | jq -s -r 'flatten[] | [.Service, ([.Publishers[]? | select(.PublishedPort > 0) | "\(.URL):\(.PublishedPort)"] | join(","))] | @tsv'
+          docker network inspect ss-m03_data --format '{{.Name}} internal={{.Internal}}'
+          timeout 2 bash -c '</dev/tcp/127.0.0.1/5432' && echo "5432 is open" || echo "5432 is closed: PostgreSQL is not published"
+          ```
+
+          Only `web` shows a published address, `127.0.0.1:8080`. The data network is internal, so PostgreSQL, Valkey and the worker have no route out and nothing on the host's addresses.
+        expect: |
+          web                 127.0.0.1:8080
+          (every other service with an empty second column)
+          ss-m03_data internal=true
+          5432 is closed: PostgreSQL is not published
+      - title: "Add the obs profile"
+        body: |
+          ```bash
+          docker compose --profile core --profile obs up --wait --wait-timeout 90
+          docker compose --profile obs exec -T prometheus wget -qO- http://127.0.0.1:9090/api/v1/targets | jq -r '.data.activeTargets[] | "\(.labels.job)\t\(.health)"'
+          ```
+
+          Prometheus joins both networks and scrapes the APIs' `/actuator/prometheus` endpoints and the worker's metrics port; it is not published either. Notice that the command names both profiles: `--profile obs` on its own would replace `COMPOSE_PROFILES=core` from `.env` instead of adding to it.
+      - title: "Run verify.sh"
+        body: |
+          ```bash
+          cd ..
+          ./verify.sh
+          ```
+
+          `verify.sh` checks `work/` (pass a folder to check another, for example `./verify.sh solution`). It starts the stack from scratch, so it first removes this lab's containers and volumes, then times `up --wait`, checks the published ports, the networks and a booking round trip, and times the worker's stop.
+    verify: |
+      From the lab folder run `./verify.sh` (or `.\verify.ps1` from PowerShell on Windows, which runs the same script inside WSL). CI runs `./verify.sh solution` on Ubuntu 24.04. Each check prints one line, and the last line is `PASS` or `FAIL`:
+
+      ```text
+      PASS: compose.yaml has no obsolete top-level version
+      PASS: profiles core and obs are defined
+      PASS: the core profile runs all six SeatSaathi services
+      PASS: every core service has a healthcheck
+      PASS: no booking-api setting points at localhost
+      PASS: ticket-pdf-worker runs without a shell wrapper and does not ignore SIGTERM
+      PASS: ticket-pdf-worker keeps its tickets on a named volume
+      PASS: SeatSaathi images are present locally
+      PASS: docker compose up --wait: all services healthy in 41 s (limit 90 s)
+      PASS: only web publishes a port (127.0.0.1:8080)
+      PASS: web is published on the loopback address only
+      PASS: postgres is attached only to internal networks (ss-m03_data)
+      PASS: GET /api/seats through web returns 200 (seat-search)
+      PASS: POST /api/bookings through web created SS-BLR-2027-000001
+      PASS: GET /api/bookings/SS-BLR-2027-000001 returns the booking
+      PASS: ticket-pdf-worker can write to /data/tickets
+      PASS: docker compose stop ticket-pdf-worker took 612 ms (limit 5000 ms), exit code 0
+      PASS
+      ```
+
+      `expected-output.txt` has the same run, plus the three `FAIL` lines the untouched starter produces. Timings, the worker's exit code (0 or 143) and the booking ID vary.
+    failures:
+      - symptom: "`up --wait` fails at once with `No such image: localhost:5001/seatsaathi/…`."
+        cause: "The images were never built, and `pull_policy: never` stops Compose from trying a registry."
+        fix: "Run `../apps/build-images.sh --no-push` from the lab folder and check `docker image ls 'localhost:5001/seatsaathi/*'` before starting the stack again."
+      - symptom: "`Bind for 127.0.0.1:8080 failed: port is already allocated`."
+        cause: "Another container or a host process already listens on port 8080, often a stack left running from an earlier lab."
+        fix: "Find it with `docker ps --filter publish=8080` and stop it, or set `WEB_PORT=18080` in `work/.env` and use that port in the `curl` commands."
+      - symptom: "The worker still takes 10 seconds to stop after you removed `SS_IGNORE_SIGTERM`."
+        cause: "The `entrypoint:` override is still there, so `/bin/sh` is PID 1 and never passes `SIGTERM` on, or the container was not recreated after the edit."
+        fix: "Delete the override, run `docker compose up -d --wait ticket-pdf-worker`, and confirm with `docker compose top ticket-pdf-worker` that PID 1 is `docker-init` running the worker directly."
+    cleanup: |
+      ```bash
+      cd ~/seatsaathi-course/labs/m03-compose
+      ./cleanup.sh
+      docker system df
+      ```
+
+      `cleanup.sh` removes the `ss-m03` project's containers, networks and volumes for every profile, and deletes `work/`, using a helper container for any root-owned files. It keeps the SeatSaathi images, because later labs reuse them. Everything runs locally, so there is no cloud cost; the cost is disk space, which `docker system df` shows.
+    reflection: "Which of the three faults would Kubernetes have caught or prevented for you, and which would have hurt in exactly the same way after the move?"
+quiz:
+  - id: q3.01
+    type: single
+    topic: l3.1
+    q: "After a deploy, `docker inspect booking-api` shows `ExitCode: 137` and `OOMKilled: false`. What is the most likely cause?"
+    options:
+      - {text: "It ignored SIGTERM, so `docker stop` sent SIGKILL when the 10-second timeout ran out", correct: true, why: "137 is 128 + 9 (SIGKILL). With `OOMKilled: false` the kill did not come from the OOM killer, and the stop timeout is the usual source."}
+      - {text: "Its memory limit was too low", correct: false, why: "An OOM kill also gives 137, but Docker would then report `OOMKilled: true`."}
+      - {text: "The JVM exited normally after a graceful shutdown", correct: false, why: "A clean exit after SIGTERM gives 0 or 143, never 137."}
+      - {text: "Its healthcheck failed, so Docker restarted it", correct: false, why: "Plain Docker never acts on health status, and a health failure does not produce an exit code."}
+  - id: q3.02
+    type: multi
+    topic: l3.1
+    q: "Which `docker run` flags make SeatSaathi's containers safer without changing their images? (Choose all that apply.)"
+    options:
+      - {text: "`--cap-drop ALL`", correct: true, why: "Services that listen on 8080 as a non-root user need no capabilities at all."}
+      - {text: "`--security-opt no-new-privileges`", correct: true, why: "Setuid programs and file capabilities can no longer raise the process's privileges."}
+      - {text: "`--read-only --tmpfs /tmp`", correct: true, why: "Unexpected writes fail loudly, and scratch files stay in a small RAM-backed folder."}
+      - {text: "`--privileged`", correct: false, why: "It removes most protections at once; it is effectively root on the host."}
+      - {text: "`--security-opt seccomp=unconfined`", correct: false, why: "It switches the system-call filter off, which weakens the container."}
+      - {text: "`--network host`", correct: false, why: "It removes network isolation and exposes every port the application binds."}
+  - id: q3.03
+    type: match
+    topic: l3.1
+    q: "Match each `docker run` flag to the cgroup v2 file it sets."
+    pairs:
+      - ["`--memory`", "`memory.max`"]
+      - ["`--cpus`", "`cpu.max`"]
+      - ["`--pids-limit`", "`pids.max`"]
+      - ["`--cpu-shares`", "`cpu.weight`"]
+    explain: |
+      Docker passes each limit to runc, which writes it into the container's cgroup directory. `--cpu-shares` is converted from the old cgroup v1 scale to `cpu.weight`, a relative weight that only matters when CPUs are busy.
+  - id: q3.04
+    type: single
+    topic: l3.1
+    q: "A monitoring container mounts `/var/run/docker.sock:/var/run/docker.sock:ro`. Which statement is true?"
+    options:
+      - {text: "It can still create a privileged container with the host's `/` mounted, because `:ro` does not stop API calls through the socket", correct: true, why: "A read-only mount only stops the socket file being replaced; connecting and sending requests still works."}
+      - {text: "`:ro` makes the Docker API read-only", correct: false, why: "The API has no read-only mode; the mount option applies to the file, not to the protocol."}
+      - {text: "It is safe as long as the container runs as a non-root user", correct: false, why: "Any user who can open the socket gets the whole API."}
+      - {text: "It can only list containers", correct: false, why: "The socket exposes every endpoint, including create, start and exec."}
+  - id: q3.05
+    type: single
+    topic: l3.2
+    q: "`web` and `booking-api` were started with plain `docker run` and no `--network`. `web` cannot resolve the name `booking-api`. Why?"
+    options:
+      - {text: "Both are on the default bridge, which has no embedded DNS server", correct: true, why: "Only user-defined networks give containers the 127.0.0.11 resolver that knows container names."}
+      - {text: "`booking-api` has not published port 8080", correct: false, why: "Publishing is for traffic from outside the host; it has nothing to do with name resolution."}
+      - {text: "The default bridge blocks all traffic between containers", correct: false, why: "Containers on the default bridge can reach each other by IP address."}
+      - {text: "The name must be written as `booking-api.docker.internal`", correct: false, why: "That is not how container names resolve; on a user-defined network the plain name works."}
+  - id: q3.06
+    type: single
+    topic: l3.2
+    q: "On the VM someone ran PostgreSQL with `-p 5432:5432` and then `sudo ufw deny 5432`. Can a laptop on the internet reach PostgreSQL?"
+    options:
+      - {text: "Yes: Docker's NAT rules handle the packet on the forwarding path before ufw's rules see it", correct: true, why: "This is why published ports must be bound to 127.0.0.1 or filtered in `DOCKER-USER`."}
+      - {text: "No, ufw blocks it", correct: false, why: "ufw filters traffic to the host's own sockets; Docker forwards the packet to the container before that."}
+      - {text: "No, Docker binds published ports to 127.0.0.1 by default", correct: false, why: "Without an address, Docker publishes on every host address."}
+      - {text: "Only over IPv6", correct: false, why: "The port is published on IPv4 and IPv6."}
+  - id: q3.07
+    type: multi
+    topic: l3.2
+    q: "Which statements about Docker Engine 29's nftables firewall backend are true? (Choose all that apply.)"
+    options:
+      - {text: "It is experimental and enabled with `\"firewall-backend\": \"nftables\"`", correct: true, why: "Engine 29 introduced it as an experimental option in `daemon.json`."}
+      - {text: "Docker creates the tables `ip docker-bridges` and `ip6 docker-bridges`", correct: true, why: "Those two tables hold Docker's bridge rules with this backend."}
+      - {text: "There is no `DOCKER-USER` chain; you add rules in your own table", correct: true, why: "Your own base chains, with a suitable priority, replace `DOCKER-USER`."}
+      - {text: "It is the default on fresh installs of Engine 29", correct: false, why: "iptables is still the default; the default that changed on fresh installs was the containerd image store."}
+      - {text: "Docker turns on IP forwarding for you, as it does with iptables", correct: false, why: "With nftables Docker does not enable forwarding and reports an error if a network needs it."}
+  - id: q3.08
+    type: single
+    topic: l3.2
+    q: "Which statement about WSL 2's mirrored networking mode is true?"
+    options:
+      - {text: "It needs Windows 11 22H2 or later and lets Windows and WSL reach each other on 127.0.0.1", correct: true, why: "Mirrored mode copies the Windows interfaces into Linux, so localhost works in both directions (IPv4 only)."}
+      - {text: "It is the default networking mode", correct: false, why: "NAT is the default; mirrored mode is set with `networkingMode=mirrored` in `.wslconfig`."}
+      - {text: "It only works with `localhostForwarding=true`", correct: false, why: "That setting is ignored in mirrored mode."}
+      - {text: "It stops other machines on the LAN from reaching WSL", correct: false, why: "It does the opposite: the LAN can reach WSL directly, subject to the Hyper-V firewall."}
+  - id: q3.09
+    type: single
+    topic: l3.3
+    q: "The worker runs as UID 10001 and writes to a bind mount of `./tickets`, which belongs to UID 1000 with mode 755 on the host. What happens, and what is the cleanest fix on the VM?"
+    options:
+      - {text: "Writes fail with permission denied; switch to a named volume, which takes the image directory's ownership on first use", correct: true, why: "A bind mount keeps the host's owner and mode, while an empty named volume copies the image's."}
+      - {text: "Writes succeed, because containers run as root", correct: false, why: "This image sets a non-root user, so the kernel checks UID 10001."}
+      - {text: "Run `chmod 777 ./tickets`", correct: false, why: "It works, but it makes the folder writable by every user and process on the VM."}
+      - {text: "Add `--privileged` to the worker", correct: false, why: "It hands over the host to fix a file permission, and the right fix is a volume."}
+  - id: q3.10
+    type: order
+    topic: l3.3
+    q: "Put the steps for a safe backup of the `tickets` volume in order."
+    items:
+      - "Stop or pause the service that writes to the volume"
+      - "Run a helper container that mounts the volume read-only and a host folder"
+      - "Create a tar archive of the volume in the host folder"
+      - "Copy the archive off the VM"
+      - "Restore it into a new volume and check the files"
+    explain: |
+      Quiescing the writer gives a consistent copy, the read-only mount protects the source, and only an archive that has left the VM and been restored once counts as a backup. For PostgreSQL, use `pg_dump` instead of a file copy.
+  - id: q3.11
+    type: single
+    topic: l3.4
+    q: "Where do the values in a Compose project's `.env` file take effect?"
+    options:
+      - {text: "In `${…}` interpolation of the Compose file and in Compose's own settings, such as `COMPOSE_PROFILES`", correct: true, why: "`.env` configures Compose; containers see a value only if `environment:` or `env_file:` passes it on."}
+      - {text: "In every container's environment", correct: false, why: "That is `env_file:`; `.env` is not injected into containers."}
+      - {text: "In the image at build time", correct: false, why: "Build-time values are build arguments, passed explicitly under `build.args`."}
+      - {text: "Nowhere, unless you pass `--env-file .env`", correct: false, why: "Compose loads `.env` from the project folder automatically."}
+  - id: q3.12
+    type: multi
+    topic: l3.4
+    q: "When SeatSaathi moves to Kubernetes, which Compose features have no direct equivalent? (Choose all that apply.)"
+    options:
+      - {text: "`depends_on` start-up ordering", correct: true, why: "Pods start in any order; readiness, retries and init containers replace it."}
+      - {text: "`.env` interpolation", correct: true, why: "`kubectl` does no templating; Kustomize or Helm do that job before applying."}
+      - {text: "`profiles`", correct: true, why: "Optional parts become separate overlays or chart values."}
+      - {text: "`healthcheck`", correct: false, why: "It maps to readiness, liveness and startup probes."}
+      - {text: "Named volumes", correct: false, why: "They map to PersistentVolumeClaims."}
+      - {text: "`restart: unless-stopped`", correct: false, why: "A controller with `restartPolicy: Always` keeps containers running."}
+  - id: q3.13
+    type: text
+    topic: l3.4
+    q: "Which command starts a Compose project and returns only when every service is running and healthy?"
+    answers: ["docker compose up --wait", "/^docker compose up( -d| --detach)? --wait( -d| --detach)?( --wait-timeout \\d+)?$/"]
+    explain: "`docker compose up --wait` (optionally with `--detach` and `--wait-timeout`) exits 0 when all services are running and healthy, and non-zero otherwise."
+  - id: q3.14
+    type: single
+    topic: l3.4
+    q: "In Compose v5, what happens when you run `docker compose build` for a service with a `build:` section?"
+    options:
+      - {text: "Compose writes a Bake definition and runs `docker buildx bake` with it", correct: true, why: "v5 removed the internal builder and delegates builds to Bake; `build --print` shows the definition."}
+      - {text: "Compose's internal BuildKit builder builds it", correct: false, why: "That builder was removed in Compose v5.0."}
+      - {text: "The image is built on Docker Hub", correct: false, why: "Builds run on your builder, local or remote, never on Docker Hub by default."}
+      - {text: "Nothing, because Compose v5 cannot build images", correct: false, why: "It still builds; it just hands the work to Bake."}
+  - id: q3.15
+    type: match
+    topic: l3.4
+    q: "Match each Compose feature to what replaces it in Kubernetes."
+    pairs:
+      - ["`healthcheck`", "readiness, liveness and startup probes"]
+      - ["named volume", "PersistentVolumeClaim"]
+      - ["published port", "Service, then Gateway and HTTPRoute"]
+      - ["`tmpfs`", "`emptyDir` with `medium: Memory`"]
+      - ["`restart: unless-stopped`", "a controller with `restartPolicy: Always`"]
+    explain: |
+      Most of a Compose file has a Kubernetes counterpart, usually split across more objects. What has none is start-up ordering, client-side interpolation and profiles.
+summary: |
+  - **A container is a process.** `--memory`, `--cpus` and `--pids-limit` become `memory.max`, `cpu.max` and `pids.max`. Over memory means an OOM kill (137, `OOMKilled: true`), over CPU means throttling, over PIDs means failed forks and threads.
+  - **PID 1 must handle SIGTERM.** `docker stop` waits 10 seconds, then sends SIGKILL. `--init` forwards signals and reaps zombies, but the program still needs a handler. Restart policies react only to exits, never to `unhealthy`.
+  - **Tighten the defaults.** Docker gives 14 capabilities, seccomp and AppArmor. Add a non-root user, `--cap-drop ALL`, `no-new-privileges` and a read-only root with tmpfs. `--privileged` and a mounted Docker socket are root on the host.
+  - **Use user-defined networks.** They resolve names through 127.0.0.11; the default bridge does not. `internal: true` keeps databases off every route. `--network container:` is the Pod model.
+  - **Publishing is NAT.** A DNAT rule plus `docker-proxy`; it binds every address by default and bypasses `ufw`, so bind to 127.0.0.1. The nftables backend is experimental in Engine 29. On WSL, NAT mode forwards localhost; mirrored mode shares localhost both ways and opens the LAN.
+  - **Storage by ownership.** Empty named volumes copy the image's files and owner; bind mounts keep the host's; tmpfs is RAM and `noexec`. Keep WSL projects on ext4. Back up volumes with a helper container, and databases with their own tools.
+  - **Compose, the right way.** No `version`; healthchecks with sane timings; `depends_on: condition: service_healthy`; `up --wait`; profiles (and `--profile` replaces `COMPOSE_PROFILES`); `.env` is interpolation, not container environment; `include` across teams; `develop.watch` for dev; v5 builds go through Bake.
+  - **Kubernetes keeps most of it and drops three things.** Probes replace healthchecks, Services replace ports, PVCs replace volumes, NetworkPolicies replace networks. Start-up ordering, interpolation and profiles have no equivalent.
+cheatsheet: |
+  ### Run, inspect, stop
+
+  ```bash
+  docker run -d --name booking-api --memory 1g --cpus 1 --pids-limit 512 \
+    --user 10001:10001 --cap-drop ALL --security-opt no-new-privileges \
+    --read-only --tmpfs /tmp:size=64m --init --restart unless-stopped \
+    localhost:5001/seatsaathi/booking-api:2.3.0
+  docker logs -f --tail 100 booking-api
+  docker exec -it booking-api sh
+  docker inspect -f '{{.State.ExitCode}} {{.State.OOMKilled}} {{.RestartCount}}' booking-api
+  docker stats --no-stream
+  docker events --since 10m --filter event=oom
+  docker stop -t 30 booking-api
+  ```
+
+  | Exit code | Meaning |
+  |---|---|
+  | 0 | clean exit |
+  | 137 | SIGKILL: stop timeout, `docker kill` or OOM (check `OOMKilled`) |
+  | 143 | ended by SIGTERM |
+  | 125 / 126 / 127 | Docker failed / command not executable / command not found |
+
+  | Flag | cgroup v2 file or effect |
+  |---|---|
+  | `--memory` | `memory.max` |
+  | `--cpus` | `cpu.max` (quota period) |
+  | `--pids-limit` | `pids.max` (threads count too) |
+  | `--cap-drop ALL` | `CapEff` and `CapBnd` become 0 |
+  | `--security-opt no-new-privileges` | `NoNewPrivs: 1` |
+  | `--read-only` + `--tmpfs /tmp` | read-only root, RAM `/tmp` (`noexec` by default) |
+
+  ### Networks
+
+  ```bash
+  docker network create ss-net
+  docker network create --internal ss-data
+  docker run -d --network ss-net -p 127.0.0.1:8080:8080 IMAGE
+  docker port web
+  docker run --rm -it --network container:web --pid container:web nicolaka/netshoot:v0.17
+  docker info --format '{{json .FirewallBackend}}'
+  sudo iptables -t nat -S DOCKER
+  ```
+
+  ```ini
+  # %UserProfile%\.wslconfig  (then: wsl --shutdown)
+  [wsl2]
+  networkingMode=mirrored
+  ```
+
+  ### Storage and debugging
+
+  ```bash
+  docker volume create tickets && docker volume inspect tickets
+  docker run --rm -v tickets:/data:ro -v "$PWD":/backup busybox:1.37 tar czf /backup/tickets.tgz -C /data .
+  docker run --rm -v tickets-restored:/data -v "$PWD":/backup:ro busybox:1.37 tar xzf /backup/tickets.tgz -C /data
+  docker cp web:/etc/nginx/nginx.conf ./nginx.conf
+  docker diff web
+  docker system df -v
+  ```
+
+  ### Compose
+
+  ```bash
+  docker compose up --wait --wait-timeout 90
+  docker compose --profile core --profile obs up --wait
+  docker compose ps --format json | jq -s 'flatten'
+  docker compose logs -f --tail 50 booking-api
+  docker compose exec -T postgres psql -U seatsaathi -c 'select 1'
+  docker compose top ticket-pdf-worker
+  docker compose config --services
+  docker compose config --profiles
+  docker compose build --print
+  docker compose stop -t 20 ticket-pdf-worker
+  docker compose down
+  docker compose down --volumes
+  ```
+
+  `down` keeps named volumes; `down --volumes` deletes them, which on a VM means data loss.
+
+  | Field | Use |
+  |---|---|
+  | `depends_on: {db: {condition: service_healthy}}` | start only after `db` is healthy (`service_started`, `service_completed_successfully`) |
+  | `healthcheck: {test, interval, timeout, retries, start_period, start_interval}` | defaults 30 s, 30 s, 3, 0 s, 5 s |
+  | `profiles: [obs]` | optional service; `--profile` replaces `COMPOSE_PROFILES` |
+  | `networks: {data: {internal: true}}` | no route out, no publishing |
+  | `ports: ["127.0.0.1:8080:8080"]` | publish on loopback only |
+  | `volumes: [pgdata:/var/lib/postgresql/data]` | named volume |
+  | `read_only`, `tmpfs`, `cap_drop`, `security_opt`, `user`, `init` | the `docker run` hardening flags |
+  | `deploy.resources.limits: {cpus, memory}` | cgroup limits |
+  | `stop_grace_period`, `stop_signal`, `restart` | shutdown timeout, signal, restart policy |
+  | `${VAR:-default}`, `${VAR:?error}`, `$$` | interpolation from the shell or `.env`; a literal `$` |
+  | `include: [obs/compose.yaml]` | add another team's model |
+  | `develop: {watch: [{action: sync, path, target}]}` | live sync for services with `build:` |
+refs:
+  - {title: "Docker docs: Running containers", url: "https://docs.docker.com/engine/containers/run/"}
+  - {title: "Docker docs: Packet filtering and firewalls", url: "https://docs.docker.com/engine/network/packet-filtering-firewalls/"}
+  - {title: "Docker docs: Storage", url: "https://docs.docker.com/engine/storage/"}
+  - {title: "Docker docs: Docker Compose", url: "https://docs.docker.com/compose/"}
+  - {title: "The Compose Specification", url: "https://github.com/compose-spec/compose-spec/blob/main/spec.md"}

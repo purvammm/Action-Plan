@@ -1,0 +1,68 @@
+# kind config for lab05 "Trace one kubectl apply".
+# The course's default ss-local cluster (labs/infra/kind-ss-local.yaml: one
+# control plane, two workers, nftables, zone labels, NodePort mappings and
+# local-registry support) plus API server auditing on the control-plane node.
+#
+# Create the cluster with ./start-cluster.sh. kind resolves a relative
+# extraMounts hostPath from the directory you run it in, so the script writes a
+# copy of this file with the absolute path of ./audit before calling kind.
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+name: ss-local
+networking:
+  kubeProxyMode: nftables              # explicit, never the default
+containerdConfigPatches:
+  # Let containerd read per-registry settings from /etc/containerd/certs.d, where
+  # kind-up.sh writes the localhost:5001 mirror. Node images from kind 0.27 on
+  # already do this; the patch keeps older images working the same way.
+  - |-
+    [plugins."io.containerd.grpc.v1.cri".registry]
+      config_path = "/etc/containerd/certs.d"
+nodes:
+  - role: control-plane
+    image: kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
+    labels:
+      topology.kubernetes.io/zone: ap-south-1a
+    extraPortMappings:
+      - {containerPort: 30080, hostPort: 30080, listenAddress: "127.0.0.1", protocol: TCP}
+      - {containerPort: 30443, hostPort: 30443, listenAddress: "127.0.0.1", protocol: TCP}
+    extraMounts:
+      # This lab's audit folder on your machine -> /etc/kubernetes/audit on the node.
+      - hostPath: ./audit
+        containerPath: /etc/kubernetes/audit
+        readOnly: true
+    kubeadmConfigPatches:
+      # kind 0.33 generates kubeadm v1beta4 for Kubernetes 1.36 and later, where
+      # extraArgs is a list of name/value pairs; kind merges this list with its own.
+      - |
+        apiVersion: kubeadm.k8s.io/v1beta4
+        kind: ClusterConfiguration
+        apiServer:
+          extraArgs:
+            - name: audit-policy-file
+              value: /etc/kubernetes/audit/audit-policy.yaml
+            - name: audit-log-path
+              value: /var/log/kubernetes/audit/kube-apiserver-audit.log
+            - name: audit-log-maxsize          # MB per file before rotation
+              value: "50"
+            - name: audit-log-maxbackup        # rotated files to keep
+              value: "2"
+          extraVolumes:                        # host paths on the node -> API server Pod
+            - name: audit-policy
+              hostPath: /etc/kubernetes/audit
+              mountPath: /etc/kubernetes/audit
+              readOnly: true
+              pathType: Directory
+            - name: audit-logs
+              hostPath: /var/log/kubernetes/audit
+              mountPath: /var/log/kubernetes/audit
+              readOnly: false
+              pathType: DirectoryOrCreate
+  - role: worker
+    image: kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
+    labels:
+      topology.kubernetes.io/zone: ap-south-1b
+  - role: worker
+    image: kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
+    labels:
+      topology.kubernetes.io/zone: ap-south-1c
