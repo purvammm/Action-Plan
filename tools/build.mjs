@@ -342,13 +342,13 @@ async function main() {
     sessions,
     totals: { sessions: sessions.length, minutes: totalMin, lessons: modules.reduce((a, m) => a + m.lessons.length, 0), labs: modules.reduce((a, m) => a + m.labs.length, 0) },
     interview: interview.map((q) => ({ ...q, answer: B(q.answer), why: B(q.why), followUps: q.followUps.map((f) => ({ q: f.q, a: B(f.a) })) })),
-    drills: drills ? renderDeep(drills) : null,
-    certs: certs ? { ...renderDeep({ ...certs, practice: undefined }), practice: (certs.practice || []).map(renderQuestion) } : null,
+    drills: drills ? renderDeep(drills, 'drills') : null,
+    certs: certs ? { ...renderDeep({ ...certs, practice: undefined }, 'certs'), practice: (certs.practice || []).map(renderQuestion) } : null,
     glossary: glossary.map((g) => ({ ...g, def: B(g.def) })),
     cheatsheets: [...modules.flatMap((m) => m.cheatsheets), ...extraSheets.map((c) => ({ ...c, intro: B(c.intro), sections: c.sections.map((s) => ({ title: s.title, md: B(s.md) })) }))],
-    pages: renderDeep(pages),
+    pages: renderDeep(pages, 'pages'),
     sources: sources || { versions: [], sources: [] },
-    projects: renderDeep(projects),
+    projects: renderDeep(projects, 'projects'),
     recordings,
   };
 
@@ -362,13 +362,18 @@ async function main() {
   if (CHECK || (PARTIAL && !DEV)) return;
 
   // bundle
-  const css = fs.readFileSync(path.join(ROOT, 'src/styles.css'), 'utf8');
+  // src/styles.css (foundation) followed by src/styles/*.css (one file per screen area).
+  const css = [path.join('src', 'styles.css'), ...listDir('src/styles', /\.css$/)]
+    .map((f) => `/* ---- ${f} */\n` + fs.readFileSync(path.join(ROOT, f), 'utf8'))
+    .join('\n');
   const js = [...listDir('src/app', /\.js$/), ...listDir('src/widgets', /\.js$/)].map((f) => `// ---- ${f}\n` + fs.readFileSync(path.join(ROOT, f), 'utf8')).join('\n');
   const appJs = `(function(){'use strict';\n${js}\n})();`;
   const json = JSON.stringify(data);
   const gz = zlib.gzipSync(Buffer.from(json, 'utf8'), { level: 9 });
   const dataTag = `<script type="application/octet-stream" id="course-data" data-encoding="gzip-base64">${gz.toString('base64')}</script>`;
-  const hash = crypto.createHash('sha256').update(appJs, 'utf8').digest('base64');
+  // The CSP hash must cover the exact text between <script> and </script>.
+  const scriptText = appJs.replace(/<\/script/gi, '<\\/script');
+  const hash = crypto.createHash('sha256').update(scriptText, 'utf8').digest('base64');
   const csp = [
     "default-src 'none'",
     `script-src 'sha256-${hash}'`,
@@ -391,8 +396,7 @@ async function main() {
   fill('{{CSP}}', csp);
   fill('/*{{CSS}}*/', css);
   fill('<!--{{DATA}}-->', dataTag);
-  fill('/*{{APP}}*/', appJs.replace(/<\/script/gi, '<\\/script'));
-  if (/<\\\/script/i.test(appJs)) throw new Error('app JS contains </script>');
+  fill('/*{{APP}}*/', scriptText);
   fs.writeFileSync(OUT, html);
   const size = fs.statSync(OUT).size;
   fs.mkdirSync(path.join(ROOT, 'dist'), { recursive: true });
@@ -404,16 +408,26 @@ async function main() {
   }
 }
 
-// Render block Markdown in generic objects: keys listed in MD_KEYS.
-const MD_KEYS = new Set(['md', 'body', 'brief', 'model', 'answer', 'why', 'intro', 'problem', 'features', 'publish', 'notes', 'desc', 'rootCause', 'debrief', 'hints', 'twoExample', 'fourExample', 'text', 'summary', 'details', 'how', 'description']);
-function renderDeep(v, key = '') {
-  if (Array.isArray(v)) return v.map((x) => renderDeep(x, key));
-  if (v && typeof v === 'object') {
-    const o = {};
-    for (const [k, x] of Object.entries(v)) o[k] = typeof x === 'string' && MD_KEYS.has(k) ? B(x) : renderDeep(x, k);
-    return o;
-  }
-  return v;
+// Render block Markdown in generic objects. Each data file has its own set of
+// Markdown keys (see the briefs for the shapes); everything else stays raw.
+const MD_KEYS = {
+  drills: new Set(['situation', 'hints', 'rootCause', 'fix', 'debrief', 'brief', 'model', 'intro', 'scale', 'desc', 'two', 'four', 'guidance', 'prompt', 'template', 'example']),
+  certs: new Set(['intro', 'format', 'price', 'status', 'advice']),
+  pages: new Set(['intro', 'change', 'before', 'after', 'what', 'evidence', 'md', 'body']),
+  projects: new Set(['problem', 'features', 'publish', '1', '2', '3', '4']),
+};
+function renderDeep(v, kind) {
+  const keys = MD_KEYS[kind];
+  const walk = (x) => {
+    if (Array.isArray(x)) return x.map(walk);
+    if (x && typeof x === 'object') {
+      const o = {};
+      for (const [k, y] of Object.entries(x)) o[k] = typeof y === 'string' && keys.has(k) ? B(y) : walk(y);
+      return o;
+    }
+    return x;
+  };
+  return walk(v);
 }
 
 main().catch((e) => {

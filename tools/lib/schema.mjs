@@ -365,7 +365,10 @@ export function checkModule(rep, mod, ctx) {
     if (!isStr(c.id) || !isStr(c.title)) rep.err(`${where}.closing`, 'needs id and title');
     if (ctx.ids.has(c.id)) rep.err(where, `duplicate id ${c.id}`);
     ctx.ids.add(c.id);
-    if (!(c.minutes >= 45 && c.minutes <= 60)) rep.err(`${where}.closing`, 'minutes must be 45-60');
+    // Reviews are normal 60-minute sessions. Checkpoints may run longer: the M4
+    // practical alone is 45 minutes and the final checkpoint holds a 60-minute mock.
+    const maxMin = c.type === 'checkpoint' ? 90 : 60;
+    if (!(c.minutes >= 45 && c.minutes <= maxMin)) rep.err(`${where}.closing`, `minutes must be 45-${maxMin}`);
     if (!Array.isArray(c.steps) || c.steps.length < 3) rep.err(`${where}.closing`, 'needs steps');
     else {
       const sum = c.steps.reduce((a, s) => a + (s.minutes || 0), 0);

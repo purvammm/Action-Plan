@@ -29,6 +29,10 @@ export KAFKA_HOME="$COURSE_CACHE/kafka"
 export VALKEY_HOME="$COURSE_CACHE/valkey"
 export K6_HOME="$COURSE_CACHE/k6"
 export KEYCLOAK_HOME="$COURSE_CACHE/keycloak"
+# Gradle 9.9.4 distribution (the installed Gradle 8.14 cannot run Kotlin DSL on Java 25).
+# Copy wrapper files from $COURSE_CACHE/gradle-warmup (gradlew, gradlew.bat, gradle/wrapper/).
+export GRADLE9_HOME="$COURSE_CACHE/gradle-9.9.4"
+export JDK27_HOME="$COURSE_CACHE/jdk27"
 _rr_here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 export PATH="$_rr_here/bin:$PGHOME/bin:$KAFKA_HOME/bin:$VALKEY_HOME/bin:$K6_HOME:$PATH"
 # Playwright browsers live in ~/.cache/ms-playwright, which is writable here.
