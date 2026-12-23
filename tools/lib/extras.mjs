@@ -20,7 +20,7 @@ export const INTERVIEW_CATS = {
   ops: { name: 'Cluster operations and managed Kubernetes', count: 10 },
 };
 export const CHEATSHEET_IDS = ['cs-linux', 'cs-dockerfile', 'cs-docker-compose', 'cs-kubectl', 'cs-pod-fields', 'cs-probes', 'cs-services', 'cs-gateway', 'cs-netpol', 'cs-storage', 'cs-scheduling', 'cs-autoscalers', 'cs-rbac', 'cs-pod-security', 'cs-helm-kustomize', 'cs-troubleshooting', 'cs-kubeadm-etcd', 'cs-exam-day'];
-export const PAGE_IDS = ['version-matrix', 'changes-2026', 'ingress-migration', 'flowcharts', 'gallery'];
+export const PAGE_IDS = ['setup', 'version-matrix', 'changes-2026', 'ingress-migration', 'flowcharts', 'gallery'];
 const TYPES = ['concept', 'scenario', 'yaml', 'command', 'design', 'behavioural'];
 const isUrl = (u) => /^https:\/\/\S+$/.test(String(u || ''));
 

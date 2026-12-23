@@ -20,9 +20,9 @@ export const DOMAINS = {
   'CKAD-NET': { exam: 'CKAD', name: 'Services and Networking', weight: 20 },
   'CKAD-OBS': { exam: 'CKAD', name: 'Application Observability and Maintenance', weight: 15 },
 };
-export const RUN_ENVS = ['kwok', 'tools', 'kind', 'docker', 'host', 'none'];
+export const RUN_ENVS = ['kwok', 'tools', 'kind', 'docker', 'host', 'kubeadm', 'none'];
 export const LOCAL_ENVS = ['kwok', 'tools'];
-export const CI_ENVS = ['kind', 'docker', 'host'];
+export const CI_ENVS = ['kind', 'docker', 'host', 'kubeadm'];
 
 const readYaml = (p) => {
   try {
@@ -31,15 +31,19 @@ const readYaml = (p) => {
     throw new Error(`YAML error in ${p.replace(ROOT + '/', '')}: ${e.message}`);
   }
 };
-const optYaml = (p) => (existsSync(p) ? readYaml(p) : null);
+// One broken file must not stop everyone else's build: errors are collected in loadErrors.
+const loadErrors = [];
+const safeYaml = (p) => { try { return readYaml(p); } catch (e) { loadErrors.push({ file: p.replace(ROOT + '/', ''), msg: e.message }); return null; } };
+const optYaml = (p) => (existsSync(p) ? safeYaml(p) : null);
 
 export function loadAll() {
+  loadErrors.length = 0;
   const course = readYaml(join(CONTENT, 'course.yaml'));
   const modules = {};
   const mdir = join(CONTENT, 'modules');
   if (existsSync(mdir)) {
     for (const f of readdirSync(mdir).filter((f) => /^m\d\d\.yaml$/.test(f)).sort()) {
-      const m = readYaml(join(mdir, f));
+      const m = safeYaml(join(mdir, f));
       if (m) modules[basename(f, '.yaml')] = m;
     }
   }
@@ -47,10 +51,11 @@ export function loadAll() {
     const p = join(CONTENT, d);
     if (!existsSync(p)) return {};
     const out = {};
-    for (const f of readdirSync(p).filter((f) => f.endsWith('.yaml')).sort()) out[basename(f, '.yaml')] = readYaml(join(p, f));
+    for (const f of readdirSync(p).filter((f) => f.endsWith('.yaml')).sort()) { const y = safeYaml(join(p, f)); if (y) out[basename(f, '.yaml')] = y; }
     return out;
   };
   return {
+    loadErrors: loadErrors.slice(),
     course,
     modules,
     versions: optYaml(join(CONTENT, 'versions.yaml')),
@@ -271,6 +276,7 @@ export function validateAll(all, { only } = {}) {
   const errs = [];
   const warn = [];
   const { course, modules } = all;
+  for (const le of all.loadErrors || []) if (!only || le.file.includes(`/${only}.yaml`)) errs.push(`${le.file}: ${le.msg}`); else warn.push(`${le.file} has a YAML error (owned by someone else)`);
   const plan = planItems(course);
   const allLessonIds = new Set(plan.filter((s) => s.kind === 'lesson').flatMap((s) => s.refs));
   const ctx = { ids: new Set(), lessonIds: allLessonIds, allLessonIds, diagramIds: new Set() };

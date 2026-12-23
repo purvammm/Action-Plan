@@ -113,7 +113,7 @@ example:
   intro: |                    # md shown before the example
   tabs:                       # one or more; tabs appear only when there are 2+
     - label: "Apply and watch"  # required when there are 2+ tabs
-      run: kwok               # kwok | tools | kind | docker | host | none
+      run: kwok               # kwok | tools | kind | docker | host | kubeadm | none
       nodes: kind             # kwok only: kind (default) | none | list (see below)
       metrics: false          # kwok only: start metrics-server (simulated usage)
       setup: |                # optional hidden bash run first (not shown on the page)
@@ -143,9 +143,10 @@ Environments:
 | `kind` | GitHub Actions runner (Ubuntu 24.04), kind 0.33 cluster `ss-local` on Kubernetes **1.37.0** with three nodes, SeatSaathi images loaded | Real containers: logs, exec, probes, OOMKilled, DNS, Services, NetworkPolicy, node files (`docker exec ss-local-worker …`) |
 | `docker` | Same runner with Docker Engine 29.10, Compose 5.8, buildx 0.39 | Builds, image sizes and history, Compose, container runtime flags |
 | `host` | Same runner, root shell | Linux primitives: `unshare`, `nsenter`, cgroup files, overlayfs, `/proc` |
+| `kubeadm` | Same runner, root shell, with a fresh single-node kubeadm cluster (Kubernetes 1.37.4, containerd 2.x, Calico) created before each example by `labs/infra/ci-kubeadm-up.sh` | `kubeadm` phases, `upgrade plan`, certificates, etcd snapshot and restore, static Pod manifests in `/etc/kubernetes/manifests`, `crictl`, `journalctl -u kubelet` |
 | `none` | Not executed | Only when nothing can run it (cloud consoles, Windows-only steps, multi-VM kubeadm). Provide `out:` per step; the page labels it **Illustrative (not run)** |
 
-`kind`, `docker` and `host` examples run in CI (`.github/workflows/record.yml`); write commands that are deterministic and finish in under 2 minutes. Keep prose independent of values that change between runs (hashes, ages, IPs).
+`kind`, `docker`, `host` and `kubeadm` examples run in CI (`.github/workflows/record.yml`); write commands that are deterministic and finish in under 2 minutes. Keep prose independent of values that change between runs (hashes, ages, IPs).
 
 Custom KWOK nodes for scheduling examples:
 
@@ -154,6 +155,10 @@ nodes:
   - {name: ss-local-worker, cpu: "4", memory: 8Gi, labels: {pool: general, topology.kubernetes.io/zone: ap-south-1a}}
   - {name: ss-pay-1, cpu: "4", memory: 8Gi, labels: {pool: payments}, taints: [{key: dedicated, value: payments, effect: NoSchedule}]}
 ```
+
+Every example's script gets `SS_WORK` (its working directory, shown as `~/seatsaathi` in output) and `SS_REPO` (the repository root, shown as `~/seatsaathi-course`), so it can use files such as `$SS_REPO/labs/apps/booking-api`.
+
+The CI `kind` cluster: kind 0.33 with `kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5`, one control plane and two workers named as in SCENARIO.md, `kubeProxyMode: nftables`, kindnet (enforces NetworkPolicy), StorageClass `standard` (local-path), metrics-server installed, and the SeatSaathi images pushed to the local registry `localhost:5001`. Before each example every non-system namespace is deleted. The CI `docker` environment has Docker Engine 29.10, buildx, Compose 5.8, hadolint, syft, grype, cosign and Trivy 0.77 (checksum- and signature-verified); containers, networks and volumes are removed before each example (images are kept).
 
 Run your examples locally while writing: `node tools/examples.mjs run --lesson l6.2` (kwok and tools environments). The output appears in `research/recordings/examples/l6.2.*.json` and in the built page.
 
@@ -353,3 +358,121 @@ walkthrough:
   prompt: |           # md: what to explain aloud (spoken troubleshooting walk-through)
   points: ["…"]       # what a strong answer covers
 ```
+
+## Interview bank `interview/questions-a.yaml`, `interview/questions-b.yaml`
+
+```yaml
+questions:
+  - id: iq-arch-01                # iq-<cat>-NN
+    cat: arch                     # linux | docker | supply | arch | workloads | net | config | sched | security | packaging | troubleshoot | ops
+    must: 9                       # the must-include number (1–37) from brief A10, if this is one
+    q: "Walk me through what happens after kubectl apply -f deployment.yaml."
+    type: scenario                # concept | scenario | yaml | command | design | behavioural
+    difficulty: medium            # easy | medium | hard
+    freq: high                    # high | medium | low: how often it is asked
+    freqNote: "Asked in most platform screens in 2026 reports"   # short basis for freq
+    modules: [m05]
+    answer: |                     # md model answer, the way a strong candidate says it (with commands/YAML where useful)
+    why: |                        # md: why this answer works (what the interviewer is checking)
+    followUps:                    # exactly 2
+      - {q: "…", a: "…"}
+      - {q: "…", a: "…"}
+```
+
+## Interview practice `interview/practice.yaml`
+
+```yaml
+drills:          # 10 timed scenario drills (10 minutes each; root cause revealed afterwards)
+  - {id: sd-registry-move, title: "…", minutes: 10, prompt: "md", clues: ["first hint", "second hint", "third hint"], rootCause: "md", fix: "md", talkTrack: "md: how to talk through it aloud"}
+designs:         # 5 design and coding exercises
+  - {id: de-dockerfile-review, title: "…", minutes: 10, brief: "md", starter: "optional code", model: "md", rubric: ["what a strong answer includes", "…"]}
+mocks:           # 4 mock formats from brief A10
+  - {id: screening, title: "Screening", minutes: 30, structure: "md", sections: [{title: "…", minutes: 10, pick: {cats: [arch, workloads], types: [concept], count: 4}}]}
+rubric:
+  dimensions:    # exactly 5: correctness, method, depth, tradeoffs, communication
+    - {id: correctness, name: "Correctness", levels: {1: "…", 2: "…", 3: "…", 4: "…"}}
+  examples:      # written examples of a 2 and a 4
+    - {score: 2, question: "…", answer: "md", why: "md"}
+    - {score: 4, question: "…", answer: "md", why: "md"}
+  readiness: "A mean of 3 or more on the troubleshooting and design mocks suggests readiness for platform interviews."
+star:            # 4+ behavioural STAR prompts tied to the projects
+  - {id: star-incident, theme: "Incident", project: P4, prompt: "md", hints: ["Situation: …", "Task: …", "Action: …", "Result: …"]}
+certs: |         # md: CKA/CKAD/CKS guidance (price, version, format, when to book, buy only from the Linux Foundation)
+```
+
+## Glossary `glossary.yaml`
+
+```yaml
+terms:
+  - {term: "EndpointSlice", def: "One-paragraph definition (md inline).", module: m08, aliases: ["endpoint slice"]}   # aliases include US spellings for search (for example "behavior")
+```
+
+## Cheat sheets `cheatsheets.yaml`
+
+```yaml
+sheets:
+  - id: cs-kubectl                # ids listed in tools/lib/extras.mjs CHEATSHEET_IDS
+    title: "kubectl: generators, JSONPath and debugging"
+    modules: [m05, m14]
+    body: |                       # md: tables and code blocks; printable on A4; commands in ```bash blocks one per line
+```
+
+## Pages `pages/<id>.yaml`
+
+Common fields: `id`, `title`, `intro` (md), `sections: [{title, body (md)}]` (rendered in order), `diagrams: [...]` (place with `{{diagram:id}}` inside a section body).
+
+- `setup`: workstation set-up. `sections` with OS-specific `tabs: [{label: "Windows 11 (WSL 2)", body: md}, {label: "macOS", body: md}, {label: "Linux", body: md}]` where commands differ.
+- `version-matrix`: `rows: [{component, version, role: "taught|exam|lab|tool", checked, source}]` in addition to `versions.yaml`.
+- `changes-2026`: `items: [{title, date, area, body (md), action (md), sources: [{title, url, checked}]}]`.
+- `ingress-migration`: `sections` (staged migration guide with commands and a rollback plan).
+- `flowcharts`: `charts: [{id, title, start: "symptom", diagram: <flow diagram spec>, steps: [{q: "question", yes: "next or fix", no: "next or fix"}]}]` (printable).
+- `gallery`: `manifests: [{id, title, kind, module, description (md), yaml, validated: "how it was validated"}]` (30 items; every one passes `kubeconform -strict` for 1.38 and `kubectl apply --dry-run=server` on the 1.38 API server).
+
+## Projects `projects.yaml`
+
+```yaml
+projects:
+  - id: P1
+    title: "Lean, signed images and a Compose stack"
+    modules: [m02, m03, m04]
+    labs: [lab02, lab03, lab04]
+    problem: |          # md
+    features: |         # md
+    stack: ["Docker Engine 29", "BuildKit", "…"]
+    milestones: [{id: p1-m1, title: "…", lab: lab02, items: ["…"]}]
+    acceptance: ["…"]   # measurable checks from brief A9
+    stretch: ["…"]
+    rubric: [{criterion: "…", levels: {1: "…", 2: "…", 3: "…", 4: "…"}}]
+    readme: |           # raw Markdown README template (shown as code and downloadable)
+    bullets: ["Cut container image size from [X] MB to [Y] MB …"]
+    publish: |          # md: what to publish and where
+```
+
+## Practice exams `exams.yaml`
+
+```yaml
+exams:
+  - id: cka-practice            # and ckad-practice
+    title: "CKA-style practice exam"
+    style: CKA
+    minutes: 120
+    passPercent: 66
+    k8sVersion: "1.37"
+    folder: labs/exams/cka-practice   # setup.sh, grade.sh, solutions/
+    intro: |                    # md; must say "Practice, not real exam questions"
+    setup: |                    # md
+    tasks:                      # exactly 16; points add up to 100 and follow the domain weights
+      - {id: cka-01, n: 1, domain: CKA-TS, points: 7, title: "…", context: "kubectl config use-context kind-ss-local", task: "md", hints: "md", solution: "md", grade: "what grade.sh checks"}
+```
+
+## Drill recordings `research/recordings/drills/<id>.json`
+
+Written by `tools/record/ci-drills.sh` from a real kind cluster:
+
+```json
+{"id": "dr-crashloop-env", "recordedAt": "2026-12-24T10:00:00Z", "env": "kind v0.33.0, Kubernetes v1.37.0",
+ "vars": {"pod:booking-api": "booking-api-6f9c7d8b9-x2x9z"},
+ "outputs": [{"cmd": "kubectl get pods -n seatsaathi-prod", "out": "NAME …"}, {"cmd": "kubectl describe pod booking-api-6f9c7d8b9-x2x9z -n seatsaathi-prod", "out": "…"}]}
+```
+
+In `drills.yaml`, `commands` are templates such as `kubectl describe pod {pod:booking-api} -n seatsaathi-prod`; the recorder resolves `{pod:NAME}` to the real Pod name (stored in `vars`), and the simulator shows and accepts the resolved command.

@@ -2,7 +2,7 @@
 // Example runner: executes every runnable worked example and records its real output.
 //
 //   node tools/examples.mjs list  [--module m06 | --lesson l6.2]
-//   node tools/examples.mjs run   [--module m06 | --lesson l6.2] [--env kwok,tools] [--force] [--jobs 4]
+//   node tools/examples.mjs run   [--module m06 | --lesson l6.2] [--env kwok,tools] [--force] [--jobs 1]
 //   node tools/examples.mjs check [--module m06 | --lesson l6.2] [--env kwok,tools]
 //
 // kwok and tools run here. kind, docker and host run in CI (RECORD_CI=1), see
@@ -25,7 +25,7 @@ const only = { module: opt('--module'), lesson: opt('--lesson') };
 const ciMode = process.env.RECORD_CI === '1';
 const envs = (opt('--env') || (ciMode ? CI_ENVS.join(',') : LOCAL_ENVS.join(','))).split(',');
 const force = args.includes('--force');
-const jobs = Number(opt('--jobs') || (ciMode ? 1 : 4));
+const jobs = Number(opt('--jobs') || 1);
 
 export const ENV_INFO = {
   kwok: 'Real Kubernetes v1.38.0 control plane (kube-apiserver, etcd 3.6.10, kube-controller-manager, kube-scheduler); nodes simulated by KWOK v0.8.0; kubectl v1.38.0',
@@ -71,7 +71,7 @@ function nodesYaml(nodes) {
 
 function script(tab, work) {
   let s = '#!/usr/bin/env bash\nset +e\n';
-  s += `cd ${JSON.stringify(work)}\nexport HOME_SS=${JSON.stringify(work)}\n`;
+  s += `cd ${JSON.stringify(work)}\nexport SS_WORK=${JSON.stringify(work)} SS_REPO=${JSON.stringify(ROOT)}\n`;
   if (tab.setup) s += `{\n${tab.setup}\n} >${JSON.stringify(work + '/.setup.log')} 2>&1 || { echo "@@SETUP-FAILED@@"; cat ${JSON.stringify(work + '/.setup.log')}; }\n`;
   tab.steps.forEach((st, i) => {
     if (st.sleep) s += `sleep ${Number(st.sleep)}\n`;
@@ -111,13 +111,14 @@ async function execTab(ex) {
   else if (tab.run === 'kind') argv = ['bash', '-c', `bash ${JSON.stringify(join(ROOT, 'labs/infra/reset-cluster.sh'))} >/dev/null 2>&1; bash ${JSON.stringify(join(work, 'run.sh'))}`];
   else if (tab.run === 'docker') argv = ['bash', '-c', `bash ${JSON.stringify(join(ROOT, 'labs/infra/reset-docker.sh'))} >/dev/null 2>&1; bash ${JSON.stringify(join(work, 'run.sh'))}`];
   else if (tab.run === 'host') argv = ['sudo', '-E', 'bash', join(work, 'run.sh')];
+  else if (tab.run === 'kubeadm') argv = ['bash', '-c', `sudo -E bash ${JSON.stringify(join(ROOT, 'labs/infra/ci-kubeadm-up.sh'))} >/dev/null 2>&1; sudo -E bash ${JSON.stringify(join(work, 'run.sh'))}`];
   const t0 = Date.now();
   const r = await run(argv, { cwd: dir, env }, 300000);
   const raw = strip(r.out);
   const steps = [];
   const re = /@@STEP (\d+)@@\n([\s\S]*?)@@EXIT \1 (\d+)@@/g;
   let m;
-  while ((m = re.exec(raw))) steps[Number(m[1])] = { cmd: tab.steps[Number(m[1])].cmd, out: m[2].replace(/\n$/, '').split(dir).join('~/seatsaathi'), exit: Number(m[3]) };
+  while ((m = re.exec(raw))) steps[Number(m[1])] = { cmd: tab.steps[Number(m[1])].cmd, out: m[2].replace(/\n$/, '').split(dir).join('~/seatsaathi').split(ROOT).join('~/seatsaathi-course'), exit: Number(m[3]) };
   rmSync(work, { recursive: true, force: true });
   const ok = steps.length === tab.steps.length && steps.every(Boolean) && !raw.includes('@@SETUP-FAILED@@');
   return {

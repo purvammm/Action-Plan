@@ -35,6 +35,7 @@ const RUN_LABEL = {
   kind: 'Recorded from a real run · kind cluster, Kubernetes 1.37',
   docker: 'Recorded from a real run · Docker Engine 29',
   host: 'Recorded from a real run · Ubuntu 24.04 host',
+  kubeadm: 'Recorded from a real run · single-node kubeadm cluster',
   none: 'Illustrative (not run)',
 };
 
