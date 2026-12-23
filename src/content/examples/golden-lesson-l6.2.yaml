@@ -1,0 +1,344 @@
+# GOLDEN LESSON: the quality bar for every lesson in the course.
+# The module author for M6 copies this lesson into modules/m06.yaml as l6.2.
+id: l6.2
+n: "6.2"
+title: "Probes, hooks and graceful shutdown"
+minutes: 60
+label: Core
+prereqs: [l6.1]
+domains: [CKAD-OBS, CKA-WS]
+keywords: [startupProbe, readinessProbe, livenessProbe, preStop, terminationGracePeriodSeconds, SIGTERM, actuator, "probe groups", "graceful shutdown"]
+
+simple: |
+  Kubernetes cannot see inside your Java process, so it asks three questions on a timer. Has it started? Should it get traffic? Is it stuck beyond repair? Each probe answers one question, and getting them wrong is the most common cause of errors during deploys.
+
+analogy: |
+  Think of a bus depot in Hinjewadi. The start-up check is the mechanic saying the engine has warmed up. The readiness check is the conductor deciding whether to let passengers board right now. The liveness check is the depot manager deciding the bus is broken and must be towed and replaced. You would never tow a healthy bus because the toll plaza ahead is closed, which is exactly what a liveness probe that checks the database does.
+
+analogyLimit: |
+  Unlike a real depot, Kubernetes never repairs the bus: a failed liveness probe always means "kill the container and start a fresh one".
+
+how: |
+  The **kubelet** on each node runs the probes, not the control plane. Each probe is an HTTP GET (`httpGet`, success is a 200–399 status), a TCP connect (`tcpSocket`), a command inside the container (`exec`, success is exit code 0) or a gRPC health check (`grpc`). Every probe shares the same timing fields:
+
+  | Field | Default | Meaning |
+  |---|---|---|
+  | `initialDelaySeconds` | 0 | Wait before the first probe |
+  | `periodSeconds` | 10 | Time between probes |
+  | `timeoutSeconds` | 1 | A probe slower than this counts as a failure |
+  | `failureThreshold` | 3 | Consecutive failures before the kubelet acts |
+  | `successThreshold` | 1 | Consecutive successes to count as passing again (must be 1 for liveness and startup) |
+
+  What each probe controls:
+
+  - **startupProbe** runs first. While it is running, liveness and readiness are switched off. The start-up budget is `failureThreshold × periodSeconds`; if the container is not up by then, the kubelet kills it. Use it for slow JVMs instead of a large `initialDelaySeconds`, which delays every restart forever.
+  - **readinessProbe** sets the Pod's `Ready` condition. Only Ready Pods are listed as ready endpoints in the Service's EndpointSlices, so a failing readiness probe removes the Pod from load balancing. It **never restarts** anything.
+  - **livenessProbe** decides whether the container is beyond repair. After `failureThreshold` failures the kubelet kills the container and the Pod's `restartPolicy` starts it again, which shows up as a restart and, if it keeps happening, as `CrashLoopBackOff`.
+
+  Spring Boot maps neatly onto this. Its Actuator publishes two **health groups**: `/actuator/health/liveness` (is the application context broken?) and `/actuator/health/readiness` (is it willing to accept traffic?). On Kubernetes they are enabled automatically. SeatSaathi serves Actuator on a separate management port, 8081, so probes point there and the management port is never exposed through the Service.
+
+  ### Shutdown is the other half
+
+  When a Pod is deleted (a rollout, a scale-down, a node drain), two things start **at the same time**: the control plane removes the Pod from the Service's endpoints, and the kubelet begins stopping the containers. The kubelet runs the `preStop` hook first, then sends `SIGTERM` (or the image's `STOPSIGNAL`) to PID 1, then waits. When `terminationGracePeriodSeconds` (default 30) runs out, it sends `SIGKILL`. The grace period is counted from the moment of deletion, so it **includes** the time spent in `preStop`.
+
+  {{diagram:d6.2-race}}
+
+  The race is the subtle part. Removing an endpoint has to travel from the EndpointSlice to kube-proxy on every node, and to the Gateway or load balancer in front. That takes from a few hundred milliseconds to several seconds. If the JVM stops accepting connections the moment `SIGTERM` arrives, the requests still being routed to it fail with connection refused or a 502. The fix is to keep serving for a short while: a `preStop` sleep of 5–15 seconds gives every proxy time to stop sending traffic, and Spring Boot's graceful shutdown (`server.shutdown=graceful`, the default since Spring Boot 3.4) then finishes in-flight requests before exiting. Set `terminationGracePeriodSeconds` to cover the sleep plus the graceful-shutdown timeout plus a margin.
+
+  {{diagram:d6.2-timeline}}
+
+diagrams:
+  - id: d6.2-race
+    type: sequence
+    title: "Deleting a Pod: endpoint removal and SIGTERM race"
+    alt: |
+      A sequence across five participants: API server, EndpointSlice controller, kube-proxy, kubelet and the booking-api container. The API server marks the Pod as terminating. Two paths start in parallel: the EndpointSlice controller marks the endpoint as not ready and kube-proxy on every node removes it from its rules, which takes some time; meanwhile the kubelet runs the preStop hook (sleep 10 seconds) inside the container. A note explains that requests can still arrive until every proxy has updated. After preStop, the kubelet sends SIGTERM, the application finishes in-flight requests and exits, and the kubelet would send SIGKILL only if the grace period ran out.
+    actors:
+      - {id: api, label: "API server"}
+      - {id: eps, label: "EndpointSlice ctrl"}
+      - {id: proxy, label: "kube-proxy (all nodes)"}
+      - {id: kubelet, label: "kubelet"}
+      - {id: app, label: "booking-api"}
+    steps:
+      - {from: api, to: eps, label: "Pod terminating", kind: watch}
+      - {from: api, to: kubelet, label: "Pod terminating", kind: watch}
+      - {from: eps, to: proxy, label: "endpoint not ready", kind: watch}
+      - {from: kubelet, to: app, label: "preStop: sleep 10s", kind: request}
+      - {note: "Requests keep arriving until every proxy has dropped the endpoint", over: [proxy, app]}
+      - {from: kubelet, to: app, label: "SIGTERM", kind: request}
+      - {from: app, to: app, label: "finish in-flight, exit 0", kind: reply}
+      - {from: kubelet, to: app, label: "SIGKILL only after grace period", kind: request}
+  - id: d6.2-timeline
+    type: flow
+    title: "Budgeting terminationGracePeriodSeconds"
+    alt: |
+      A left-to-right timeline of a booking-api Pod's shutdown with a 45-second grace period. It starts at deletion time, then a 10-second preStop sleep while proxies stop routing, then SIGTERM, then up to 20 seconds of Spring Boot graceful shutdown that drains in-flight requests, then the process exits. A margin of about 15 seconds remains before the kubelet would send SIGKILL at 45 seconds.
+    nodes:
+      - {id: del, label: "t=0 delete", sub: "grace period starts", kind: client, at: [0, 0]}
+      - {id: pre, label: "preStop sleep", sub: "0–10 s, proxies update", kind: process, at: [1, 0]}
+      - {id: term, label: "SIGTERM", sub: "at 10 s", kind: process, at: [2, 0]}
+      - {id: drain, label: "graceful drain", sub: "up to 20 s more", kind: pod, at: [3, 0]}
+      - {id: kill, label: "SIGKILL", sub: "only at 45 s", kind: note, at: [4, 0]}
+    edges:
+      - {from: del, to: pre, kind: request}
+      - {from: pre, to: term, kind: request}
+      - {from: term, to: drain, kind: request}
+      - {from: drain, to: kill, label: "15 s margin", kind: watch}
+
+example:
+  intro: |
+    This is the probe and shutdown block from SeatSaathi's `booking-api` Pod. The first tab applies it to a real Kubernetes 1.38 API server and shows what the control plane records. The second tab runs a small Pod on a real kind cluster so you can watch a readiness probe fail and then pass.
+  tabs:
+    - label: "Probe config (API server)"
+      run: kwok
+      setup: |
+        kubectl create namespace seatsaathi-dev
+      files:
+        - path: booking-api-pod.yaml
+          lang: yaml
+          content: |
+            apiVersion: v1
+            kind: Pod
+            metadata:
+              name: booking-api
+              namespace: seatsaathi-dev
+              labels:
+                app.kubernetes.io/name: booking-api
+                app.kubernetes.io/part-of: seatsaathi
+            spec:
+              terminationGracePeriodSeconds: 45     # 10 s preStop + 20 s drain + margin
+              containers:
+                - name: booking-api
+                  image: localhost:5001/seatsaathi/booking-api:2.3.0
+                  ports:
+                    - {name: http, containerPort: 8080}
+                    - {name: management, containerPort: 8081}
+                  startupProbe:                      # up to 30 x 5 s = 150 s to start
+                    httpGet: {path: /actuator/health/liveness, port: management}
+                    periodSeconds: 5
+                    failureThreshold: 30
+                  readinessProbe:
+                    httpGet: {path: /actuator/health/readiness, port: management}
+                    periodSeconds: 5
+                    failureThreshold: 2
+                  livenessProbe:                     # process health only, never the database
+                    httpGet: {path: /actuator/health/liveness, port: management}
+                    periodSeconds: 10
+                    failureThreshold: 3
+                  lifecycle:
+                    preStop:
+                      sleep: {seconds: 10}           # keep serving while proxies update
+                  resources:
+                    requests: {cpu: 250m, memory: 512Mi}
+                    limits: {memory: 768Mi}
+      steps:
+        - cmd: kubectl apply -f booking-api-pod.yaml
+        - cmd: kubectl get pod booking-api -n seatsaathi-dev -o wide
+          sleep: 2
+        - cmd: kubectl describe pod booking-api -n seatsaathi-dev | grep -E "Liveness|Readiness|Startup"
+        - cmd: kubectl explain pod.spec.containers.lifecycle.preStop.sleep
+      after: |
+        `describe` prints each probe on one line: `delay` is `initialDelaySeconds`, `timeout` is `timeoutSeconds`, `period` is `periodSeconds`, followed by `successThreshold` and `failureThreshold`. Fields you did not set show their defaults (`delay=0s timeout=1s`). `explain` confirms that `preStop.sleep` is a built-in action, so you no longer need a `sleep` binary in the image (useful for distroless images).
+    - label: "Readiness in action (kind)"
+      run: kind
+      setup: |
+        kubectl create namespace seatsaathi-dev
+      files:
+        - path: ready-demo.yaml
+          lang: yaml
+          content: |
+            apiVersion: v1
+            kind: Pod
+            metadata:
+              name: ready-demo
+              namespace: seatsaathi-dev
+            spec:
+              containers:
+                - name: app
+                  image: busybox:1.37
+                  # Pretend to be a slow-starting service: ready after 20 seconds.
+                  command: ["sh", "-c", "sleep 20; touch /tmp/ready; sleep 3600"]
+                  readinessProbe:
+                    exec:
+                      command: ["cat", "/tmp/ready"]
+                    periodSeconds: 2
+      steps:
+        - cmd: kubectl apply -f ready-demo.yaml && kubectl wait pod/ready-demo -n seatsaathi-dev --for=jsonpath='{.status.phase}'=Running --timeout=90s
+        - cmd: kubectl get pod ready-demo -n seatsaathi-dev
+          sleep: 4
+        - cmd: kubectl get events -n seatsaathi-dev --field-selector involvedObject.name=ready-demo,reason=Unhealthy
+        - cmd: kubectl wait pod/ready-demo -n seatsaathi-dev --for=condition=Ready --timeout=60s && kubectl get pod ready-demo -n seatsaathi-dev
+      after: |
+        The Pod is `Running` but `0/1` ready while the probe fails, and each failure is recorded as an `Unhealthy` event. Nothing restarts. Once the file exists the probe passes and `READY` becomes `1/1`; only now would a Service send it traffic.
+
+tryIt:
+  - id: t6.2a
+    type: predict
+    prompt: |
+      Vikram's `booking-api` liveness probe points at `/actuator/health`, which includes the database health indicator. PostgreSQL is unavailable for three minutes during a failover. All six replicas use `periodSeconds: 10` and `failureThreshold: 3`. What happens?
+    options:
+      - text: "All six containers are restarted after about 30 seconds, and keep restarting until PostgreSQL returns."
+        correct: true
+        why: "The database failure makes every liveness check fail, so every container is killed after three failures. Restarting cannot fix PostgreSQL, so the Pods restart again and soon enter CrashLoopBackOff, adding a thundering herd of reconnects when the database comes back."
+      - text: "The Pods are marked not ready and stop receiving traffic, but keep running."
+        correct: false
+        why: "That is what a readiness failure does. A liveness failure kills the container."
+      - text: "Nothing happens, because Kubernetes ignores probe failures caused by dependencies."
+        correct: false
+        why: "Kubernetes cannot tell why a probe failed. A non-2xx/3xx response counts as a failure whatever the cause."
+      - text: "Only one Pod restarts at a time because of the PodDisruptionBudget."
+        correct: false
+        why: "PodDisruptionBudgets limit voluntary evictions through the eviction API. Liveness restarts are done by the kubelet and ignore PDBs."
+  - id: t6.2b
+    type: yaml
+    prompt: |
+      Make this Pod safe to deploy. Add a **startup probe** that allows up to 150 seconds to start (`periodSeconds: 5`), a **readiness probe** on `/actuator/health/readiness` and a **liveness probe** on `/actuator/health/liveness`, all on the `management` port, a `preStop` sleep of 10 seconds, and a grace period long enough for a 20-second graceful drain.
+    starter: |
+      apiVersion: v1
+      kind: Pod
+      metadata:
+        name: booking-api
+        namespace: seatsaathi-dev
+      spec:
+        containers:
+          - name: booking-api
+            image: localhost:5001/seatsaathi/booking-api:2.3.0
+            ports:
+              - {name: http, containerPort: 8080}
+              - {name: management, containerPort: 8081}
+    checks:
+      - {path: "spec.containers[name=booking-api].startupProbe.httpGet.port", op: equals, value: "management"}
+      - {path: "spec.containers[name=booking-api].startupProbe.periodSeconds", op: equals, value: 5}
+      - {path: "spec.containers[name=booking-api].startupProbe.failureThreshold", op: gte, value: 30}
+      - {path: "spec.containers[name=booking-api].readinessProbe.httpGet.path", op: equals, value: "/actuator/health/readiness"}
+      - {path: "spec.containers[name=booking-api].livenessProbe.httpGet.path", op: equals, value: "/actuator/health/liveness"}
+      - {path: "spec.containers[name=booking-api].lifecycle.preStop.sleep.seconds", op: equals, value: 10}
+      - {path: "spec.terminationGracePeriodSeconds", op: gte, value: 31}
+    model: |
+      apiVersion: v1
+      kind: Pod
+      metadata:
+        name: booking-api
+        namespace: seatsaathi-dev
+      spec:
+        terminationGracePeriodSeconds: 45
+        containers:
+          - name: booking-api
+            image: localhost:5001/seatsaathi/booking-api:2.3.0
+            ports:
+              - {name: http, containerPort: 8080}
+              - {name: management, containerPort: 8081}
+            startupProbe:
+              httpGet: {path: /actuator/health/liveness, port: management}
+              periodSeconds: 5
+              failureThreshold: 30
+            readinessProbe:
+              httpGet: {path: /actuator/health/readiness, port: management}
+              periodSeconds: 5
+              failureThreshold: 2
+            livenessProbe:
+              httpGet: {path: /actuator/health/liveness, port: management}
+              periodSeconds: 10
+              failureThreshold: 3
+            lifecycle:
+              preStop:
+                sleep: {seconds: 10}
+    explain: |
+      150 seconds at a 5-second period needs `failureThreshold: 30`. The grace period must cover the 10-second sleep plus the 20-second drain, so anything above 30 works; 45 leaves a margin. The startup probe reuses the liveness endpoint, which is the usual pattern.
+  - id: t6.2c
+    type: order
+    prompt: "Put the shutdown of a Pod during a rolling update in order."
+    items:
+      - "The API server records a deletionTimestamp on the Pod"
+      - "The endpoint is marked not ready and proxies start dropping it (in parallel with the next step)"
+      - "The kubelet runs the preStop hook"
+      - "The kubelet sends SIGTERM to PID 1"
+      - "The application finishes in-flight requests and exits"
+      - "If the grace period runs out first, the kubelet sends SIGKILL"
+    explain: |
+      Endpoint removal and the kubelet's shutdown both start from the deletion, which is why the preStop sleep exists: it delays SIGTERM until the proxies have caught up.
+  - id: t6.2d
+    type: fill
+    prompt: "A start-up probe with `periodSeconds: 5` must allow 4 minutes for a cold JVM. Set `failureThreshold` to ___."
+    blanks: [["48", "/^4[89]$/", "/^5\\d$/"]]
+    explain: |
+      240 s ÷ 5 s = 48. A little more (for example 50–60) is fine: the budget is a ceiling, and the probe stops as soon as it succeeds.
+
+mistakes:
+  - mistake: "The liveness probe checks the database, Valkey or another service."
+    fix: "Liveness should check only the process itself (Spring Boot's liveness group). A dependency outage then shows up as unready Pods or errors, not as a restart storm."
+  - mistake: "A huge `initialDelaySeconds` on liveness to cope with slow start-up."
+    fix: "Use a startupProbe. It allows a slow first start without delaying detection of a hung container later."
+  - mistake: "Readiness and liveness use identical settings, so both fire at the same moment."
+    fix: "Make readiness more sensitive (shorter period, lower threshold) than liveness, so a struggling Pod is taken out of traffic well before it is restarted."
+  - mistake: "No preStop delay, so every rollout produces a burst of 502s."
+    fix: "Add `lifecycle.preStop.sleep` of 5–15 seconds and enable graceful shutdown in the application."
+  - mistake: "terminationGracePeriodSeconds shorter than preStop plus the drain time."
+    fix: "The grace period includes preStop. Budget it as preStop + drain timeout + margin, or the kubelet SIGKILLs in-flight requests."
+  - mistake: "The probe uses a path that is behind authentication or a redirect to a login page."
+    fix: "Probe an unauthenticated health endpoint. A 3xx counts as success for httpGet, which can hide a broken app behind a working redirect."
+
+production: |
+  - **Probe cost adds up.** A probe every 5 seconds on 200 Pods is 40 requests a second to Actuator. Keep health endpoints cheap and avoid probes that run SQL.
+  - **Readiness and dependencies is a judgement call.** Adding the database to the readiness group protects users from errors, but if PostgreSQL blips, *every* Pod goes unready together and the Service has no endpoints at all, so users get 503s instead of retries. Many teams leave dependencies out of readiness and handle them with timeouts and circuit breakers in code.
+  - **Size the grace period with real numbers.** Measure your slowest request (a booking with a UPI call can take 8 seconds) and your drain time, then set Spring's `spring.lifecycle.timeout-per-shutdown-phase` and the Pod's grace period to match. Node drains and spot interruptions often cap grace periods (for example 30 seconds on some spot notices), so long drains are fragile.
+  - **Probe timeouts and CPU limits interact.** A container throttled by its CPU limit can miss a 1-second `timeoutSeconds` under load, fail liveness and restart at the worst moment. Raise `timeoutSeconds` for JVMs or remove CPU limits on latency-critical services.
+  - **Security:** keep Actuator on the management port, never route it through the Gateway, and expose only `health` and `prometheus`.
+
+deeper: |
+  - **Separate management port caveat.** With Actuator on 8081, the probes check the management server, not the main web server on 8080. If the main connector is wedged, probes still pass. Spring Boot can expose the same groups on the main port with `management.endpoint.health.probes.add-additional-paths=true` (`/livez` and `/readyz`), which some teams prefer for readiness.
+  - **Newer probe options.** gRPC probes (`grpc.port`, `grpc.service`) are stable. In 1.38, TLS for gRPC probes and HTTP/2 cleartext (h2c) HTTP probes are beta, and a container-level stop signal (overriding the image's `STOPSIGNAL`) is beta too; check `kubectl explain` on your cluster before relying on beta fields.
+  - **Probe-level grace period.** `livenessProbe.terminationGracePeriodSeconds` lets a liveness kill use a shorter grace period than a normal deletion, so a hung container is replaced quickly while normal rollouts still drain slowly.
+  - **Terminating endpoints.** EndpointSlices keep a terminating endpoint with `serving` and `terminating` conditions, and kube-proxy can still use it as a fallback when no ready endpoints exist (for `externalTrafficPolicy: Local`). This reduces dropped connections during scale-to-few events.
+  - **Exec probes cost a process each time.** An `exec` probe forks a process in the container on every period; at scale, prefer HTTP or gRPC probes.
+
+interview:
+  answer: |
+    I use three probes for three questions. A startup probe gives a slow JVM its start-up budget, failure threshold times period, and holds off the other probes. Readiness decides whether the Pod is in the Service endpoints, so it controls traffic and never restarts anything. Liveness restarts a container that is truly stuck, so it must check only the process, never the database, or an outage turns into a restart storm. For shutdown, endpoint removal and SIGTERM happen in parallel, so I add a preStop sleep of about ten seconds, enable Spring Boot's graceful shutdown, and set the grace period to cover sleep plus drain plus a margin. That is how we got zero failed requests during rollouts.
+  followUps:
+    - q: "Why not just use initialDelaySeconds for a slow start?"
+      a: "Because it applies to every restart and still guesses. A startup probe ends as soon as the app is up, and only then does liveness begin, so fast starts stay fast and hung containers are still caught."
+    - q: "Should readiness check the database?"
+      a: "Usually not by default. If all replicas share the dependency, they all go unready together and the Service has zero endpoints. I prefer timeouts, retries and circuit breakers in code, and readiness only for the Pod's own ability to serve."
+
+recall: "Startup buys time, readiness controls traffic, liveness restarts; preStop sleep covers the endpoint-removal race."
+
+flashcards:
+  - q: "What does a failing readiness probe do, and what does it not do?"
+    a: "It sets the Pod's Ready condition to False so the Pod is removed from ready Service endpoints. It never restarts the container."
+  - q: "How do you compute a startup probe's time budget?"
+    a: "failureThreshold × periodSeconds. Liveness and readiness do not run until the startup probe succeeds."
+  - q: "Why add a preStop sleep to a web service?"
+    a: "Endpoint removal and SIGTERM start at the same time; the sleep keeps the app serving until every proxy has stopped routing to it."
+  - q: "Does terminationGracePeriodSeconds include the preStop hook?"
+    a: "Yes. The countdown starts at deletion, so budget preStop + drain + margin."
+
+quick:
+  - id: k6.2.1
+    type: single
+    topic: l6.2
+    q: "Which probe disables the other two until it succeeds?"
+    options:
+      - {text: "startupProbe", correct: true, why: "Liveness and readiness checks begin only after the startup probe has succeeded once."}
+      - {text: "readinessProbe", correct: false, why: "Readiness runs for the whole life of the container and does not gate other probes."}
+      - {text: "livenessProbe", correct: false, why: "Liveness is the probe that is held back, not the one doing the holding."}
+  - id: k6.2.2
+    type: multi
+    topic: l6.2
+    q: "A Pod is deleted during a rollout. Which of these happen? (Choose all that apply.)"
+    options:
+      - {text: "The preStop hook runs before SIGTERM is sent", correct: true, why: "The kubelet runs preStop first, then sends the stop signal."}
+      - {text: "The endpoint is removed from the Service in parallel with the kubelet's shutdown", correct: true, why: "Both react to the deletion independently, which causes the race."}
+      - {text: "The kubelet waits for the PodDisruptionBudget before sending SIGTERM", correct: false, why: "PDBs apply to evictions requested through the eviction API, not to a Deployment controller deleting old Pods during a rollout."}
+      - {text: "SIGKILL is sent if the grace period expires", correct: true, why: "After terminationGracePeriodSeconds the kubelet force-kills any container still running."}
+  - id: k6.2.3
+    type: text
+    topic: l6.2
+    q: "What is the default terminationGracePeriodSeconds, in seconds?"
+    answers: ["30", "30 seconds", "30s"]
+    explain: "The default is 30 seconds, counted from the moment of deletion."
+
+refs:
+  - {title: "Kubernetes docs: Configure liveness, readiness and startup probes", url: "https://kubernetes.io/docs/tasks/configure-pod-container/configure-liveness-readiness-startup-probes/"}
+  - {title: "Kubernetes docs: Pod lifecycle, termination of Pods", url: "https://kubernetes.io/docs/concepts/workloads/pods/pod-lifecycle/#pod-termination"}
+  - {title: "Spring Boot docs: Kubernetes probes", url: "https://docs.spring.io/spring-boot/reference/actuator/endpoints.html#actuator.endpoints.kubernetes-probes"}
