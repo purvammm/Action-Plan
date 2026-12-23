@@ -378,11 +378,11 @@ In **code**, tokens are substituted at build time before the example runs, so
 
 | key | meaning |
 |---|---|
-| `openai.frontier`, `openai.balanced`, `openai.low` | OpenAI tiers |
-| `anthropic.frontier`, `anthropic.balanced`, `anthropic.low` | Anthropic tiers |
-| `google.frontier`, `google.balanced`, `google.low` | Google Gemini tiers |
-| `openai.embed`, `google.embed` | hosted embedding models |
-| `groq.free`, `openrouter.free` | a model on each free tier |
+| `openai.frontier` (GPT-6.3 Astra), `openai.balanced` (GPT-6.2 Sol), `openai.low` (GPT-6 Luna) | OpenAI tiers (verified 23 Dec 2026) |
+| `anthropic.frontier` (Fable 5.2), `anthropic.default` (Opus 5.6, Anthropic's recommended start), `anthropic.balanced` (Sonnet 5.6), `anthropic.low` (Haiku 5.5) | Anthropic tiers |
+| `google.frontier` (Gemini Carbon), `google.balanced` (Gemini Helium), `google.low` (Gemini 3.5 Flash-Lite) | Google Gemini tiers |
+| `openai.embed` (text-embedding-3-small) | hosted embedding model |
+| (no keys for Groq or OpenRouter: describe their free tiers with `{{fact:free.groq}}` / `{{fact:free.openrouter}}`) | |
 | `local.small` = `qwen3.5:4b` | Ollama, 8 GB laptops (used for all recordings) |
 | `local.tiny` = `qwen3.5:0.8b` | Ollama, fastest, for tests |
 | `local.medium` = `gemma4:12b` | Ollama, 16 GB laptops |

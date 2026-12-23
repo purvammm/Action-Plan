@@ -20,9 +20,9 @@ TOKEN_KINDS = {"model", "modelname", "price", "ctx", "fact", "changed", "owasp",
 WIDGET_IDS = {"tokeniser", "sampling", "embedmap", "chunking", "ragstep", "injection", "tracer",
               "scorecard", "costcalc", "gpucalc"}
 KNOWN_MODEL_KEYS = {
-    "openai.frontier", "openai.balanced", "openai.low", "anthropic.frontier", "anthropic.balanced",
-    "anthropic.low", "google.frontier", "google.balanced", "google.low", "openai.embed", "google.embed",
-    "groq.free", "openrouter.free", "local.small", "local.tiny", "local.medium", "local.oss",
+    "openai.frontier", "openai.balanced", "openai.low", "anthropic.frontier", "anthropic.default",
+    "anthropic.balanced", "anthropic.low", "google.frontier", "google.balanced", "google.low", "openai.embed",
+    "local.small", "local.tiny", "local.medium", "local.oss",
     "local.embed", "hf.small", "hf.rerank", "hf.guard",
 }
 CHANGED_IDS = {"openai-assistants", "openai-evals", "openai-agent-builder", "openai-prompt-objects",
