@@ -80,6 +80,51 @@ var U = (function () {
       ta.remove();
     });
   }
+  // ---- additions for the app shell (all exports above are unchanged) ----
+  function clamp(n, lo, hi) { return Math.min(hi, Math.max(lo, n)); }
+  // plural(1, 'lesson') -> '1 lesson'; plural(3, 'entry', 'entries') -> '3 entries'
+  function plural(n, one, many) { return fmtNum(n) + ' ' + (n === 1 ? one : (many || one + 's')); }
+  function fmtNum(n) { return typeof n === 'number' && isFinite(n) ? n.toLocaleString('en-GB') : String(n); }
+  function pct(x, digits) { return x == null || !isFinite(x) ? '–' : (Math.round(x * 100 * Math.pow(10, digits || 0)) / Math.pow(10, digits || 0)) + '%'; }
+  // 'today', 'tomorrow', 'yesterday', 'in 3 days', '4 days ago' (from date a to date b)
+  function relDays(from, to) {
+    var d = daysBetween(from, to);
+    if (d === 0) return 'today';
+    if (d === 1) return 'tomorrow';
+    if (d === -1) return 'yesterday';
+    return d > 0 ? 'in ' + d + ' days' : (-d) + ' days ago';
+  }
+  function nowIso() { return new Date().toISOString(); }
+  // True when a key event comes from a text field, so global shortcuts leave typing alone.
+  function isTyping(el) {
+    if (!el || !el.tagName) return false;
+    var t = el.tagName;
+    if (t === 'TEXTAREA' || t === 'SELECT' || el.isContentEditable) return true;
+    if (t !== 'INPUT') return false;
+    return !/^(checkbox|radio|button|submit|reset|range|color|file)$/i.test(el.type || 'text');
+  }
+  var FOCUSABLE = 'a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"]), summary';
+  function focusables(root) {
+    return $$(FOCUSABLE, root).filter(function (el) { return !el.hidden && el.getClientRects().length > 0 && !el.closest('[hidden], [inert]'); });
+  }
+  // Plain text from Markdown when the renderer (MD.text) is not loaded.
+  function stripMd(md) {
+    if (typeof MD !== 'undefined' && MD && typeof MD.text === 'function') { try { return MD.text(md); } catch (e) { /* fall back */ } }
+    return String(md == null ? '' : md).replace(/```[\s\S]*?```/g, ' ').replace(/\{\{(?:kbd|term|fact|lesson):([^}]*)\}\}/g, '$1')
+      .replace(/\{\{[^}]*\}\}/g, '').replace(/\[([^\]]*)\]\([^)]*\)/g, '$1').replace(/[*_`#>|]/g, '').replace(/\s+/g, ' ').trim();
+  }
+  function once(fn) { var done = false; var r; return function () { if (!done) { done = true; r = fn.apply(this, arguments); } return r; }; }
+  // A short weekday-and-date label: 'Wed 23 Dec' (year added when it differs from `refYear`).
+  function fmtDay(s, refYear) { if (!s) return ''; var y = +String(s).slice(0, 4); return fmtDate(s, { weekday: true, year: refYear != null && y !== refYear }); }
+  function slug(s) { return String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60) || 'x'; }
+  // Calls fn on Enter or Space (for elements that act like buttons).
+  function onActivate(el, fn) {
+    el.addEventListener('click', fn);
+    el.addEventListener('keydown', function (e) { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); fn(e); } });
+  }
+
   return { esc: esc, h: h, append: append, $: $, $$: $$, ymd: ymd, parseYmd: parseYmd, addDays: addDays, daysBetween: daysBetween, dayKey: dayKey,
-    fmtDate: fmtDate, fmtMinutes: fmtMinutes, debounce: debounce, uid: uid, shuffle: shuffle, download: download, copyText: copyText, MONTHS: MONTHS, DAY_KEYS: DAY_KEYS };
+    fmtDate: fmtDate, fmtMinutes: fmtMinutes, debounce: debounce, uid: uid, shuffle: shuffle, download: download, copyText: copyText, MONTHS: MONTHS, DAY_KEYS: DAY_KEYS,
+    clamp: clamp, plural: plural, fmtNum: fmtNum, pct: pct, relDays: relDays, nowIso: nowIso, isTyping: isTyping, focusables: focusables, stripMd: stripMd,
+    once: once, fmtDay: fmtDay, slug: slug, onActivate: onActivate, WEEKDAYS: WD };
 })();

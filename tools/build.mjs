@@ -53,19 +53,24 @@ if (fs.existsSync(path.join(ROOT, 'labs'))) addLabDir(path.join(ROOT, 'labs'));
 
 // 3. scripts in load order. The app is one <script>; every content file gets its own guarded
 // <script> so a broken content file is reported (window.__contentErrors) instead of stopping the app.
+// Widget logic (src/widgets) and widget UIs (src/app/6x-w-*.js) are also isolated, so one broken
+// simulator cannot stop the app.
+const isWidgetUi = (f) => /^6\d-w-/.test(path.basename(f));
 const appFiles = [
   ...list(path.join(ROOT, 'src/lib'), '.js'),
-  ...list(path.join(ROOT, 'src/widgets'), '.js'),
-  ...list(path.join(ROOT, 'src/app'), '.js')
+  ...list(path.join(ROOT, 'src/app'), '.js').filter((f) => !isWidgetUi(f))
 ];
-const cFiles = contentFiles();
+const widgetFiles = [...list(path.join(ROOT, 'src/widgets'), '.js'), ...list(path.join(ROOT, 'src/app'), '.js').filter(isWidgetUi)];
+const cFiles = widgetFiles.concat(contentFiles());
 const scriptFiles = appFiles.concat(cFiles);
 const outputs = loadOutputs();
 const safe = (code) => code.replace(/<\/script/gi, '<\\/script').replace(/<!--/g, '<\\!--');
 const appJs = appFiles.map((f) => `/* ---- ${path.relative(ROOT, f)} ---- */\n${read(f)}`).join('\n\n');
 const contentScripts = cFiles.map((f) => {
   const rel = path.relative(ROOT, f);
-  return `<script>\n/* ---- ${rel} ---- */\ntry {\n${read(f)}\n} catch (e) { (window.__contentErrors = window.__contentErrors || []).push({ file: ${JSON.stringify(rel)}, message: String(e && e.message || e) }); if (window.console) console.error('${rel}', e); }\n</script>`;
+  // Widget files define globals with var/function at top level, so they are not wrapped in a block.
+  const body = rel.startsWith('src/content/') ? `try {\n${read(f)}\n} catch (e) { (window.__contentErrors = window.__contentErrors || []).push({ file: ${JSON.stringify(rel)}, message: String(e && e.message || e) }); if (window.console) console.error('${rel}', e); }` : read(f);
+  return `<script>\n/* ---- ${rel} ---- */\n${body}\n</script>`;
 });
 const tail = [
   `/* ---- generated: example outputs ---- */\nCOURSE.addOutputs(${JSON.stringify(outputs)});`,
