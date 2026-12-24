@@ -140,7 +140,8 @@ async function checkMethodProblem(pr, log) {
 
   // 3. brute force agrees on every non-performance test
   if (pr.brute) {
-    const bruteAsSolution = pr.brute.replace(/\bclass\s+Brute\b/, "class " + (h.target || "Solution"));
+    // rename the class and its constructors, so design brute forces with constructors compile
+    const bruteAsSolution = pr.brute.replace(/\bBrute\b/g, h.target || "Solution");
     const bh = Object.assign({}, h, { perf: [] });
     const bf = H.methodHarness(Object.assign({}, page, { harness: bh }), bruteAsSolution, { className: pr.id + "B" });
     const br = await runSource(work, bf);

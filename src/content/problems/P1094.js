@@ -77,7 +77,7 @@ export default {
     `<p><b>Corporate Flight Bookings (LeetCode 1109):</b> the same difference array, but the answer is the whole array of totals after all bookings, with inclusive ranges (subtract at end + 1).</p>`,
     `<p><b>Large locations:</b> when locations reach 10⁹, sort the 2n events (location, change) with drop-offs first at equal locations, or keep a <code>TreeMap</code> from location to net change, and sweep with a running sum: O(n log n).</p>`,
     `<p><b>Points That Intersect With Cars (LeetCode 2848):</b> count the covered points with the same +1 and −1 marks; its intervals are inclusive, so the −1 goes one past the end.</p>`,
-    `<p><b>Minimum platforms (the Rail Saathi original RS11):</b> the maximum of the running sum is the answer, instead of a check against a fixed capacity.</p>`
+    `<p><b>The most people on board at once:</b> instead of checking a fixed capacity, return the maximum of the running sum. The same sweep counts the largest number of overlapping intervals, a question that comes back in M13.</p>`
   ],
   explain: `<p>"I first pinned down what happens at a shared location: passengers who leave at kilometre five are out before new ones board there, so each trip occupies the half-open stretch from 'from' to 'to'. The load only changes at those endpoints, and locations only go up to a thousand, so I use a difference array: plus the passengers at 'from', minus at 'to'. Then I drive along the road with a running sum; after adding the change at k, the sum is exactly the number of people on the stretch from k to k plus one. If it ever goes above the capacity I return false; exactly full is allowed. That's O(trips plus a thousand) time and a thousand-and-one ints of space. If locations were huge, I'd sort the pickup and drop-off events instead, with drop-offs first on ties. I'd test a drop-off and a pickup at the same kilometre, a car that is exactly full, and trips given out of order."</p>`,
   followups: [
@@ -90,5 +90,5 @@ export default {
     invariant: "After adding change[k], the running sum is the load on [k, k + 1).",
     trap: "Subtracting at to + 1 (counting passengers after they leave), events sorted without drop-offs first, and treating a full car as over capacity."
   },
-  related: ["RS11", "RS33", "P0560", "P0056"]
+  related: ["P0560", "P0056"]
 };

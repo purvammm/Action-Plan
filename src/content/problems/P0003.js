@@ -76,7 +76,7 @@ export default {
   ],
   variations: [
     `<p><b>Jumping with a last-seen array:</b> store the last index of each character and set <code>left = Math.max(left, last[c] + 1)</code>. Still O(n), with no inner loop; the <code>max</code> is what stops <code>left</code> from moving backwards.</p>`,
-    `<p><b>Longest Calm Stretch (RS06 in this course):</b> the same expand-then-shrink window with "at most k distinct values" as the condition, so the window needs a count of distinct values as well as the counts.</p>`,
+    `<p><b>At most k distinct characters:</b> the same expand-then-shrink window with "at most k distinct values" as the condition, so the window keeps a count of distinct values as well as the counts.</p>`,
     `<p><b>Maximum Erasure Value (LeetCode 1695):</b> the same window over an <code>int</code> array, maximising the window's sum instead of its length.</p>`,
     `<p><b>Longest Repeating Character Replacement (LeetCode 424):</b> another "longest valid window"; there the window is valid when its length minus its most frequent count is at most k.</p>`
   ],
