@@ -10,7 +10,8 @@ class Solution {
             next.get(p[1]).add(p[0]);
             indegree[p[0]]++;
         }
-        // Invariant: the queue holds exactly the courses whose prerequisites are all in order[0..size).
+        // Invariant: order[0..size) lists courses after all their prerequisites; indegree[c] counts
+        // c's prerequisites not yet in it; the queue holds exactly the courses outside it whose count is 0.
         ArrayDeque<Integer> ready = new ArrayDeque<>();
         for (int i = 0; i < numCourses; i++) if (indegree[i] == 0) ready.add(i);
         int[] order = new int[numCourses];

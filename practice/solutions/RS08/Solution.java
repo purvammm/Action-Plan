@@ -1,6 +1,6 @@
 class Solution {
     public ListNode acCoachesFirst(ListNode head) {
-        ListNode acDummy = new ListNode(), nonAcDummy = new ListNode();   // fronts of the two groups
+        ListNode acDummy = new ListNode(), nonAcDummy = new ListNode();   // dummy heads, never returned
         ListNode acTail = acDummy, nonAcTail = nonAcDummy;
         // Invariant: acDummy.next .. acTail are the AC coaches passed so far and nonAcDummy.next ..
         // nonAcTail the non-AC ones, each group in its original order; cur is the first unplaced coach.

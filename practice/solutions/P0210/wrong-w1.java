@@ -1,4 +1,4 @@
-// Wrong version w1 of P0210: Reversed edge direction (generated from the reference by tools/run-java.mjs)
+// Wrong version w1 of P0210: Reading the pair the wrong way round (generated from the reference by tools/run-java.mjs)
 import java.util.*;
 
 class Solution {
@@ -10,7 +10,8 @@ class Solution {
             next.get(p[0]).add(p[1]);
             indegree[p[1]]++;
         }
-        // Invariant: the queue holds exactly the courses whose prerequisites are all in order[0..size).
+        // Invariant: order[0..size) lists courses after all their prerequisites; indegree[c] counts
+        // c's prerequisites not yet in it; the queue holds exactly the courses outside it whose count is 0.
         ArrayDeque<Integer> ready = new ArrayDeque<>();
         for (int i = 0; i < numCourses; i++) if (indegree[i] == 0) ready.add(i);
         int[] order = new int[numCourses];

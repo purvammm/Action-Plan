@@ -2,7 +2,8 @@ class Hooks {
     // "In place" is part of the contract: the answer must be made of the original nodes, and every
     // node must keep its own coach code. track() builds the input list and remembers its nodes;
     // post() checks the returned list against them and replaces a bad answer with a sentence that
-    // never equals the expected list. (The stress test compares values only.)
+    // never equals the expected list. The stress test runs adapt() and post() too, so it checks the
+    // same rules for both the solution and the brute force.
     static ListNode[] tracked;
     static int[] trackedCodes;
 
@@ -23,10 +24,12 @@ class Hooks {
         ListNode[] nodes = tracked;
         int[] codes = trackedCodes;
         tracked = null;
+        // A null head reaches this hook as [] (the harness records an empty list that way).
+        if (!(result instanceof ListNode head)) return result;
         IdentityHashMap<ListNode, Integer> index = new IdentityHashMap<>();
         for (int i = 0; i < nodes.length; i++) index.put(nodes[i], i);
         IdentityHashMap<ListNode, Boolean> seen = new IdentityHashMap<>();
-        for (ListNode cur = (ListNode) result; cur != null; cur = cur.next) {
+        for (ListNode cur = head; cur != null; cur = cur.next) {
             Integer i = index.get(cur);
             if (i == null) return "a new node appeared: relink the original coaches instead of creating nodes";
             if (cur.val != codes[i]) return "coach " + codes[i] + " now carries code " + cur.val + ": move the nodes, do not rewrite their values";

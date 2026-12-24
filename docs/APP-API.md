@@ -309,3 +309,83 @@ Breakpoints: 640 px (phone), 1023 px (rail), 1280 px ("On this page"). Use `min-
 - **Text.** British spelling and the plain style of `docs/AUTHORING.md` §1 for UI copy too.
 - **Performance.** Render only the current view; build heavy indexes lazily (as search does); keep handlers under 100 ms.
 - **Testing hooks.** `window.DSA` is exposed; `html[data-ready="true"]` after boot; `main[data-rendered="<hash>"]` after each render (wait for it in Playwright); `main[data-route]`. Core `data-testid`s: `welcome-form`, `welcome-start`, `welcome-restore-file`, `search-input`, `search-results`, `export-backup`, `import-file`, `backup-status`, `reset`, `reset-confirm`, `notes-search`, `dsa90-browser`, `dsa90-file`, `dsa90-apply`. Add `data-testid` to the key controls of your screens.
+
+## 13. Practice core: `DSA.sched`, `DSA.editor` and the problem screens
+
+Files: `plan/cards.js` and `plan/retries.js` (`DSA.sched`), `editor/editor.js` (`DSA.editor`), `screens/problems.js` (`#/problems`), `screens/problem.js` with `screens/problem-*.js` (`#/problem/…`; the shared helpers are on `DSA.problemPage`, internal to these screens), `styles/screens/problem.css`, `problems.css` and `editor.css`. Unit tests: `node tests/unit/sched.test.mjs` (no dependencies).
+
+Every scheduler function exists twice: the top-level one reads `DSA.store.data` or wraps `DSA.store.update` (change reasons `"cards"`, `"retries"`, `"attempt"`), and `DSA.sched.pure.<name>(data, …)` takes the state object first and never touches the store, for tests and for batching several changes into one `update`. Dates are `"YYYY-MM-DD"` and default to today; every function accepts `{ date }`.
+
+### 13.1 Flashcards (`plan/cards.js`)
+
+Leitner boxes 0–4 with intervals `DSA.sched.BOXES` = 1, 3, 7, 16, 35 days. A new card is in box 0, due the next day. Again → box 0, due tomorrow, `lapses + 1`; Hard → same box, due after half its interval, rounded, at least 1 day (1, 2, 4, 8, 18); Good → next box; Easy → two boxes up; box 4 repeats every 35 days. State: `cards[id] = { box, due, reps, lapses, last }`.
+
+| Member | Description |
+|---|---|
+| `addCards(ids, { date })` | Adds the ids not in the deck yet; returns the added ids. Lesson complete: `addCards(DSA.sched.lessonCardIds(lid))`. |
+| `lessonCardIds(lessonId)` | `["m05-l4#0", "m05-l4#1", …]`: one id per `content.recall.cards[i]` (0-based). |
+| `makeCard({ front, back, source })` | A user card (`"u:<uid>"` in `userCards`, added to the deck, due tomorrow); returns its id. `source` is an id such as `"m05"` or `"m05-l4"` (shown and linked by `cardText`). Throws without a front and a back. |
+| `due(date, { all })` | Card ids due on or before `date`, most overdue first, then the lower box. Cards whose text no longer exists are left out unless `all`. |
+| `cardText(id)` | `{ id, kind: "lesson" \| "insight" \| "user", front, back, source, href }` or `null`. Plain text with line breaks (render escaped with `white-space: pre-line`). Insight cards `"ins:<pid>"` use the learner's `insights[pid]`, else the problem's `insight`. |
+| `rate(id, "again" \| "hard" \| "good" \| "easy", { date })` | Saves and returns the new state (adds the card first if needed). |
+| `intervals(card)` | `{ again, hard, good, easy }` in days, for button labels such as "Good · 3 days". |
+| `next(card, rating, date)`, `fresh(date)` | Pure: the next state; a new card's state. |
+| `card(id)`, `removeCard(id)` | A copy of one card's state; remove a card (and a user card's text). |
+
+### 13.2 Retries and mastery (`plan/retries.js`)
+
+`DSA.sched.RULES`: only independent attempts (`INDEPENDENT`: modes `practice`, `weekly`, `oa`, `mock`, `checkpoint`; a missing mode counts as practice) schedule retries: **clean** → idea +14; **hinted** → idea +3, code +14; **read** or **failed** → idea +1, idea +3, code +7, code +30. A lesson's first problem (`LESSON_FIRST`: `guided`, and the Phase 3+ `warmup`) gets one idea retry at +3, and only when nothing is pending for that problem. Modes `idea`, `code`, `imported` and `revision` schedule nothing. A new independent attempt replaces the problem's pending retries. A failed retry deletes the pending ones and starts the failed schedule from that day. A problem is **mastered** when the last retry of its schedule (the latest due date; a code retry before an idea retry on the same day) passes without hints; a hinted pass of that last retry adds one more retry of the same kind 14 days later. Failing a retry of a mastered problem sets it back to solved.
+
+| Member | Description |
+|---|---|
+| `recordAttempt(attempt, { date })` | The one call for a finished attempt: pushes it to `attempts` (filling `id` and `date`), updates `problems[pid]` (`status`, `seen`, `hints`) and schedules its retries. Returns `{ attempt, retries }`. |
+| `scheduleFor(attempt, { date })` | Only the scheduling (when you record the attempt yourself). Returns the new retries. `planFor(attempt)` is the pure preview: `{ rule, base, items: [{ kind, offset, due }] }`. |
+| `complete(retryId, { pass, hint, date, minutes, result, answer })` | Records a retry. Returns `{ ok, retry, mastered, restarted, extended, status }`, or `{ ok: false, reason: "not-found" \| "done" }`. |
+| `dueIdea(date)` | Pending idea retries due on or before `date`, oldest first: they belong in review blocks (link: `#/problem/<pid>/idea/<sessionId>`). |
+| `dueCode(date)` | Pending code retries due on or before `date`, by tier then age: the Saturday retry-and-repair session (link: `#/problem/<pid>/code/<sessionId>`). |
+| `backlog(date, { kind })` | Every pending retry due by `date`, ordered by tier (problem tier 1–4, unknown last) then age; entries also carry `tier` and `overdue` (days). |
+| `pending(pid?)`, `nextRetry(pid, kind)` | Pending retries (all dates), earliest first; the earliest pending one of a kind for a problem. |
+| `problemStatus(pid, date)` | `{ status: "new" \| "attempted" \| "solved" \| "mastered", due, next, pending, attempts, last, seen }`; `due` is true when a retry is due by `date`; `next` is the earliest pending retry. For many problems use `pure.statusIndex(data)` and pass it as the fourth argument of `pure.problemStatus`. |
+| `codeDraftKey(retry)` | `"<pid>#code-<n>"`, the IndexedDB key of a code retry's draft (so it starts blank). |
+| `statusAfter(old, outcome)`, `tierOf(pid)`, `lastOf(retries)` | Helpers used by the rules above. |
+
+Retry record: `{ id, problem, kind, due, status: "" | "pass" | "fail", attempt, sched, rule, offset, created, n?, doneAt?, hint?, minutes?, result?, answer?, from? }`. `sched` groups the retries of one schedule (imported 90-day retries have none and are grouped by `attempt`); `n` numbers a problem's code retries; `from` is the failed retry that started a schedule; `answer` holds the learner's idea-retry answers.
+
+### 13.3 The editor (`DSA.editor`)
+
+```js
+const ed = DSA.editor.mount(container, { value, onChange(text), readOnly, blockPaste, label, id, testid, onPasteBlocked });
+ed.value; ed.setValue(text); ed.focus(); ed.setReadOnly(true); ed.setBlockPaste(true); ed.destroy();
+```
+
+A transparent `<textarea>` over a `<pre>` highlighted with `DSA.ui.tokenize` (Java), in one grid cell, with a line-number gutter, the caret's line and column, and bracket matching that skips strings and comments (`.ed-br`, unmatched `.ed-br-bad`). Enter keeps the indentation and adds a level after `{`, `(` or `[` (and puts a closing bracket that follows the caret on its own line); typing `}` on a blank line lines it up with its opening line; Tab and Shift+Tab indent or outdent the caret's line or every selected line by four spaces. **Esc, then Tab** (or Shift+Tab) leaves the editor; the switch is announced. Edits go through `execCommand("insertText")`, so Ctrl+Z works. No autocomplete, autocorrect or spellcheck. `blockPaste` (OA and mock modes) blocks paste and drop with a visible note and an announcement. `onChange` fires on every edit; debounce your own saving (the problem page saves drafts after 400 ms and when the tab is hidden). Size: `--ed-max-h` (default `min(72vh, 860px)`, none on phones, where the page scrolls) and `--ed-min-lines` (12). At 640 px and below the font is 16 px, so iPhone Safari does not zoom on focus. A keystroke on a 300-line file takes about 5 ms.
+
+### 13.4 Routes and modes
+
+`#/problems` takes its filters from the query string, so any screen can link to a filtered bank: `q` (search), `pattern` (one pattern id), `tier` (`1,2`), `diff` (`Easy,Medium`), `site` (`leetcode,cses,atcoder,original`), `status` (`new,attempted,solved,mastered,due`), `due` (`now`, `week`, `month`, `any`, `none`), `bank` (`core,extra`), `sort` (`course`, `due`, `recent`, `number`, `title`, `difficulty`, `tier`). Example: `#/problems?status=due&sort=due`.
+
+`#/problem/<pid>` and `#/problem/<pid>/<mode>/<sessionId>`. Extra-bank ids and originals without a page get a light page (official link, two hints behind buttons, a self-checked attempt log that schedules retries, notes). The attempt in progress is stored per problem, so one attempt per problem runs at a time; opening the problem in another mode offers to go to it or discard it.
+
+| Mode | Behaviour |
+|---|---|
+| `practice` (default) | Time ladder: hint 1 at 20 min, hint 2 at 28, the key idea at 33, the solution at 40; the attempt stops at 40 on weekdays and at the 60-minute cap at weekends. Pattern hidden when the session title contains "unnamed" or "choose the technique". |
+| `guided` | Hint 1 and solution step 1 shown as a worked start; more help on request. One idea retry at +3. |
+| `warmup` | One hint at 10 minutes, a 15-minute cap. One idea retry at +3. |
+| `weekly`, `checkpoint` | Pattern and module hidden (and the target complexity behind a reveal) until the debrief is saved. |
+| `oa` | As weekly, plus: no hints, no pausing, paste blocked, the harness built with `{ oa: true }`, the integrity reminder, a 60-minute limit. |
+| `mock` | As weekly, plus no pausing, paste blocked and the integrity reminder; hints on request. |
+| `idea` | An idea retry: statement, contract and constraints only, a 3-minute timer, three answers, then the comparison with the insight cards, then Pass or Fail (`complete`). |
+| `code` | A code retry: the stub in a draft of its own, a clock with a 12–15 minute target, hints on request, the harness, then "Record the code retry" (`complete`, pass suggested from a verified RESULT line). |
+
+For `idea` and `code`, the third part may be a retry id (or `?retry=<id>`; `?session=<id>` then names the session); otherwise the problem's oldest pending retry of that kind is used.
+
+### 13.5 State and drafts written by these screens
+
+- `attempts[]` (beyond ARCHITECTURE §4): `stuck` (the stage chosen in the debrief; `stages` lists the stages logged at each hint), `ladder` (`[level, minute, stage, kind]`, kind 0 offered on time, 1 asked early, -1 declined, 2 logged when the time ran out), `gateTries`, `seenBefore`, `timed`, `extra` (an extra-bank problem); `result` is `{ passed, total, pattern, source: "local" }` only for a verified RESULT line, else `{ source: "self" }`.
+- `problems[pid]`: `seen`, `gate: { ok, by: "match" | "tries", tries, at }`, `hints` (hint level of the last attempt), `status`, `live` (the attempt in progress: `{ id, mode, session, retry, date, weekday, started, paused, pausedAt, stopped, stopReason, level, after, ladder, announced, result }`, times in ms), `sol` (solution parts revealed), `peeked` (solution read without an attempt), `codeN`, `lastRun` (the last verified RESULT outside an attempt), `masteredAt`, `xhints` (extra-bank hints opened).
+- `insights[pid]` (from the debrief), `notes[pid]` (the notes box; shown in `#/notes`), `cards["ins:<pid>"]`.
+- `DSA.drafts` keys: `<pid>` and `<pid>#code-<n>` (`{ code, at }`; `<pid>#code-practice` when no code retry is pending), `<pid>#six` (`{ six, at }`, the six answers until the debrief saves them), `<draftKey>#run` (the last verified RESULT line with its score).
+
+### 13.6 Testing hooks
+
+`main[data-render-ms]` (render time of the problem page and the bank). Bank: `problem-bank`, `bank-search`, `bank-sort`, `bank-pattern`, `bank-due`, `bank-clear`, `bank-count`, `bank-list`, `bank-more`; filter chips carry `data-facet` and `data-value`. Problem page: `problem-page` (with `data-mode`), `problem-meta`, `official-link`, `patterns` / `patterns-hidden`, `gate-input`, `gate-check`, `gate-example`, `attempt-start`, `attempt-pause`, `attempt-finish`, `attempt-bar`, `attempt-stopped`, `hint-offer` (`data-level`), `hint-decline`, `ask-<level>`, `rung-<level>`, `worked-start`, `editor`, `editor-slot`, `download-harness`, `download-stress`, `download-judge`, `result-input`, `result-check`, `result-status`, `solution-locked`, `solution-parts`, `solution-next`, `read-solution`, `peek-solution`, `say-aloud`, `debrief-form`, `debrief-minutes`, `debrief-hint`, `outcome-<id>`, `debrief-save`, `debrief-saved`, `debrief-manual`, `code-finish`, `retry-pass`, `retry-fail`, `retry-record`, `idea-timer`, `idea-compare-btn`, `idea-compare`, `idea-pass`, `idea-fail`, `revision-view`, `notes`. Light page: `problem-light`, `extra-hint-btn-<n>`, `extra-hint-<n>`, `extra-log`, `extra-minutes`, `extra-save`, `extra-retry`, `extra-retry-pass`, `extra-retry-fail`.

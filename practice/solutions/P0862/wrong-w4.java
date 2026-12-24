@@ -1,0 +1,14 @@
+// Wrong version w4 of P0862: Trying every start (generated from the reference by tools/run-java.mjs)
+class Solution {
+    public int shortestSubarray(int[] nums, int k) {
+        int best = Integer.MAX_VALUE;
+        for (int i = 0; i < nums.length; i++) {
+            long sum = 0;
+            for (int j = i; j < nums.length; j++) {
+                sum += nums[j];
+                if (sum >= k) { best = Math.min(best, j - i + 1); break; }
+            }
+        }
+        return best == Integer.MAX_VALUE ? -1 : best;
+    }
+}
