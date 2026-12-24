@@ -89,7 +89,7 @@ const lessonInputs = {}, lessonWaiting = [];
       const key = t.widget + "/" + t.engine;
       if (!Wg.engines[key]) { lessonWaiting.push(`${lid} (${key})`); continue; }
       (lessonInputs[key] = lessonInputs[key] || []).push({ label: `lesson ${lid} trace input`, input: t.input });
-      if (t.second && t.second.input) lessonInputs[key].push({ label: `lesson ${lid} second input`, input: t.second.input });
+      if (t.second && t.second.input) lessonInputs[key].push({ label: `lesson ${lid} second input`, input: t.second.input, columns: t.second.columns || [] });
     }
   }
 }
@@ -238,6 +238,19 @@ async function verify(key) {
       js.push(steps);
     } catch (e) { res.problems.push(`${it.label}: the JavaScript engine threw ${e && e.stack ? e.stack.split("\n").slice(0, 3).join(" | ") : e}`); js.push(null); }
   }
+  // The catalogue's "vars" are a contract: every listed variable is recorded by some step, and a
+  // lesson's trace-table columns are recorded on that lesson's second input.
+  const contract = ((catalogue.find(w => w.id === key.split("/")[0]) || { engines: [] }).engines.find(e => e.id === key.split("/")[1]) || {}).vars || [];
+  const seenVars = new Set();
+  js.forEach(st => (st || []).forEach(x => Object.keys(x.vars || {}).forEach(v => seenVars.add(v))));
+  const unrecorded = contract.filter(v => !seenVars.has(v));
+  if (unrecorded.length) res.problems.push(`the catalogue promises variables that no step records: ${unrecorded.join(", ")}`);
+  inputs.forEach((it, i) => {
+    if (!it.columns || !js[i]) return;
+    const rec = new Set(); js[i].forEach(x => Object.keys(x.vars || {}).forEach(v => rec.add(v)));
+    const bad = it.columns.filter(c => !rec.has(c));
+    if (bad.length) res.problems.push(`${it.label}: trace-table columns not recorded by the engine on this input: ${bad.join(", ")}`);
+  });
   if (!javaReady) { res.problems.push(javaError || "JDK 21 is not available"); return res; }
   const r = await run(JAVA, ["-Xss16m", "--source", "21", "-cp", classes, mirror], { input: JSON.stringify(inputs.map(x => x.input)) });
   if (r.timedOut) { res.problems.push(`the Java mirror timed out`); return res; }

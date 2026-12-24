@@ -35,6 +35,7 @@ const atByLetter = Object.fromEntries(atCat.tasks.map(t => [t.letter, t]));
 const patternIds = new Set(outline.patterns.map(p => p.id));
 const defectIds = new Set(taxonomy.defects.map(d => d.id));
 const widgetEngines = new Set(widgetCat.widgets.flatMap(w => w.engines.map(e => w.id + "/" + e.id)));
+const engineVars = Object.fromEntries(widgetCat.widgets.flatMap(w => w.engines.map(e => [w.id + "/" + e.id, new Set(e.vars || [])])));
 const homeOf = new Map();
 for (const m of outline.modules) for (const h of m.home) homeOf.set(h, m.id);
 
@@ -268,6 +269,7 @@ async function checkModule(mod) {
       if (!l.template || !l.template.file) err(lw, "needs a template file"); else { if (!fs.existsSync(path.join(ROOT, l.template.file))) err(lw, "missing template file " + l.template.file); if (!nonEmpty(l.template.varies)) err(lw, "template needs 'varies'"); }
       if (!l.trace || !widgetEngines.has(l.trace.widget + "/" + l.trace.engine)) err(lw, `trace needs a known widget/engine (got ${l.trace ? l.trace.widget + "/" + l.trace.engine : "none"})`);
       else if (!l.trace.second || !Array.isArray(l.trace.second.columns)) err(lw, "trace needs a second input with columns for the trace table");
+      else for (const c of l.trace.second.columns) if (!engineVars[l.trace.widget + "/" + l.trace.engine].has(c)) err(lw, `trace column "${c}" is not a variable of ${l.trace.widget}/${l.trace.engine} (choose from: ${[...engineVars[l.trace.widget + "/" + l.trace.engine]].join(", ")})`);
       if (!l.completion || !["parsons", "blanks"].includes(l.completion.type)) err(lw, "needs a completion task (parsons or blanks)");
       else if (l.completion.type === "parsons") { if (!Array.isArray(l.completion.lines) || l.completion.lines.length < 4) err(lw, "a Parsons problem needs at least four lines"); if (!Array.isArray(l.completion.distractors) || !l.completion.distractors.length) err(lw, "a Parsons problem needs realistic distractors"); else l.completion.distractors.forEach((d, i) => { if (!defectIds.has(d.defect) || !nonEmpty(d.why)) err(lw, `distractor ${i + 1} needs a defect id and why`); }); }
       else { if (!l.completion.code || !Array.isArray(l.completion.blanks) || !l.completion.blanks.length) err(lw, "a fill-the-blank task needs code with [[n]] markers and blanks"); else l.completion.blanks.forEach((b, i) => { if (!nonEmpty(b.answer) || !Array.isArray(b.options) || b.options.length < 2) err(lw, `blank ${i + 1} needs an answer and distractor options`); }); }
