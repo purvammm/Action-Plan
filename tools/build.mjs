@@ -91,6 +91,7 @@ const qDir = path.join(ROOT, "src/content/questions");
 if (fs.existsSync(qDir)) for (const f of fs.readdirSync(qDir).filter(f => f.endsWith(".js")).sort()) questions.push(...(await def("src/content/questions/" + f, [])));
 const glossary = await def("src/content/glossary.js", []);
 const drills = await def("src/content/drills.js", {});
+for (const t of (drills && drills.tracing) || []) if (t && t.file) addFile(t.file);   // tracing drills show their program
 const projects = await def("src/content/projects.js", []);
 const interview = await def("src/content/interview.js", {});
 const reference = await def("src/content/reference.js", {});

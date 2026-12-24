@@ -52,7 +52,7 @@
     }
     // reference cheat sheets: a list, { sheets: [...] } or { id: { title, html } }
     const ref = C.reference;
-    const sheets = Array.isArray(ref) ? ref : ref && Array.isArray(ref.sheets) ? ref.sheets
+    const sheets = Array.isArray(ref) ? ref : ref && Array.isArray(ref.cheatsheets) ? ref.cheatsheets : ref && Array.isArray(ref.sheets) ? ref.sheets
       : ref && typeof ref === "object" ? Object.entries(ref).map(([id, v]) => (v && typeof v === "object" && !Array.isArray(v) ? Object.assign({ id }, v) : null)) : [];
     for (const s of sheets) {
       if (!s || !s.title) continue;

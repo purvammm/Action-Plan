@@ -290,7 +290,8 @@
     }
     for (const [day, r] of Object.entries(inc.daily || {})) {
       const c = out.daily[day];
-      out.daily[day] = !c ? r : { minutes: Math.max(Number(c.minutes) || 0, Number(r && r.minutes) || 0), note: (c.note || (r && r.note) || "") };
+      // keep the other flags of either side (rest days, the Welcome-back answer)
+      out.daily[day] = !c ? r : Object.assign({}, r, c, { minutes: Math.max(Number(c.minutes) || 0, Number(r && r.minutes) || 0), note: (c.note || (r && r.note) || "") });
     }
     const listKey = { contests: x => [x.date, x.site, x.name].join("|"), imports: x => [x.from, x.at].join("|") };
     for (const k of ["userCards", "attempts", "retries", "bugLessons", "mocks", "oas", "contests", "imports"]) {

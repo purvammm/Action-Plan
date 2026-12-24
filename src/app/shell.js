@@ -40,18 +40,26 @@
   const routeBus = U.emitter();
   let current = null, cleanup = null, controller = null, seq = 0, started = false, firstRender = true, titleSet = false;
 
-  /** "#/learn/m05/m05-l4?tab=x" → { name: "learn", args: ["m05", "m05-l4"], params: { tab: "x" } }. */
+  /**
+   * "#/learn/m05/m05-l4?tab=x" → { name: "learn", args: ["m05", "m05-l4"], params: { tab: "x" } }.
+   * A second "#" names a part of the page: "#/learn/m05/m05-l4#trace" → anchor "trace" (after the
+   * render, the element with that id is scrolled to and focused).
+   */
   function parse(hash) {
-    const h = String(hash || "").replace(/^#/, "");
+    let h = String(hash || "").replace(/^#/, "");
     if (h && !h.startsWith("/")) return null;                 // an in-page anchor such as #main
+    const full = "#/" + h.replace(/^\//, "");
+    const at = h.indexOf("#");
+    const anchor = at >= 0 ? h.slice(at + 1) : "";
+    if (at >= 0) h = h.slice(0, at);
     const [path, query = ""] = h.replace(/^\//, "").split("?");
     const segs = path.split("/").filter(Boolean).map(s => { try { return decodeURIComponent(s); } catch (e) { return s; } });
     const params = Object.fromEntries(new URLSearchParams(query));
     for (let k = segs.length; k > 0; k--) {                  // the longest registered prefix wins
       const name = segs.slice(0, k).join("/");
-      if (routes[name]) return { name, args: segs.slice(k), params, hash: "#/" + h.replace(/^\//, ""), path: segs };
+      if (routes[name]) return { name, args: segs.slice(k), params, hash: full, path: segs, anchor };
     }
-    return { name: segs[0] || "", args: segs.slice(1), params, hash: "#/" + h.replace(/^\//, ""), path: segs, unknown: true };
+    return { name: segs[0] || "", args: segs.slice(1), params, hash: full, path: segs, anchor, unknown: true };
   }
 
   /**
@@ -125,7 +133,14 @@
     else if (history.state && typeof history.state.scroll === "number") y = history.state.scroll;
     window.scrollTo(0, y);
     if (y) requestAnimationFrame(() => window.scrollTo(0, y));
-    if (!firstRender && !opts.keepScroll) {
+    const part = r.anchor && !opts.keepScroll ? document.getElementById(r.anchor) : null;
+    if (part && main.contains(part)) {
+      // a link to a part of the page (#/learn/m05/m05-l4#trace): show it and move focus there
+      if (!part.matches("a[href], button, input, select, textarea, [tabindex]")) part.setAttribute("tabindex", "-1");
+      part.scrollIntoView({ block: "start" });
+      part.focus({ preventScroll: true });
+      if (!firstRender) refreshNav();
+    } else if (!firstRender && !opts.keepScroll) {
       // move focus to the page heading so screen readers announce the new page
       const h = main.querySelector("h1") || main;
       if (!h.hasAttribute("tabindex")) h.setAttribute("tabindex", "-1");
