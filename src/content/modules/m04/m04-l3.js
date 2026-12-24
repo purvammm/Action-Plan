@@ -200,7 +200,7 @@ ${F.map((v, i) => `<rect class="${i === 4 ? "c-hl" : i === 2 || i === 3 ? "c-alt
     warmup: ["P0746"],
     core: ["P0062", "P0064"],
     stretch: ["P0063", "P0091"],
-    disguised: ["CSES1633"],
+    disguised: ["CSES1635"],
     deeper: [
       { title: "CSES 1638 Grid Paths I", url: "https://cses.fi/problemset/task/1638" },
       { title: "CSES 1637 Removing Digits", url: "https://cses.fi/problemset/task/1637" },

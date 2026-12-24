@@ -185,7 +185,7 @@ export default {
   },
   ladder: {
     warmup: ["P0020", "P1047", "P0844"],
-    core: ["P0394", "P0071", "P0227"],
+    core: ["P0394", "P0071", "P0150"],
     stretch: ["P0316", "P0224", "P0880"],
     disguised: ["P0739"],
     deeper: [

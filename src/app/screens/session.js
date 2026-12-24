@@ -60,6 +60,14 @@
       { key: "problems", title: "One timed greedy or backtracking problem in 20 minutes", minutes: 20, kind: "problems", from: 1 }
     ]
   };
+  // The scenarios come from the module page (src/content/modules/m20/module.js) when it defines
+  // them, so the session and the page always show the same five; the built-in list is a fallback.
+  // Scenario text is authored HTML, so it is inserted with html.raw like other content.
+  function scenarioBlock() {
+    const mod = DSA.C.modules && DSA.C.modules.m20;
+    const list = (mod && Array.isArray(mod.checkpointScenarios) && mod.checkpointScenarios.length) ? mod.checkpointScenarios : SCENARIOS;
+    return html`<ol class="ss-scenarios">${list.map(s => html`<li>${raw(s.q)}</li>`)}</ol><details class="disclosure"><summary>${ui.icon("chevron")}Compare with a model answer</summary><ol class="ss-scenarios">${list.map(s => html`<li>${raw(s.a)}</li>`)}</ol></details>`;
+  }
   const DIM_ANCHORS = ["1 · not yet", "2 · partly", "3 · solid", "4 · strong"];
 
   // ================================================================ helpers
@@ -164,7 +172,7 @@
       } else if (part.kind === "text" || part.kind === "scenarios") {
         const pid = part.problemIndex != null ? ps[part.problemIndex] : null;
         steps.push({ key: part.key, title: part.title, minutes: part.minutes, auto: pid ? attemptsIn(pid, S.id).length > 0 : false, autoText: "Attempt logged",
-          body: html`${part.kind === "scenarios" ? html`<ol class="ss-scenarios">${SCENARIOS.map(s => html`<li>${s.q}</li>`)}</ol><details class="disclosure"><summary>${ui.icon("chevron")}Compare with a model answer</summary><ol class="ss-scenarios">${SCENARIOS.map(s => html`<li>${s.a}</li>`)}</ol></details>` : ""}
+          body: html`${part.kind === "scenarios" ? scenarioBlock() : ""}
             ${ui.field({ id: "ss-text-" + part.key, type: "textarea", rows: 5, label: part.prompt || "Your write-up", hint: "Saved in Notes with this session.", value: (data().notes || {})[S.id] || "", attrs: { "data-note": S.id, "data-testid": "session-writeup", maxlength: 4000 } })}
             ${pid ? html`<ul class="list-plain ss-probs" role="list">${problemItem(pid, "checkpoint", S.id)}</ul>` : ""}${selfCheck(S, part.key, "Done", "Not yet")}` });
       } else if (part.kind === "editor") {

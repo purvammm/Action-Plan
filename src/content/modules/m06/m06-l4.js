@@ -175,7 +175,7 @@ export default {
     warmup: ["P1004", "P1493"],
     core: ["P0003", "P0424", "P0209"],
     stretch: ["P0076", "P1695"],
-    disguised: ["P0904", "RS06"],
+    disguised: ["P0904", "P0713"],
     deeper: [
       { title: "CSES 1141 Playlist", url: "https://cses.fi/problemset/task/1141" },
       { title: "CSES 1660 Subarray Sums I", url: "https://cses.fi/problemset/task/1660" }

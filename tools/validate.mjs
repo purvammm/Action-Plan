@@ -66,7 +66,7 @@ function checkText(where, value) {
     return;
   }
   if (Array.isArray(value)) value.forEach((v, i) => checkText(where + "[" + i + "]", v));
-  else if (typeof value === "object") for (const [k, v] of Object.entries(value)) if (!["file", "url", "code", "find", "replace", "svg", "id", "engine", "widget", "ref", "title", "source"].includes(k)) checkText(where + "." + k, v);
+  else if (typeof value === "object") for (const [k, v] of Object.entries(value)) if (!["file", "url", "code", "find", "replace", "svg", "id", "engine", "widget", "ref", "title", "source", "columns", "vars"].includes(k)) checkText(where + "." + k, v);
 }
 const nonEmpty = v => typeof v === "string" ? String(v).replace(/<[^>]+>/g, " ").trim().length > 0 : v != null;
 function need(where, obj, keys) { for (const k of keys) if (!obj || !nonEmpty(obj[k])) err(where, `missing "${k}"`); }
@@ -280,6 +280,7 @@ async function checkModule(mod) {
       const ld = l.ladder || {};
       for (const k of ["warmup", "core", "stretch", "disguised"]) if (!Array.isArray(ld[k]) || !ld[k].length) err(lw, `ladder needs at least one ${k} problem`); else for (const id of ld[k]) if (!knownIds.has(id)) err(lw, `ladder ${k}: ${id} is neither a core problem nor in the extra bank`);
       if (!Array.isArray(ld.deeper) || !ld.deeper.length) err(lw, "ladder needs deeper practice links (CSES, AtCoder or Codeforces)");
+      checkLadderSpoilers(lw, lo.id, ld);
       if (!Array.isArray(l.bugs) || l.bugs.length < 2) err(lw, "needs at least two common bugs with separating tests (refs to problem wrong versions)");
       if (!Array.isArray(l.whatIf) || l.whatIf.length < 2) err(lw, "needs at least two what-if questions");
       if (!l.contrast || !nonEmpty(l.contrast.text) || !patternIds.has(l.contrast.pattern)) err(lw, "needs a look-alike contrast with a known pattern");
@@ -293,6 +294,25 @@ async function checkModule(mod) {
   for (const lo of mod.lessons) if (lo.first && !coreIds.has(lo.first)) err("lesson " + lo.id, `first problem ${lo.first} has no page yet`);
 }
 const deferredBugRefs = [];
+
+// A lesson's ladder must not hand out problems that must stay unseen: the OA pool, the final OA,
+// checkpoints and diagnostics later in the course, and unnamed practice sessions later on.
+const order = new Map(); outline.modules.flatMap(m => m.sessions).forEach((id, i) => order.set(id, i));
+const reservedLater = new Map();   // problem → [{ sessionId, index }]
+const OA_POOL = ["RS31", "RS32", "RS33", "RS34", "CSES1084", "CSES1633", "CSES1666"];
+for (const m of outline.modules) for (const sess of [...m.practice, m.diagnostic, m.checkpoint, m.assessment].filter(Boolean)) {
+  const unnamed = /unnamed|choose the technique/i.test(sess.title || "");
+  const kind = sess.id.endsWith("-cp") || sess.id.endsWith("-diag") || sess.id.endsWith("-oa") ? "assessed" : (unnamed ? "unnamed" : null);
+  if (!kind) continue;
+  for (const pid of sess.problems) (reservedLater.get(pid) || reservedLater.set(pid, []).get(pid)).push({ id: sess.id, index: order.get(sess.id) });
+}
+function checkLadderSpoilers(lw, lessonId, ladder) {
+  const at = order.get(lessonId);
+  for (const k of ["warmup", "core", "stretch", "disguised"]) for (const pid of (ladder || {})[k] || []) {
+    if (OA_POOL.includes(pid)) err(lw, `ladder ${k}: ${pid} is held back for OA simulations`);
+    for (const r of reservedLater.get(pid) || []) if (r.index >= at) err(lw, `ladder ${k}: ${pid} is used later, unseen, by ${r.id}`);
+  }
+}
 
 // ---------------------------------------------------------------- banks
 function checkExtras() {
