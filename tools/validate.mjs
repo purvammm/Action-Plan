@@ -347,6 +347,35 @@ async function checkGlossary() {}
 let glossary = [];
 const glossaryFile = path.join(ROOT, "src/content/glossary.js");
 if (fs.existsSync(glossaryFile)) glossary = (await import(pathToFileURL(glossaryFile).href)).default || [];
+// ---- the interview question bank (src/content/questions/*.js)
+const questions = [];
+const qDir = path.join(ROOT, "src/content/questions");
+if (fs.existsSync(qDir)) for (const f of fs.readdirSync(qDir).filter(f => f.endsWith(".js")).sort()) {
+  try { for (const q of (await import(pathToFileURL(path.join(qDir, f)).href + "?t=" + Date.now())).default || []) questions.push(Object.assign({ _file: f }, q)); }
+  catch (e) { err("questions/" + f, "could not load: " + e.message); }
+}
+function checkQuestions() {
+  if (!questions.length) return;
+  const CATS = { internals: 40, java: 30, choosing: 40, proofs: 20, testing: 20 };
+  const seen = new Set(), musts = new Map(), counts = {};
+  for (const q of questions) {
+    const w = `question ${q.id || "?"} (${q._file})`;
+    if (!q.id || seen.has(q.id)) err(w, "needs a unique id"); seen.add(q.id);
+    if (!(q.category in CATS)) err(w, `category must be one of ${Object.keys(CATS).join(", ")}`);
+    counts[q.category] = (counts[q.category] || 0) + 1;
+    if (!outline.modules.some(m => m.id === q.module)) err(w, `unknown module "${q.module}"`);
+    if (![1, 2, 3].includes(q.difficulty)) err(w, "difficulty must be 1, 2 or 3");
+    if (!["very common", "common", "occasional"].includes(q.frequency)) err(w, "frequency must be very common, common or occasional");
+    need(w, q, ["q", "answer", "why"]);
+    if (!Array.isArray(q.followups) || q.followups.length !== 2) err(w, "needs exactly two follow-ups"); else q.followups.forEach((f, i) => { if (!nonEmpty(f.q) || !nonEmpty(f.a)) err(w, `follow-up ${i + 1} needs q and a`); });
+    if (q.must != null) { if (!(q.must >= 1 && q.must <= 35)) err(w, "must is the number (1–35) of a must-include question"); else musts.set(q.must, q.id); }
+    checkText(w, { q: q.q, answer: q.answer, why: q.why, followups: q.followups });
+  }
+  for (const [c, min] of Object.entries(CATS)) if ((counts[c] || 0) > 0 && counts[c] < min) warn("questions", `${c}: ${counts[c]} questions (the brief asks for at least ${min})`);
+  const missing = []; for (let i = 1; i <= 35; i++) if (!musts.has(i)) missing.push(i);
+  if (missing.length && questions.length >= 150) err("questions", `must-include questions not covered: ${missing.join(", ")}`);
+}
+
 function checkGlossarySync() {
   const seen = new Set();
   for (const g of glossary) {
@@ -362,7 +391,7 @@ function checkGlossarySync() {
 // ---------------------------------------------------------------- run
 const mods = outline.modules.filter(m => !ONLY_MODULE || m.id === ONLY_MODULE);
 const probIds = [...coreIds].filter(id => (!ONLY_MODULE || homeOf.get(id) === ONLY_MODULE) && (!ONLY_IDS || ONLY_IDS.includes(id)));
-if (BANKS) { checkExtras(); checkGlossarySync(); }
+if (BANKS) { checkExtras(); checkGlossarySync(); checkQuestions(); }
 else for (const id of probIds) await checkProblem(id);
 if (!PROBLEMS_ONLY && !BANKS) {
   for (const m of mods) await checkModule(m);
@@ -373,6 +402,7 @@ if (!PROBLEMS_ONLY && !BANKS) {
     for (const x of extras) { if (seen.has(x.id)) err("extras", "duplicate id " + x.id); seen.add(x.id); if (coreIds.has(x.id)) err("extras", x.id + " is also a core problem"); }
     checkExtras();
     checkGlossarySync();
+    checkQuestions();
   }
 }
 // duplicate IDs across lessons/sessions
@@ -382,5 +412,5 @@ if (new Set(allSessionIds).size !== allSessionIds.length) err("outline", "duplic
 const show = list => list.slice(0, QUIET ? 40 : 400).map(x => "  - " + x).join("\n");
 if (warnings.length && !QUIET) console.log(`Warnings (${warnings.length}):\n` + show(warnings));
 if (errors.length) { console.log(`\nErrors (${errors.length}):\n` + show(errors)); }
-console.log(`validate: ${BANKS ? `${extras.length} extra problems and ${glossary.length} glossary terms` : `${probIds.length} problems, ${PROBLEMS_ONLY ? 0 : mods.length} modules`} checked · ${errors.length} errors · ${warnings.length} warnings`);
+console.log(`validate: ${BANKS ? `${extras.length} extra problems, ${glossary.length} glossary terms and ${questions.length} questions` : `${probIds.length} problems, ${PROBLEMS_ONLY ? 0 : mods.length} modules`} checked · ${errors.length} errors · ${warnings.length} warnings`);
 process.exit(errors.length || (STRICT && warnings.length) ? 1 : 0);
