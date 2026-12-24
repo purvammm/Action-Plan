@@ -39,7 +39,8 @@ export default {
 <g>${[5, 20, 0, 10, 0, -20, 0, -15, 0].map((v, i) => `<rect class="${v !== 0 ? "c-hl" : "c-box"}" x="${70 + i * 58}" y="16" width="54" height="34" rx="6"/><text class="t" x="${97 + i * 58}" y="38" text-anchor="middle">${v}</text><text class="t-s" x="${97 + i * 58}" y="64" text-anchor="middle">${i}</text>`).join("")}</g>
 <text class="t-s" x="8" y="122">running</text>
 <g>${[5, 25, 25, 35, 35, 15, 15, 0].map((v, i) => `<rect class="c-box" x="${70 + i * 58}" y="102" width="54" height="34" rx="6"/><text class="t" x="${97 + i * 58}" y="124" text-anchor="middle">${v}</text>`).join("")}</g>
-<text class="t-s" x="70" y="170">+20 at 1 and −20 at 5 add 20 to segments 1..4; the running sum spreads each mark until it is cancelled.</text>
+<text class="t-s" x="70" y="164">+20 at 1 and −20 at 5 add 20 to segments 1..4;</text>
+<text class="t-s" x="70" y="182">the running sum spreads each mark until it is cancelled.</text>
 </svg>`
     }
   ],

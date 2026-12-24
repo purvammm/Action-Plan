@@ -186,7 +186,9 @@ const show = s => `${JSON.stringify(s.subgoal)} line ${s.line} ${canon(s.vars)}`
 // ---------------------------------------------------------------- main
 let failures = 0;
 const results = [];
-const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "verify-widgets-"));
+// /tmp is not kept between commands in some sandboxes, so the scratch folder lives in .work/
+fs.mkdirSync(path.join(ROOT, ".work/tmp"), { recursive: true });
+const tmp = fs.mkdtempSync(path.join(ROOT, ".work/tmp", "verify-widgets-"));
 const classes = path.join(tmp, "classes");
 let javaReady = false, javaError = "";
 {

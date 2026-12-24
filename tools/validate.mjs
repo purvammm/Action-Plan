@@ -118,6 +118,10 @@ const coreIds = new Set(listProblemIds());
 for (const id of coreIds) knownIds.add(id);
 for (const x of extras) knownIds.add(x.id);
 const wrongIds = new Map();   // "P0560#w1" → true when verified
+// Lessons may cite the verified wrong versions of any problem, not only their own module's.
+if (fs.existsSync(P.generated)) for (const f of fs.readdirSync(P.generated).filter(f => f.endsWith(".json"))) {
+  try { const g = JSON.parse(fs.readFileSync(path.join(P.generated, f), "utf8")); if (!(g.errors || []).length) for (const w of g.wrong || []) if (w.verified) wrongIds.set(g.id + "#" + w.id, true); } catch (e) { /* reported by checkProblem */ }
+}
 
 async function checkProblem(id) {
   const where = "problem " + id;
