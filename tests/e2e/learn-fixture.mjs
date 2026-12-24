@@ -168,7 +168,15 @@ export function addSample(C) {
 export function buildFixture({ src = path.join(ROOT, "dsa-mastery-java-course.html"), sample = true, name } = {}) {
   const { html, match, course } = readCourse(src);
   const out = path.join(ROOT, ".work/learn", (name || (sample ? "sample" : "empty")) + ".html");
-  return writeCourse(html, match, sample ? addSample(course) : course, out);
+  return writeCourse(html, match, sample ? addSample(course) : emptyBanks(course), out);
+}
+
+/** The "empty" variant: the banks these screens render are removed, and one module loses its
+ *  cheat sheet, so the empty states can be tested now that the real banks are written. */
+export function emptyBanks(C) {
+  C.reference = {}; C.method = {}; C.drills = {};
+  if (C.modules && C.modules.m05) C.modules.m05 = Object.assign({}, C.modules.m05, { cheatsheet: "" });
+  return C;
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

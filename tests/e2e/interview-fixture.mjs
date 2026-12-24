@@ -137,7 +137,14 @@ export function addSample(C, o = {}) {
 export function buildFixture({ src = SRC, sample = true, name } = {}) {
   const { html, match, course } = readCourse(src);
   const out = path.join(OUT_DIR, (name || (sample ? "sample" : "empty")) + ".html");
-  return writeCourse(html, match, sample ? addSample(course) : course, out);
+  return writeCourse(html, match, sample ? addSample(course) : emptyBanks(course), out);
+}
+
+/** The "empty" variant: every bank these screens render is removed (the real banks are written). */
+export function emptyBanks(C) {
+  C.questions = []; C.interview = {}; C.projects = []; C.codebase = null; C.reference = {}; C.method = {};
+  if (C.modules && C.modules.m05) C.modules.m05 = Object.assign({}, C.modules.m05, { cheatsheet: "" });
+  return C;
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

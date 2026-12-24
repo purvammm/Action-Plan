@@ -364,11 +364,13 @@ test("OA simulations prefer the held-back pool and judge-style problems; mocks p
 
 test("maintenance: fresh extra-bank problems for the weakest pattern and the top defect category", () => {
   const data = doneFirst(state(), 175, MON, 5);
-  const of = pat => Object.values(problems).filter(p => p.patterns[0] === pat).map(p => p.id);
-  const tp = of("two-pointers"), sw = of("sliding-window"), hs = of("hashing");
+  // single-pattern problems, so that a miss counts against exactly one pattern
+  const of = pat => Object.values(problems).filter(p => p.patterns.length === 1 && p.patterns[0] === pat).map(p => p.id);
+  const tp = of("dp-1d"), sw = of("greedy"), hs = of("hashing");
+  assert.ok(tp.length >= 3 && sw.length >= 4 && hs.length >= 4, "enough single-pattern problems for the fixture");
   let n = 0;
   const att = (pid, outcome, defect) => data.attempts.push({ id: "w" + n++, problem: pid, date: "2027-02-01", minutes: 40, hint: outcome === "failed" ? 4 : 0, outcome, defect, mode: "practice" });
-  tp.slice(0, 3).forEach(pid => att(pid, "failed", "edge-case"));                 // weakest: two pointers
+  tp.slice(0, 3).forEach(pid => att(pid, "failed", "edge-case"));                 // weakest: 1-D DP
   sw.slice(0, 4).forEach((pid, i) => att(pid, i < 2 ? "failed" : "clean", "off-by-one"));
   hs.slice(0, 3).forEach(pid => att(pid, "clean", null));
   data.attempts.push({ id: "w-x", problem: hs[3], date: "2027-02-02", minutes: 40, hint: 2, outcome: "hinted", mode: "practice", defect: "off-by-one" });
@@ -378,8 +380,8 @@ test("maintenance: fresh extra-bank problems for the weakest pattern and the top
   assert.equal(ch.problems.length, 2);
   const extra = id => extras.find(x => x.id === id);
   assert.ok(ch.problems.every(id => extra(id)), "both come from the extra bank");
-  assert.ok(extra(ch.problems[0]).patterns.includes("two-pointers"), "the weakest pattern first");
-  assert.ok(extra(ch.problems[1]).patterns.includes("sliding-window"), "then the weak pattern where the top defect happens");
+  assert.ok(extra(ch.problems[0]).patterns.includes("dp-1d"), "the weakest pattern first");
+  assert.ok(extra(ch.problems[1]).patterns.includes("greedy"), "then the weak pattern where the top defect happens");
   assert.equal(ch.reasons[ch.problems[1]].defect, "off-by-one");
   assert.deepEqual(plain(PP.chooseFresh(data, COURSE, "mx-40-1").problems), plain(ch.problems), "deterministic per session");
 });

@@ -75,7 +75,11 @@ for (const id of listProblemIds()) {
     page.wrong = (page.wrong || []).map(w => {
       const r = runWrong[w.id] || {};
       const code = readIf(path.join(pr.solDir, "wrong-" + w.id + ".java"));
-      return Object.assign({}, w, { find: undefined, replace: undefined, code: code ? code.replace(/^\/\/ Wrong version[^\n]*\n/, "") : w.code, verified: !!r.verified, buggyOutput: r.buggyOutput, referenceOutput: r.referenceOutput, fullSuite: r.fullSuite, stressCaught: r.stressCaught });
+      // A version made by one text edit is stored as the edit and rebuilt in the browser
+      // (src/app/boot.js), provided the edit reproduces exactly the code that was run.
+      const ran = code ? code.replace(/^\/\/ Wrong version[^\n]*\n/, "") : w.code;
+      const asEdit = w.find != null && !w.code && page.code.split(w.find).length === 2 && page.code.replace(w.find, () => w.replace).replace(/\s+$/, "") === String(ran || "").replace(/\s+$/, "");
+      return Object.assign({}, w, asEdit ? { code: undefined } : { find: undefined, replace: undefined, code: ran }, { verified: !!r.verified, buggyOutput: r.buggyOutput, referenceOutput: r.referenceOutput, fullSuite: r.fullSuite, stressCaught: r.stressCaught });
     });
     page.ready = true;
   } else {
@@ -153,7 +157,11 @@ const readList = (dir, manifest) => {
 const tplFile = path.join(ROOT, "src/template.html");
 if (!fs.existsSync(tplFile)) { console.error("build: src/template.html is missing"); process.exit(1); }
 let html = fs.readFileSync(tplFile, "utf8");
-const css = fs.existsSync(path.join(ROOT, "src/styles/manifest.json")) ? readList("src/styles", "manifest.json").map(f => `/* ${f.name} */\n${f.text}`).join("\n") : "";
+let css = fs.existsSync(path.join(ROOT, "src/styles/manifest.json")) ? readList("src/styles", "manifest.json").map(f => `/* ${f.name} */\n${f.text}`).join("\n") : "";
+if (!args.includes("--no-minify")) {
+  // Conservative CSS minification: comments, indentation and blank lines only (strings are untouched).
+  css = css.replace(/\/\*[\s\S]*?\*\//g, "").split("\n").map(l => l.trim()).filter(Boolean).join("\n");
+}
 const scripts = fs.existsSync(path.join(ROOT, "src/app/manifest.json")) ? readList("src/app", "manifest.json") : [];
 
 let json = JSON.stringify(course);
@@ -167,7 +175,15 @@ if (json.length > RAW_LIMIT) {
   json = json.replace(/</g, "\\u003c").replace(/\u2028/g, "\\u2028").replace(/\u2029/g, "\\u2029");
   dataTag = `<script type="application/json" id="course-data">${json}</script>`;
 }
-const scriptText = scripts.map(s => `/* ${s.name} */\n${s.text}`).join("\n;\n").replace(/<\/script/gi, "<\\/script");
+let scriptText = scripts.map(s => `/* ${s.name} */\n${s.text}`).join("\n;\n");
+if (!args.includes("--no-minify")) {
+  // Minify for size (identifiers inside functions are shortened; top-level names are kept, so the
+  // files can still share globals). --no-minify keeps the readable source for debugging.
+  const { minify } = await import("terser");
+  const r = await minify(scriptText, { ecma: 2020, compress: { passes: 1 }, mangle: true, format: { comments: false } });
+  scriptText = r.code;
+}
+scriptText = scriptText.replace(/<\/script/gi, "<\\/script");
 const scriptTag = `<script>${scriptText}</script>`;
 const sha = crypto.createHash("sha256").update(scriptText, "utf8").digest("base64");
 const online = (course.meta.onlineRuntime && course.meta.onlineRuntime.origin) || "";

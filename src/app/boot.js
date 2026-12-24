@@ -16,6 +16,18 @@
     for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
     return out;
   }
+  /* Wrong versions made by one exact text edit of the reference are stored as that edit
+   * (find, replace) to keep the file small; the full buggy code is rebuilt here, once. */
+  function expandWrongVersions(C) {
+    for (const p of Object.values((C && C.problems) || {})) {
+      for (const w of p.wrong || []) {
+        if (w.code || w.find == null || !p.code) continue;
+        const at = p.code.indexOf(w.find);
+        if (at >= 0) w.code = p.code.slice(0, at) + w.replace + p.code.slice(at + w.find.length);
+      }
+    }
+  }
+
   async function readCourse() {
     const el = document.getElementById("course-data");
     if (!el) throw new Error("The course data is missing from this file.");
@@ -43,6 +55,7 @@
     try {
       if (performance.mark) performance.mark("dsa:boot");
       DSA.C = await readCourse();
+      expandWrongVersions(DSA.C);
       const el = document.getElementById("course-data");
       if (el) el.textContent = "";                 // the parsed copy is enough; free the text
       DSA.drafts.ready().catch(() => false);
