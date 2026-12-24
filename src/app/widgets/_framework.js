@@ -1002,7 +1002,24 @@
       E.view.innerHTML = String(html);
       E.desc.textContent = String(desc || "").replace(/`/g, "");
       st.shown = st.idx;
+      hideStage();
       markScrollers();
+    }
+    /**
+     * The stage is a picture: screen readers get E.desc instead. Everything in it is aria-hidden
+     * except the boxes that scroll sideways ([data-wg-scroll]), which get a tab stop when they
+     * overflow and so must not sit inside an aria-hidden subtree (axe: aria-hidden-focus).
+     */
+    function hideStage() {
+      if (!E.view.querySelector("[data-wg-scroll]")) { E.view.setAttribute("aria-hidden", "true"); return; }
+      E.view.removeAttribute("aria-hidden");
+      (function hide(node) {
+        for (const child of Array.from(node.children)) {
+          if (child.hasAttribute("data-wg-scroll")) { for (const c of Array.from(child.children)) c.setAttribute("aria-hidden", "true"); }
+          else if (child.querySelector("[data-wg-scroll]")) hide(child);
+          else child.setAttribute("aria-hidden", "true");
+        }
+      })(E.view);
     }
     function markScrollers() {
       for (const box of E.view.querySelectorAll("[data-wg-scroll]")) {
@@ -1337,6 +1354,7 @@
       if (e.key === "Escape" && st.editor && t.closest(".wg-editor")) { e.preventDefault(); closeEditor(true); return; }
       if (e.key === "Enter" && radio && t.closest(".wg-ask")) { e.preventDefault(); commit(t.closest(".wg-ask")); return; }
       if (typing || radio || t.closest(".wg-editor")) return;
+      if (t.hasAttribute && t.hasAttribute("data-wg-scroll")) return;      // a focused drawing scrolls with the arrow keys
       if (e.key === "ArrowRight") { e.preventDefault(); if (st.mode === "explore") pause(); next(); }
       else if (e.key === "ArrowLeft") { e.preventDefault(); back(); }
     });

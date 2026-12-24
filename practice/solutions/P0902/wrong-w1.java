@@ -1,0 +1,26 @@
+// Wrong version w1 of P0902: Forgetting the shorter numbers (generated from the reference by tools/run-java.mjs)
+class Solution {
+    public int atMostNGivenDigitSet(String[] digits, int n) {
+        String s = String.valueOf(n);
+        int k = s.length(), d = digits.length;
+        long[] power = new long[k + 1];                          // power[r] = d^r: ways to fill r free positions
+        power[0] = 1;
+        for (int r = 1; r <= k; r++) power[r] = power[r - 1] * d;
+        long count = 0;
+        // Invariant: before position i, the prefix of length i equals n's prefix (the "tight" state),
+        // and count holds every number below n that left the tight state earlier or is shorter than n.
+        for (int i = 0; i < k; i++) {
+            char limit = s.charAt(i);
+            int smaller = 0;
+            boolean inSet = false;
+            for (String digit : digits) {
+                char c = digit.charAt(0);
+                if (c < limit) smaller++;
+                else if (c == limit) inSet = true;
+            }
+            count += smaller * power[k - 1 - i];                 // a smaller digit here, anything after it
+            if (!inSet) return (int) count;                      // n's digit cannot be copied: stop
+        }
+        return (int) (count + 1);                                // n itself uses only digits from the set
+    }
+}

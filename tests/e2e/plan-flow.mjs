@@ -161,13 +161,18 @@ async function finishVia(page, minutes) {
   check("Tuesday of an interview week is an interview session", /^iv-8-1$/.test(tue.join()), tue.join());
   await page.click('[data-testid="start-session"]');
   await page.waitForFunction(() => document.querySelector("main").getAttribute("data-rendered") === "#/session/iv-8-1");
-  check("an interview mock without a mock screen: the chosen problems in mock mode and the rubric", (await page.locator('[data-testid="session-problem"][data-mode="mock"]').count()) === 1 && (await page.locator('[data-testid="mock-rubric"]').count()) === 1);
-  for (const dm of ["understanding", "approach", "code", "testing", "communication"]) await page.selectOption(`#rb-${dm}`, "3");
-  await page.fill("#rb-working", "38");
-  await page.click('[data-testid="mock-save"]');
-  await page.waitForSelector('[data-testid="mock-saved"]');
-  const mk = (await data(page)).mocks;
-  check("the rubric saves a mock record", mk.length === 1 && mk[0].scores.code === 3 && mk[0].workingAt === 38 && mk[0].session === "iv-8-1");
+  if (await page.evaluate(() => window.DSA.router.routes().includes("mock"))) {
+    // builds with the interview screens (screens/mock.js): the session links to the mock screen instead
+    check("an interview mock links to the mock screen", (await page.getAttribute('[data-testid="mock-link"]', "href")) === "#/mock/iv-8-1");
+  } else {
+    check("an interview mock without a mock screen: the chosen problems in mock mode and the rubric", (await page.locator('[data-testid="session-problem"][data-mode="mock"]').count()) === 1 && (await page.locator('[data-testid="mock-rubric"]').count()) === 1);
+    for (const dm of ["understanding", "approach", "code", "testing", "communication"]) await page.selectOption(`#rb-${dm}`, "3");
+    await page.fill("#rb-working", "38");
+    await page.click('[data-testid="mock-save"]');
+    await page.waitForSelector('[data-testid="mock-saved"]');
+    const mk = (await data(page)).mocks;
+    check("the rubric saves a mock record", mk.length === 1 && mk[0].scores.code === 3 && mk[0].workingAt === 38 && mk[0].session === "iv-8-1");
+  }
   await finishVia(page, 70);
   await page.waitForFunction(() => document.querySelector("main").getAttribute("data-rendered") === "#/today");
   await nav(page, "#/settings");
