@@ -128,7 +128,7 @@ for (const [mid, mod] of Object.entries(modules)) {
 const course = {
   meta: {
     title: "DSA Mastery in Java", storageKey: "dsa-mastery:v1", schemaVersion: 1, builtAt: new Date().toISOString(),
-    factsDated: "2026-12-23", java: javaVersion, dev: DEV
+    factsDated: "2026-12-24", java: javaVersion, dev: DEV
   },
   outline: { phases: outline.phases, modules: outline.modules, patterns: outline.patterns, originals: outline.originals, paces: outline.paces, weeklyRotation: outline.weeklyRotation },
   taxonomy: Object.assign({}, taxonomy),

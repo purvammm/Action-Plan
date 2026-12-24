@@ -20,7 +20,7 @@ now_ms() {  # milliseconds, where the platform allows it
 run_limited() {  # run "$@" with a time limit; exit status 124 means the limit was hit
   if command -v timeout >/dev/null 2>&1; then timeout "$LIMIT" "$@"; return $?; fi
   if command -v gtimeout >/dev/null 2>&1; then gtimeout "$LIMIT" "$@"; return $?; fi
-  "$@" & local pid=$!
+  "$@" <&0 & local pid=$!   # <&0: without it, bash gives a background job /dev/null as input
   ( sleep "$LIMIT"; kill -9 "$pid" 2>/dev/null ) & local watcher=$!
   wait "$pid"; local status=$?
   if kill -0 "$watcher" 2>/dev/null; then kill "$watcher" 2>/dev/null; wait "$watcher" 2>/dev/null; return $status; fi

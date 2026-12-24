@@ -118,7 +118,12 @@
   function explainStep(S, key = "explain", title = "A recorded explanation (two minutes)") {
     return { key, title, minutes: 2, body: html`<p>Explain one solution aloud for two minutes and record it (your phone's voice recorder is fine): the idea, the invariant, the complexity, and the test you would run first. Play it back once.</p>${countdown(key)}` };
   }
-  const anchorLink = (mid, lid, part, label) => html`<a class="btn btn-secondary btn-sm" href="#/learn/${mid}/${lid}${part ? "#" + part : ""}" data-testid="lesson-link-${part || "lesson"}">${label}</a>`;
+    // A practice session also points at its module's lab, which runs one practice problem end to end.
+  const labLink = mid => {
+    const mc = DSA.C.modules && DSA.C.modules[mid];
+    return mc && mc.lab ? html`<p class="muted small" data-testid="session-lab-link">${ui.icon("terminal")} The module lab runs a practice problem end to end on your machine: <a href="#/learn/${mid}#lab">${mc.lab.title || "Module lab"}</a>.</p>` : "";
+  };
+const anchorLink = (mid, lid, part, label) => html`<a class="btn btn-secondary btn-sm" href="#/learn/${mid}/${lid}${part ? "#" + part : ""}" data-testid="lesson-link-${part || "lesson"}">${label}</a>`;
 
   function lessonSteps(S) {
     const lid = S.id, l = DSA.course.lesson(lid) || {}, mid = S.info.module, m = mod(mid) || {};
@@ -144,7 +149,7 @@
     const steps = [reviewStep(S)];
     const done = ps.filter(pid => attemptsIn(pid, S.id).length).length;
     steps.push({ key: "problems", title: two ? "Two shorter problems on the time ladder" : "One problem on the time ladder", minutes: 40, auto: ps.length > 0 && done === ps.length, autoText: "Attempts logged",
-      body: html`<p>${o.brief || ""}</p><p class="muted small">${isWeekend(S.date) ? "At the weekend the 60-minute hard cap applies." : "On a weekday the attempt stops at 40 minutes and the solution protocol takes over."} Hints appear at 20, 28 and 33 minutes; asking early is logged.${two ? " About 20 minutes each." : ""}</p><ul class="list-plain ss-probs" role="list">${ps.map(pid => problemItem(pid, "practice", S.id))}</ul>` });
+      body: html`<p>${o.brief || ""}</p><p class="muted small">${isWeekend(S.date) ? "At the weekend the 60-minute hard cap applies." : "On a weekday the attempt stops at 40 minutes and the solution protocol takes over."} Hints appear at 20, 28 and 33 minutes; asking early is logged.${two ? " About 20 minutes each." : ""}</p><ul class="list-plain ss-probs" role="list">${ps.map(pid => problemItem(pid, "practice", S.id))}</ul>${labLink(S.module || (o && o.module) || String(S.id).slice(0, 3))}` });
     steps.push({ key: "debrief", title: "Debrief", minutes: 10, auto: ps.length > 0 && done === ps.length, autoText: "Debrief saved",
       body: html`<p>On the problem page: log the outcome, the defect category, the insight card, then explain the solution aloud for two minutes.</p>${countdown("debrief-aloud", 120, "Explain-aloud timer")}` });
     return steps;

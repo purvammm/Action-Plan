@@ -81,5 +81,32 @@ for (const mod of outline.modules) {
   }
   fs.writeFileSync(resultsFile, JSON.stringify(results, null, 1));
 }
+// Tracing drills (src/content/drills.js): each file runs and its output must match the drill.
+if (!MODULE || MODULE === "drills") {
+  const drillsFile = path.join(ROOT, "src/content/drills.js");
+  if (fs.existsSync(drillsFile)) {
+    const drills = (await import(pathToFileURL(drillsFile).href + "?t=" + Date.now())).default || {};
+    const resultsFile = path.join(resultsDir, "drills.json");
+    const prev = fs.existsSync(resultsFile) ? JSON.parse(fs.readFileSync(resultsFile, "utf8")) : { files: {} };
+    const results = { java: JAVA_VERSION, ranAt: new Date().toISOString(), files: {} };
+    for (const d of drills.tracing || []) {
+      if (!d.file) continue;
+      const abs = path.join(ROOT, d.file);
+      if (!fs.existsSync(abs)) { console.log(`  FAIL drill ${d.id}: missing ${d.file}`); failed++; continue; }
+      const src = fs.readFileSync(abs, "utf8");
+      const hash = HarnessCore.hash64(src + "\u0000" + (d.output || "") + "drill");
+      if (!FORCE && prev.files[d.file] && prev.files[d.file].hash === hash && prev.files[d.file].ok) { cached++; results.files[d.file] = prev.files[d.file]; continue; }
+      const r = await run(JAVA, ["--source", "21", path.basename(abs)], path.dirname(abs), d.stdin);
+      const entry = { hash, kind: "drill", drill: d.id, output: r.out, ms: r.ms };
+      if (r.code !== 0) { entry.ok = false; entry.error = (r.err || "").slice(0, 2000); }
+      else if (norm(r.out) !== norm(d.output)) { entry.ok = false; entry.error = "output differs from the drill.\n--- drill ---\n" + d.output + "\n--- actual ---\n" + r.out; }
+      else entry.ok = true;
+      ran++;
+      results.files[d.file] = entry;
+      if (!entry.ok) { failed++; console.log(`  FAIL drill ${d.id} ${d.file}\n    ${String(entry.error).replace(/\n/g, "\n    ")}`); }
+    }
+    fs.writeFileSync(resultsFile, JSON.stringify(results, null, 1));
+  }
+}
 console.log(`run-examples: ${ran} run, ${cached} cached, ${failed} failed · ${JAVA_VERSION}`);
 process.exit(failed ? 1 : 0);

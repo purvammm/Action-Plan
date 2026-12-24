@@ -579,6 +579,28 @@ const commands = [
   ] }
 ];
 
+
+// Practice sites and visual explanations elsewhere (section A7 of the brief): links only.
+const elsewhere = `<p>Other sites that are worth your time. They are links only: the course copies nothing from them, and nothing here needs an account except LeetCode, which is free.</p>
+<table><thead><tr><th>Site</th><th>Use it for</th></tr></thead><tbody>
+<tr><td><a href="https://leetcode.com/" target="_blank" rel="noopener noreferrer">LeetCode</a></td><td>The main interview-style practice; every LeetCode problem in this course is free (no Premium needed).</td></tr>
+<tr><td><a href="https://cses.fi/problemset/" target="_blank" rel="noopener noreferrer">CSES Problem Set</a></td><td>400 problems in 18 sections with judge-style input; Java there is Java 11, so leave out newer language features.</td></tr>
+<tr><td><a href="https://atcoder.jp/contests/dp" target="_blank" rel="noopener noreferrer">AtCoder Educational DP Contest</a></td><td>26 classic DP problems, A to Z, for state design.</td></tr>
+<tr><td><a href="https://codeforces.com/edu/courses" target="_blank" rel="noopener noreferrer">Codeforces EDU</a></td><td>Step-by-step courses with practice sets (binary search, two pointers, segment trees, disjoint sets).</td></tr>
+<tr><td><a href="https://cp-algorithms.com/" target="_blank" rel="noopener noreferrer">CP-Algorithms</a></td><td>Reference articles for range queries, string algorithms and flows.</td></tr>
+<tr><td><a href="https://usaco.guide/" target="_blank" rel="noopener noreferrer">USACO Guide</a></td><td>Graded modules and advice on how to practise.</td></tr>
+<tr><td><a href="https://cses.fi/book/book.pdf" target="_blank" rel="noopener noreferrer">Laaksonen, Competitive Programmer's Handbook</a></td><td>A free book that goes with CSES: theory for Tier 3 and Tier 4 topics.</td></tr>
+<tr><td><a href="https://jeffe.cs.illinois.edu/teaching/algorithms/" target="_blank" rel="noopener noreferrer">Erickson, Algorithms</a></td><td>A free, rigorous book on recursion, DP and graphs, for "Go deeper" reading.</td></tr>
+</tbody></table>
+<p><b>Visual explanations.</b> These complement the course's own visualisers, which ask you to predict every step:</p>
+<table><thead><tr><th>Site</th><th>Use it for</th></tr></thead><tbody>
+<tr><td><a href="https://pythontutor.com/java.html" target="_blank" rel="noopener noreferrer">Python Tutor (Java)</a></td><td>Step through your own Java code online: frames, references and collections. It runs your code on its server, so it needs internet.</td></tr>
+<tr><td><a href="https://visualgo.net/en" target="_blank" rel="noopener noreferrer">VisuAlgo</a></td><td>Animations of sorting, data structures and graph algorithms on your own input. Use this address: look-alike domains exist.</td></tr>
+<tr><td><a href="https://www.cs.usfca.edu/~galles/visualization/Algorithms.html" target="_blank" rel="noopener noreferrer">USFCA Data Structure Visualizations</a></td><td>Heaps, BSTs, balanced trees, hashing and graph algorithms; works on a phone.</td></tr>
+<tr><td><a href="https://www.hello-algo.com/en/" target="_blank" rel="noopener noreferrer">Hello Algo</a></td><td>An open-source book with animated diagrams and Java code, friendly for a second explanation.</td></tr>
+</tbody></table>
+<p>Watching an animation is not practice: before each step, say what you expect to happen, as the course's visualisers make you do.</p>`;
+
 export default {
   cheatsheets: [
     { id: "constraints", title: "Constraints to complexity", module: "m03", html: constraints },
@@ -587,7 +609,8 @@ export default {
     { id: "dp-method", title: "The DP method card", module: "m22", html: dp },
     { id: "edge-cases", title: "The edge-case checklist", module: "m01", html: edgeCases },
     { id: "interview-protocol", title: "The interview protocol card", module: "m01", html: protocol },
-    { id: "defects", title: "The defect taxonomy", module: "m01", html: defectSheet }
+    { id: "defects", title: "The defect taxonomy", module: "m01", html: defectSheet },
+    { id: "elsewhere", title: "Practice sites and visual explanations elsewhere", module: "m01", html: elsewhere }
   ],
   toolbox: [
     { id: "costs", title: "What each collection call costs", html: costs },
