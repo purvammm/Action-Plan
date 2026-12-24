@@ -565,7 +565,7 @@ static boolean isLive(Entry e, Map<String, Integer> live) {
         }
       }
       S.step("Return the root", "return heap.peek();", { heap: heap.a.slice(), returns: heap.peek() }, {
-        ask: ask.number(`All values are in. What is the ${k === 1 ? "largest value" : `${k}th largest value`}, \`heap.peek()\`?`, heap.peek(), `The heap holds the ${k} largest values, ${list(heap.a.slice().sort((a, b) => b - a))}; the root is the smallest of them.`),
+        ask: ask.number(`All values are in. What is the ${k === 1 ? "largest value" : `${k}${(k % 100 >= 11 && k % 100 <= 13) ? "th" : ({ 1: "st", 2: "nd", 3: "rd" }[k % 10] || "th")} largest value`}, \`heap.peek()\`?`, heap.peek(), `The heap holds the ${k} largest values, ${list(heap.a.slice().sort((a, b) => b - a))}; the root is the smallest of them.`),
         note: `The method returns ${num(heap.peek())}. O(n log k) time and O(k) memory, which beats sorting when k is small, and works on a stream.`,
         view: view({ sift: 0, siftText: "answer" })
       });

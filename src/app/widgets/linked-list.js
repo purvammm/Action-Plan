@@ -404,7 +404,7 @@
         if (st.fast !== undefined) ptrs.push({ name: "fast", at: at(st.fast), kind: "b" });
         if (st.p !== undefined) ptrs.push({ name: "p", at: at(st.p), kind: "d" });
         const braces = [];
-        if (pos > 0) braces.push({ from: 0, to: pos - 1, label: `μ = ${mu} before the cycle` });
+        if (pos > 0) braces.push({ from: 0, to: pos - 1, label: pos > 1 ? `μ = ${mu} before the cycle` : `μ = ${mu}` });   // a one-node brace has room for the short label only
         if (pos >= 0) braces.push({ from: pos, to: n - 1, label: `λ = ${lambda} in the cycle` });
         const facts = [["moves k", moves]];
         if (pos >= 0) facts.push(["μ (tail length)", mu], ["λ (cycle length)", lambda]);
