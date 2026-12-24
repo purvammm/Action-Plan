@@ -412,7 +412,8 @@ Lessons can embed one simulator with `widget: '<id>'`. Available ids:
 `bean-lifecycle` (2.2), `autoconfig-explorer` (3.2), `request-tracer` (4.2),
 `tx-propagation` (6.5), `n-plus-one` (6.3), `isolation-lab` (5.4),
 `resilience-playground` (11.4), `outbox-saga` (11.5 or 11.6), `jwt-tester` (8.5),
-`jvm-memory` (12.3) and `sql-runner` (optional PGlite, M5 and M6). The widget
+`jvm-memory` (12.3). (The optional PGlite SQL runner is not built: it would
+need a network download.) The widget
 appears under "Try it". Refer to it in the text ("Use the simulator below to
 ...").
 

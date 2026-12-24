@@ -32,7 +32,6 @@ export const WIDGETS = [
   'outbox-saga',
   'jwt-tester',
   'jvm-memory',
-  'sql-runner',
 ];
 export const IQ_CATEGORIES = {
   java: ['Core Java, collections and the language', 35],
