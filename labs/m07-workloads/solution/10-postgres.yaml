@@ -1,0 +1,69 @@
+# PostgreSQL as a one-member StatefulSet (lesson 7.4). One member, because more
+# replicas would be separate empty databases: replication is an operator's job
+# (CloudNativePG in M10). The password lives in the postgres-credentials Secret,
+# which you create with kubectl in step 2; it is never written to a file.
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres
+  namespace: seatsaathi-prod
+  labels: {app.kubernetes.io/name: postgres, app.kubernetes.io/part-of: seatsaathi, app.kubernetes.io/component: database}
+spec:
+  clusterIP: None                       # headless: postgres-0.postgres.seatsaathi-prod.svc.cluster.local
+  selector: {app.kubernetes.io/name: postgres}
+  ports:
+    - {name: postgres, port: 5432, targetPort: postgres}
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: postgres
+  namespace: seatsaathi-prod
+  labels: {app.kubernetes.io/name: postgres, app.kubernetes.io/part-of: seatsaathi, app.kubernetes.io/component: database}
+spec:
+  serviceName: postgres
+  replicas: 1
+  podManagementPolicy: OrderedReady
+  persistentVolumeClaimRetentionPolicy:
+    whenDeleted: Retain                 # deleting the StatefulSet keeps the bookings
+    whenScaled: Retain
+  selector:
+    matchLabels: {app.kubernetes.io/name: postgres}
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: postgres, app.kubernetes.io/part-of: seatsaathi, app.kubernetes.io/component: database, app.kubernetes.io/version: "17.12"}
+    spec:
+      terminationGracePeriodSeconds: 60   # time for a clean shutdown checkpoint
+      containers:
+        - name: postgres
+          image: postgres:17.12
+          env:
+            - {name: POSTGRES_DB, value: seatsaathi}
+            - name: POSTGRES_USER
+              valueFrom:
+                secretKeyRef: {name: postgres-credentials, key: username}
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef: {name: postgres-credentials, key: password}
+            - {name: PGDATA, value: /var/lib/postgresql/data/pgdata}
+          ports:
+            - {name: postgres, containerPort: 5432}
+          readinessProbe:
+            exec:
+              command: ["sh", "-c", "pg_isready -h 127.0.0.1 -U \"$POSTGRES_USER\" -d seatsaathi"]
+            periodSeconds: 5
+            failureThreshold: 3
+          resources:
+            requests: {cpu: 100m, memory: 256Mi}
+            limits: {memory: 512Mi}
+          volumeMounts:
+            - {name: data, mountPath: /var/lib/postgresql/data}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+        labels: {app.kubernetes.io/name: postgres, app.kubernetes.io/part-of: seatsaathi}
+      spec:
+        accessModes: [ReadWriteOnce]
+        storageClassName: standard        # kind's local-path provisioner
+        resources:
+          requests: {storage: 2Gi}

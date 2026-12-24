@@ -64,7 +64,7 @@ componentsPatches:
   - {key: service-cluster-ip-range, value: 10.96.0.0/16}
 - name: kube-controller-manager
   extraArgs:
-  - {key: node-monitor-grace-period, value: 40s}
+  - {key: node-monitor-grace-period, value: 5m}
   - {key: horizontal-pod-autoscaler-sync-period, value: 5s}
 EOF
 

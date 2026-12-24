@@ -1,0 +1,50 @@
+# The Holi-weekend ticket batch as an Indexed Job (lesson 7.6): index 0 renders
+# BLR-PNQ, 1 PNQ-BLR, 2 HYD-BLR and 3 BLR-HYD, two routes at a time. The
+# renderer script comes from the holi-ticket-renderer ConfigMap (step 5).
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: holi-tickets
+  namespace: seatsaathi-prod
+  labels: {app.kubernetes.io/name: ticket-pdf-worker, app.kubernetes.io/part-of: seatsaathi, app.kubernetes.io/component: job}
+spec:
+  completionMode: Indexed
+  completions: 4                        # one index per route
+  parallelism: 2
+  backoffLimitPerIndex: 2               # retries per route, not for the whole batch
+  maxFailedIndexes: 1                   # a second failed route fails the Job
+  activeDeadlineSeconds: 1800
+  ttlSecondsAfterFinished: 86400        # keep it (and its logs) for a day, then clean up
+  podFailurePolicy:
+    rules:
+      - action: FailIndex               # exit code 42 = bad input: no retry for that route
+        onExitCodes: {containerName: render, operator: In, values: [42]}
+      - action: Ignore                  # drains and preemption are not the renderer's fault
+        onPodConditions:
+          - {type: DisruptionTarget, status: "True"}
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: ticket-pdf-worker, app.kubernetes.io/part-of: seatsaathi, app.kubernetes.io/component: job}
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: render
+          image: localhost:5001/seatsaathi/ticket-pdf-worker:0.9.1
+          command: ["python3", "/opt/batch/render_batch.py"]
+          env:
+            - {name: TICKETS_DIR, value: /data/tickets}
+            - {name: SEATS_PER_ROUTE, value: "40"}
+          resources:
+            requests: {cpu: 100m, memory: 128Mi}
+            limits: {memory: 256Mi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: {drop: [ALL]}
+          volumeMounts:
+            - {name: script, mountPath: /opt/batch, readOnly: true}
+            - {name: tickets, mountPath: /data/tickets}
+      volumes:
+        - name: script
+          configMap: {name: holi-ticket-renderer}
+        - name: tickets
+          emptyDir: {}

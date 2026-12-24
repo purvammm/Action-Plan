@@ -1,0 +1,87 @@
+# booking-api: two replicas that never drop below full capacity during an update
+# (lesson 7.1), protected by a PodDisruptionBudget (lesson 7.3). It reaches
+# PostgreSQL through the StatefulSet's per-Pod DNS name and Valkey through its Service.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: booking-api
+  namespace: seatsaathi-prod
+  labels: {app.kubernetes.io/name: booking-api, app.kubernetes.io/part-of: seatsaathi, app.kubernetes.io/component: api}
+  annotations:
+    kubernetes.io/change-cause: "r1: booking-api 2.3.0 on Kubernetes"
+spec:
+  replicas: 2
+  revisionHistoryLimit: 5
+  minReadySeconds: 10
+  progressDeadlineSeconds: 300
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: {maxSurge: 1, maxUnavailable: 0}
+  selector:
+    matchLabels: {app.kubernetes.io/name: booking-api}
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: booking-api, app.kubernetes.io/part-of: seatsaathi, app.kubernetes.io/component: api, app.kubernetes.io/version: "2.3.0"}
+    spec:
+      terminationGracePeriodSeconds: 45   # 10 s preStop + up to 20 s graceful drain + margin
+      containers:
+        - name: booking-api
+          image: localhost:5001/seatsaathi/booking-api:2.3.0
+          env:
+            - {name: SPRING_DATASOURCE_URL, value: "jdbc:postgresql://postgres-0.postgres.seatsaathi-prod.svc.cluster.local:5432/seatsaathi"}
+            - name: SPRING_DATASOURCE_USERNAME
+              valueFrom:
+                secretKeyRef: {name: postgres-credentials, key: username}
+            - name: SPRING_DATASOURCE_PASSWORD
+              valueFrom:
+                secretKeyRef: {name: postgres-credentials, key: password}
+            - {name: SPRING_DATA_REDIS_HOST, value: valkey}
+            - {name: SPRING_DATA_REDIS_PORT, value: "6379"}
+            - {name: JAVA_TOOL_OPTIONS, value: "-XX:MaxRAMPercentage=60"}
+          ports:
+            - {name: http, containerPort: 8080}
+            - {name: management, containerPort: 8081}
+          startupProbe:
+            httpGet: {path: /actuator/health/liveness, port: management}
+            periodSeconds: 5
+            failureThreshold: 36            # up to 3 minutes for a cold JVM
+          readinessProbe:
+            httpGet: {path: /actuator/health/readiness, port: management}
+            periodSeconds: 5
+            failureThreshold: 2
+          livenessProbe:
+            httpGet: {path: /actuator/health/liveness, port: management}
+            periodSeconds: 10
+            failureThreshold: 3
+          lifecycle:
+            preStop:
+              sleep: {seconds: 10}
+          resources:
+            requests: {cpu: 200m, memory: 384Mi}
+            limits: {memory: 640Mi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: {drop: [ALL]}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: booking-api
+  namespace: seatsaathi-prod
+  labels: {app.kubernetes.io/name: booking-api, app.kubernetes.io/part-of: seatsaathi, app.kubernetes.io/component: api}
+spec:
+  selector: {app.kubernetes.io/name: booking-api}
+  ports:
+    - {name: http, port: 80, targetPort: http}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: booking-api
+  namespace: seatsaathi-prod
+  labels: {app.kubernetes.io/name: booking-api, app.kubernetes.io/part-of: seatsaathi}
+spec:
+  maxUnavailable: 1
+  unhealthyPodEvictionPolicy: AlwaysAllow
+  selector:
+    matchLabels: {app.kubernetes.io/name: booking-api}
