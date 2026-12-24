@@ -63,6 +63,26 @@ region_enabled() {
   [ "$status" != "not-opted-in" ]
 }
 
+# Tagged resources, except those tagged keep=true and those already on their way out
+# (KMS keys pending deletion, secrets scheduled for deletion), which cost nothing more.
+tagged() {
+  local region=$1 out rc=0 arn n=0
+  out=$(aws --region "$region" resourcegroupstaggingapi get-resources --tag-filters Key=project,Values=kiranaloop \
+    --query 'ResourceTagMappingList[?length(Tags[?Key==`"keep"` && Value==`"true"`])==`0`].[ResourceARN]' --output text 2>&1) || rc=$?
+  if [ "$rc" -ne 0 ]; then warn "$region" "Tagged project=kiranaloop" "$(reason "$out")"; return 0; fi
+  for arn in $out; do
+    [ "$arn" = "None" ] && continue
+    case "$arn" in
+      arn:aws:kms:*:key/*)
+        [ "$(aws --region "$region" kms describe-key --key-id "$arn" --query KeyMetadata.KeyState --output text 2>/dev/null)" = "PendingDeletion" ] && continue ;;
+      arn:aws:secretsmanager:*)
+        [ "$(aws --region "$region" secretsmanager describe-secret --secret-id "$arn" --query DeletedDate --output text 2>/dev/null)" != "None" ] && continue ;;
+    esac
+    fail "$region" "Tagged project=kiranaloop" "$arn"; n=$((n + 1))
+  done
+  if [ "$n" -eq 0 ]; then ok "$region" "Tagged project=kiranaloop"; fi
+}
+
 kms_keys() {
   local region=$1 keys rc=0 key state manager n=0
   keys=$(aws --region "$region" kms list-keys --query 'Keys[].[KeyId]' --output text 2>&1) || rc=$?
@@ -132,8 +152,7 @@ log_groups_without_retention() {
 
 sweep_region() {
   local r=$1
-  check "$r" "Tagged project=kiranaloop" resourcegroupstaggingapi get-resources --tag-filters Key=project,Values=kiranaloop \
-    --query 'ResourceTagMappingList[?length(Tags[?Key==`"keep"` && Value==`"true"`])==`0`].[ResourceARN]'
+  tagged "$r"
   check "$r" "NAT gateways" ec2 describe-nat-gateways --filter Name=state,Values=pending,available \
     --query 'NatGateways[].[NatGatewayId,State]'
   check "$r" "Elastic IP addresses" ec2 describe-addresses --query 'Addresses[].[PublicIp,AllocationId]'
