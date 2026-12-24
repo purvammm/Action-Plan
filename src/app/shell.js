@@ -514,7 +514,9 @@
     // (exclusive accordions, <details name>, would close each other: drop the name meanwhile)
     let opened = [];
     window.addEventListener("beforeprint", () => {
-      opened = $$("details:not([open])");
+      // add to the list: a second beforeprint before afterprint (seen when a PDF is made while the
+      // page is already in print mode) must not forget the sections opened by the first
+      opened = opened.concat($$("details:not([open])"));
       for (const d of $$("details[name]")) { d.dataset.printName = d.getAttribute("name"); d.removeAttribute("name"); }
       for (const d of opened) d.open = true;
     });

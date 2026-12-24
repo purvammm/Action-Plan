@@ -173,11 +173,12 @@
     const r = M.readiness;
     const formula = `readiness = 30% × share of Tier 1–2 patterns mastered
           + 25% × code-retry pass rate at +30 days
-          + 20% × share of the last 5 medium attempts solved within 30 minutes without hints
+          + 20% × share of the last 5 medium attempts
+                  solved within 30 minutes without hints
           + 15% × mean mock score / 4 (last 3 mocks)
           + 10% × mean OA score (last 2 OA simulations)`;
     return html`<div class="pg-ready" data-testid="readiness"><div class="pg-ready-ring">${ui.ring(r.value, { size: 96, stroke: 4, label: "Readiness", text: r.value + "%" })}<p class="muted small mb-0">Readiness</p></div>
-      <div class="grow pg-ready-body">${ui.codeBlock(formula, "text", { title: "The formula", copy: false, lines: false })}
+      <div class="grow pg-ready-body">${ui.codeBlock(formula, "text", { title: "The formula", copy: false, lines: false, wrap: true })}
       ${ui.table({ caption: "Readiness parts", compact: true, columns: [{ key: "label", label: "Part", rowHeader: true }, { key: "weight", label: "Weight", num: true, render: p => Math.round(100 * p.weight) + "%" }, { key: "value", label: "Value", num: true, render: p => fmtPct(p.value) }, { key: "points", label: "Points", num: true, render: p => p.points.toFixed(1) }, { key: "detail", label: "From", render: p => p.detail }], rows: r.parts })}
       <p class="muted small mb-0">Missing data counts as 0, so readiness starts low and rises only with evidence. It is a guide for the readiness review in M28, not a promise.</p></div></div>`;
   }

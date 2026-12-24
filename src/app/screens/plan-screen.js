@@ -71,7 +71,7 @@
           <ul class="list-plain pv-list" role="list">${list.map(it => PV().sessionRow(it, { date: true }))}</ul></div>`;
       });
       return { id: "phase-" + ph.id, title: `Phase ${ph.id} · ${ph.title}`, sub: `${done} of ${total} done${last ? ` · ${done === total ? "done" : "until"} ${U.fmtDate(last, { noWeekday: true })}` : ""}`, open: mods.some(m => m.id === curMod), html: html`${body}` };
-    }));
+    }), { cls: "pp-phases" });
   }
   function weeksView(plan) {
     const rows = plan.frames.filter(f => f.slots.length).slice(0, (plan.finishWeek || plan.frames.length) + 4).map(f => {
@@ -87,7 +87,9 @@
       { key: "ivs", label: "Interview sessions", num: true }, { key: "wk", label: "Weekly session" }, { key: "flags", label: "Notes" }], rows });
   }
   function milestones(plan) {
-    const ms = DSA.plan.pure.milestones(plan);
+    // in date order (a stable sort, so milestones without a date keep their course order at the end)
+    const ms = DSA.plan.pure.milestones(plan).map((c, i) => ({ c, i, d: c.item && c.item.date ? c.item.date : "~" }))
+      .sort((a, b) => (a.d < b.d ? -1 : a.d > b.d ? 1 : a.i - b.i)).map(x => x.c);
     const rows = ms.map(c => {
       const it = c.item;
       const status = c.passed ? ui.badge("Passed", "ok", { icon: "check" }) : c.done ? ui.badge("Done, not passed yet", "warn", { icon: "alert" }) : it ? PV().statusBadge(it) : ui.badge("Planned", "neutral");

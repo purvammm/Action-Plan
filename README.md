@@ -83,7 +83,7 @@ docs/                          the brief, the authoring contract, the architectu
 ## Known limitations
 
 - **Size:** the file is about 6.8 MB, under the 8 MB limit but above the 3 MB the brief aims for, because it holds 237 full problem pages with their test data, 127 lessons and 110 visualisers. The data is compressed inside the file and unpacked when it opens.
-- **Browsers tested:** the automated tests ran in Chromium (desktop and phone sizes). WebKit could not start in the build environment, so Safari and the iPhone were not tested automatically; see `QA-REPORT.md` for what was and was not tested.
+- **Browsers tested:** the automated tests ran in Chromium (desktop and phone sizes), and the B9 checklist suite also ran in Firefox. WebKit could not start in the build environment, so Safari and the iPhone were not tested automatically; see `QA-REPORT.md` for what was and was not tested.
 - **Harness scripts:** the bash runner was tested on Linux (also with the no-`timeout` fallback used on macOS) and the PowerShell runner with PowerShell 7 on Linux; neither was run on real Windows or macOS.
 - **Time limits** in the performance tests were tuned on the build machine. A much slower laptop may need `-DlimitFactor=2`; a much faster one could let a borderline slow solution pass.
 - **Problem statements** of LeetCode, CSES and AtCoder problems are not copied: each page paraphrases the contract and links the official statement.

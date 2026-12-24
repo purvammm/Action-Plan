@@ -32,6 +32,12 @@ function run(cmd, argv, cwd, input, timeoutMs = 60000) {
   });
 }
 const norm = s => String(s).replace(/\r\n/g, "\n").replace(/[ \t]+\n/g, "\n").replace(/\n+$/, "");
+/** Writes the results only when an entry changed, so reruns do not touch committed files. */
+function writeIfChanged(file, results, prev) {
+  const same = prev && JSON.stringify(prev.files || {}) === JSON.stringify(results.files);
+  if (same && prev.java === results.java) return;
+  fs.writeFileSync(file, JSON.stringify(results, null, 1));
+}
 
 const outline = await import(pathToFileURL(path.join(ROOT, "src/content/outline.js")).href);
 // One results file per module, so that several authors can run this at the same time.
@@ -79,7 +85,7 @@ for (const mod of outline.modules) {
     if (!entry.ok) { failed++; console.log(`  FAIL ${j.lid} ${j.file}\n    ${String(entry.error).replace(/\n/g, "\n    ")}`); }
     else console.log(`  ok   ${j.lid} ${j.file}${j.kind === "example" ? " (" + r.ms + " ms)" : " compiles"}`);
   }
-  fs.writeFileSync(resultsFile, JSON.stringify(results, null, 1));
+  writeIfChanged(resultsFile, results, prev);
 }
 // Tracing drills (src/content/drills.js): each file runs and its output must match the drill.
 if (!MODULE || MODULE === "drills") {
@@ -105,7 +111,7 @@ if (!MODULE || MODULE === "drills") {
       results.files[d.file] = entry;
       if (!entry.ok) { failed++; console.log(`  FAIL drill ${d.id} ${d.file}\n    ${String(entry.error).replace(/\n/g, "\n    ")}`); }
     }
-    fs.writeFileSync(resultsFile, JSON.stringify(results, null, 1));
+    writeIfChanged(resultsFile, results, prev);
   }
 }
 console.log(`run-examples: ${ran} run, ${cached} cached, ${failed} failed · ${JAVA_VERSION}`);

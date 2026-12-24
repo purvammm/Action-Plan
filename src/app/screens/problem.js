@@ -163,12 +163,23 @@
         const el = root.querySelector(`[data-sec="${name}"]`);
         if (!el || !SECTIONS[name]) continue;
         const ae = document.activeElement;
-        let key = null;
-        if (ae && el.contains(ae)) key = ae.id ? "#" + CSS.escape(ae.id) : ae.dataset && ae.dataset.act ? `[data-act="${ae.dataset.act}"]${ae.dataset.level ? `[data-level="${ae.dataset.level}"]` : ""}` : null;
+        const had = !!ae && el.contains(ae);
+        let key = null, tid = null;
+        if (had) {
+          key = ae.id ? "#" + CSS.escape(ae.id) : ae.dataset && ae.dataset.act ? `[data-act="${ae.dataset.act}"]${ae.dataset.level ? `[data-level="${ae.dataset.level}"]` : ""}` : null;
+          tid = ae.dataset && ae.dataset.testid ? `[data-testid="${CSS.escape(ae.dataset.testid)}"]` : null;
+        }
         el.innerHTML = String(SECTIONS[name]());
         if (name === "bar") el.hidden = !page.live();
         ui.enhance(el);
-        if (key) { const n = el.querySelector(key); if (n) n.focus({ preventScroll: true }); }
+        if (had) {
+          // the same control (Pause becomes Resume under the same testid); else, when the control is
+          // gone (Start, a hint-stage button), the first control of the section or its heading, so
+          // keyboard focus never falls back to <body>
+          const sec = el.closest("section");
+          const n = (key && el.querySelector(key)) || (tid && el.querySelector(tid)) || el.querySelector('button:not([disabled]), a[href], input:not([type="hidden"]):not([disabled]), select:not([disabled]), textarea:not([disabled])') || (sec && sec.querySelector("h2[tabindex]"));
+          if (n) n.focus({ preventScroll: true });
+        }
       }
     };
     return page;

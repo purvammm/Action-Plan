@@ -26,8 +26,8 @@ export default {
 <text class="t-s" x="8" y="34">nums</text>
 <g>${[12, 0, 7, 3, 9, 0, 4, 5].map((v, i) => `<rect class="${i >= 2 && i <= 5 ? "c-hl" : "c-box"}" x="${70 + i * 56}" y="14" width="52" height="34" rx="6"/><text class="t" x="${96 + i * 56}" y="36" text-anchor="middle">${v}</text><text class="t-s" x="${96 + i * 56}" y="62" text-anchor="middle">${i}</text>`).join("")}</g>
 <text class="t-s" x="8" y="122">prefix</text>
-<g>${[0, 12, 12, 19, 22, 31, 31, 35, 40].map((v, i) => `<rect class="${i === 2 || i === 6 ? "c-hl" : "c-box"}" x="${42 + i * 56}" y="102" width="52" height="34" rx="6"/><text class="t" x="${68 + i * 56}" y="124" text-anchor="middle">${v}</text><text class="t-s" x="${68 + i * 56}" y="150" text-anchor="middle">${i}</text>`).join("")}</g>
-<path class="ar" d="M 180 100 L 180 70"/><path class="ar" d="M 404 100 L 404 70"/>
+<g>${[0, 12, 12, 19, 22, 31, 31, 35, 40].map((v, i) => `<rect class="${i === 2 || i === 6 ? "c-hl" : "c-box"}" x="${56 + i * 56}" y="102" width="52" height="34" rx="6"/><text class="t" x="${82 + i * 56}" y="124" text-anchor="middle">${v}</text><text class="t-s" x="${82 + i * 56}" y="150" text-anchor="middle">${i}</text>`).join("")}</g>
+<path class="ar" d="M 194 100 L 194 70"/><path class="ar" d="M 418 100 L 418 70"/>
 <text class="t t-b" x="280" y="190" text-anchor="middle">nums[2..5] = prefix[6] − prefix[2] = 31 − 12 = 19</text>
 </svg>`
     },

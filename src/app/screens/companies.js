@@ -41,7 +41,7 @@
           { key: "difficulty", label: "Typical difficulty", render: r => IV.rich(r.difficulty || "–") },
           { key: "signature", label: "Signature round", render: r => IV.rich(r.signature || "–") },
           { key: "ai", label: "AI policy", render: r => IV.rich(r.ai || "–") },
-          { key: "sources", label: "Sources", render: r => (IV.arr(r.sources).length ? html`<ul class="co-sources">${r.sources.filter(s => s && /^https?:\/\//i.test(String(s.url || ""))).map(s => html`<li><a href="${s.url}">${s.title || s.url}</a>${s.date || s.checked ? html` <span class="muted">(${s.date || s.checked})</span>` : ""}</li>`)}</ul>` : html`<span class="muted">–</span>`) }
+          { key: "sources", label: "Sources", render: r => (IV.arr(r.sources).length ? html`<ul class="co-sources">${r.sources.filter(s => s && /^https?:\/\//i.test(String(s.url || ""))).map(s => { const on = s.date || s.checked; return html`<li><a href="${s.url}">${s.title || s.url}</a>${on && on !== T.checkedOn ? html` <span class="muted">(${U.isISODate(on) ? U.fmtDate(on, { noWeekday: true }) : on})</span>` : ""}</li>`; })}</ul>` : html`<span class="muted">–</span>`) }
         ], rows }));
       ui.enhance(root.querySelector("[data-table]"));
       const hash = "#/companies" + (region ? "?region=" + encodeURIComponent(region) : "");

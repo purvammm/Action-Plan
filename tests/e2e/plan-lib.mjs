@@ -1,14 +1,12 @@
 // Shared helpers for the plan-screen browser tests (tests/e2e/plan-*.mjs).
-// The page is the built course file; set COURSE_HTML to test another build
-// (default: .work/app-plan/course.html from `node .work/app-plan/build.mjs`, else the root file).
+// The page is the built course file: the root dsa-mastery-java-course.html, or COURSE_HTML.
 import { chromium } from "playwright";
 import path from "node:path";
 import fs from "node:fs";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
-const local = path.join(ROOT, ".work/app-plan/course.html");
-export const HTML = process.env.COURSE_HTML || (fs.existsSync(local) ? local : path.join(ROOT, "dsa-mastery-java-course.html"));
+export const HTML = process.env.COURSE_HTML || path.join(ROOT, "dsa-mastery-java-course.html");
 export const FILE = pathToFileURL(HTML).href;
 export const OUT = path.join(ROOT, process.env.OUT_DIR || ".work/app-plan/out");
 fs.mkdirSync(OUT, { recursive: true });
