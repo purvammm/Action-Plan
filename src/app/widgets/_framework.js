@@ -54,11 +54,15 @@
     if (typeof v === "number") {
       if (v === 2147483647) return "Integer.MAX_VALUE";
       if (v === -2147483648) return "Integer.MIN_VALUE";
+      // A long[] filled with Long.MAX_VALUE (Dijkstra, Bellman-Ford) reaches JavaScript as 2^63,
+      // because a double cannot hold 2^63 - 1. Only array elements are named, so a double that
+      // really is 2^63 (an operation count) still prints as a number.
+      if (opt.element && v === 9223372036854775807) return "Long.MAX_VALUE";
       return String(v);
     }
     if (typeof v === "boolean") return String(v);
     if (typeof v === "string") return opt.char ? `'${v}'` : `"${v}"`;
-    if (Array.isArray(v)) return "[" + v.map(x => fmt(x, { char: opt.char })).join(", ") + "]";
+    if (Array.isArray(v)) return "[" + v.map(x => fmt(x, { char: opt.char, element: true })).join(", ") + "]";
     if (Array.isArray(v.$map)) return "{" + v.$map.map(([k, x]) => fmtKey(k) + "=" + fmt(x)).join(", ") + "}";
     if (Array.isArray(v.$set)) return "[" + v.$set.map(fmtKey).join(", ") + "]";
     return String(v);
@@ -750,6 +754,223 @@
     if (view.list) out.push(`${view.list.caption || ""}: ` + (view.list.items || []).map(it => it.text + (it.mark ? " (" + it.mark + ")" : "")).join("; "));
     if (view.callout) out.push((view.callout.title || "") + " " + (view.callout.text || ""));
     return out.filter(Boolean).join(". ").replace(/`/g, "") + ".";
+  };
+
+  // ------------------------------------------------------------ more shared parts: matrix, bits, intervals
+  // Added with the third round of engines (docs/WIDGETS.md §17). P.view and P.describe do not
+  // call them, so every view drawn before is drawn exactly as before; a renderer calls them for
+  // view.matrix, view.bits or view.intervals (array.js does).
+  const MX_SHADES = { hatch: 1, dots: 1, cross: 1, solid: 1, plain: 1 };
+  const MX_TONES = { ok: 1, bad: 1, warn: 1, accent: 1, muted: 1, info: 1 };
+  const MX_KEYS = { hatch: 1, dots: 1, cross: 1, solid: 1, plain: 1, ring: 1, box: 1, strike: 1 };
+  /** The same-named matrix in a step's view (view.matrix or one of view.matrices). */
+  function findMatrix(step, name) {
+    const v = step && step.view;
+    if (!v) return null;
+    return [].concat(v.matrix || [], v.matrices || []).find(m => m && (m.name || "") === (name || "")) || null;
+  }
+  const mxLegend = list => ((list || []).length ? `<ul class="wg-mx-legend">${list.map(([key, text]) => `<li><span class="wg-mx-sw sw-${MX_KEYS[key] ? key : "plain"}" aria-hidden="true"></span>${rich(text)}</li>`).join("")}</ul>` : "");
+  /**
+   * matrix(spec, ctx) → a grid of cells with row and column labels: boards, small tables, bit
+   * rows. spec: { name, caption, rows: [[value, …], …], rowLabels, colLabels, corner,
+   * cells: [[{ shade, tone, ring, strike, muted, sub } | null, …], …] (parallel to rows),
+   * rowPointers: [{ name, at, kind }] (tags left of a row), colPointers: [{ name, at, kind }]
+   * (tags above a column), colMarks: [{ at, text, tone }], rowEnd: [text, …], rowEndHead,
+   * regions: [{ top, left, bottom, right, label }] (dashed boxes; name them in the legend),
+   * legend: [[key, text]] (keys: hatch, dots, cross, solid, plain, ring, box, strike), variant,
+   * noLabels (no row and column labels, for grids whose cells say where they are), emptyText, prev (the spec to compare with; default: the same-named matrix of ctx.prev),
+   * from (default: the same-named matrix of ctx.from), describe }. Pointers outside the grid get
+   * dashed phantom rows or columns. Values that changed since prev are outlined; pointer tags
+   * that moved since from fade in (not under reduced motion).
+   */
+  P.matrix = function (sp, ctx) {
+    ctx = ctx || {};
+    const rows = sp.rows || [];
+    const name = sp.name || "";
+    const variant = sp.variant ? " wg-mx-" + esc(sp.variant) : "";
+    const head = name || sp.caption ? `<p class="wg-strip-name">${esc(name)}${sp.caption ? ` <span class="wg-strip-cap">${rich(sp.caption)}</span>` : ""}</p>` : "";
+    const R = rows.length, C = rows.reduce((m, r) => Math.max(m, (r || []).length), 0);
+    if (!R || !C) return `<div class="wg-mx is-empty${variant}" data-matrix="${esc(name)}">${head}<p class="wg-empty">${esc(sp.emptyText || "The grid is empty.")}</p></div>`;
+    const rowLabels = sp.rowLabels || rows.map((_, i) => i);
+    const colLabels = sp.colLabels || Array.from({ length: C }, (_, j) => j);
+    const cells = sp.cells || [];
+    const rp = (sp.rowPointers || []).filter(p => p && Number.isInteger(p.at));
+    const cp = (sp.colPointers || []).filter(p => p && Number.isInteger(p.at));
+    let rLo = 0, rHi = R - 1, cLo = 0, cHi = C - 1;
+    for (const p of rp) { rLo = Math.min(rLo, p.at); rHi = Math.max(rHi, p.at); }
+    for (const p of cp) { cLo = Math.min(cLo, p.at); cHi = Math.max(cHi, p.at); }
+    let chars = 1;
+    for (const r of rows) for (const v of r || []) chars = Math.max(chars, cellText(v).length);
+    for (const l of colLabels) chars = Math.max(chars, String(l).length * 0.8);
+    for (const row of cells) for (const c of row || []) if (c && c.sub) chars = Math.max(chars, String(c.sub).length * 0.75);
+    const cellW = Math.max(2.5, Math.round((0.6 * chars + 1.15) * 100) / 100);
+    const labels = !sp.noLabels;
+    let col = 1;
+    const cRP = rp.length ? col++ : 0, cRL = labels ? col++ : 0, cC0 = col;
+    col += cHi - cLo + 1;
+    const cRE = sp.rowEnd ? col++ : 0;
+    let row = 1;
+    const rCP = cp.length ? row++ : 0, rCM = (sp.colMarks || []).length ? row++ : 0, rCL = labels || cRE ? row++ : 0, rR0 = row;
+    const gc = j => cC0 + j - cLo, gr = i => rR0 + i - rLo;
+    const prev = sp.prev !== undefined ? sp.prev : findMatrix(ctx.prev, name);
+    const from = ctx.reduced || !ctx.from ? null : sp.from !== undefined ? sp.from : findMatrix(ctx.from, name);
+    const sameCols = prev && prev.rows && canon(prev.colLabels || null) === canon(sp.colLabels || null);
+    const prevRow = i => {
+      if (!sameCols || sp.diff === false) return null;
+      const k = prev.rowLabels && sp.rowLabels ? prev.rowLabels.map(String).indexOf(String(rowLabels[i])) : i;
+      return k >= 0 && prev.rows[k] ? prev.rows[k] : null;
+    };
+    const anim = (list, p) => {
+      if (!from) return "";
+      const old = (list || []).find(q => q && q.name === p.name);
+      return !old ? " is-new" : old.at !== p.at ? " is-moved" : "";
+    };
+    const tag = (p, list) => `<span class="wg-ptr kind-${esc(p.kind || "a")}${anim(list, p)}">${esc(p.name)}<span class="wg-ptr-arrow" aria-hidden="true"></span></span>`;
+    const out = [];
+    if (labels) out.push(`<span class="wg-mx-corner" style="grid-column:${cRL};grid-row:${rCL}">${esc(sp.corner || "")}</span>`);
+    if (labels) for (let j = cLo; j <= cHi; j++) out.push(`<span class="wg-mx-cl${j < 0 || j >= C ? " is-ghost" : ""}" style="grid-column:${gc(j)};grid-row:${rCL}">${esc(j >= 0 && j < C ? colLabels[j] : j)}</span>`);
+    if (cRE) out.push(`<span class="wg-mx-cl is-end" style="grid-column:${cRE};grid-row:${rCL}">${esc(sp.rowEndHead || "")}</span>`);
+    const byAt = list => { const m = new Map(); for (const p of list) { if (!m.has(p.at)) m.set(p.at, []); m.get(p.at).push(p); } return m; };
+    for (const [at, list] of byAt(cp)) out.push(`<span class="wg-mx-cptrs" style="grid-column:${gc(at)};grid-row:${rCP}">${list.map(p => tag(p, from && from.colPointers)).join("")}</span>`);
+    for (const m of sp.colMarks || []) if (m.at >= cLo && m.at <= cHi) out.push(`<span class="wg-mark tone-${esc(m.tone || "accent")}" style="grid-column:${gc(m.at)};grid-row:${rCM}">${esc(m.text)}</span>`);
+    for (const [at, list] of byAt(rp)) out.push(`<span class="wg-mx-rptrs" style="grid-column:${cRP};grid-row:${gr(at)}">${list.map(p => tag(p, from && from.rowPointers)).join("")}</span>`);
+    for (let i = rLo; i <= rHi; i++) {
+      const real = i >= 0 && i < R;
+      if (labels) out.push(`<span class="wg-mx-rl${real ? "" : " is-ghost"}" style="grid-column:${cRL};grid-row:${gr(i)}">${esc(real ? rowLabels[i] : i)}</span>`);
+      const pr = real ? prevRow(i) : null;
+      for (let j = cLo; j <= cHi; j++) {
+        const inside = real && j >= 0 && j < (rows[i] || []).length;
+        if (!inside) {
+          if (!real || j < 0 || j >= C) out.push(`<span class="wg-cell wg-mx-c is-ghost" style="grid-column:${gc(j)};grid-row:${gr(i)}"></span>`);
+          continue;                                       // a short row simply ends
+        }
+        const v = rows[i][j], c = (cells[i] && cells[i][j]) || {};
+        const changed = !!pr && j < pr.length && canon(pr[j]) !== canon(v);
+        const cls = "wg-cell wg-mx-c" + (c.shade && MX_SHADES[c.shade] ? " sh-" + c.shade : "") + (c.tone && MX_TONES[c.tone] ? " tone-" + c.tone : "") +
+          (c.ring ? " is-ring" : "") + (c.strike ? " is-strike" : "") + (c.muted ? " is-muted" : "") + (changed ? " is-changed" : "");
+        out.push(`<span class="${cls}" style="grid-column:${gc(j)};grid-row:${gr(i)}"${changed ? ' data-changed=""' : ""}><span class="wg-mx-v">${esc(cellText(v))}</span>${c.sub != null && c.sub !== "" ? `<span class="wg-mx-sub">${esc(c.sub)}</span>` : ""}</span>`);
+      }
+      if (cRE && real) out.push(`<span class="wg-mx-end" style="grid-column:${cRE};grid-row:${gr(i)}">${rich(sp.rowEnd[i] == null ? "" : String(sp.rowEnd[i]))}</span>`);
+    }
+    for (const g of sp.regions || []) {
+      const t = Math.max(g.top, rLo), b = Math.min(g.bottom, rHi), l = Math.max(g.left, cLo), r = Math.min(g.right, cHi);
+      if (t > b || l > r) continue;
+      out.push(`<span class="wg-mx-box" title="${esc(g.label || "")}" style="grid-column:${gc(l)}/${gc(r) + 1};grid-row:${gr(t)}/${gr(b) + 1}"></span>`);
+    }
+    return `<div class="wg-mx${variant}" data-matrix="${esc(name)}">${head}<div class="wg-scroll" data-wg-scroll="${esc(name || "grid")}"><div class="wg-mx-grid" style="--cell:${cellW}rem;grid-template-columns:${[cRP ? "auto" : "", cRL ? "auto" : "", `repeat(${cHi - cLo + 1},var(--cell))`, cRE ? "auto" : ""].filter(Boolean).join(" ")}">${out.join("")}</div></div>${mxLegend(sp.legend)}</div>`;
+  };
+  /** A plain-text summary of a matrix spec, for screen readers (spec.describe wins). */
+  P.describeMatrix = function (sp) {
+    if (sp.describe) return sp.describe;
+    const rows = sp.rows || [];
+    if (!rows.length) return `${sp.name || "Grid"}: empty`;
+    const labels = sp.rowLabels || rows.map((_, i) => i);
+    const ptr = (sp.rowPointers || []).map(p => `${p.name} at row ${p.at}`).concat((sp.colPointers || []).map(p => `${p.name} at column ${p.at}`));
+    return `${sp.name || "Grid"}: ` + rows.map((r, i) => `${labels[i]}: ${(r || []).map(cellText).join(" ")}${sp.rowEnd && sp.rowEnd[i] != null ? " (" + String(sp.rowEnd[i]).replace(/`/g, "") + ")" : ""}`).join("; ") + (ptr.length ? "; " + ptr.join(", ") : "");
+  };
+
+  /** The low width bits of v, most significant first (two's complement for a negative v). */
+  const bitsOf = (v, width) => Array.from({ length: width }, (_, k) => (v >>> (width - 1 - k)) & 1);
+  W.bitsOf = bitsOf;
+  function bitsMatrix(sp) {
+    const width = Math.max(1, Math.min(32, sp.width || 8));
+    const rows = sp.rows || [];
+    const lead = rows.some(r => r.value < 0);
+    const marks = sp.marks || [];
+    const colOf = bit => width - 1 - bit + (lead ? 1 : 0);
+    const marked = new Set(marks.map(m => colOf(m.bit)));
+    return {
+      name: sp.name || "bits", caption: sp.caption, variant: "bits", corner: "bit",
+      colLabels: (lead ? ["\u2026"] : []).concat(Array.from({ length: width }, (_, k) => width - 1 - k)),
+      rowLabels: rows.map(r => r.label),
+      rows: rows.map(r => (lead ? [r.value < 0 ? "\u20261" : "\u20260"] : []).concat(bitsOf(r.value, width))),
+      cells: rows.map(r => (lead ? [{ muted: true }] : []).concat(bitsOf(r.value, width).map((b, k) => ({ shade: b ? "solid" : null, muted: !b, ring: marked.has(k + (lead ? 1 : 0)), tone: r.tone })))),
+      colMarks: marks.map(m => ({ at: colOf(m.bit), text: m.text, tone: m.tone })),
+      rowEnd: rows.map(r => "= " + num(r.value)), rowEndHead: "value",
+      legend: sp.legend, describe: sp.describe
+    };
+  }
+  /**
+   * bits(spec, ctx) → numbers as rows of bit cells, the most significant bit on the left and
+   * aligned by bit position, so that x, x − 1 and x & (x − 1) can be read column by column.
+   * spec: { name, caption, width, rows: [{ label, value, tone }], marks: [{ bit, text, tone }],
+   * legend, describe }. Set bits are shaded and bold; a marked bit's column is ringed in every
+   * row and labelled above. A negative row shows its low width bits after a "…1" cell (every
+   * higher bit is 1 in two's complement). Draws through matrix; the previous step's view.bits
+   * of the same name is the one compared for changed cells.
+   */
+  P.bits = function (sp, ctx) {
+    ctx = ctx || {};
+    const same = step => { const b = step && step.view && step.view.bits; return b && (b.name || "bits") === (sp.name || "bits") ? b : null; };
+    const m = bitsMatrix(sp);
+    const pb = same(ctx.prev), fb = same(ctx.from);
+    m.prev = pb && (pb.width || 8) === (sp.width || 8) ? bitsMatrix(pb) : null;
+    m.from = fb ? bitsMatrix(fb) : null;
+    return P.matrix(m, ctx);
+  };
+  P.describeBits = function (sp) {
+    if (sp.describe) return sp.describe;
+    const width = sp.width || 8;
+    return `${sp.name || "bits"}: ` + (sp.rows || []).map(r => `${r.label} = ${num(r.value)} = ${bitsOf(r.value, width).join("")}`).join("; ") + ((sp.marks || []).length ? "; " + sp.marks.map(m => `${m.text}: bit ${m.bit}`).join(", ") : "");
+  };
+
+  const IV_STATES = { plain: 1, active: 1, done: 1, kept: 1, removed: 1, merged: 1, muted: 1 };
+  /** A tick step for a number line from min to max: 1, 2, 5, 10, 20, 25, 50, … with at most 6 ticks, so they stay apart at 320 px. */
+  function tickStep(span) {
+    for (const s of [1, 2, 5, 10, 20, 25, 50, 100, 200, 250, 500, 1000, 2000, 5000, 10000, 20000, 50000]) if (span / s <= 5) return s;
+    return Math.pow(10, Math.ceil(Math.log10(span / 5)));
+  }
+  /**
+   * intervals(spec, ctx) → intervals as bars over one shared number line, one lane each and in
+   * groups (for example "sorted by start" and "merged"). spec: { name, caption, min, max,
+   * groups: [{ label, items: [{ from, to, label, state, tag, tone, current }], emptyText }],
+   * marks: [{ at, text, tone }] (a dashed line across every lane, labelled above), legend:
+   * [[state, text]], describe }. States, each with a pattern or a border style as well as a
+   * colour: plain (not looked at yet), active (the current interval), done, kept, removed,
+   * merged, muted. Bars are placed by percentage, so the drawing fits any width.
+   */
+  P.intervals = function (sp, ctx) {
+    const name = sp.name || "";
+    const head = name || sp.caption ? `<p class="wg-strip-name">${esc(name)}${sp.caption ? ` <span class="wg-strip-cap">${rich(sp.caption)}</span>` : ""}</p>` : "";
+    const groups = (sp.groups || []).filter(Boolean);
+    const min = Number(sp.min) || 0, max = Math.max(Number(sp.max) || 0, min + 1), span = max - min;
+    const pct = v => clamp(((v - min) / span) * 100, 0, 100);
+    const at = (v, edge) => { const p = pct(v); return `left:${p.toFixed(2)}%${edge && p > 82 ? ";transform:translateX(-100%)" : edge && p < 18 ? ";transform:none" : ""}`; };
+    const out = [];
+    let row = 1;
+    const marks = (sp.marks || []).filter(m => isFinite(m.at));
+    const rMarks = marks.length ? row++ : 0;
+    const first = row;
+    for (const g of groups) {
+      if (g.label) out.push(`<span class="wg-iv-group" style="grid-row:${row++}">${rich(g.label)}</span>`);
+      if (!(g.items || []).length) { out.push(`<span class="wg-iv-none" style="grid-row:${row++}">${esc(g.emptyText || "none")}</span>`); continue; }
+      for (const it of g.items) {
+        const st = IV_STATES[it.state] ? it.state : "plain";
+        const a = Math.min(it.from, it.to), b = Math.max(it.from, it.to);
+        const point = b === a;
+        out.push(`<span class="wg-iv-label${st === "active" || it.current ? " is-active" : ""}" style="grid-row:${row}">${esc(it.label != null ? it.label : `[${num(it.from)}, ${num(it.to)}]`)}</span>`);
+        out.push(`<span class="wg-iv-track" style="grid-row:${row}"><span class="wg-iv-bar st-${st}${point ? " is-point" : ""}" style="left:${pct(a).toFixed(2)}%;width:${(pct(b) - pct(a)).toFixed(2)}%"></span></span>`);
+        out.push(`<span class="wg-iv-tag${it.tone && MX_TONES[it.tone] ? " tone-" + it.tone : ""}" style="grid-row:${row}">${esc(it.tag || "")}</span>`);
+        row++;
+      }
+    }
+    const last = row;
+    const step = tickStep(span);
+    let ticks = "";
+    for (let t = Math.ceil(min / step) * step; t <= max; t += step) ticks += `<span class="wg-iv-tick" style="left:${pct(t).toFixed(2)}%">${esc(num(t))}</span>`;
+    out.push(`<span class="wg-iv-axis" style="grid-row:${row}">${ticks}</span>`);
+    if (marks.length) {
+      out.push(`<span class="wg-iv-marks" style="grid-row:${rMarks}">${marks.map(m => `<span class="wg-iv-mtag tone-${esc(m.tone || "accent")}" style="${at(m.at, true)}">${esc(m.text)}</span>`).join("")}</span>`);
+      if (last > first) out.push(`<span class="wg-iv-lines" style="grid-row:${first}/${last}">${marks.map(m => `<span class="wg-iv-line tone-${esc(m.tone || "accent")}" style="left:${pct(m.at).toFixed(2)}%"></span>`).join("")}</span>`);
+    }
+    const legend = (sp.legend || []).length ? `<ul class="wg-mx-legend">${sp.legend.map(([st, text]) => `<li><span class="wg-iv-sw st-${IV_STATES[st] ? st : "plain"}" aria-hidden="true"></span>${rich(text)}</li>`).join("")}</ul>` : "";
+    return `<div class="wg-iv" data-intervals="${esc(name)}">${head}<div class="wg-iv-grid">${out.join("")}</div>${legend}</div>`;
+  };
+  P.describeIntervals = function (sp) {
+    if (sp.describe) return sp.describe;
+    const groups = (sp.groups || []).map(g => `${g.label ? g.label.replace(/`/g, "") + ": " : ""}${(g.items || []).length ? g.items.map(it => `${it.label != null ? it.label : `[${it.from}, ${it.to}]`}${it.tag ? " (" + it.tag + ")" : ""}`).join(", ") : g.emptyText || "none"}`);
+    const marks = (sp.marks || []).map(m => m.text);
+    return `${sp.name || "Intervals"}: ${groups.join("; ")}${marks.length ? "; marks: " + marks.join(", ") : ""}`;
   };
 
   // ------------------------------------------------------------ environment

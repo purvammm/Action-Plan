@@ -282,15 +282,24 @@
       `<li class="rc-frame${f.top ? " is-top" : ""}"><p class="rc-frame-head"><code class="rc-frame-call">${esc(f.label)}</code><span class="rc-frame-state">${f.top ? "running" : "waiting"}</span></p>${f.vars ? `<p class="rc-frame-vars"><code>${esc(f.vars)}</code></p>` : ""}${f.at ? `<p class="rc-frame-at">at <code>${esc(f.at)}</code></p>` : ""}</li>`).join("")}</ol></div>`;
   }
 
+  /** view.board (n-queens): a matrix spec drawn beside the call stack, the tree below them. */
+  const boardOf = step => (step && step.view && step.view.board) || null;
+  function boardHTML(v, ctx) {
+    const b = Object.assign({}, v.board, { prev: boardOf(ctx.prev), from: boardOf(ctx.from) });
+    return `<div class="rc-main rc-board">${W.parts.matrix(b, ctx)}${frameList(v.frames)}</div>${v.tree ? W.parts.tree(v.tree, ctx) : ""}`;
+  }
+
   W.renderer("recursion", {
     render(step, ctx) {
       const v = step.view || {};
       const rest = { strips: v.strips, table: v.table, facts: v.facts, list: v.list, callout: v.callout };
+      if (v.board && W.parts.matrix) return `<div class="rc">${boardHTML(v, ctx)}${W.parts.view(rest, ctx)}</div>`;
       return `<div class="rc">${v.tree || v.frames ? `<div class="rc-main">${v.tree ? W.parts.tree(v.tree, ctx) : ""}${frameList(v.frames)}</div>` : ""}${W.parts.view(rest, ctx)}</div>`;
     },
     describe(step) {
       const v = step.view || {};
       const out = [];
+      if (v.board && W.parts.describeMatrix) out.push(W.parts.describeMatrix(v.board));
       if (v.frames && v.frames.length) out.push("Call stack, top first: " + v.frames.map(f => f.label + (f.vars ? " (" + f.vars + ")" : "")).join("; "));
       if (v.tree) out.push(W.parts.describeTree(v.tree));
       const rest = W.parts.describe({ strips: v.strips, table: v.table, facts: v.facts, list: v.list, callout: v.callout });
@@ -1090,6 +1099,176 @@ static void backtrack(int[] nums, boolean[] used, List<Integer> path, List<List<
       });
       function byLeaf(n) { return full.find(x => x.id === n.id).kids.length === 0; }
       S.set({ invariant: "used[i] is true exactly for the indices whose values are in path, in the order they were chosen. A call records path when it is full; otherwise it tries each unused value in turn: choose (mark it, add it), explore, un-choose (remove it, unmark it)." });
+      body(T);
+    }
+  });
+
+  // ------------------------------------------------------------ n-queens (LeetCode 51)
+  // The board is the shared matrix part (_framework.js) in view.board, drawn beside the call
+  // stack; the decision tree below has one node per call of place, labelled with the column of
+  // the queen placed just before the call.
+  W.engine("recursion", "n-queens", {
+    title: "N-Queens: choose a safe square, explore, un-choose",
+    code: `static int n;
+static List<Integer> queens;
+static Set<Integer> cols, diags, antiDiags;
+static List<List<String>> solutions;
+
+static List<List<String>> solveNQueens(int size) {
+    n = size;
+    queens = new ArrayList<>();
+    cols = new HashSet<>();
+    diags = new HashSet<>();
+    antiDiags = new HashSet<>();
+    solutions = new ArrayList<>();
+    place(0);
+    return solutions;
+}
+
+static void place(int row) {
+    if (row == n) {
+        solutions.add(board());
+        return;
+    }
+    for (int col = 0; col < n; col++) {
+        if (cols.contains(col) || diags.contains(row - col) || antiDiags.contains(row + col)) {
+            continue;
+        }
+        queens.add(col);
+        cols.add(col);
+        diags.add(row - col);
+        antiDiags.add(row + col);
+        place(row + 1);
+        queens.removeLast();
+        cols.remove(col);
+        diags.remove(row - col);
+        antiDiags.remove(row + col);
+    }
+}
+
+static List<String> board() {
+    List<String> rows = new ArrayList<>();
+    for (int col : queens) {
+        char[] line = new char[n];
+        Arrays.fill(line, '.');
+        line[col] = 'Q';
+        rows.add(new String(line));
+    }
+    return rows;
+}`,
+    example: { n: 4 },
+    limits: { abs: 99 },
+    validate: input => (input.n < 1 || input.n > 6 ? { field: "n", message: "n must be from 1 to 6 (n = 6 already takes about 300 steps)." } : null),
+    run(input, S) {
+      const N = input.n;
+      const setText = s => "[" + Array.from(s).sort((a, b) => a - b).map(num).join(", ") + "]";
+      const attackedBy = (q, r, c) => q.some((qc, qr) => qc === c || qr - qc === r - c || qr + qc === r + c);
+      const why = (q, r, c) => {
+        const out = [];
+        q.forEach((qc, qr) => {
+          if (qc === c) out.push(`column ${c} holds row ${qr}'s queen`);
+          else if (qr - qc === r - c) out.push(`(${r}, ${c}) shares row ${qr}'s diagonal (row − col = ${num(r - c)})`);
+          else if (qr + qc === r + c) out.push(`(${r}, ${c}) shares row ${qr}'s anti-diagonal (row + col = ${r + c})`);
+        });
+        return out[0] || "";
+      };
+      const body = T => {
+        T.enter(`solveNQueens(${N})`, { driver: true });
+        const queens = [], cols = new Set(), diags = new Set(), anti = new Set(), solutions = [];
+        const sets = () => ({ cols: W.enc.set(cols), diags: W.enc.set(diags), antiDiags: W.enc.set(anti) });
+        const state = extra => Object.assign({ queens: queens.slice(), cols: new Set(cols), diags: new Set(diags), anti: new Set(anti), solutions: solutions.length }, extra);
+        if (!T.dry) T.step("Start with an empty board", "solutions = new ArrayList<>();", Object.assign({ n: N, queens: [] }, sets(), { solutions: [] }), {
+          note: `n = ${N}: one queen per row, so each call place(row) puts a queen in its row and calls place(row + 1). The three sets say in O(1) whether a square is attacked: its column, its row − col (a diagonal) and its row + col (an anti-diagonal).`,
+          s: state({})
+        });
+        let prevEvent = "start";               // what the step before this one was: start, choose, unchoose, solution
+        const place = (row, at) => {
+          T.enter(`place(${row})`, { short: row === 0 ? "start" : `c=${queens[queens.length - 1]}`, at });
+          if (row === N) {
+            solutions.push(queens.map(c => ".".repeat(c) + "Q" + ".".repeat(N - c - 1)));
+            const BASE = ["`row == n`: record the board as a solution, then return", "look for a safe square in row n", "return without recording anything"];
+            if (!T.dry) T.step("Record a full board", "solutions.add(board());", { row, queens: queens.slice(), solutions: solutions.map(b => b.slice()) }, {
+              ask: ask.choice(`Row ${N - 1}'s queen is placed, so \`place(${N})\` starts with row = ${N} = n. What does it do?`, BASE, BASE[0], `Every row from 0 to ${N - 1} has a queen and no two attack each other, so the board is a solution.`),
+              note: `Solution ${solutions.length}: ${solutions[solutions.length - 1].join(" / ")}. The search goes on: the calls below return, and their loops try the remaining columns.`,
+              s: state({ solved: true })
+            });
+            prevEvent = "solution";
+            T.leave(null);
+            return;
+          }
+          let from = 0;
+          for (let col = 0; col < N; col++) {
+            if (cols.has(col) || diags.has(row - col) || anti.has(row + col)) continue;
+            const skipped = [];
+            for (let c = from; c < col; c++) skipped.push(why(queens, row, c));
+            queens.push(col); cols.add(col); diags.add(row - col); anti.add(row + col);
+            if (!T.dry) T.step("Choose a safe square", "antiDiags.add(row + col);", Object.assign({ row, col, queens: queens.slice() }, sets()), {
+              ask: ask.number(from === 0 ? `\`place(${row})\` starts its loop at col = 0 and takes the first square of row ${row} that no queen attacks. Which column does it choose?` : `Row ${row} took its queen back from column ${from - 1}, and the loop goes on from col = ${from}. Which column does it choose?`, col, `${skipped.length ? skipped.join("; ") + ". " : ""}Column ${col} is free: no queen shares its column, row − col = ${num(row - col)} or row + col = ${row + col}.`),
+              note: `Queen in row ${row}, column ${col}: ${col}, ${num(row - col)} and ${row + col} go into cols, diags and antiDiags. Next, place(${row + 1}) looks at row ${row + 1}.`,
+              s: state({ row, col, at: [row, col], atText: "new" })
+            });
+            prevEvent = "choose";
+            place(row + 1, "place(row + 1);");
+            const cameFrom = prevEvent;
+            queens.pop(); cols.delete(col); diags.delete(row - col); anti.delete(row + col);
+            const WHY = [`row ${row + 1} has no safe square: a dead end`, "the board was full: a solution was recorded", `row ${row + 1} has tried all its columns`];
+            const answer = cameFrom === "choose" ? WHY[0] : cameFrom === "solution" ? WHY[1] : WHY[2];
+            if (!T.dry) T.step("Un-choose and try the next column", "antiDiags.remove(row + col);", Object.assign({ row, col, queens: queens.slice() }, sets()), {
+              ask: ask.choice(`\`place(${row + 1})\` has returned to row ${row}, which now takes its queen back from column ${col}. Why did place(${row + 1}) return?`, row + 1 === N ? [WHY[1], WHY[0]] : WHY, answer, cameFrom === "choose" ? `place(${row + 1}) found every square of row ${row + 1} attacked, so its loop ended without a choice.` : cameFrom === "solution" ? `row + 1 = ${N} = n: the base case recorded the board and returned at once.` : `place(${row + 1}) un-chose its last queen and had no column left to try, so its loop ended.`),
+              note: `${col}, ${num(row - col)} and ${row + col} leave the sets, so the board is exactly as it was before this choice.${col < N - 1 ? ` The loop goes on with column ${col + 1}.` : ` Column ${col} was the last one, so place(${row}) returns too.`}`,
+              s: state({ row, col, at: [row, col], atText: "back" })
+            });
+            prevEvent = "unchoose";
+            from = col + 1;
+          }
+          T.leave(null);
+        };
+        place(0, "place(0);");
+        if (!T.dry) T.step("Return every solution", "return solutions;", { solutions: solutions.map(b => b.slice()) }, {
+          ask: ask.number(`Every call has returned. How many solutions does \`solveNQueens(${N})\` return?`, solutions.length, solutions.length ? `The search recorded ${solutions.length === 1 ? "one board" : solutions.length + " boards"}, one per leaf at row = n.` : `No branch reached row ${N}: ${N} queens cannot be placed on a ${N} × ${N} board.`),
+          note: `${solutions.length} ${solutions.length === 1 ? "solution" : "solutions"}. The sets make each check O(1), and a branch stops at the first row with no safe square, so the search visits far fewer boards than the ${N}^${N} ways to put one queen in each row.`,
+          s: state({ done: true })
+        });
+      };
+      const full = dryTree(body);
+      const leafWord = node => (node.kids.length ? "done" : Number(/\d+/.exec(node.label)[0]) === N ? "solution" : "dead end");
+      const T = liveTracer(S, full, {
+        treeName: "Decision tree",
+        treeCaption: "one node per call place(row); a node's label is the column of the queen placed just before the call",
+        slot: 3.2,
+        valueText: (v, node) => leafWord(node),
+        frameText: vars => varsText(vars, ["row", "col"]),
+        legend: [["active", "running"], ["waiting", "waiting on the stack"], ["done", "returned: done, dead end or solution"]],
+        view: (T2, o) => {
+          const s = o.s || {};
+          const q = s.queens || [];
+          const rows = [], cells = [];
+          for (let r = 0; r < N; r++) {
+            const row = [], crow = [];
+            for (let c = 0; c < N; c++) {
+              const queen = q[r] === c;
+              let cell = queen ? { shade: "solid", tone: s.solved ? "ok" : "accent" } : r >= q.length && attackedBy(q, r, c) ? { shade: "hatch", muted: true } : {};
+              if (s.at && s.at[0] === r && s.at[1] === c) cell = Object.assign({}, cell, { ring: true, sub: s.atText });
+              row.push(queen ? "Q" : "");
+              crow.push(cell);
+            }
+            rows.push(row);
+            cells.push(crow);
+          }
+          const st = T2.stats();
+          const board = {
+            name: "board", caption: `${N} × ${N}; the rows without a queen show which squares are attacked`, rows, cells, corner: "row",
+            rowPointers: s.row != null ? [{ name: "row", at: s.row, kind: "a" }] : [], colPointers: s.col != null ? [{ name: "col", at: s.col, kind: "b" }] : [],
+            legend: [["solid", "a queen (Q)"], ["hatch", "attacked: a queen shares its column or a diagonal"], ["ring", "the square this step is about"]],
+            describe: `Board, ${N} by ${N}: ${q.length ? q.map((c, r) => `row ${r} has its queen in column ${c}`).join(", ") : "no queens"}.${s.at ? ` This step is about row ${s.at[0]}, column ${s.at[1]}.` : ""}`
+          };
+          return {
+            board, tree: T2.tree(), frames: T2.stackView(),
+            facts: [["cols", setText(s.cols || [])], ["diags: row − col", setText(s.diags || [])], ["antiDiags: row + col", setText(s.anti || [])], ["solutions", s.solutions || 0], ["calls so far", `${st.calls} of ${full.length}`]]
+          };
+        }
+      });
+      S.set({ invariant: "Rows 0..row − 1 hold one queen each, and no two of them attack each other. cols, diags and antiDiags hold exactly their columns, row − col values and row + col values, so a square is safe when its column and both of its diagonal values are free." });
       body(T);
     }
   });

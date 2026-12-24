@@ -17,7 +17,7 @@ class Gen {
         return new Object[]{a, 1_000_000_000};
     }
 
-    // 10^5 scores up to 10^8 and minTotal = 10^9: no pair works.
+    // 10^5 scores up to 10^8 and minTotal = 10^9: no pair works, so a search for partners finds none.
     static Object[] perfInput2(Random rnd) {
         return new Object[]{genScores(rnd, 100_000, 100_000_000), 1_000_000_000};
     }

@@ -101,6 +101,7 @@ const sources = await def("src/content/sources.js", []);
 const assessments = await def("src/content/assessments.js", {});
 const codebase = await def("src/content/codebase.js", null);
 for (const f of (codebase && codebase.files) || []) addFile(f);
+addFile("practice/widgets/complexity/timings.json");   // recorded Java timings for the complexity/growth visualiser
 
 // ---------------------------------------------------------------- labs/ starter files
 // Each module lab that names a problem gets that problem's harness files (with the stub).

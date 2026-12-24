@@ -68,7 +68,8 @@ const engineKeys = Object.keys(Wg.engines).sort();
 const mirrorKeys = [];
 if (fs.existsSync(MIRRORS)) for (const d of fs.readdirSync(MIRRORS, { withFileTypes: true })) {
   if (!d.isDirectory() || d.name.startsWith("_") || d.name.startsWith(".")) continue;
-  for (const f of fs.readdirSync(path.join(MIRRORS, d.name))) if (f.endsWith(".java")) mirrorKeys.push(d.name + "/" + f.slice(0, -5));
+  // mirrors are named by engine id (lower case); a capitalised file is a helper, such as complexity/Bench.java
+  for (const f of fs.readdirSync(path.join(MIRRORS, d.name))) if (f.endsWith(".java") && !/^[A-Z]/.test(f)) mirrorKeys.push(d.name + "/" + f.slice(0, -5));
 }
 let samples = {};
 if (fs.existsSync(SAMPLES)) {

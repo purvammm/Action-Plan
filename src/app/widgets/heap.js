@@ -18,14 +18,33 @@
   const { ask, enc, idiv } = W;
   const { num, plural } = W._h;
 
+  /**
+   * view.heaps (two-heaps): [{ name, title, strips, tree }, …] drawn as panels side by side, each
+   * an array strip above its tree. Each panel's parts compare with the same panel of ctx.prev and
+   * ctx.from, so changed cells are outlined and new tree nodes fade in as for a single heap.
+   */
+  function heapPanels(v, ctx) {
+    const sub = (step, k) => (step && step.view && step.view.heaps && step.view.heaps[k] ? { view: { strips: step.view.heaps[k].strips, tree: step.view.heaps[k].tree } } : null);
+    return `<div class="hp-two">${v.heaps.map((h, k) => {
+      const c = Object.assign({}, ctx, { prev: sub(ctx.prev, k), from: sub(ctx.from, k) });
+      return `<div class="hp-panel"><p class="hp-panel-title"><b>${W._h.esc(h.name)}</b> <span>${W._h.rich(h.title || "")}</span></p>${W.parts.view({ strips: h.strips }, c)}${h.tree && W.parts.tree ? W.parts.tree(h.tree, c) : ""}</div>`;
+    }).join("")}</div>`;
+  }
+
   W.renderer("heap", {
     render(step, ctx) {
       const v = step.view || {};
+      if (v.heaps) return `<div class="hp">${heapPanels(v, ctx)}${W.parts.view({ facts: v.facts, table: v.table, list: v.list, callout: v.callout }, ctx)}</div>`;
       const tree = v.tree && W.parts.tree ? `<div class="hp-tree">${W.parts.tree(v.tree, ctx)}</div>` : "";
       return `<div class="hp"><div class="hp-pair"><div class="hp-array">${W.parts.view({ strips: v.strips }, ctx)}</div>${tree}</div>${W.parts.view({ facts: v.facts, table: v.table, list: v.list, callout: v.callout }, ctx)}</div>`;
     },
     describe(step) {
       const v = step.view || {};
+      if (v.heaps) {
+        const heaps = v.heaps.map(h => `${h.name}, ${String(h.title || "").replace(/`/g, "")}: ${W.parts.describe({ strips: h.strips }).replace(/\.$/, "")}`).join(". ");
+        const more = W.parts.describe({ facts: v.facts, table: v.table, list: v.list, callout: v.callout });
+        return heaps + ". " + (more !== "." ? more : "");
+      }
       const rest = W.parts.describe({ strips: v.strips, facts: v.facts, table: v.table, list: v.list, callout: v.callout });
       return (v.tree && W.parts.describeTree ? W.parts.describeTree(v.tree) + ". " : "") + (rest !== "." ? rest : "");
     }
@@ -549,6 +568,114 @@ static boolean isLive(Entry e, Map<String, Integer> live) {
         ask: ask.number(`All values are in. What is the ${k === 1 ? "largest value" : `${k}th largest value`}, \`heap.peek()\`?`, heap.peek(), `The heap holds the ${k} largest values, ${list(heap.a.slice().sort((a, b) => b - a))}; the root is the smallest of them.`),
         note: `The method returns ${num(heap.peek())}. O(n log k) time and O(k) memory, which beats sorting when k is small, and works on a stream.`,
         view: view({ sift: 0, siftText: "answer" })
+      });
+    }
+  });
+
+  // ------------------------------------------------------------ two-heaps (LeetCode 295)
+  // Two java.util.PriorityQueue heaps side by side (view.heaps): low, a max-heap with
+  // Comparator.reverseOrder(), and high, a min-heap. pq above repeats the JDK's sift rules for any
+  // comparator, so both internal arrays match the mirror's.
+  W.engine("heap", "two-heaps", {
+    title: "A running median with two heaps",
+    code: `static PriorityQueue<Integer> low = new PriorityQueue<>(Comparator.reverseOrder());
+static PriorityQueue<Integer> high = new PriorityQueue<>();
+
+static List<Double> runningMedian(int[] values) {
+    List<Double> medians = new ArrayList<>();
+    for (int x : values) {
+        addNum(x);
+        double median = findMedian();
+        medians.add(median);
+    }
+    return medians;
+}
+
+static void addNum(int x) {
+    low.offer(x);
+    high.offer(low.poll());
+    if (high.size() > low.size()) {
+        low.offer(high.poll());
+    }
+}
+
+static double findMedian() {
+    if (low.size() > high.size()) {
+        return low.peek();
+    }
+    return (low.peek() + high.peek()) / 2.0;
+}`,
+    example: { values: [5, 15, 1, 3, 8, 7] },
+    limits: { len: 10, abs: 999 },
+    run(input, S) {
+      const values = input.values, n = values.length;
+      const low = pq((a, b) => intCmp(b, a)), high = pq(intCmp);
+      const medians = [];
+      let seen = 0;
+      const desc = a => a.slice().sort((x, y) => y - x), asc = a => a.slice().sort((x, y) => x - y);
+      const panel = (name, h, title, o) => {
+        o = o || {};
+        const v = heapView(h.a.slice(), h.size, { name: "array", caption: "PriorityQueue's internal array (its iteration order)", sift: o.at, siftText: o.text });
+        v.tree.name = "as a tree";
+        v.tree.caption = "the same values, level by level";
+        v.tree.emptyText = `${name} is empty.`;
+        v.strips[0].emptyText = `${name} is empty.`;
+        return { name, title, strips: v.strips, tree: v.tree };
+      };
+      const view = o => {
+        o = o || {};
+        return {
+          heaps: [panel("low", low, "max-heap of the smaller half: its largest on top", o.low), panel("high", high, "min-heap of the larger half: its smallest on top", o.high)],
+          facts: [["values read", list(values.slice(0, seen))], ["low.size()", low.size], ["high.size()", high.size], ["medians", list(medians)]],
+          callout: o.callout
+        };
+      };
+      const where = (h, v) => h.a.indexOf(v);
+      S.set({ invariant: "Every value in low is <= every value in high, and low holds as many values as high or one more. So the median is low's top when the count is odd, and the mean of the two tops when it is even." });
+      S.step("Start with two empty heaps", "List<Double> medians = new ArrayList<>();", { low: [], high: [], medians: [] }, {
+        note: "low keeps the smaller half of the values with its largest on top; high keeps the larger half with its smallest on top. The median sits between the two tops.",
+        view: view()
+      });
+      const OPTS = ["move high's smallest back to low", "nothing: low already holds at least as many values as high"];
+      for (const x of values) {
+        seen++;
+        low.offer(x);
+        const moved = low.poll();
+        high.offer(moved);
+        S.step("Pass low's largest to high", "high.offer(low.poll());", { x, low: low.a.slice(), high: high.a.slice() }, {
+          ask: ask.number(`x = ${num(x)}: \`low.offer(x)\`, then \`high.offer(low.poll())\`. Which value moves from low to high?`, moved, `low.poll() takes low's largest value. With x added, that is max(${num(x)}${low.size ? ", " + desc(low.a)[0] : ""}) = ${num(moved)}.`),
+          note: `${num(moved)} moves up to high${moved === x ? `: ${num(x)} is at least as large as everything in low` : `, and ${num(x)} stays in low`}. Passing low's largest on keeps every value in low <= every value in high.`,
+          view: view({ high: { at: where(high, moved), text: "moved in" } })
+        });
+        const prompt = `low holds ${low.size} ${low.size === 1 ? "value" : "values"} and high holds ${high.size}. What does \`if (high.size() > low.size())\` do?`;
+        if (high.size > low.size) {
+          const back = high.poll();
+          low.offer(back);
+          S.step("Rebalance so that low is not smaller", "low.offer(high.poll());", { x, low: low.a.slice(), high: high.a.slice() }, {
+            ask: ask.choice(prompt, OPTS, OPTS[0], `high has more values, so its smallest, ${num(back)}, moves back to low. Values only ever move between the two tops, so the order between the halves is kept.`),
+            note: `${num(back)} moves back to low: low has ${low.size} and high ${high.size}.`,
+            view: view({ low: { at: where(low, back), text: "moved back" } })
+          });
+        } else {
+          S.step("Rebalance so that low is not smaller", "if (high.size() > low.size()) {", { x, low: low.a.slice(), high: high.a.slice() }, {
+            ask: ask.choice(prompt, OPTS, OPTS[1], `high.size() = ${high.size} is not more than low.size() = ${low.size}, so the halves are balanced already.`),
+            note: `Nothing moves: low has ${low.size} and high ${high.size}.`,
+            view: view()
+          });
+        }
+        const odd = low.size > high.size;
+        const median = odd ? low.peek() : (low.peek() + high.peek()) / 2;
+        medians.push(median);
+        S.step("Read the median from the tops", "medians.add(median);", { x, low: low.a.slice(), high: high.a.slice(), median, medians: medians.slice() }, {
+          ask: ask.number(`${seen} ${seen === 1 ? "value has" : "values have"} been read. What is \`median = findMedian()\`?`, median, odd ? `low holds one value more than high, so the median is low's top, ${num(low.peek())}.` : `low and high hold ${low.size} each, so the median is the mean of the tops: (${num(low.peek())} + ${num(high.peek())}) / 2.0 = ${num(median)}.`),
+          note: odd ? `${seen} values (odd): the median is low's top, ${num(median)}. Reading it costs O(1); each add costs O(log n).` : `${seen} values (even): the median is (${num(low.peek())} + ${num(high.peek())}) / 2.0 = ${num(median)}. Dividing by 2.0 keeps the .5.`,
+          view: view({ low: { at: 0, text: "top" }, high: high.size ? { at: 0, text: "top" } : null })
+        });
+      }
+      S.step("Return the medians", "return medians;", { low: low.a.slice(), high: high.a.slice(), medians: medians.slice() }, {
+        ask: ask.number(`All ${n} values are in. How many values does low hold?`, low.size, `low holds half of the values, rounded up: ${n} / 2 rounded up = ${low.size}.`),
+        note: n ? `medians = ${list(medians)}: one median after each value. Sorting after every value would cost O(n log n) each time; the two heaps need O(log n) per value.` : "No values: medians is empty.",
+        view: view()
       });
     }
   });

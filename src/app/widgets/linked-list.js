@@ -18,7 +18,7 @@
   const W = G.DSA && G.DSA.widgets;
   if (!W || !W.engine) return;                      // the framework did not load
   const { ask } = W;
-  const { esc, rich, uid, plural } = W._h;
+  const { esc, rich, uid, plural, num } = W._h;
 
   // ================================================================ shared part: chain
   const CW = 4.4, NH = 2.3, TAG = 1.2, BELOW = 2.1, BRACE = 1.7;
@@ -54,9 +54,11 @@
   const CHAIN_STATES = { plain: 1, dummy: 1, removed: 1, mark: 1, active: 1, cycle: 1 };
   /**
    * chain(spec, ctx) → linked nodes. spec: { name, caption, nodes: [{ id, x, y, label, sub, state }],
-   * nulls: [{ id, x, y }], links: [{ from, to, route: "auto" | "below", dashed, tone }],
+   * nulls: [{ id, x, y }], links: [{ from, to, route: "auto" | "below", dashed, tone, shift }],
    * pointers: [{ name, at, kind }], braces: [{ from, to, y, label }], legend }. x and y are grid
-   * columns and rows; a link to a null box is drawn like any other. Pointer tags that moved since
+   * columns and rows; a link to a null box is drawn like any other. shift moves a straight link
+   * along a row that many rem above (negative) or below the centre line, so that a doubly linked
+   * list can draw next above and prev below. Pointer tags that moved since
    * ctx.from slide (not under reduced motion); states plain, dummy, removed, mark, active, cycle.
    */
   W.parts.chain = function (sp, ctx) {
@@ -81,8 +83,8 @@
         if (a.id === b.id) d = `M ${s10(ax + 0.45)} ${s10(ay + NH / 2)} C ${s10(ax + 1.6)} ${s10(low)}, ${s10(ax - 1.6)} ${s10(low)}, ${s10(ax - 0.45)} ${s10(ay + NH / 2 + 0.12)}`;
         else d = `M ${s10(ax)} ${s10(ay + NH / 2)} C ${s10(ax)} ${s10(low)}, ${s10(bx)} ${s10(low)}, ${s10(bx)} ${s10(by + NH / 2 + 0.12)}`;
       } else if ((a.y || 0) === (b.y || 0)) {
-        const dir = bx >= ax ? 1 : -1;
-        d = `M ${s10(ax + dir * hw(a))} ${s10(ay)} L ${s10(bx - dir * (hw(b) + 0.12))} ${s10(by)}`;
+        const dir = bx >= ax ? 1 : -1, sh = Number(l.shift) || 0;     // shift: rem above (−) or below (+) the centre line
+        d = `M ${s10(ax + dir * hw(a))} ${s10(ay + sh)} L ${s10(bx - dir * (hw(b) + 0.12))} ${s10(by + sh)}`;
       } else {
         const x1 = ax + hw(a), x2 = bx - hw(b) - 0.12, dx = Math.max(0.8, (x2 - x1) / 2);
         d = `M ${s10(x1)} ${s10(ay)} C ${s10(x1 + dx)} ${s10(ay)}, ${s10(x2 - dx)} ${s10(by)}, ${s10(x2)} ${s10(by)}`;
@@ -140,6 +142,7 @@
   W.renderer("linked-list", {
     render(step, ctx) {
       const v = step.view || {};
+      if (v.side) return `<div class="ll"><div class="ll-side">${v.chain ? W.parts.chain(v.chain, ctx) : ""}${v.table ? W.parts.table(v.table) : ""}</div>${W.parts.view({ strips: v.strips, facts: v.facts, list: v.list, callout: v.callout }, ctx)}</div>`;
       return `<div class="ll">${v.chain ? W.parts.chain(v.chain, ctx) : ""}${W.parts.view({ strips: v.strips, facts: v.facts, table: v.table, list: v.list, callout: v.callout }, ctx)}</div>`;
     },
     describe(step) {
@@ -609,6 +612,188 @@
         ask: ask.text("Which value is first in the list that the method returns? Type it, or null if the list is empty.", res ? String(res[0]) : "null", target === 0 ? (res ? "The old head was removed, so dummy.next is the node after it: returning head would be wrong here." : "The only node was removed, so dummy.next is null.") : "dummy.next is the first real node; it is still the old head.", { accept: res ? [] : ["none"] }),
         note: `The method returns ${list(res)}.${target === 0 ? " Returning head instead of dummy.next would bring back the removed node." : ""}`,
         view: view({ lead, trail })
+      });
+    }
+  });
+
+  // ------------------------------------------------------------ lru (LeetCode 146)
+  // A doubly linked list with two sentinels beside its map: next links are drawn above the centre
+  // line and prev links below it (the chain part's shift), the map is a table beside the list
+  // (view.side), and the node a step touches is marked.
+  const LRU_OP = /^(put -?\d{1,2} -?\d{1,3}|get -?\d{1,2})$/;
+  W.engine("linked-list", "lru", {
+    title: "An LRU cache: a hash map and a doubly linked list with sentinels",
+    code: `class LRUCache {
+    private static final class Node {
+        int key, value;
+        Node prev, next;
+        Node(int key, int value) {
+            this.key = key;
+            this.value = value;
+        }
+    }
+
+    private final int capacity;
+    private final Map<Integer, Node> map = new HashMap<>();
+    private final Node head = new Node(0, 0), tail = new Node(0, 0);
+
+    public LRUCache(int capacity) {
+        this.capacity = capacity;
+        head.next = tail;
+        tail.prev = head;
+    }
+
+    public int get(int key) {
+        Node node = map.get(key);
+        if (node == null) {
+            return -1;
+        }
+        unlink(node);
+        pushFront(node);
+        return node.value;
+    }
+
+    public void put(int key, int value) {
+        Node node = map.get(key);
+        if (node != null) {
+            node.value = value;
+            unlink(node);
+            pushFront(node);
+            return;
+        }
+        if (map.size() == capacity) {
+            Node lru = tail.prev;
+            unlink(lru);
+            map.remove(lru.key);
+        }
+        Node fresh = new Node(key, value);
+        map.put(key, fresh);
+        pushFront(fresh);
+    }
+
+    private void unlink(Node node) {
+        node.prev.next = node.next;
+        node.next.prev = node.prev;
+    }
+
+    private void pushFront(Node node) {
+        node.next = head.next;
+        node.prev = head;
+        head.next.prev = node;
+        head.next = node;
+    }
+}`,
+    example: { capacity: 2, ops: ["put 1 10", "put 2 20", "get 1", "put 3 30", "get 2", "put 1 15", "get 3", "get 1"] },
+    limits: { len: 12, str: 12, abs: 99 },
+    validate: input => {
+      if (input.capacity < 1 || input.capacity > 5) return { field: "capacity", message: "capacity must be from 1 to 5, so that the list fits on the screen." };
+      if (!input.ops.length) return { field: "ops", message: "ops needs at least one operation, for example ['put 1 10', 'get 1']." };
+      for (let i = 0; i < input.ops.length; i++) if (!LRU_OP.test(input.ops[i])) return { field: "ops", message: `ops[${i}] = "${input.ops[i]}": write "put 1 10" (a key from -99 to 99 and a value from -999 to 999) or "get 1", with single spaces.` };
+      return null;
+    },
+    run(input, S) {
+      const cap = input.capacity, ops = input.ops;
+      const head = { key: 0, value: 0, prev: null, next: null }, tail = { key: 0, value: 0, prev: null, next: null };
+      head.next = tail;
+      tail.prev = head;
+      const map = new Map();
+      const unlink = node => { node.prev.next = node.next; node.next.prev = node.prev; };
+      const pushFront = node => { node.next = head.next; node.prev = head; head.next.prev = node; head.next = node; };
+      const order = () => { const out = []; for (let p = head.next; p !== tail; p = p.next) out.push(p); return out; };
+      const keys = () => order().map(nd => nd.key);
+      const values = () => W.enc.map(new Map(Array.from(map.entries()).map(([k, nd]) => [k, nd.value])));
+      const label = nd => `${nd.key}=${nd.value}`;
+      let cur = -1;
+      const view = o => {
+        o = o || {};
+        const list = order();
+        const ids = ["head"].concat(list.map(nd => "k" + nd.key), ["tail"]);
+        const nodes = [{ id: "head", x: 0, y: 0, label: "head", sub: "sentinel", state: "dummy" }]
+          .concat(list.map((nd, i) => ({ id: "k" + nd.key, x: i + 1, y: 0, label: label(nd), sub: `#${i}`, state: nd.key === o.touched ? "active" : "plain" })))
+          .concat([{ id: "tail", x: list.length + 1, y: 0, label: "tail", sub: "sentinel", state: "dummy" }]);
+        if (o.evicted) nodes.push({ id: "gone", x: list.length + 1, y: 1, label: label(o.evicted), sub: "evicted", state: "removed" });
+        const links = [];
+        for (let i = 0; i + 1 < ids.length; i++) {
+          links.push({ from: ids[i], to: ids[i + 1], shift: -0.42 });
+          links.push({ from: ids[i + 1], to: ids[i], shift: 0.42, tone: "accent" });
+        }
+        const rows = values().$map;
+        const marks = {};
+        rows.forEach(([k], i) => { if (k === o.key) marks[i] = { text: o.tag || "this op", tone: o.tone || "accent" }; });
+        return {
+          side: true,
+          chain: { name: "list", caption: "key=value, most recently used first; upper arrows: next, lower arrows (accent): prev", nodes, links, pointers: [{ name: "head.next", at: ids[1], kind: "a" }, { name: "tail.prev", at: ids[ids.length - 2], kind: "b" }], emptyText: "The list is empty." },
+          table: { caption: "map: each key and its node (shown by the node's value)", head: ["key", "node value"], rows, marks, emptyText: "empty" },
+          list: { caption: "ops", items: ops.map((op, i) => ({ text: `\`${op}\``, tone: i === cur ? "accent" : "", mark: i === cur ? "now" : i < cur ? "done" : "" })) },
+          facts: [["capacity", cap], ["cached", map.size], ["returns", o.returns == null ? "-" : num(o.returns)]]
+        };
+      };
+      const PUT = ["update its value and move its node to the front", "add a new node at the front", "evict the least recently used key, then add a new node at the front"];
+      S.set({ invariant: "map holds exactly the cached keys, each with its node. The list runs from the most recently used key (head.next) to the least recently used (tail.prev). The sentinels mean that unlink and pushFront never meet null, and each operation is O(1)." });
+      S.step("Create the cache with two sentinels", "tail.prev = head;", { capacity: cap, list: [], map: values() }, {
+        note: `capacity = ${cap}. head and tail hold no key: between them the list is empty. Because they are always there, every real node has a prev and a next, so no operation needs a null check.`,
+        view: view({})
+      });
+      ops.forEach((op, idx) => {
+        cur = idx;
+        const parts = op.split(" ");
+        const key = Number(parts[1]);
+        if (parts[0] === "get") {
+          const node = map.get(key) || null;
+          const prompt = `\`get(${key})\` runs. What does it return? Type −1 if ${key} is not cached.`;
+          if (!node) {
+            S.step("Get: look up, then move to the front", "return -1;", { op, key, list: keys(), map: values(), returns: -1 }, {
+              ask: ask.number(prompt, -1, `${key} is not a key of map, so get returns −1, and the list does not change.`),
+              note: `${key} is not cached: get returns −1 in O(1), and the order stays as it was.`,
+              view: view({ returns: -1 })
+            });
+            return;
+          }
+          unlink(node);
+          pushFront(node);
+          S.step("Get: look up, then move to the front", "return node.value;", { op, key, list: keys(), map: values(), returns: node.value }, {
+            ask: ask.number(prompt, node.value, `map gives ${key}'s node in O(1), and it holds ${node.value}.`),
+            note: `get returns ${node.value}. Reading ${key} makes it the most recently used key, so its node is unlinked and pushed to the front: the list is now ${keys().join(", ")}.`,
+            view: view({ touched: key, key, tag: "read", tone: "ok", returns: node.value })
+          });
+          return;
+        }
+        const value = Number(parts[2]);
+        const prompt = `\`put(${key}, ${value})\` runs, and the cache holds ${map.size} of ${cap} ${cap === 1 ? "key" : "keys"}: ${map.size ? keys().join(", ") : "none"}. What does put do?`;
+        const node = map.get(key) || null;
+        if (node) {
+          node.value = value;
+          unlink(node);
+          pushFront(node);
+          S.step("Put: update, or evict and insert", "return;", { op, key, list: keys(), map: values() }, {
+            ask: ask.choice(prompt, PUT, PUT[0], `${key} is cached already, so put changes the value in its node and moves the node to the front. No key is added, so nothing is evicted.`),
+            note: `${key} now holds ${value} and is the most recently used key: ${keys().join(", ")}.`,
+            view: view({ touched: key, key, tag: "updated" })
+          });
+          return;
+        }
+        let evicted = null;
+        if (map.size === cap) {
+          const lru = tail.prev;
+          unlink(lru);
+          map.delete(lru.key);
+          evicted = lru;
+          S.step("Put: update, or evict and insert", "map.remove(lru.key);", { op, key, evicted: lru.key, list: keys(), map: values() }, {
+            ask: ask.choice(prompt, PUT, PUT[2], `${key} is new and the cache is full, so the least recently used key goes first: tail.prev is ${lru.key}. Its node is unlinked, and map.remove(lru.key) needs the key stored in the node, which is why each node keeps its key.`),
+            note: `${lru.key} is evicted: its node is out of the list and its key out of the map.`,
+            view: view({ evicted: { key: lru.key, value: lru.value } })
+          });
+        }
+        const fresh = { key, value, prev: null, next: null };
+        map.set(key, fresh);
+        pushFront(fresh);
+        const last = tail.prev;
+        S.step("Put: update, or evict and insert", "pushFront(fresh);", { op, key, list: keys(), map: values() }, {
+          ask: evicted ? ask.number(`${evicted.key} is gone, and a new node for ${key} goes to the front. Which key is now the least recently used, at tail.prev?`, last.key, `The order is ${keys().join(", ")}, most recent first, so tail.prev is ${last.key}.`)
+            : ask.choice(prompt, PUT, PUT[1], `${key} is new, and the cache has room (${map.size - 1} of ${cap}), so a new node is put in the map and pushed to the front.`),
+          note: `${key} = ${value} is the most recently used key: ${keys().join(", ")}.`,
+          view: view({ touched: key, key, tag: "new" })
+        });
       });
     }
   });

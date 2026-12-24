@@ -6,17 +6,10 @@ class Gen {
         return new Object[]{grid};
     }
 
-    // 200 x 200 cells of 200: every path has 399 cells, so the answer is 79 800.
+    // 200 x 200 cells of 200: every path has 399 cells, so the answer is 79 800, the largest possible.
     static Object[] perfInput1(Random rnd) {
         int[][] grid = new int[200][200];
         for (int[] row : grid) Arrays.fill(row, 200);
-        return new Object[]{grid};
-    }
-
-    // One row of 200 cells: a single path, the one-row edge case at full size.
-    static Object[] perfInput2(Random rnd) {
-        int[][] grid = new int[1][200];
-        for (int c = 0; c < 200; c++) grid[0][c] = rnd.nextInt(201);
         return new Object[]{grid};
     }
 

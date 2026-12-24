@@ -1,5 +1,3 @@
-import java.util.*;
-
 class Solution {
     public int minPathSum(int[][] grid) {
         int m = grid.length, n = grid[0].length;
@@ -10,9 +8,9 @@ class Solution {
             for (int c = 0; c < n; c++) {
                 if (r == 0 && c == 0) best[c] = grid[0][0];                      // the start
                 else if (r == 0) best[c] = best[c - 1] + grid[r][c];               // top row: only from the left
-                else if (c == 0) best[c] = best[c] + grid[r][c];                   // left column: only from above
+                else if (c == 0) best[c] += grid[r][c];                            // left column: only from above
                 else best[c] = Math.min(best[c], best[c - 1]) + grid[r][c];        // from above or from the left
-                Trace.row("r", r, "c", c, "grid[r][c]", grid[r][c], "best row after the update", best.clone()); // @trace
+                Trace.row("r", r, "c", c, "grid[r][c]", grid[r][c], "best (row so far)", best.clone()); // @trace
             }
         }
         return best[n - 1];
