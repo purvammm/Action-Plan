@@ -16,5 +16,7 @@
       if (app) app.innerHTML = '<div style="padding:2rem;max-width:40rem;margin:auto"><h1>The course could not start</h1><p>' + GA.esc(e && e.message || e) + '</p></div>';
     }
   }
-  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot); else boot();
+  // The app code may run after DOMContentLoaded (the start-up script unpacks the data first). Widgets are
+  // concatenated after this file in the same script, so start on a microtask: by then every widget has registered.
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot); else Promise.resolve().then(boot);
 })();
