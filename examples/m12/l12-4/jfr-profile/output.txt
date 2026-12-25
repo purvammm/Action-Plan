@@ -1,0 +1,30 @@
+== planted bug: String.matches() compiles three Patterns per basket line
+$ jfr configure --input profile.jfc --output cpu.jfc jdk.CPUTimeSample#enabled=true jdk.CPUTimeSample#throttle=10ms
+$ jcmd <pid> JFR.start name=ipl settings=cpu.jfc
+Started recording 1
+saturated, 16 VUs: 144207 requests (14419/s), median 0.8 ms, p95 2.2 ms, p99 3.6 ms, failed 0.0%
+$ jcmd <pid> JFR.stop name=ipl filename=checkout.jfr
+Stopped recording "ipl"
+per-call regex at 4000/s: 40001 requests (4000/s), median 0.3 ms, p95 0.5 ms, p99 0.8 ms, failed 0.0%
+  JVM CPU time per request: 220 µs
+$ jfr summary checkout.jfr | grep -E "CPUTimeSample|ExecutionSample"
+ jdk.CPUTimeSample                        1756         28635
+ jdk.ExecutionSample                      1161         13072
+ jdk.CPUTimeSamplesLost                    330          3056
+$ python3 share.py checkout.jfr ...
+  1747 CPU-time samples with a stack
+  in.rasoirush.order.CheckoutController.quote           38.7%
+  in.rasoirush.order.BasketValidator.valid              38.1%
+  java.util.regex.Pattern.compile                       29.2%
+  tools.jackson.databind                                16.8%
+  one sample that was inside Pattern.compile, from Pattern.matches out to the controller:
+    at java.util.regex.Pattern.matches line 1221
+    at java.lang.String.matches line 3034
+    at in.rasoirush.order.BasketValidator.valid line 24
+    at in.rasoirush.order.CheckoutController.quote line 21
+$ asprof -d 5 -e cpu -o collapsed -f stacks.txt <pid>
+  1875 samples, 38.4% of them inside BasketValidator.valid
+== the fix: static final Pattern, compiled once
+saturated, 16 VUs: 251818 requests (25180/s), median 0.5 ms, p95 1.0 ms, p99 1.6 ms, failed 0.0%
+precompiled at 4000/s   : 40001 requests (4000/s), median 0.3 ms, p95 0.7 ms, p99 1.9 ms, failed 0.0%
+  JVM CPU time per request: 187 µs
