@@ -1,0 +1,40 @@
+== 0. The one-step change: ALTER COLUMN TYPE rewrites every row, holding the strongest lock
+ rewritten |  lock_until_commit  
+-----------+---------------------
+ t         | AccessExclusiveLock
+
+== 1. Expand: add a nullable column (a catalogue change)
+ rewritten |  lock_until_commit  | full_scans 
+-----------+---------------------+------------
+ f         | AccessExclusiveLock |          0
+
+== 2. Old versions still write rupees: a trigger derives paise for every row they touch
+      order_no      | total | total_paise 
+--------------------+-------+-------------
+ RR-PNQ-2027-200001 | 90.00 |        9000
+
+== 3. Backfill the old rows in batches of 50,000, committing after each batch
+psql:expand-contract.sql:53: NOTICE:  batch 1: 50000 rows
+psql:expand-contract.sql:53: NOTICE:  batch 2: 50000 rows
+psql:expand-contract.sql:53: NOTICE:  batch 3: 50000 rows
+psql:expand-contract.sql:53: NOTICE:  batch 4: 50000 rows
+ rows_left | mismatches 
+-----------+------------
+         0 |          0
+
+== 4. NOT NULL without a long scan under ACCESS EXCLUSIVE
+                   step                    |           lock           | full_scans 
+-------------------------------------------+--------------------------+------------
+ set not null, straight away (rolled back) | AccessExclusiveLock      |          1
+ add constraint ... check ... not valid    | AccessExclusiveLock      |          0
+ validate constraint                       | ShareUpdateExclusiveLock |          1
+ set not null, after the check             | AccessExclusiveLock      |          0
+
+== 5. Contract, a release later, when no running version reads rupees
+ rewritten 
+-----------
+ f
+
+ column_name | data_type | is_nullable 
+-------------+-----------+-------------
+ total_paise | bigint    | NO

@@ -1,0 +1,46 @@
+== 1. Two packers claim tasks with FOR UPDATE SKIP LOCKED
+A  select id from pick_task where status = 'NEW' order by id limit 2 for update skip locked -> [1, 2]
+B  select id from pick_task where status = 'NEW' order by id limit 2 for update skip locked -> [3, 4]
+A  marks [1, 2] as PICKING -> 2 rows
+A  commit
+B  marks [3, 4] as PICKING -> 2 rows
+B  commit
+>> pick tasks (id:packer): 1:A 2:A 3:B 4:B 5:- 6:-
+== 2. The same claim with plain FOR UPDATE
+A  select id from pick_task where status = 'NEW' order by id limit 2 for update -> [1, 2]
+B  waits (Lock:transactionid) for A
+A  marks [1, 2] as PICKING -> 2 rows
+A  commit
+B  select id from pick_task where status = 'NEW' order by id limit 2 for update -> [3, 4]
+B  marks [3, 4] as PICKING -> 2 rows
+B  commit
+>> pick tasks (id:packer): 1:A 2:A 3:B 4:B 5:- 6:-
+== 3. FOR UPDATE NOWAIT fails at once instead of waiting
+A  select id from pick_task where status = 'NEW' order by id limit 2 for update -> [1, 2]
+B  select id from pick_task where status = 'NEW' order by id limit 2 for update nowait -> ERROR 55P03: ERROR: could not obtain lock on row in relation "pick_task"
+B  rollback
+A  rollback
+>> pick tasks (id:packer): 1:- 2:- 3:- 4:- 5:- 6:-
+== 4. Two orders lock RR-SKU-0042 and RR-SKU-0107 in opposite order
+A  lock and update stock where sku = 'RR-SKU-0042' -> 1 row
+B  lock and update stock where sku = 'RR-SKU-0107' -> 1 row
+A  waits (Lock:transactionid) for B
+B  waits (Lock:transactionid) for A
+A  ERROR 40P01: ERROR: deadlock detected
+     Detail: Process 654 waits for ShareLock on transaction 680; blocked by process 655.
+   Process 655 waits for ShareLock on transaction 679; blocked by process 654.
+     Hint: See server log for query details.
+     Where: while updating tuple (0,4) in relation "stock"
+A  rollback
+B  lock and update stock where sku = 'RR-SKU-0042' -> 1 row
+B  commit
+>> stock reserved: RR-SKU-0042=1, RR-SKU-0107=1
+== 5. Both orders lock their rows in SKU order
+A  lock and update stock where sku = 'RR-SKU-0042' -> 1 row
+B  waits (Lock:transactionid) for A
+A  lock and update stock where sku = 'RR-SKU-0107' -> 1 row
+A  commit
+B  lock and update stock where sku = 'RR-SKU-0042' -> 1 row
+B  lock and update stock where sku = 'RR-SKU-0107' -> 1 row
+B  commit
+>> stock reserved: RR-SKU-0042=2, RR-SKU-0107=2

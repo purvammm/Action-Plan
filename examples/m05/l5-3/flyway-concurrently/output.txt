@@ -1,0 +1,44 @@
+== Release 1: the product table
+$ java -jar target/app.jar 
+INFO  DbValidate - Successfully validated 1 migration (execution time 00:00.012s)
+INFO  DbMigrate - Current version of schema "public": << Empty Schema >>
+INFO  DbMigrate - Migrating schema "public" to version "1 - create product"
+INFO  DbMigrate - Successfully applied 1 migration to schema "public", now at version v1 (execution time 00:00.015s)
+== Release 2: V2 builds an index concurrently, with the default transactional lock
+$ java -jar target/app.jar
+>> start-up has not finished, and the index build is still waiting. Sessions of the service:
+        state        |    waiting_for    | advisory_lock |     blocked_by      |                            query                             
+---------------------+-------------------+---------------+---------------------+--------------------------------------------------------------
+ idle in transaction | Client:ClientRead | ExclusiveLock |                     | SELECT COUNT(*) FROM pg_namespace WHERE nspname=$1
+ active              | Lock:virtualxid   |               | idle in transaction | create index concurrently product_name_idx on product (name)
+
+>> cancel the stuck statement on the server:
+pg_cancel_backend: true
+INFO  DbValidate - Successfully validated 2 migrations (execution time 00:00.020s)
+INFO  DbMigrate - Current version of schema "public": 1
+INFO  DbMigrate - Migrating schema "public" to version "2 - index product name" [non-transactional]
+ERROR DbMigrate - Migration of schema "public" to version "2 - index product name" [non-transactional] failed! Please restore backups and roll back database and code!
+Message    : ERROR: canceling statement due to user request
+      index       | valid 
+------------------+-------
+ product_name_idx | f
+
+ rank | version |  description   | success 
+------+---------+----------------+---------
+    1 | 1       | create product | t
+
+== V2 rewritten to be safe to re-run, and a session-level lock
+$ java -jar target/app.jar --spring.flyway.postgresql.transactional-lock=false
+INFO  DbValidate - Successfully validated 2 migrations (execution time 00:00.022s)
+INFO  DbMigrate - Current version of schema "public": 1
+INFO  DbMigrate - Migrating schema "public" to version "2 - index product name" [non-transactional]
+INFO  DbMigrate - Successfully applied 1 migration to schema "public", now at version v2 (execution time 00:00.014s)
+      index       | valid 
+------------------+-------
+ product_name_idx | t
+
+== V3 mixes a transactional and a non-transactional statement
+$ java -jar target/app.jar --spring.flyway.postgresql.transactional-lock=false
+INFO  DbValidate - Successfully validated 3 migrations (execution time 00:00.024s)
+INFO  DbMigrate - Current version of schema "public": 2
+Detected both transactional and non-transactional statements within the same migration (even though mixed is false). Offending statement found at line 2: create index concurrently product_badge_idx on product (badge) [non-transactional]
