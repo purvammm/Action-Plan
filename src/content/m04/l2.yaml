@@ -1,0 +1,574 @@
+id: m04-l2
+num: "4.2"
+title: Choosing and running embedding models
+minutes: 60
+label: Core
+prereqs: [m04-l1]
+summary: Shortlist embedding models with MTEB without trusting it blindly, run them locally (Ollama, sentence-transformers) or through an API, batch, cache and cost them, plan re-embedding, and choose by measuring candidates on your own queries.
+simple: |
+  Many embedding models exist, and public leaderboards rank them on public datasets. Your customers' questions are
+  not in those datasets, so you shortlist with the leaderboard and decide with a small test on your own questions.
+  Then you run the chosen model sensibly: in batches, with a cache, and with a plan for the day you replace it.
+analogy:
+  text: |
+    Hiring a service adviser for the Baner centre. The CV and exam marks (the leaderboard) get candidates onto the
+    shortlist, but you hire after watching each one handle twenty real customer calls, including the ones in Hindi
+    and Hinglish that start with an error code. The candidate with the best marks is not always the one who handles
+    your customers best.
+  limit: |
+    An adviser keeps learning on the job; an embedding model is frozen, and replacing it later means re-embedding
+    every document you have, not just a few days of handover.
+how: |
+  ### Shortlist with the leaderboard, then stop trusting it
+
+  The **Massive Text Embedding Benchmark** (MTEB) is the standard public comparison: {{fact:m04.mteb}}. Its
+  leaderboard groups tasks into benchmarks such as Multilingual, English and Code, and reports a mean across tasks.
+  Use it to build a shortlist of three or four models, and read it with care:
+
+  - **The mean mixes task types.** Retrieval is one of several (with classification, clustering, reranking and
+    semantic similarity). Read the retrieval scores for your languages, not the headline average.
+  - **Your domain is not in it.** No benchmark contains Pravah's manuals, warranty clauses, error codes or Hinglish
+    with free spelling.
+  - **Benchmarks leak.** Training sets for embedding models are large and partly undisclosed, so some models have
+    seen data close to the test sets.
+  - **It ignores your constraints.** Input length, dimensions, licence, speed on your hardware, price and where your
+    data goes are all outside the score.
+  - **Small gaps are noise for you.** A one-point difference in a mean over hundreds of tasks says little about your
+    80 Hindi questions.
+
+  Model cards add the slope you cannot get elsewhere. For {{model:local.embed}} the card reports
+  {{fact:m04.embeddinggemma.mteb}}: a useful hint about the cost of truncation, not a prediction for Pravah.
+
+  ### Read the model card like a contract
+
+  | Property | {{model:local.embed}} | {{model:openai.embed}} |
+  |---|---|---|
+  | Where it runs | your machine, through Ollama | the provider's API |
+  | Dimensions | 768, truncatable to 512, 256 or 128 | 1,536 by default, shortened with `dimensions` |
+  | Longest input | 2,048 tokens | 8,192 tokens |
+  | Prompts | task and title prompts (lesson 4.1) | none |
+  | Price | your hardware and electricity | {{price:openai.embed:input}} |
+  | Customer text | stays on your machine | sent to the provider under its terms |
+
+  Two more properties decide real projects: the licence (the local model ships under the Gemma terms, which you must
+  read before commercial use) and the deprecation policy. A hosted embedding model that is retired forces you to
+  re-embed everything on the provider's timetable, not yours.
+
+  ### Local runtimes: Ollama and sentence-transformers
+
+  Ollama runs the model as a server and you call `/api/embed` over HTTP, as in every example in this module.
+  **sentence-transformers** ({{fact:ver.sentence_transformers}}) loads Hugging Face embedding models inside your
+  Python process: `SentenceTransformer(name)` reads the pooling and prompt settings from the model's configuration,
+  `encode_query()` and `encode_document()` apply the right prompts, `normalize_embeddings=True` returns unit vectors
+  and `truncate_dim=256` applies Matryoshka truncation. In-process is simplest for batch jobs and tests; a server
+  shares one loaded model between several services.
+
+  The same model in two runtimes is not guaranteed to give identical vectors: Ollama runs a GGUF conversion (BF16 for
+  the local model), while `transformers` usually loads the original weights in float32. Treat a runtime change like a version change:
+  test it, and never mix the two in one index without checking.
+
+  ### Running it: batches, truncation and a cache
+
+  **Batching** sends many texts per request. It removes per-request overhead and, on a GPU, lets the model process
+  texts in parallel. On a CPU the model itself is the bottleneck, and the worked example measures only a small gain.
+  With a hosted API, batching also keeps you under request-per-minute limits, and the Batch API is
+  {{fact:batch.openai}}, which suits a full re-embedding.
+
+  **Truncation** is a silent failure. Ollama returns {{fact:m04.ollama.embed}}. In Pravah's corpus,
+  {{fact:m04.ollama.truncation}}. Rows beyond the cut never reach the vector, so questions about them cannot match.
+  Send `truncate: false` in pipelines and chunk anything that fails (M5 covers chunking).
+
+  A **cache** stores each vector under a key derived from everything that changes it: model ID and version,
+  dimensions, prompt template, preprocessing version and the text. A key on the text alone is a bug waiting for the
+  next model change. Store the full 768 numbers and derive 256 or 128 locally when you need them.
+
+  {{diagram:choose-run-loop}}
+
+  ### Cost
+
+  Hosted cost is input tokens × price, paid once per document and once per query. Pravah's 400 FAQ entries are about
+  35,000 tokens, a fraction of a rupee at {{price:openai.embed:input}}; even a million 300-token chunks stay cheap.
+  Local cost is time: the build sandbox embeds about 12 to 14 FAQ entries a second on 8 CPU cores, so a million chunks
+  would take about a day, and the same job on a GPU takes minutes. The expensive part of either is rarely the
+  invoice; it is the pipeline that re-embeds, re-indexes and re-evaluates everything when the model changes.
+
+  ### Re-embedding when the model changes
+
+  Vectors from different models live in unrelated spaces, even when they have the same number of dimensions, so a
+  query embedded with model B cannot search vectors from model A. Any change to the contract (model, version,
+  runtime, dimensions, prompts or chunking) means re-embedding the whole corpus. Do it like a database migration:
+
+  1. Add a second vector column (pgvector) or a second named vector (Qdrant supports {{fact:m04.qdrant.add_vector}}).
+  2. Backfill it in batches from the source text, and dual-write new documents to both.
+  3. Build the new index and evaluate both on the labelled query set.
+  4. Shadow-read: run both on live queries and compare the top results.
+  5. Switch reads, keep the old column for a rollback window, then drop it.
+
+  M6 (lesson 6.5) returns to dual indexes in production.
+
+  ### Test the candidates on your own queries
+
+  The decisive test is cheap. Take questions with a known answering section (Pravah's FAQ entries each cite one),
+  embed the corpus once per candidate, and measure **recall@5**: the share of questions whose labelled section
+  appears in the top five results. Report it per language slice, and always include a lexical baseline such as BM25
+  (lesson 4.5) so you know what the vectors add.
+
+  Candidates are more than model names. The same model with and without its prompts, or at 768, 256 and 128
+  dimensions, are separate candidates with separate costs. Choose the cheapest candidate that is within noise of the
+  best on every slice you serve, and remember how coarse small slices are: in an 80-question slice one question moves
+  recall by 1.25 points.
+
+  {{diagram:bakeoff-recall}}
+diagrams:
+  - id: choose-run-loop
+    title: Choosing and running an embedding model
+    alt: >-
+      A loop of six steps. A leaderboard shortlist feeds a test on your own labelled queries; the result picks the
+      cheapest candidate within noise of the best; the chosen model runs with batches, a cache and truncation turned
+      off; recall per language slice is monitored; and a model change triggers a migration with a dual index, which
+      starts the loop again.
+    type: flow
+    direction: lr
+    nodes:
+      - {id: board, label: Leaderboard shortlist, icon: chart, sub: MTEB retrieval columns}
+      - {id: test, label: Own-query test, icon: check, sub: recall@5 per language}
+      - {id: pick, label: Choose, icon: model, sub: cheapest within noise}
+      - {id: run, label: Run, icon: queue, sub: "batches, cache, truncate: false"}
+      - {id: watch, label: Monitor, icon: chart, sub: recall by slice}
+      - {id: move, label: Migrate, icon: db, sub: "dual index, backfill, switch"}
+    edges:
+      - {from: board, to: test}
+      - {from: test, to: pick}
+      - {from: pick, to: run}
+      - {from: run, to: watch}
+      - {from: watch, to: move, label: model change, style: dotted}
+      - {from: move, to: test, label: re-evaluate, style: dotted}
+  - id: bakeoff-recall
+    title: Recall@5 on 400 Pravah questions, by candidate
+    alt: >-
+      Horizontal bars of recall at 5, in per cent, measured in the worked example. The local embedding model with its
+      prompts scores 78.7 at 768 dimensions, 76.0 at 256 and 71.3 at 128; without prompts it scores 69.0; BM25 with no
+      vectors scores 58.3 overall and 31.2 on Hindi questions.
+    type: bars
+    unit: "%"
+    bars:
+      - {label: 768 dims + prompts, value: 78.7}
+      - {label: 256 dims + prompts, value: 76.0}
+      - {label: 128 dims + prompts, value: 71.3}
+      - {label: "768 dims, no prompts", value: 69.0}
+      - {label: BM25 (no vectors), value: 58.3}
+example:
+  intro: |
+    The first tab is the decisive test. It embeds all 180 sections of the Pravah documents and all 400 FAQ questions
+    (240 English, 80 Hindi, 80 Hinglish), each labelled with the section that answers it, and compares five
+    candidates: {{model:local.embed}} with its prompts at 768, 256 and 128 dimensions, the same model without
+    prompts, and BM25 from `rank-bm25` with no vectors at all. It prints recall@5 overall and per language. It takes
+    about two minutes on a CPU, because it embeds the corpus twice.
+
+    The second tab is the plumbing: throughput at four batch sizes, what happens to an over-long section, a SQLite
+    cache keyed on everything that changes a vector, and a hosted-cost estimate that counts tokens with `tiktoken`
+    and prices them from the dated model matrix. The third tab is the same embedding call through the official
+    `openai` SDK, run against Ollama's OpenAI-compatible endpoint; the fourth is the hosted version of it.
+  tabs:
+    - id: own-queries
+      label: Candidates on your own queries
+      lang: python
+      file: own_queries.py
+      run: python
+      services: [ollama]
+      deterministic: false
+      model: local.embed
+      params: {endpoint: /api/embed, dimensions: "768, 256, 128", prompts: "with and without"}
+      timeout: 900
+      code: |
+        import collections
+        import glob
+        import json
+        import re
+
+        import httpx
+        import numpy as np
+        from rank_bm25 import BM25Okapi
+
+        OLLAMA, MODEL = "http://127.0.0.1:11434", "{{model:local.embed}}"
+
+        # Corpus: every "## Heading {#id}" section of the Pravah documents.
+        sections = []
+        for path in sorted(glob.glob("data/docs/*.md") + glob.glob("data/docs/bulletins/*.md")):
+            text = open(path, encoding="utf-8").read()
+            doc_id = re.search(r"^doc_id: (\S+)", text, re.M).group(1)
+            for m in re.finditer(r"^## (.+?) \{#([\w-]+)\}\n(.*?)(?=^## |\Z)", text, re.M | re.S):
+                sections.append({"key": (doc_id, m.group(2)), "title": m.group(1), "text": m.group(3).strip()})
+        keys = [s["key"] for s in sections]
+
+        # Queries: the 400 FAQ questions, each labelled with the one section that answers it.
+        faq = [json.loads(line) for line in open("data/faq.jsonl", encoding="utf-8")]
+        gold = [(f["source"]["doc_id"], f["source"]["section_id"]) for f in faq]
+
+
+        def embed(texts):
+            out = []
+            for i in range(0, len(texts), 16):
+                r = httpx.post(f"{OLLAMA}/api/embed", timeout=600, json={"model": MODEL, "input": texts[i:i + 16]})
+                r.raise_for_status()
+                out += r.json()["embeddings"]
+            return np.array(out, dtype=np.float32)
+
+
+        def truncate(M, dims):                  # Matryoshka: keep the first dims numbers, re-normalise
+            M = M[:, :dims]
+            return M / np.linalg.norm(M, axis=1, keepdims=True)
+
+
+        docs_p = embed([f"title: {s['title']} | text: {s['text']}" for s in sections])
+        queries_p = embed([f"task: search result | query: {f['question']}" for f in faq])
+        docs_raw, queries_raw = embed([s["text"] for s in sections]), embed([f["question"] for f in faq])
+
+        TOKEN = re.compile(r"[a-z]+-\d+|[\w\u0900-\u0963]+")    # keeps E-17 and Devanagari words whole (4.5)
+        bm25 = BM25Okapi([TOKEN.findall(f"{s['title']} {s['text']}".lower()) for s in sections])
+
+        candidates = {
+            "768 dims + prompts": (queries_p @ docs_p.T, 768),
+            "256 dims + prompts": (truncate(queries_p, 256) @ truncate(docs_p, 256).T, 256),
+            "128 dims + prompts": (truncate(queries_p, 128) @ truncate(docs_p, 128).T, 128),
+            "768 dims, no prompts": (queries_raw @ docs_raw.T, 768),
+            "BM25 (no vectors)": (np.array([bm25.get_scores(TOKEN.findall(f["question"].lower())) for f in faq]), 0),
+        }
+        langs = ["en", "hi", "hinglish"]
+        n = collections.Counter(f["language"] for f in faq)
+        print(f"{len(faq)} questions ({n['en']} en, {n['hi']} hi, {n['hinglish']} hinglish), {len(sections)} sections")
+        print(f"{'recall@5':<22}{'all':>7}" + "".join(f"{lang:>10}" for lang in langs) + f"{'bytes/vector':>14}")
+        for name, (S, dims) in candidates.items():
+            hit = np.array([gold[i] in [keys[j] for j in np.argsort(-S[i])[:5]] for i in range(len(faq))])
+            by_lang = [hit[[f["language"] == lang for f in faq]].mean() for lang in langs]
+            size = f"{dims * 4:,}" if dims else "-"
+            print(f"{name:<22}{hit.mean():>7.3f}" + "".join(f"{x:>10.3f}" for x in by_lang) + f"{size:>14}")
+    - id: run-it
+      label: Batches, truncation, cache, cost
+      lang: python
+      file: run_it.py
+      run: python
+      services: [ollama]
+      deterministic: false
+      model: local.embed
+      params: {endpoint: /api/embed, dimensions: 768}
+      timeout: 900
+      code: |
+        import hashlib
+        import json
+        import re
+        import sqlite3
+        import time
+
+        import httpx
+        import numpy as np
+        import tiktoken
+
+        OLLAMA, MODEL = "http://127.0.0.1:11434", "{{model:local.embed}}"
+        PROMPT = "title: none | text: "
+        faq = [json.loads(line) for line in open("data/faq.jsonl", encoding="utf-8")]
+        texts = [f"{f['question']} {f['answer']}" for f in faq]
+
+
+        def call(batch, prompt=PROMPT, **options):
+            r = httpx.post(f"{OLLAMA}/api/embed", timeout=600,
+                           json={"model": MODEL, "input": [prompt + t for t in batch], **options})
+            r.raise_for_status()
+            return r.json()
+
+
+        # 1. Batching: the same 96 texts sent 1, 8, 32 or 96 per request.
+        call(texts[:2])                                     # load the model before timing
+        for size in (1, 8, 32, 96):
+            start = time.perf_counter()
+            for i in range(0, 96, size):
+                call(texts[i:i + size])
+            print(f"batch {size:>3}: {96 / (time.perf_counter() - start):5.1f} texts/s")
+
+        # 2. Truncation: the 58-row price table is longer than the model's input window.
+        doc = open("data/docs/price-list-2026.md", encoding="utf-8").read()
+        table = re.search(r"\{#price-table\}\n(.*?)(?=^## )", doc, re.M | re.S).group(1)
+        print("price table, truncate=true: ", call([table], prompt="")["prompt_eval_count"], "tokens embedded")
+        r = httpx.post(f"{OLLAMA}/api/embed", timeout=600, json={"model": MODEL, "input": [table], "truncate": False})
+        print("price table, truncate=false:", r.status_code, r.json().get("error"))
+
+        # 3. A content-addressed cache: the key covers everything that changes a vector.
+        db = sqlite3.connect("embeddings.sqlite")
+        db.execute("CREATE TABLE IF NOT EXISTS vectors (key TEXT PRIMARY KEY, vec BLOB)")
+
+
+        def embed_cached(items, prompt=PROMPT):
+            keys = [hashlib.sha256(json.dumps([MODEL, 768, prompt, t]).encode()).hexdigest() for t in items]
+            have = dict(db.execute(f"SELECT key, vec FROM vectors WHERE key IN ({','.join('?' * len(keys))})", keys))
+            todo = [(k, t) for k, t in zip(keys, items) if k not in have]
+            for i in range(0, len(todo), 32):
+                chunk = todo[i:i + 32]
+                for (k, _), v in zip(chunk, call([t for _, t in chunk], prompt)["embeddings"]):
+                    have[k] = np.asarray(v, dtype=np.float32).tobytes()
+                    db.execute("INSERT INTO vectors VALUES (?, ?)", (k, have[k]))
+            db.commit()
+            return np.stack([np.frombuffer(have[k], dtype=np.float32) for k in keys]), len(todo)
+
+
+        edited = texts[:-1] + [texts[-1] + " Updated in April 2026."]
+        for label, items, prompt in [("first run", texts, PROMPT), ("second run", texts, PROMPT),
+                                     ("one answer edited", edited, PROMPT),
+                                     ("prompt changed", texts, "title: Pravah FAQ | text: ")]:
+            start = time.perf_counter()
+            vectors, misses = embed_cached(items, prompt)
+            print(f"{label:<18} {vectors.shape} embedded {misses:>3} in {time.perf_counter() - start:4.1f} s")
+
+        # 4. The same 400 entries on the hosted model: its encoding counts tokens, the dated matrix gives the price.
+        encoding = tiktoken.get_encoding("cl100k_base")
+        tokens = sum(len(encoding.encode(t)) for t in texts)
+        usd = tokens / 1e6 * {{price:openai.embed:input}}
+        print(f"hosted estimate: {tokens:,} tokens = USD {usd:.5f} (₹{usd * {{fact:fx.usd_inr}}:.3f}); Batch API about half")
+    - id: openai-sdk-local
+      label: OpenAI SDK against Ollama
+      lang: python
+      file: openai_sdk_local.py
+      run: python
+      services: [ollama]
+      deterministic: false
+      model: local.embed
+      params: {endpoint: /v1/embeddings, dimensions: 256}
+      timeout: 300
+      code: |
+        import numpy as np
+        from openai import OpenAI
+
+        # Ollama's OpenAI-compatible endpoint. For the hosted model, change base_url, api_key and MODEL only.
+        client = OpenAI(base_url="http://127.0.0.1:11434/v1", api_key="ollama")
+        MODEL = "{{model:local.embed}}"
+
+        docs = ["E-17: water ingress detected at the charging port or battery connector.",
+                "A periodic service costs ₹899 and is due every 5,000 km or 6 months.",
+                "FastCharge takes the Swift Pro from 10% to 80% in about 50 minutes."]
+        question = "Paani mein chalane ke baad E-17 aa raha hai"
+
+        resp = client.embeddings.create(
+            model=MODEL, dimensions=256,                       # Matryoshka truncation, done by the server
+            input=[f"title: none | text: {d}" for d in docs] + [f"task: search result | query: {question}"])
+        vectors = np.array([item.embedding for item in resp.data])
+        print(len(resp.data), "vectors of", vectors.shape[1], "dimensions; usage:", resp.usage.prompt_tokens, "tokens")
+        print("norms:", np.round(np.linalg.norm(vectors, axis=1), 3))
+        for score, doc in sorted(zip(vectors[:3] @ vectors[3], docs), reverse=True):
+            print(f"{score:.3f}  {doc}")
+    - id: openai-hosted
+      label: OpenAI (hosted)
+      lang: python
+      file: openai_hosted.py
+      run: none
+      reason: Needs an OpenAI API key and sends Pravah text to a hosted model; the tab before it runs the same SDK code against the local model.
+      code: |
+        import os
+
+        import numpy as np
+        from openai import OpenAI
+
+        client = OpenAI(api_key=os.environ["OPENAI_API_KEY"])
+        MODEL = "{{model:openai.embed}}"
+
+        docs = ["E-17: water ingress detected at the charging port or battery connector.",
+                "A periodic service costs ₹899 and is due every 5,000 km or 6 months.",
+                "FastCharge takes the Swift Pro from 10% to 80% in about 50 minutes."]
+        question = "Paani mein chalane ke baad E-17 aa raha hai"
+
+        # This model takes no task prompts, so the texts go in as they are.
+        resp = client.embeddings.create(model=MODEL, dimensions=256, input=docs + [question])
+        vectors = np.array([item.embedding for item in resp.data])
+        print(len(resp.data), "vectors of", vectors.shape[1], "dimensions; usage:", resp.usage.prompt_tokens, "tokens")
+        for score, doc in sorted(zip(vectors[:3] @ vectors[3], docs), reverse=True):
+            print(f"{score:.3f}  {doc}")
+  after: |
+    The first table is the decision. With its prompts at 768 dimensions the local model finds the labelled section in
+    the top five for 78.7% of the 400 questions, and Hindi and Hinglish (both 76.2%) are close to English (80.4%), so
+    one multilingual model can serve all three languages. Dropping the prompts costs almost ten points (69.0%) and
+    hurts Hinglish most (62.5%): the cheapest fix in this lesson is a string you prepend. Truncating to 256 dimensions
+    keeps 76.0% at a third of the storage; 128 dimensions falls to 71.3%. BM25 manages 58.3% overall, and only 31.2%
+    for Hindi, because Devanagari questions share almost no words with English sections. Each Hindi or Hinglish
+    question is 1.25 points of its slice, so the 2.7-point gap between 768 and 256 dimensions overall is real but the
+    per-language gaps are only three to five questions each.
+
+    The second tab shows how little batching helps on a CPU: across batch sizes the throughput moves only between
+    about 12 and 14 texts a second, because the model, not HTTP, is the bottleneck. The price table section is embedded
+    as exactly 2,048 tokens with the default setting and rejected with HTTP 400 when truncation is off. The cache
+    embeds all 400 texts once, nothing on the second run, one text after one edit, and all 400 again when the prompt
+    template changes, because the prompt is in the key. The hosted estimate for the whole FAQ is a fraction of a
+    rupee; for embeddings, the invoice is rarely the problem.
+
+    The third tab proves the SDK path: four 256-dimension unit vectors from one call, and the E-17 text ranked first
+    for a Hinglish question. With a hosted key you change `base_url`, `api_key` and `MODEL`, and drop the prompts,
+    as the fourth tab shows.
+tryit:
+  - id: mteb-gap
+    type: choose
+    prompt: |
+      Model X scores 1.1 points above model Y on the MTEB multilingual mean. Y is half the size, runs locally and has
+      a licence your legal team has approved. What do you do?
+    options:
+      - text: Run both on a labelled set of Pravah questions per language and pick the cheaper one if it is within noise of the better one.
+        why: Correct. The benchmark gap is small and says nothing specific about your queries; your own slices decide.
+      - text: Choose X; a higher MTEB score means better retrieval.
+        why: The mean mixes task types and domains, and a one-point gap is well within what your own data can reverse.
+      - text: Choose Y without testing because it is cheaper.
+        why: Cost matters, but you still need evidence that Y meets your recall target on each language slice.
+      - text: Average the two models' vectors to get the best of both.
+        why: Vectors from different models live in unrelated spaces; averaging them is meaningless.
+    answer: 0
+    reveal: |
+      Shortlist with the leaderboard, decide with your own queries, and include a lexical baseline so you know what
+      the vectors add.
+  - id: embed-cost
+    type: numeric
+    prompt: |
+      Pravah plans to index 20 lakh (2,000,000) chunks of about 350 tokens each with a hosted embedding model at an
+      illustrative {{usd:0.02}} per million input tokens, without the Batch API. What does one full embedding of the
+      corpus cost, in US dollars?
+    answer: 14
+    tolerance: 0.02
+    unit: USD
+    reveal: |
+      2,000,000 × 350 = 700 million tokens; 700 × 0.02 = **USD 14**, or about USD 7 with a batch discount. The
+      invoice is small; the real cost of a model change is the re-embedding pipeline, the new index build and the
+      re-evaluation.
+  - id: migration
+    type: order
+    prompt: |
+      Put the steps of switching Pravah Mitra to a new embedding model, with no downtime, in order.
+    items:
+      - Add a second vector column or named vector for the new model
+      - Backfill the new vectors in batches and dual-write new documents
+      - Build the new index and evaluate both on the labelled query set
+      - Shadow-read on live queries and compare the top results
+      - Switch reads to the new vectors
+      - Drop the old vectors after the rollback window
+    reveal: |
+      It is a database migration: write both, prove the new one on your evaluation set and on live traffic, switch,
+      and only then delete. Querying the new index with old-model query vectors (or the reverse) is the classic bug.
+  - id: cache-key
+    type: choose
+    prompt: |
+      Which key is safe for an embedding cache that must survive model and prompt changes?
+    options:
+      - text: "`sha256(model_id, model_version, dimensions, prompt_template, preprocessing_version, text)`"
+        why: Correct. Everything that changes the vector is part of the key, so a change causes misses instead of stale hits.
+      - text: "`sha256(text)`"
+        why: After a model or prompt change, the cache returns old-model vectors for unchanged texts and mixes two spaces in one index.
+      - text: "`document_id`"
+        why: An edited document keeps its ID, so the cache would return the vector of the old text.
+      - text: "`sha256(model_id, text)`"
+        why: Misses prompt, dimension and preprocessing changes, which also change the vector.
+    answer: 0
+    reveal: |
+      The worked example's cache re-embedded all 400 entries when only the prompt changed: correct behaviour, because
+      the prompt is in the key.
+mistakes:
+  - mistake: Choosing the model with the best overall MTEB mean.
+    fix: Read the retrieval scores for your languages to build a shortlist, then decide on recall@k measured on your own labelled queries per slice.
+  - mistake: "Leaving Ollama's default `truncate: true` on in an indexing pipeline."
+    fix: "Send `truncate: false`, catch the 400 error and chunk the text; log the token count of every chunk you embed."
+  - mistake: Keying the embedding cache on the text alone.
+    fix: Include model ID and version, dimensions, prompt template and preprocessing version in the key.
+  - mistake: Evaluating candidates with English questions only.
+    fix: Build slices for every language and script you serve (Hindi in Devanagari, romanised Hinglish) and report each one.
+  - mistake: Mixing vectors from two models, or two runtimes of one model, during a migration.
+    fix: Keep separate columns or named vectors, query each with its own model, and switch reads in one step after evaluation.
+  - mistake: Sending one text per request to a hosted API during a bulk re-embed.
+    fix: Batch inputs per request, respect rate limits with backoff, and use the Batch API for offline jobs.
+production: |
+  For Pravah Mitra the decision is the local model with its prompts at 768 dimensions: it served all three languages
+  within a few points of each other on 400 real questions, keeps customer text on Pravah's own machines and costs
+  nothing per token. The 256-dimension variant is the documented fallback if memory becomes tight, at a measured cost
+  of about three points of recall@5.
+
+  Pin and record the configuration. Ollama tags can move, so log the model digest (from `ollama list`) with the
+  index build, store the prompt templates in the prompt registry (lesson 3.6) and keep the evaluation report next to
+  them. A nightly job that re-embeds ten fixed sentences and compares them with stored vectors catches a silent model
+  or runtime change before customers do.
+
+  Plan capacity honestly. Query embedding adds one model call to every request: tens of milliseconds on a CPU for a
+  short question, more under load, so run the embedding server close to the API and cache frequent queries. Bulk
+  embedding on a CPU is slow (a million chunks is about a day on the build sandbox), so schedule full re-embeds as
+  batch jobs, or rent a GPU for a few hours.
+
+  Hosted embeddings are a sound choice when throughput or operations matter more than data locality: no servers, and
+  a price that stays small next to generation. The costs are elsewhere: customer text leaves your network (check the
+  provider's data-use terms and the DPDP Act, M11), rate limits shape your backfill, and the provider's deprecation
+  date becomes your migration date.
+deeper: |
+  - **How MTEB scores retrieval.** Retrieval tasks report nDCG@10 by default, a ranked metric that rewards relevant
+    results near the top (M5). Recall@5 on your own data answers a simpler question, "is the right section in the
+    context?", which is what a RAG pipeline needs first.
+  - **Quantised embedding models.** The model card also reports quantisation-aware checkpoints (Q4_0 and Q8_0)
+    within about half a point of full precision on the multilingual benchmark. Weight quantisation (smaller model) and
+    output quantisation (smaller vectors, lesson 4.3) are separate levers and can be combined.
+  - **Large embedding models.** Multi-billion-parameter embedders built from chat models top some leaderboards, at
+    many times the cost per text. They make sense for small corpora with hard queries, rarely for millions of chunks
+    on a CPU.
+  - **Fine-tuning an embedder.** When no candidate reaches the target on your slices, a few thousand in-domain
+    (question, passage) pairs and a contrastive loss (sentence-transformers' multiple-negatives ranking loss) can lift
+    recall substantially. Hold out a test set, and re-embed everything afterwards.
+  - **Statistics for small slices.** Two candidates measured on the same 80 questions should be compared pair by pair
+    (which questions flipped), with a bootstrap confidence interval; M10 shows how.
+interview:
+  answer: |
+    I use MTEB only to shortlist: I read the retrieval scores for our languages and check dimensions, input length,
+    licence, price and where the data goes. Then I decide on our own queries. For Pravah I took 400 FAQ questions
+    in English, Hindi and Hinglish, each labelled with the section that answers it, and measured recall@5 per
+    language for each candidate, including the same model without prompts, at smaller Matryoshka sizes, and BM25 as
+    a baseline. The prompts were worth ten points, 256 dimensions cost under three, and BM25 failed on Hindi. I pick
+    the cheapest candidate within noise of the best, pin its version, and plan re-embedding as a migration.
+  followups:
+    - q: How would you switch embedding models without downtime?
+      a: Add a second vector column or named vector, backfill and dual-write, evaluate both on the labelled set, shadow-read live queries, switch reads in one step, and drop the old vectors after a rollback window.
+    - q: When would you choose a hosted embedding API over a local model?
+      a: When throughput, a very large corpus or a small team without GPUs matters more than keeping text in-house, and the provider's terms allow the data; I would still budget for the provider's deprecation timetable.
+recall:
+  line: Shortlist on MTEB, decide on recall@k per language on your own queries, and treat any change of model, runtime, prompt or dimensions as a re-embedding migration.
+  cards:
+    - front: Why is the overall MTEB mean a poor basis for choosing an embedding model?
+      back: It averages many task types and public domains, ignores your languages, cost, licence and input limits, and small gaps are noise for your data. Use it to shortlist only.
+    - front: What must an embedding cache key contain?
+      back: Model ID and version, dimensions, prompt template, preprocessing version and the text, so any change produces a miss instead of a stale vector.
+    - front: What does Ollama do with an input longer than the model's window by default?
+      back: Truncates it silently (`truncate` defaults to true). Send `truncate false` to get an HTTP 400 and chunk the text instead.
+    - front: "On Pravah's 400 questions, what did the local model's prompts and 256-dimension truncation each change?"
+      back: Prompts added about ten points of recall@5 (0.690 to 0.787); truncating to 256 dimensions cost under three (0.760).
+quick:
+  - id: m04-l2-k1
+    type: single
+    q: You change only the document prompt template. What must happen to the existing vectors?
+    options:
+      - text: Re-embed every document; the prompt is part of the input, so every vector changes.
+        why: Correct. Old and new vectors would otherwise be mixed in one index.
+      - text: Nothing; prompts only affect queries.
+        why: The document prompt is applied to documents at indexing time.
+      - text: Rebuild the HNSW index from the same vectors.
+        why: The vectors themselves are out of date; rebuilding the index over them changes nothing.
+    answer: 0
+  - id: m04-l2-k2
+    type: multi
+    q: Which properties should you check on a model card before shortlisting an embedding model? (Choose all that apply.)
+    options:
+      - text: Maximum input length in tokens
+        why: Correct. Longer inputs are truncated or rejected.
+      - text: Required query and document prompts
+        why: Correct. Missing prompts silently cost recall.
+      - text: Licence and deprecation policy
+        why: Correct. They decide whether you can ship it and when you must migrate.
+      - text: Its temperature setting
+        why: Embedding models do not sample tokens, so there is no temperature to set.
+    answer: [0, 1, 2]
+  - id: m04-l2-k3
+    type: short
+    q: Which Ollama `/api/embed` option should a pipeline set to false so that over-long inputs fail instead of being cut?
+    accept: [truncate, "truncate: false", truncate false]
+    why: "`truncate` defaults to true; with `truncate: false` Ollama returns HTTP 400 for inputs longer than the context window."
+refs:
+  - title: "Enevoldsen et al., MMTEB: Massive Multilingual Text Embedding Benchmark"
+    url: https://arxiv.org/abs/2502.13595
+  - title: OpenAI API documentation, Vector embeddings
+    url: https://developers.openai.com/api/docs/guides/embeddings
+  - title: Ollama documentation, Embeddings
+    url: https://docs.ollama.com/capabilities/embeddings

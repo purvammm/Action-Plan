@@ -1,0 +1,659 @@
+id: m04-l4
+num: "4.4"
+title: pgvector and Qdrant
+minutes: 60
+label: High priority
+prereqs: [m04-l3]
+summary: Vector search inside PostgreSQL with pgvector 1.0 (vector, halfvec, sparsevec, HNSW and IVFFlat, iterative index scans, EXPLAIN, row-level security) and in Qdrant (collections, payload indexes, filters, named and sparse vectors, snapshots), and how to decide when a dedicated vector database earns its place.
+simple: |
+  You can keep embeddings in the PostgreSQL database you already run, in a column next to the text they describe,
+  and search them with SQL. Or you can run a separate database built only for vectors, such as Qdrant. Both use the
+  indexes from lesson 4.3; they differ in filtering, scaling, permissions and how much there is to operate.
+analogy:
+  text: |
+    Pravah's central store in Pune keeps every spare part on racks, with one ledger, one set of keys and one audit.
+    Adding a rack for a new kind of part (pgvector) is cheap and keeps everything in that ledger. A dedicated
+    cold-chain warehouse (Qdrant) is built for one kind of stock and handles huge volumes and special handling, but
+    it is another building to staff, lock, insure and keep in step with the ledger.
+  limit: |
+    Unlike stock, vectors can be copied to both places almost for free; the real price of a second store is keeping
+    the two consistent and secured, not the space they take.
+how: |
+  ### pgvector: types and operators
+
+  pgvector, at {{fact:ver.pgvector}}, adds vector types and distance operators to PostgreSQL; it supports
+  {{fact:pgvector.postgres}}. The four types are {{fact:m04.pgvector.types}}. `halfvec` halves storage at a recall
+  cost that is usually too small to measure; `bit` holds binary-quantised vectors (lesson 4.3) and `sparsevec` holds
+  sparse vectors such as BM25 or SPLADE weights (lesson [4.5](#/learn/m04/l5)).
+
+  | Operator | Meaning | Index operator class |
+  |---|---|---|
+  | `<->` | L2 distance | `vector_l2_ops`, `halfvec_l2_ops`, `sparsevec_l2_ops` |
+  | `<#>` | negative inner product | `vector_ip_ops`, … |
+  | `<=>` | cosine distance (1 − cosine) | `vector_cosine_ops`, … |
+  | `<+>` | L1 distance | `vector_l1_ops`, … |
+  | `<~>`, `<%>` | Hamming and Jaccard distance on `bit` | `bit_hamming_ops`, `bit_jaccard_ops` |
+
+  An index serves one operator, so build it with the class that matches the operator your queries use.
+
+  ### Indexes, and the rules the planner follows
+
+  ```sql
+  CREATE INDEX ON kb USING hnsw (embedding vector_cosine_ops) WITH (m = 16, ef_construction = 64);
+  SET hnsw.ef_search = 100;                                   -- per session; SET LOCAL per transaction
+  CREATE INDEX ON kb USING ivfflat (embedding vector_cosine_ops) WITH (lists = 100);
+  ```
+
+  The HNSW defaults are {{fact:m04.pgvector.hnsw}}. For IVFFlat, {{fact:m04.pgvector.ivfflat}}. Build IVFFlat after
+  the data is loaded, because its k-means step learns the lists from the rows present at build time. To index at half
+  precision without changing the column, index an expression:
+  `USING hnsw ((embedding::halfvec(768)) halfvec_cosine_ops)`, and query with the same cast.
+
+  The planner uses an approximate index only for {{fact:m04.pgvector.index_use}}. It also prefers an exact scan
+  when the table is small, and it is right to: at Pravah's 440 FAQ and error-code rows, a sequential scan is cheaper
+  than walking a graph, as the third tab shows.
+
+  ### Iterative index scans and filters
+
+  Lesson 4.3 showed the post-filtering trap: the index returns `ef_search` candidates, the `WHERE` clause removes most
+  of them, and the query returns fewer rows than its `LIMIT`. In pgvector 1.0, {{fact:pgvector.defaults}}. With
+  `strict_order`, an HNSW scan that runs out of matching rows keeps walking the graph until the `LIMIT` is met or
+  `hnsw.max_scan_tuples` is reached, and results stay in exact distance order. `relaxed_order` is faster but may
+  return rows slightly out of order; wrap it in a `MATERIALIZED` CTE and sort again if order matters. The first tab
+  measures the difference on a filter that matches 10% of rows.
+
+  Iterative scans change one old pattern: {{fact:m04.pgvector.distance_filter}}. For very selective filters, a plain
+  B-tree index on the filter column and an exact scan over the few matching rows can beat the graph; for a handful of
+  fixed values, a partial HNSW index per value works; for many tenants, partitioning does.
+
+  ### Reading EXPLAIN
+
+  `EXPLAIN (ANALYZE, BUFFERS)` is the tool for every slow or short result. Three shapes cover most cases:
+
+  - `Index Scan using … hnsw` with `Order By: (embedding <=> …)`: the approximate index is in use.
+  - `Sort` above `Seq Scan`: exact search, because there is no usable index, the table is small or the `ORDER BY` is
+    an expression.
+  - `Filter:` with `Rows Removed by Filter:` under the index scan: a filter is applied during the scan; a large
+    number means the iterative scan worked hard for each row it returned.
+
+  pgvector 1.0 also prints {{fact:m04.pgvector.explain_settings}}, so a plan pasted into a ticket shows which knobs
+  were set. To check recall in production, run the same query with `SET LOCAL enable_indexscan = off` (exact search)
+  and compare, as the first tab does for 20 queries.
+
+  ### Row-level security
+
+  **Row-level security** (RLS) attaches a policy to a table, and PostgreSQL adds it to every query that role runs:
+  `CREATE POLICY customers_read_public ON chunks FOR SELECT TO pravah_customer USING (access = 'public')`. A
+  vector search by the customer role cannot return a staff-only service bulletin, whatever the prompt says, because
+  the database never hands the row over. In the plan, the policy appears as a `Filter:` on the HNSW scan, so
+  iterative scans keep the result count. Two traps: superusers and roles with `BYPASSRLS` always bypass policies,
+  and so does the table owner unless you `FORCE ROW LEVEL SECURITY`, so the application must connect as a separate,
+  unprivileged role. For hard tenant isolation the README adds: {{fact:m04.pgvector.multitenancy}}.
+
+  ### Qdrant in five ideas
+
+  Qdrant ({{fact:ver.qdrant}}) is a database built only for vector search; its upgrade guide says to
+  {{fact:qdrant.version}}.
+
+  1. **Collections and named vectors.** A collection holds points; each point has an ID, a JSON **payload** and one
+     or more vectors. With named vectors a point carries {{fact:m04.qdrant.named_vectors}}, and Qdrant supports
+     {{fact:m04.qdrant.add_vector}}, the route for an embedding-model migration (lesson 4.2).
+  2. **Payload indexes.** Create them {{fact:m04.qdrant.payload_index}}. Index only the fields you filter on.
+  3. **Filters.** `must`, `should` and `must_not` clauses (AND, OR, NOT), nested as deeply as you need, are applied
+     while the graph is searched, not afterwards.
+  4. **Sparse vectors.** Qdrant stores {{fact:m04.qdrant.sparse}}. That is BM25's IDF, so a client that sends
+     term-frequency weights gets BM25 scores back, as the fourth tab does; Qdrant can also build
+     {{fact:m04.qdrant.fulltext_bm25}}.
+  5. **Snapshots.** A snapshot is {{fact:m04.qdrant.snapshots}}. A snapshot you have never restored is not a backup.
+
+  Its HNSW defaults are {{fact:m04.qdrant.hnsw}}. Small collections never reach the graph: {{fact:m04.qdrant.optimizer}}.
+  The graph builder itself changed in the latest release: {{fact:qdrant.indexing}}.
+
+  {{diagram:pg-vs-qdrant}}
+
+  ### When a dedicated vector database earns its place
+
+  | Stay in PostgreSQL with pgvector when | Add a dedicated engine such as Qdrant when |
+  |---|---|
+  | vectors number up to the low millions and the index fits in RAM | you reach tens of millions of vectors or more and need sharding and replication built for search |
+  | filters are relational: joins, permissions, RLS, effective dates | many payload filters must combine with fast, high-recall search |
+  | vectors must change in the same transaction as their rows | search must scale separately from the transactional database |
+  | the team already runs, backs up and monitors PostgreSQL | you need native sparse plus dense fusion, multivectors or tiered quantised storage |
+
+  A second database costs a second system to secure, back up, upgrade and monitor, and a pipeline that keeps it
+  consistent with the source of truth (an outbox table or change-data capture, never two independent writes from
+  the API). It also has no idea who your users are: tenancy and permissions become filters your service must never
+  forget. Other options you will meet: **Milvus** (distributed, GPU indexes), **Weaviate** (built-in vectorisation
+  modules and hybrid search), **Pinecone** (managed, serverless), **Chroma** (embedded, good for prototypes) and
+  **FAISS** (a library of index algorithms, not a database: no persistence, filters or transactions of its own).
+diagrams:
+  - id: pg-vs-qdrant
+    title: One database or two
+    alt: >-
+      The customer's question reaches the Pravah Mitra API, which embeds it and searches PostgreSQL with pgvector,
+      where rows, vectors and row-level security live together. A dotted alternative sends the same query vector to
+      Qdrant, which must be kept in step with PostgreSQL, the source of truth, through an outbox or change-data capture.
+    type: flow
+    direction: lr
+    nodes:
+      - {id: user, label: Question, icon: user}
+      - {id: api, label: Pravah Mitra API, icon: api}
+      - {id: emb, label: Embed query, icon: model, sub: local.embed}
+      - {id: pg, label: PostgreSQL + pgvector, icon: sql, sub: "rows, vectors, RLS"}
+      - {id: qd, label: Qdrant, icon: db, sub: "synced from PostgreSQL"}
+    edges:
+      - {from: user, to: api}
+      - {from: api, to: emb}
+      - {from: emb, to: pg, label: one database}
+      - {from: emb, to: qd, label: or two, style: dotted}
+example:
+  intro: |
+    Four tabs, all run for real. The two SQL tabs use 20,000 and 10,000 random unit vectors, which stand in for
+    chunk embeddings so that plans and sizes are realistic; they show the plans before and after an HNSW index, rows
+    returned by a filtered query with iterative scans off and on, `EXPLAIN ANALYZE` with `SETTINGS`, a recall check
+    against exact search, the bytes per value of each type, index sizes, and row-level security with a customer
+    role. Because HNSW draws random layers at build time, counts such as "Rows Removed by Filter" vary a little
+    between runs.
+
+    The two Python tabs use real embeddings of the 400 FAQ entries and 40 error codes from {{model:local.embed}}.
+    The third loads them into PostgreSQL with `psycopg` and `pgvector` (binary `COPY` into a `halfvec(768)` column)
+    and runs a filtered Hinglish query; the fourth builds the same knowledge base in Qdrant with a dense and a sparse
+    BM25 vector per point, payload indexes, filters and a snapshot. Each takes about 40 seconds, mostly embedding.
+  tabs:
+    - id: pg-plans
+      label: "pgvector: plans and iterative scans"
+      lang: sql
+      file: pg_plans.sql
+      run: sql
+      services: [pg]
+      deterministic: false
+      timeout: 300
+      code: |
+        \set QUIET on
+        \pset footer off
+        CREATE EXTENSION IF NOT EXISTS vector;
+        DO $$ BEGIN PERFORM setseed(0.42); END $$;
+
+        CREATE TABLE chunks (
+          id        bigint PRIMARY KEY,
+          language  text NOT NULL,             -- 'en', 'hi' or 'hinglish'
+          embedding vector(64) NOT NULL
+        );
+        -- 20,000 random unit vectors stand in for chunk embeddings; every tenth row is Hindi.
+        INSERT INTO chunks
+        SELECT i,
+               CASE i % 10 WHEN 0 THEN 'hi' WHEN 1 THEN 'hinglish' ELSE 'en' END,
+               l2_normalize(ARRAY(SELECT random() - 0.5 + 0 * i FROM generate_series(1, 64))::vector)
+        FROM generate_series(1, 20000) AS i;
+        ANALYZE chunks;
+        \pset tuples_only on
+
+        \echo '1. No vector index yet: exact search reads and sorts every row'
+        EXPLAIN (COSTS OFF)
+        SELECT id FROM chunks ORDER BY embedding <=> (SELECT embedding FROM chunks WHERE id = 42) LIMIT 10;
+
+        CREATE INDEX chunks_hnsw ON chunks USING hnsw (embedding vector_cosine_ops) WITH (m = 16, ef_construction = 64);
+        \echo '2. With an HNSW index the planner walks the graph instead'
+        EXPLAIN (COSTS OFF)
+        SELECT id FROM chunks ORDER BY embedding <=> (SELECT embedding FROM chunks WHERE id = 42) LIMIT 10;
+
+        \echo '3. A filter that matches 10% of rows, LIMIT 10: rows returned'
+        SET hnsw.iterative_scan = off;
+        SELECT '   iterative_scan = off (default before 1.0): ' || count(*) FROM (
+          SELECT id FROM chunks WHERE language = 'hi'
+          ORDER BY embedding <=> (SELECT embedding FROM chunks WHERE id = 42) LIMIT 10) r;
+        RESET hnsw.iterative_scan;
+        SELECT '   iterative_scan = ' || current_setting('hnsw.iterative_scan') || ' (default in 1.0): ' || count(*)
+        FROM (SELECT id FROM chunks WHERE language = 'hi'
+              ORDER BY embedding <=> (SELECT embedding FROM chunks WHERE id = 42) LIMIT 10) r;
+
+        \echo '4. The filtered query under EXPLAIN ANALYZE, with ef_search raised to 100'
+        SET hnsw.ef_search = 100;
+        EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, SETTINGS)
+        SELECT id FROM chunks WHERE language = 'hi'
+        ORDER BY embedding <=> (SELECT embedding FROM chunks WHERE id = 42) LIMIT 10;
+        RESET hnsw.ef_search;
+
+        \echo '5. Monitoring: recall@10 of the index against exact search, 20 queries, ef_search 40'
+        CREATE TEMP TABLE ann AS
+          SELECT q.id AS qid, n.id FROM chunks q CROSS JOIN LATERAL (
+            SELECT c.id FROM chunks c ORDER BY c.embedding <=> q.embedding LIMIT 10) n
+          WHERE q.id <= 20;
+        SET enable_indexscan = off;            -- forces exact search, as the pgvector README suggests
+        CREATE TEMP TABLE exact AS
+          SELECT q.id AS qid, n.id FROM chunks q CROSS JOIN LATERAL (
+            SELECT c.id FROM chunks c ORDER BY c.embedding <=> q.embedding LIMIT 10) n
+          WHERE q.id <= 20;
+        RESET enable_indexscan;
+        SELECT '   recall@10 = ' || round(count(*) / 200.0, 3) FROM ann JOIN exact USING (qid, id);
+    - id: pg-types-rls
+      label: "pgvector: types, sizes, RLS"
+      lang: sql
+      file: pg_types_rls.sql
+      run: sql
+      services: [pg]
+      deterministic: false
+      timeout: 300
+      code: |
+        \set QUIET on
+        \pset footer off
+        CREATE EXTENSION IF NOT EXISTS vector;
+        DO $$ BEGIN PERFORM setseed(0.42); END $$;
+
+        \echo '1. Bytes per value for 256 dimensions, and for a sparse vector with 3 non-zero entries'
+        SELECT pg_column_size(v) AS vector, pg_column_size(v::halfvec(256)) AS halfvec,
+               pg_column_size(binary_quantize(v)) AS bit,
+               pg_column_size('{3:0.8,17:1.2,250:0.4}/30000'::sparsevec) AS sparsevec
+        FROM (SELECT l2_normalize(ARRAY(SELECT random() - 0.5 FROM generate_series(1, 256))::vector) AS v) s;
+
+        CREATE TABLE chunks (
+          id        bigint PRIMARY KEY,
+          access    text NOT NULL,             -- 'public', or 'staff' for adviser-only bulletins
+          embedding vector(256) NOT NULL
+        );
+        INSERT INTO chunks
+        SELECT i, CASE WHEN i % 20 = 3 THEN 'staff' ELSE 'public' END,
+               l2_normalize(ARRAY(SELECT random() - 0.5 + 0 * i FROM generate_series(1, 256))::vector)
+        FROM generate_series(1, 10000) AS i;
+        CREATE INDEX chunks_hnsw ON chunks USING hnsw (embedding vector_cosine_ops);
+        CREATE INDEX chunks_hnsw_half ON chunks USING hnsw ((embedding::halfvec(256)) halfvec_cosine_ops);
+        CREATE INDEX chunks_ivfflat ON chunks USING ivfflat (embedding vector_cosine_ops) WITH (lists = 100);
+        ANALYZE chunks;
+
+        \echo '2. Sizes for 10,000 vectors of 256 dimensions'
+        SELECT relname, pg_size_pretty(pg_relation_size(oid)) AS size FROM pg_class
+        WHERE relname IN ('chunks', 'chunks_hnsw', 'chunks_hnsw_half', 'chunks_ivfflat') ORDER BY relname;
+        SELECT current_setting('ivfflat.probes') AS "ivfflat.probes (-1 means sqrt(lists))";
+        DROP INDEX chunks_ivfflat;
+
+        \echo '3. Row-level security: the customer role may read public chunks only'
+        DO $$ BEGIN CREATE ROLE pravah_customer NOLOGIN; EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+        GRANT SELECT ON chunks TO pravah_customer;
+        ALTER TABLE chunks ENABLE ROW LEVEL SECURITY;
+        CREATE POLICY customers_read_public ON chunks FOR SELECT TO pravah_customer USING (access = 'public');
+        CREATE TABLE query_vec AS SELECT embedding FROM chunks WHERE id = 3;     -- the vector of a staff-only chunk
+        GRANT SELECT ON query_vec TO pravah_customer;
+        \pset tuples_only on
+        SELECT format('   %-16s sees %s rows; top 5 by cosine: %s', current_user, (SELECT count(*) FROM chunks),
+               (SELECT string_agg(access, ', ' ORDER BY d) FROM (
+                  SELECT access, embedding <=> (SELECT embedding FROM query_vec) AS d FROM chunks ORDER BY d LIMIT 5) t));
+        SET ROLE pravah_customer;
+        SELECT format('   %-16s sees %s rows; top 5 by cosine: %s', current_user, (SELECT count(*) FROM chunks),
+               (SELECT string_agg(access, ', ' ORDER BY d) FROM (
+                  SELECT access, embedding <=> (SELECT embedding FROM query_vec) AS d FROM chunks ORDER BY d LIMIT 5) t));
+        EXPLAIN (COSTS OFF) SELECT id FROM chunks ORDER BY embedding <=> (SELECT embedding FROM query_vec) LIMIT 5;
+        RESET ROLE;
+    - id: pg-python
+      label: pgvector from Python
+      lang: python
+      file: pg_python.py
+      run: python
+      services: [ollama, pg]
+      deterministic: false
+      model: local.embed
+      params: {endpoint: /api/embed, dimensions: 768}
+      timeout: 600
+      code: |
+        import json
+        import os
+
+        import httpx
+        import numpy as np
+        import psycopg
+        from pgvector import HalfVector
+        from pgvector.psycopg import register_vector
+
+        OLLAMA, MODEL = "http://127.0.0.1:11434", "{{model:local.embed}}"
+
+
+        def embed(texts, prompt):
+            out = []
+            for i in range(0, len(texts), 32):
+                r = httpx.post(f"{OLLAMA}/api/embed", timeout=600,
+                               json={"model": MODEL, "input": [prompt + t for t in texts[i:i + 32]]})
+                r.raise_for_status()
+                out += r.json()["embeddings"]
+            return np.array(out, dtype=np.float32)
+
+
+        rows = [(f["id"], f["language"], f["models"], f"{f['question']} {f['answer']}")
+                for f in map(json.loads, open("data/faq.jsonl", encoding="utf-8"))]
+        rows += [(c["code"], "en", c["models"], f"{c['code']} {c['title']}. {c['meaning']}")
+                 for c in map(json.loads, open("data/error-codes.jsonl", encoding="utf-8"))]
+        vectors = embed([body for *_, body in rows], "title: none | text: ")
+
+        with psycopg.connect(os.environ["DATABASE_URL"], autocommit=True) as conn:
+            conn.execute("CREATE EXTENSION IF NOT EXISTS vector")
+            register_vector(conn)                     # teaches psycopg the vector, halfvec and sparsevec types
+            conn.execute("""CREATE TABLE kb (id text PRIMARY KEY, language text NOT NULL, models text[] NOT NULL,
+                                             body text NOT NULL, embedding halfvec(768) NOT NULL)""")
+            with conn.cursor().copy("COPY kb FROM STDIN WITH (FORMAT BINARY)") as copy:
+                copy.set_types(["text", "text", "text[]", "text", "halfvec"])
+                for row, v in zip(rows, vectors):
+                    copy.write_row((*row, HalfVector(v)))
+            conn.execute("CREATE INDEX kb_hnsw ON kb USING hnsw (embedding halfvec_cosine_ops)")
+            conn.execute("ANALYZE kb")
+            count, size = conn.execute("SELECT count(*), pg_size_pretty(pg_total_relation_size('kb')) FROM kb").fetchone()
+            print(f"kb: {count} rows, {size} with its indexes")
+
+            question = "Swift Pro charge hone mein kitna time lagta hai?"
+            q = embed([question], "task: search result | query: ")[0]
+            conn.execute("CREATE TEMP TABLE q AS SELECT %s::halfvec(768) AS v", (HalfVector(q),))
+            sql = """SELECT id, language, 1 - (embedding <=> (SELECT v FROM q)) AS cosine, left(body, 48)
+                     FROM kb WHERE 'swift-pro' = ANY (models)
+                     ORDER BY embedding <=> (SELECT v FROM q) LIMIT 3"""
+            print("Q:", question)
+            for doc_id, language, cosine, snippet in conn.execute(sql):
+                print(f"  {doc_id:<9}{language:<10}{cosine:.3f}  {snippet}")
+            print("planner's choice at 440 rows:")
+            for (line,) in conn.execute("EXPLAIN (COSTS OFF) " + sql):
+                print("   ", line)
+            conn.execute("SET enable_seqscan = off")  # only to see the index plan; never in production
+            print("with sequential scans discouraged:")
+            for (line,) in conn.execute("EXPLAIN (COSTS OFF) " + sql):
+                print("   ", line)
+    - id: qdrant
+      label: Qdrant
+      lang: python
+      file: qdrant_kb.py
+      run: python
+      services: [ollama, qdrant]
+      deterministic: false
+      model: local.embed
+      params: {endpoint: /api/embed, dimensions: 768}
+      timeout: 600
+      code: |
+        import collections
+        import json
+        import re
+        import zlib
+
+        import httpx
+        from qdrant_client import QdrantClient, models
+
+        OLLAMA, MODEL = "http://127.0.0.1:11434", "{{model:local.embed}}"
+
+
+        def embed(texts, prompt):
+            out = []
+            for i in range(0, len(texts), 32):
+                r = httpx.post(f"{OLLAMA}/api/embed", timeout=600,
+                               json={"model": MODEL, "input": [prompt + t for t in texts[i:i + 32]]})
+                r.raise_for_status()
+                out += r.json()["embeddings"]
+            return out
+
+
+        items = [{"id": f["id"], "language": f["language"], "models": f["models"], "text": f"{f['question']} {f['answer']}"}
+                 for f in map(json.loads, open("data/faq.jsonl", encoding="utf-8"))]
+        items += [{"id": c["code"], "language": "en", "models": c["models"], "text": f"{c['code']} {c['title']}. {c['meaning']}"}
+                  for c in map(json.loads, open("data/error-codes.jsonl", encoding="utf-8"))]
+
+        # A BM25 sparse vector per text: term-frequency weights here, IDF added by Qdrant at query time.
+        TOKEN = re.compile(r"[a-z]{1,3}-\d+|[\w\u0900-\u0963]+")    # codes and Devanagari words stay whole
+        terms = lambda text: TOKEN.findall(text.lower())
+        term_id = lambda t: zlib.crc32(t.encode()) & 0x7FFFFFFF      # a stable hash from term to sparse index
+        avgdl = sum(len(terms(it["text"])) for it in items) / len(items)
+
+
+        def bm25_doc(text, k1=1.2, b=0.75):
+            tf = collections.Counter(terms(text))
+            norm = k1 * (1 - b + b * sum(tf.values()) / avgdl)
+            return models.SparseVector(indices=[term_id(t) for t in tf],
+                                       values=[n * (k1 + 1) / (n + norm) for n in tf.values()])
+
+
+        def bm25_query(text):
+            ids = sorted({term_id(t) for t in terms(text)})
+            return models.SparseVector(indices=ids, values=[1.0] * len(ids))
+
+
+        client = QdrantClient(url="http://127.0.0.1:6333")
+        client.create_collection(
+            "pravah_kb",
+            vectors_config={"dense": models.VectorParams(size=768, distance=models.Distance.COSINE)},
+            sparse_vectors_config={"bm25": models.SparseVectorParams(modifier=models.Modifier.IDF)})
+        for field in ("language", "models"):              # payload indexes first, then the data
+            client.create_payload_index("pravah_kb", field, models.PayloadSchemaType.KEYWORD)
+        dense = embed([it["text"] for it in items], "title: none | text: ")
+        client.upsert("pravah_kb", wait=True, points=[
+            models.PointStruct(id=n, vector={"dense": v, "bm25": bm25_doc(it["text"])},
+                               payload={"code": it["id"], "language": it["language"], "models": it["models"]})
+            for n, (it, v) in enumerate(zip(items, dense))])
+        info = client.get_collection("pravah_kb")
+        hnsw = info.config.hnsw_config
+        print(f"server {client.info().version}: {info.points_count} points, m={hnsw.m}, "
+              f"ef_construct={hnsw.ef_construct}, full_scan_threshold={hnsw.full_scan_threshold} KB")
+
+        question = "Swift Pro ka E-17 kab tak report karna hai?"
+        q = embed([question], "task: search result | query: ")[0]
+        hinglish = models.Filter(must=[models.FieldCondition(key="language", match=models.MatchValue(value="hinglish"))])
+        print("Q:", question)
+        for label, kwargs in [
+                ("dense", dict(query=q, using="dense", search_params=models.SearchParams(hnsw_ef=128))),
+                ("dense + filter", dict(query=q, using="dense", query_filter=hinglish)),
+                ("sparse BM25", dict(query=bm25_query(question), using="bm25"))]:
+            hits = client.query_points("pravah_kb", limit=3, **kwargs).points
+            print(f"  {label:<15}" + "  ".join(f"{h.payload['code']} ({h.payload['language']}) {h.score:.3f}" for h in hits))
+        print("points matching the filter:", client.count("pravah_kb", count_filter=hinglish).count)
+
+        snap = client.create_snapshot("pravah_kb")
+        listed = [s.name for s in client.list_snapshots("pravah_kb")]
+        print(f"snapshot created: {snap.name.startswith('pravah_kb-')}, {snap.size / 1e6:.1f} MB, listed: {snap.name in listed}")
+  after: |
+    **Plans and iterative scans.** Before the index, the plan is `Sort` over `Seq Scan`: exact search. After it, the
+    same query becomes `Index Scan using chunks_hnsw` with `Order By: (embedding <=> …)`. The filtered query is the
+    point of the tab: with iterative scans off, as before 1.0, a filter that matches 10% of rows returned only 5 of
+    the 10 rows asked for, roughly what 40 candidates × 10% predicts; with the 1.0 default, `strict_order`, it
+    returned all 10. `EXPLAIN ANALYZE` shows the price: the scan removed several dozen non-Hindi rows (74 in the
+    recorded run) to return 10, and the `Settings:` line records `hnsw.ef_search = '100'`. The monitoring query
+    found 189 of the 200 true neighbours (recall@10 = 0.945) at the default `ef_search` of 40; because HNSW draws
+    random layers, a rebuild gives a slightly different figure, which is why you monitor it.
+
+    **Types, sizes and RLS.** A 256-dimension value takes 1,032 bytes as `vector`, 520 as `halfvec` and 40 as a
+    binary-quantised `bit`; a sparse vector with three non-zero entries takes 40 bytes however large its dimension.
+    For 10,000 rows the HNSW index (13 MB) is larger than the table (11 MB); the `halfvec` expression index is about
+    8 MB. `ivfflat.probes` reads -1, the 1.0 default meaning sqrt(100) = 10 probes. The owner role sees all 10,000 rows
+    and its top five starts with the staff-only chunk; the customer role sees 9,500 rows, gets five public chunks,
+    and its plan shows the policy as `Filter: (access = 'public'::text)` on the HNSW scan.
+
+    **From Python.** A Hinglish question ("how long does the Swift Pro take to charge?") retrieves the same FAQ in
+    Hindi, Hinglish and English, all near 0.75 cosine, so the multilingual model is doing the cross-language work.
+    At 440 rows the planner chooses a sequential scan and a sort, the right call for a table this small; only when
+    sequential scans are discouraged does it use `kb_hnsw`, with the `models` filter applied during the scan.
+
+    **Qdrant.** The collection reports its defaults (`m` 16, `ef_construct` 100, full-scan threshold 10,000 KB); at
+    440 points, about 1.4 MB of dense vectors, it sits in one small segment that Qdrant scans exactly. Dense search ranks the right answer, FAQ-0173 in Hinglish and
+    FAQ-0131 in English, second and third behind a Hindi entry about charging in the rain; the `language` filter
+    puts FAQ-0173 first. The sparse BM25 vectors rank three Hinglish warranty entries about water damage, because
+    "E-17", "report" and the Hinglish words all count: each retriever is right in a different way, which is what
+    M6's fusion and reranking exploit. The snapshot is a few megabytes and appears in the list straight away.
+tryit:
+  - id: halfvec-mem
+    type: numeric
+    prompt: |
+      Pravah stores 2 million chunks with 768-dimension embeddings in a `halfvec(768)` column. Using pgvector's
+      storage formula, how many GB do the vector values alone take (1 GB = 10⁹ bytes)?
+    answer: 3.088
+    tolerance: 0.02
+    unit: GB
+    reveal: |
+      Each `halfvec` value takes 2 × 768 + 8 = 1,544 bytes, so 2,000,000 × 1,544 = 3,088,000,000 bytes ≈ **3.1 GB**,
+      against about 6.2 GB as `vector`. The HNSW index comes on top; in the worked example it was larger than the
+      table.
+  - id: no-index
+    type: fixbug
+    prompt: |
+      This query is meant to use the HNSW index on `embedding` (built with `vector_cosine_ops`), but `EXPLAIN` shows
+      `Sort` over `Seq Scan` on a table of two million rows. Which change fixes it?
+    code: |
+      SELECT id, 1 - (embedding <=> $1) AS similarity
+      FROM kb
+      ORDER BY 1 - (embedding <=> $1) DESC
+      LIMIT 5;
+    options:
+      - text: Order by the distance operator itself, ascending - `ORDER BY embedding <=> $1 LIMIT 5`.
+        why: Correct. The index serves only an ORDER BY on the operator in ascending order; you can still select 1 minus the distance.
+      - text: Add `SET enable_seqscan = off`.
+        why: It may force some index, but it hides the real problem and the expression still cannot use the HNSW index.
+      - text: Rebuild the index with `vector_ip_ops`.
+        why: The operator class must match `<=>`; changing it makes things worse.
+      - text: Raise `hnsw.ef_search`.
+        why: That changes recall once the index is used; it does not make the planner use it.
+    answer: 0
+    solution: |
+      SELECT id, 1 - (embedding <=> $1) AS similarity
+      FROM kb
+      ORDER BY embedding <=> $1
+      LIMIT 5;
+    reveal: |
+      pgvector's index supports `ORDER BY <distance operator> ASC LIMIT k`. Any expression around the operator, a
+      `DESC` order or a missing `LIMIT` turns the query into an exact scan.
+  - id: rls-owner
+    type: choose
+    prompt: |
+      You enabled row-level security on `chunks` with a policy for `access = 'public'`, but the Pravah Mitra API still
+      retrieves staff-only bulletins. The API connects as the role that created the table. What is wrong?
+    options:
+      - text: The table owner (and any superuser) bypasses RLS; connect the API as a separate unprivileged role with only SELECT granted.
+        why: Correct. Owners bypass policies unless the table has FORCE ROW LEVEL SECURITY, and superusers always do.
+      - text: HNSW indexes ignore RLS policies.
+        why: The policy is applied as a filter on the index scan, as the worked example's plan shows.
+      - text: The policy needs to be repeated in the prompt.
+        why: Permissions are enforced in the database, never in the prompt.
+      - text: RLS works only with IVFFlat indexes.
+        why: RLS is independent of the index type.
+    answer: 0
+    reveal: |
+      In the worked example the owner role `pravah` saw 10,000 rows and the staff chunk, and `pravah_customer` saw
+      9,500 public rows. Give the application its own role, and test the policy with that role in CI.
+  - id: pg-or-qdrant
+    type: selfcheck
+    prompt: |
+      Pravah Mitra has 6,000 chunks today and expects 2 lakh within two years, all in English, Hindi and Hinglish, with
+      staff-only bulletins and per-model filters. Decide between pgvector and Qdrant and say what would make you
+      change your mind. Write four or five sentences.
+    checklist:
+      - Estimates memory (for example 200,000 × 768 × 4 bytes ≈ 0.6 GB, less as halfvec) and concludes it fits easily
+      - Uses RLS or relational filters for the staff-only bulletins and per-model filters
+      - Mentions transactions and one system to operate as reasons to stay in PostgreSQL
+      - Names concrete triggers for a dedicated engine (tens of millions of vectors or more, heavy combined filters at high query rates, native sparse plus dense fusion)
+      - Mentions measuring recall and latency before switching
+    model_answer: |
+      I would stay with pgvector. Two lakh chunks at 768 dimensions is about 0.6 GB of float32 vectors, or 0.3 GB as
+      halfvec, which fits in the RAM of the PostgreSQL server we already run, and an HNSW index will keep p95 latency
+      in milliseconds. The staff-only bulletins and per-model filters are relational, so RLS and SQL filters with
+      iterative scans handle them, and chunks and vectors change in one transaction. I would move to Qdrant if we
+      grew to tens of millions of vectors, needed many combined payload filters at high query rates, or wanted
+      server-side sparse and dense fusion, and only after measuring recall and p95 on our own queries in both.
+    reveal: |
+      Lab 4 gives you the numbers to back this answer: recall@10 against exact search and p95 latency at three
+      `ef_search` values in pgvector and Qdrant.
+mistakes:
+  - mistake: Writing `ORDER BY 1 - (embedding <=> q) DESC` and wondering why the index is ignored.
+    fix: Order by the distance operator itself in ascending order with a LIMIT; select the similarity separately.
+  - mistake: Building an IVFFlat index on an empty or tiny table, then loading data.
+    fix: Load representative data first (or rebuild after loading); IVFFlat learns its lists at build time.
+  - mistake: Connecting the application as the table owner or a superuser, so row-level security never applies.
+    fix: Create an unprivileged application role with SELECT only, and test policies with that role.
+  - mistake: Creating Qdrant payload indexes after millions of points are loaded.
+    fix: Create them right after the collection, so the HNSW graph gets filter-aware edges, or plan a rebuild.
+  - mistake: Expecting `hnsw.iterative_scan = relaxed_order` results to be sorted, or keeping a distance-threshold WHERE clause after the 1.0 upgrade.
+    fix: Re-sort relaxed results in a MATERIALIZED CTE, and move distance thresholds outside a CTE that orders and limits first.
+  - mistake: Treating a Qdrant snapshot that was never restored as a backup.
+    fix: Restore snapshots into a scratch instance on a schedule, and snapshot every node in a cluster.
+production: |
+  For Pravah Mitra the retrieval layer starts in PostgreSQL: chunks, metadata (document, section, model, language,
+  effective date, access level) and a `halfvec(768)` embedding live in one table, written by one ingestion
+  transaction, protected by RLS for staff-only bulletins and queried through an unprivileged role. Qdrant stays in
+  Lab 4 as the comparison and the documented plan if volume or hybrid needs outgrow PostgreSQL.
+
+  Operate pgvector like any large index. Build with enough `maintenance_work_mem` for the graph to fit (the README
+  shows a notice when it does not), use `CREATE INDEX CONCURRENTLY` on a live table, and expect HNSW vacuuming to be
+  slow after mass deletes (reindex first, then vacuum). Replicas carry the index through the write-ahead log, so read
+  traffic scales out. Watch `pg_stat_statements` for latency and run the exact-search recall check on a sample of
+  queries every week.
+
+  Operate Qdrant like any database you own: snapshots on a schedule and restore drills, upgrades one minor version
+  at a time, an API key and TLS, port 6333 never exposed to the internet, and snapshot recovery from URLs restricted.
+  Its memory budget is vectors plus graph plus payload indexes; quantisation and on-disk storage trade memory for
+  latency.
+
+  Cost: pgvector adds nothing to the bill until the database needs more RAM; a second cluster adds servers,
+  backups and on-call. Security: in either store, tenancy and permissions are enforced by the database or the
+  service on every query, never by instructions in a prompt.
+deeper: |
+  - **Binary quantisation with re-ranking in SQL.** Index `binary_quantize(embedding)::bit(768)` with
+    `bit_hamming_ops`, fetch 20 to 50 candidates by Hamming distance, then re-sort them by the full vectors in an
+    outer query. The README gives the pattern; the index is about 32 times smaller.
+  - **Indexing a Matryoshka prefix.** `subvector(embedding, 1, 256)` can be indexed as `vector(256)`, so the graph
+    uses short vectors while the outer query re-ranks with all 768 (lesson 4.1's MRL, in SQL).
+  - **What `max_scan_tuples` bounds.** An iterative scan stops after visiting about 20,000 tuples by default, so a
+    filter matching 0.01% of a large table can still return fewer rows than the LIMIT; then use a B-tree on the
+    filter column, a partial index or a partition.
+  - **Filterable HNSW and ACORN in Qdrant.** Extra graph edges are built per indexed payload field; for combinations
+    of strict filters, ACORN also explores neighbours of neighbours during the search, trading speed for recall.
+  - **Sparse vectors in pgvector.** `sparsevec` with an HNSW index stores BM25 or SPLADE weights next to the dense
+    column, but scoring happens with the inner product only, so IDF must be baked into the stored weights.
+interview:
+  answer: |
+    I start from the data and the team. If we have up to a few million vectors that fit in RAM, filters that are
+    relational, and a team that already runs PostgreSQL, pgvector wins: vectors sit next to their rows, change in
+    the same transaction, and row-level security enforces permissions on every query. pgvector 1.0 gives HNSW with
+    iterative scans on by default, so filtered queries still return k rows, and I tune ef_search against exact
+    search. I would add a dedicated engine like Qdrant for tens of millions of vectors or more, heavy combined payload
+    filters at high query rates, or native sparse and dense fusion, accepting a second system to secure, back up
+    and keep consistent through change-data capture.
+  followups:
+    - q: Your filtered pgvector query returns 3 rows instead of 10. Why, and what do you do?
+      a: The index returned ef_search candidates and the filter removed most of them. Check that iterative scans are on (strict_order is the 1.0 default), raise hnsw.max_scan_tuples if the filter is very selective, or use a B-tree on the filter column, a partial index or partitioning.
+    - q: How do you keep Qdrant consistent with PostgreSQL?
+      a: Treat PostgreSQL as the source of truth, write an outbox row in the same transaction as the chunk, and have a worker upsert into Qdrant idempotently by point ID, with a periodic reconciliation job; never let the API write to both directly.
+recall:
+  line: pgvector keeps vectors, filters and permissions in one transactional database; iterative scans fix short filtered results; a dedicated engine earns its place only at scale or for features PostgreSQL lacks.
+  cards:
+    - front: When does pgvector use an HNSW or IVFFlat index for a query?
+      back: Only for ORDER BY on the distance operator in ascending order with a LIMIT, when the operator class matches and the planner judges it cheaper than an exact scan.
+    - front: What does `hnsw.iterative_scan = strict_order` (the pgvector 1.0 default) change?
+      back: When a filter removes candidates, the scan keeps walking the graph until the LIMIT is met or `hnsw.max_scan_tuples` is reached, and results stay in exact distance order.
+    - front: Why must the application not connect as the table owner when you rely on row-level security?
+      back: Owners bypass RLS unless the table uses FORCE ROW LEVEL SECURITY, and superusers always bypass it; use an unprivileged role.
+    - front: Name the Qdrant building blocks for a Pravah knowledge base.
+      back: A collection with a named dense vector and a sparse BM25 vector (IDF modifier), keyword payload indexes created before loading, must/should/must_not filters, and scheduled snapshots with restore drills.
+quick:
+  - id: m04-l4-k1
+    type: single
+    q: How many bytes does pgvector need to store one `halfvec(768)` value?
+    options:
+      - text: "1,544"
+        why: Correct. 2 bytes × 768 dimensions + 8 bytes of header.
+      - text: "3,080"
+        why: That is a `vector(768)` value (4 × 768 + 8).
+      - text: "104"
+        why: That is a binary-quantised `bit(768)` value (768 / 8 + 8).
+    answer: 0
+  - id: m04-l4-k2
+    type: multi
+    q: Which statements about Qdrant are true? (Choose all that apply.)
+    options:
+      - text: Payload indexes should exist before data is ingested so the HNSW graph gets filter-aware edges.
+        why: Correct. A payload index added later needs an HNSW rebuild to help filtered search.
+      - text: Its sparse index is exact and scores by dot product, with an optional IDF modifier.
+        why: Correct. That is how BM25-style scoring works in Qdrant.
+      - text: One snapshot covers every node of a cluster.
+        why: Snapshots are per collection and per node; in a cluster you create one on each node.
+      - text: A point can carry several named vectors of different sizes.
+        why: Correct. For example a dense vector and a sparse vector, or two models during a migration.
+    answer: [0, 1, 3]
+  - id: m04-l4-k3
+    type: short
+    q: Which PostgreSQL feature lets the database itself stop a customer role from retrieving staff-only chunks, whatever the query asks for?
+    accept: [row-level security, row level security, rls, "row-level security policy", "create policy", policy]
+    why: Row-level security (RLS) policies are added to every query that role runs, including vector searches.
+refs:
+  - title: pgvector README (types, indexes, iterative scans, filtering, upgrade notes)
+    url: https://github.com/pgvector/pgvector
+  - title: Qdrant documentation, Indexing (payload, HNSW and sparse indexes)
+    url: https://qdrant.tech/documentation/concepts/indexing/
+  - title: PostgreSQL documentation, Row Security Policies
+    url: https://www.postgresql.org/docs/current/ddl-rowsecurity.html

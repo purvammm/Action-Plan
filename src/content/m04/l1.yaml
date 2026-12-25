@@ -1,0 +1,501 @@
+id: m04-l1
+num: "4.1"
+title: What embeddings capture
+minutes: 60
+label: Core
+prereqs: [m01-l2]
+summary: How an embedding model turns text into a vector, why contrastive training makes similar meanings land close together, when cosine, dot product and L2 agree, and what normalisation, multilingual models, Matryoshka dimensions and query and document prefixes change.
+simple: |
+  An embedding model turns a piece of text into a list of a few hundred numbers, called a vector. Texts that mean
+  similar things get vectors that point in similar directions, even when one is in Hindi and the other in English.
+  Searching then means finding the stored vectors closest to the question's vector. It is a different kind of model
+  from a chat model: it never writes text, it only places it.
+analogy:
+  text: |
+    A Pune auto driver hears "near Baner village", "बाणेर गाँव के पास" and "Baner gaon ke paas" and drives to the same
+    spot, because in his head all three strings mean one place. An embedding model does the same for every text it
+    reads: it gives the text a location, chosen so that texts meaning the same thing sit together, whatever the
+    language or the wording.
+  limit: |
+    The driver's map has two dimensions that each mean something; an embedding has hundreds of dimensions with no
+    individual meaning, and "close" reflects what the model was trained to treat as similar, which can blur
+    differences your business cares about, such as two error codes one digit apart.
+how: |
+  ### An embedding model reads; it does not write
+
+  The chat models of M1 to M3 are trained to predict the next token, and their hidden states are tuned for that job.
+  An **embedding model** is trained for a different job: map a whole text to one vector so that texts with related
+  meaning land close together. It runs one forward pass over the text, **pools** the per-token vectors into one
+  (usually their mean, or the vector of a special token), projects the result to a fixed size and normalises it.
+  There is no decoding loop, so one text costs one pass of a small model. The course's local model,
+  {{model:local.embed}}, is {{fact:m04.embeddinggemma.card}}.
+
+  Do not confuse this with the **token embeddings** of lesson [1.2](#/learn/m01/l2). Those are rows of a lookup
+  table at the *input* of a transformer, one per vocabulary entry. A text embedding is the *output* of a model
+  trained to summarise a whole passage.
+
+  {{diagram:embed-pipeline}}
+
+  ### Contrastive training, in brief
+
+  Embedding models learn from pairs that should match: a question and the passage that answers it, a title and its
+  article, a sentence and its translation. Training feeds a batch of pairs through the model and applies a
+  **contrastive loss** (InfoNCE): for each query, the score of its own passage must beat the scores of every other
+  passage in the batch, which serve as free negatives.
+
+  `loss = −log( exp(s(q, p⁺)/τ) / Σⱼ exp(s(q, pⱼ)/τ) )`
+
+  Here `s` is cosine similarity, `p⁺` the matching passage, the sum runs over all passages in the batch and `τ` is a
+  temperature. **Hard negatives**, passages that look relevant but are not, teach finer distinctions. Current
+  recipes add synthetic pairs and distillation from larger models.
+
+  The engineering consequence: an embedding model encodes the distinctions its training pairs needed (topic,
+  intent, paraphrase, translation) and blurs the ones they did not. Few training pairs ever ask a model to separate
+  `E-28` from `E-29`, or part `BRK-03` from `BRK-05`; lesson [4.5](#/learn/m04/l5) measures what that costs. The
+  worked example measures the opposite case: a chat model's hidden states, never trained contrastively, used as if
+  they were embeddings.
+
+  ### Cosine, dot product and L2: when they agree
+
+  For a query vector `q` and a document vector `d`:
+
+  | Measure | Formula | Best match | pgvector operator |
+  |---|---|---|---|
+  | Dot (inner) product | `q · d = Σ qᵢ dᵢ` | highest | `<#>` (returns the negative) |
+  | Cosine similarity | `q · d / (‖q‖ ‖d‖)` | highest | `<=>` (returns 1 − cosine) |
+  | L2 (Euclidean) distance | `‖q − d‖` | lowest | `<->` |
+
+  Expand the squared distance: `‖q − d‖² = ‖q‖² + ‖d‖² − 2 q · d`. The query's length is the same for every
+  document, so it never changes a ranking. If every **document** vector also has the same length, all three measures
+  put the documents in the same order for any query. For unit vectors the link is exact: `‖q − d‖² = 2 − 2 cos(q, d)`.
+  When document lengths differ, the measures disagree: the dot product favours long vectors, cosine ignores length,
+  and L2 penalises lengths far from the query's.
+
+  Use the measure the model was trained for (its model card says), and keep it identical in the index, the query and
+  the evaluation. Most embedding APIs return unit vectors: Ollama returns {{fact:m04.ollama.embed}}, and OpenAI's
+  embedding model returns {{fact:m04.openai.embed}}. For unit vectors the inner product is the cheapest measure and
+  gives the cosine order. The worked example checks the identity numerically and then shows the three orders
+  splitting once vector lengths vary.
+
+  ### Normalisation
+
+  To **normalise** a vector is to divide it by its length so that its length becomes 1. Do it on both sides, once,
+  and test it: a unit test that prints the norms of a few stored vectors catches a missing step for good. A zero
+  vector cannot be normalised (pgvector does not index zero vectors for cosine distance), and it usually means an
+  empty string reached the embedding call.
+
+  ### Multilingual embeddings
+
+  A multilingual model is trained with pairs across languages, so translations of the same question land close
+  together. That is what lets a Hindi question find an English manual section with no translation step. Coverage is
+  uneven: Devanagari Hindi is common in web and translation data, while romanised Hinglish with free spelling
+  (`karun`, `karoon`, `karu`) is much rarer. The worked example shows the Hinglish question further from its English
+  twin than the Hindi one. Measure every language slice you serve, as lesson [4.2](#/learn/m04/l2) does.
+
+  ### Matryoshka dimensions
+
+  **Matryoshka Representation Learning** (MRL) trains a model so that the first 512, 256 or 128 numbers of its 768
+  are themselves a usable embedding. You keep the first `k` numbers and re-normalise; Ollama's `dimensions` option is
+  {{fact:m04.ollama.dimensions}}. Storage and scan cost shrink in proportion, and quality falls gently: the model card
+  reports {{fact:m04.embeddinggemma.mteb}}. Truncating a model that was not trained this way can wreck its quality, so
+  check the card first.
+
+  ### Query and document prefixes
+
+  Retrieval is asymmetric: a short question on one side, a long passage on the other. Many models are trained with a
+  short **prompt**, a prefix that says which side is being embedded. For {{model:local.embed}} the card specifies
+  {{fact:m04.embeddinggemma.prompts}}. Ollama does not add them for you. Forgetting them raises no error; it quietly
+  costs recall, about ten points of recall@5 on Pravah's questions in lesson 4.2. Treat the prefix as part of the
+  model's contract: one function applies it the same way at index and query time, and its version is stored next to
+  the vectors.
+
+  {{widget:embedmap}}
+
+  The embedding-space map plots about 400 Pravah chunks and 60 queries in two dimensions, with UMAP and PCA tabs.
+  Pick a query, predict its five nearest chunks from the picture, then reveal the true top five by cosine similarity
+  in all 768 dimensions. The misses show what every 2D projection does: it keeps some neighbourhoods and tears others
+  apart. Use it for intuition, never for evaluation.
+diagrams:
+  - id: embed-pipeline
+    title: From text to a unit vector
+    alt: >-
+      A customer question gets the query prompt, is split into tokens, passes once through the encoder layers, the
+      per-token vectors are averaged into one vector, which is normalised to length 1 and compared with stored
+      document vectors to find the nearest ones.
+    type: flow
+    direction: lr
+    nodes:
+      - {id: text, label: Prompt + text, icon: doc, sub: "task: search result | query: …"}
+      - {id: tok, label: Tokens, icon: model}
+      - {id: enc, label: Encoder layers, icon: model, sub: one forward pass}
+      - {id: pool, label: Mean pooling, icon: code, sub: one vector per text}
+      - {id: norm, label: Normalise, icon: check, sub: "768 numbers, length 1"}
+      - {id: nn, label: Nearest neighbours, icon: db, sub: cosine or inner product}
+    edges:
+      - {from: text, to: tok}
+      - {from: tok, to: enc}
+      - {from: enc, to: pool}
+      - {from: pool, to: norm}
+      - {from: norm, to: nn, label: query vector}
+example:
+  intro: |
+    Two measurements with real models. The first tab embeds one water-ingress question in English, Hindi and
+    Hinglish, plus a nearby and an unrelated question, with {{model:local.embed}} through Ollama's `/api/embed`, prints
+    the vector norms and the cosine matrix, then ranks 120 English FAQ entries by dot product, cosine and L2 for the
+    English question: once with the real unit vectors and once after scaling each document vector by a random factor
+    between 0.5 and 2, a simulation of a model whose vector lengths vary.
+
+    The second tab asks whether a chat model could do the job. It mean-pools the last hidden states of
+    {{model:hf.small}} (a 0.8B-parameter chat model loaded with `transformers`) and compares it with
+    {{model:local.embed}} on 150 English FAQ questions, each ranked against all 150 answers. It reports recall@1 and
+    recall@5 (the share of questions whose own answer ranks first, or in the top five) and MRR, the mean reciprocal
+    rank (the average of 1 / rank of the right answer, so 1.0 is perfect). The chat model takes about a minute on a
+    CPU.
+  tabs:
+    - id: meaning
+      label: Three scripts, three metrics
+      lang: python
+      file: meaning.py
+      run: python
+      services: [ollama]
+      deterministic: false
+      model: local.embed
+      params: {endpoint: /api/embed, dimensions: 768}
+      timeout: 300
+      code: |
+        import json
+
+        import httpx
+        import numpy as np
+
+        OLLAMA, MODEL = "http://127.0.0.1:11434", "{{model:local.embed}}"
+        QUERY, DOC = "task: search result | query: ", "title: none | text: "   # the model's retrieval prompts
+
+
+        def embed(texts):
+            r = httpx.post(f"{OLLAMA}/api/embed", json={"model": MODEL, "input": texts}, timeout=300)
+            r.raise_for_status()
+            return np.array(r.json()["embeddings"])
+
+
+        texts = {
+            "en": "My scooter shows E-17 after riding in heavy rain. What should I do?",
+            "hi": "भारी बारिश में चलाने के बाद स्कूटर पर E-17 दिख रहा है। मुझे क्या करना चाहिए?",
+            "hinglish": "Heavy baarish mein chalane ke baad scooter pe E-17 aa raha hai, kya karun?",
+            "nearby": "Can I wash my Swift with a pressure washer?",
+            "unrelated": "How much does a periodic service cost?",
+        }
+        V = embed([QUERY + t for t in texts.values()])
+        print("shape", V.shape, "| norms", np.round(np.linalg.norm(V, axis=1), 4))
+        print(" " * 10 + "".join(f"{n:>10}" for n in texts))
+        for name, row in zip(texts, V @ V.T):          # unit vectors, so V @ V.T is the cosine matrix
+            print(f"{name:<10}" + "".join(f"{x:>10.3f}" for x in row))
+
+        faq = [json.loads(line) for line in open("data/faq.jsonl", encoding="utf-8")]
+        docs = [f for f in faq if f["language"] == "en"][:120]
+        D = embed([DOC + f"{f['question']} {f['answer']}" for f in docs])
+        q = V[0]
+
+
+        def top3(scores, smallest=False):
+            order = np.argsort(scores if smallest else -scores)[:3]
+            return [docs[i]["id"] for i in order]
+
+
+        def rankings(M):
+            norms = np.linalg.norm(M, axis=1)
+            return {"dot": top3(M @ q), "cosine": top3(M @ q / (norms * np.linalg.norm(q))),
+                    "L2": top3(np.linalg.norm(M - q, axis=1), smallest=True)}
+
+
+        print("\nTop 3 of 120 English FAQ entries for the English question")
+        for metric, ids in rankings(D).items():
+            print(f"  unit vectors   {metric:<7}{ids}")
+        gap = np.abs(np.linalg.norm(D - q, axis=1) ** 2 - (2 - 2 * D @ q)).max()
+        print(f"  largest |L2² - (2 - 2·cos)| = {gap:.1e}")
+        scaled = D * np.random.default_rng(0).uniform(0.5, 2.0, size=(len(D), 1))   # simulated varying norms
+        for metric, ids in rankings(scaled).items():
+            print(f"  norms 0.5-2x   {metric:<7}{ids}")
+        for f in docs:
+            if f["id"] in rankings(D)["cosine"]:
+                print(f"  {f['id']}: {f['question']}")
+    - id: chat-vs-embed
+      label: Chat model vs embedding model
+      lang: python
+      file: chat_vs_embed.py
+      run: python
+      services: [ollama]
+      deterministic: false
+      model: local.embed
+      params: {endpoint: /api/embed, dimensions: 768, compared_with: hf.small}
+      timeout: 900
+      code: |
+        import json
+
+        import httpx
+        import numpy as np
+        import torch
+        from transformers import AutoModelForCausalLM, AutoTokenizer
+
+        faq = [json.loads(line) for line in open("data/faq.jsonl", encoding="utf-8")]
+        pairs = [f for f in faq if f["language"] == "en" and "near_duplicate_of" not in f][:150]
+        questions, answers = [f["question"] for f in pairs], [f["answer"] for f in pairs]
+
+
+        def unit(M):
+            return M / np.linalg.norm(M, axis=1, keepdims=True)
+
+
+        def score(Q, A):
+            S = Q @ A.T                                            # cosine: rows are unit vectors
+            ranks = (S > S.diagonal()[:, None]).sum(axis=1) + 1    # rank of each question's own answer
+            return (ranks == 1).mean(), (ranks <= 5).mean(), (1 / ranks).mean()
+
+
+        # 1. A chat model used as an encoder: mean of the last hidden states over real tokens.
+        name = "{{model:hf.small}}"
+        tok = AutoTokenizer.from_pretrained(name)
+        lm = AutoModelForCausalLM.from_pretrained(name, dtype=torch.float32).eval()
+
+
+        def mean_pool(texts):
+            out = []
+            for i in range(0, len(texts), 16):
+                batch = tok(texts[i:i + 16], return_tensors="pt", padding=True)
+                with torch.no_grad():
+                    h = lm(**batch, output_hidden_states=True).hidden_states[-1]
+                mask = batch["attention_mask"].unsqueeze(-1).float()
+                out.append(((h * mask).sum(1) / mask.sum(1)).numpy())
+            return unit(np.concatenate(out))
+
+
+        chat = score(mean_pool(questions), mean_pool(answers))
+
+
+        # 2. A contrastively trained embedding model, with its retrieval prompts.
+        def embed(texts):
+            r = httpx.post("http://127.0.0.1:11434/api/embed", timeout=600,
+                           json={"model": "{{model:local.embed}}", "input": texts})
+            return np.array(r.json()["embeddings"])
+
+
+        emb = score(embed([f"task: search result | query: {q}" for q in questions]),
+                    embed([f"title: none | text: {a}" for a in answers]))
+
+        print(f"{len(pairs)} English questions, each ranked against {len(pairs)} answers")
+        print(f"{'model':<34}{'recall@1':>9}{'recall@5':>9}{'MRR':>7}")
+        for label, (r1, r5, mrr) in [("chat model, mean-pooled states", chat), ("embedding model", emb)]:
+            print(f"{label:<34}{r1:>9.3f}{r5:>9.3f}{mrr:>7.3f}")
+  after: |
+    Start with the first tab. Every norm prints as 1.0, so Ollama has already normalised the vectors and `V @ V.T` is
+    the cosine matrix. The Hindi question sits at 0.937 from the English one and the Hinglish question at 0.766: same
+    meaning, different scripts, and the romanised version is clearly the weaker match. The pressure-washer question
+    shares the water topic and scores 0.307; the price question scores 0.132. Note that unrelated text does not score
+    0: the scale is model-specific, which is why thresholds need calibrating.
+
+    With unit vectors, dot product, cosine and L2 return the same top three (FAQ-0083 on speed limiting after riding
+    through water, FAQ-0081 on charging in the rain, FAQ-0132 on charging while E-17 shows), and the identity
+    `‖q − d‖² = 2 − 2 cos` holds to about 10⁻⁶. After the lengths are scaled, cosine still returns the same three,
+    the dot product reorders them in favour of the vectors that were made longer, and L2 now prefers vectors that
+    were shrunk: it returns weaker matches about pressure washing, the software version and Rain mode.
+
+    The second tab shows why contrastive training matters. Mean-pooled states of the 0.8B chat model put the right
+    answer first for 20% of the questions (MRR 0.285); the 300M embedding model does it for 42.7% (MRR 0.536), with
+    two thirds of the answers in its top five. Random ranking would score under 1%, so the chat model's states do
+    carry topic, but not the question-to-answer geometry that the training pairs teach. The embedding model is also
+    the smaller and faster of the two.
+tryit:
+  - id: same-order
+    type: choose
+    prompt: |
+      A colleague says "cosine, dot product and L2 always give the same ranking, so the metric does not matter". Which
+      condition actually guarantees the same ranking for every query?
+    options:
+      - text: Every document vector has the same length (for example, all are unit vectors).
+        why: >-
+          Correct. Then ‖q − d‖² = ‖q‖² + c − 2 q·d with the same c for every document, and cosine is q·d divided by
+          the same constant, so all three orders follow q·d.
+      - text: The query vector is normalised.
+        why: The query's length scales every score equally, so normalising it changes nothing; the documents' lengths are what matter.
+      - text: All vectors have the same number of dimensions.
+        why: They must, to be compared at all, but equal dimensions say nothing about lengths.
+      - text: All cosine similarities are positive.
+        why: The sign of the scores is irrelevant; varying document lengths still split the orders.
+    answer: 0
+    reveal: |
+      The query's length never matters for ranking. The documents' lengths do, so the precise answer is "when all
+      document vectors have equal norms". Unit vectors from Ollama or OpenAI satisfy it.
+  - id: l2-from-cos
+    type: numeric
+    prompt: |
+      Two unit vectors have cosine similarity 0.82. What is the L2 (Euclidean) distance between them?
+    answer: 0.6
+    abs_tol: 0.01
+    reveal: |
+      `‖q − d‖² = 2 − 2 × 0.82 = 0.36`, so `‖q − d‖ = 0.6`. A cosine of 1 gives distance 0, a cosine of 0 gives
+      the square root of 2 (about 1.414) and a cosine of −1 gives 2.
+  - id: prefixes
+    type: fill
+    prompt: |
+      Complete the retrieval prompts that {{model:local.embed}} expects, as its model card gives them.
+    code: |
+      QUERY_PREFIX = "task: ____ | query: "
+      DOC_PREFIX = "title: ____ | text: "      # when the document has no title
+    blanks:
+      - ["search result"]
+      - ["none", "\"none\""]
+    reveal: |
+      `task: search result | query: ` for queries and `title: none | text: ` for documents without a title (or the
+      real title in place of `none`). Applying the query prompt to documents, or no prompt at all, raises no error and
+      quietly lowers recall, so put both in one function and version them with the vectors.
+  - id: cosine-top-k
+    type: python
+    prompt: |
+      Write `cosine_top_k(query, docs, k)` in plain Python (no NumPy). It returns the indexes of the `k` documents with
+      the highest cosine similarity to `query`, best first, breaking ties by the lower index. The vectors are **not**
+      normalised, and a zero vector must not crash the function (treat it as the worst match).
+    file: cosine_top_k.py
+    starter: |
+      import math
+
+
+      def cosine_top_k(query, docs, k):
+          """Return the indexes of the k most similar documents, best first."""
+          raise NotImplementedError
+    tests: |
+      assert cosine_top_k([1, 0], [[1, 0], [0, 1], [2, 0.1]], 2) == [0, 2]
+      assert cosine_top_k([0, 3], [[1, 0], [0, 5], [1, 1]], 1) == [1]
+      assert cosine_top_k([1, 1], [[10, 10], [1, 0], [0, 1]], 3) == [0, 1, 2]
+      assert cosine_top_k([1, 0], [[0, 0], [1, 0]], 1) == [1]
+      assert cosine_top_k([3, 4], [[6, 8], [3, 4.1]], 2) == [0, 1]
+    solution: |
+      import math
+
+
+      def cosine_top_k(query, docs, k):
+          """Return the indexes of the k most similar documents, best first."""
+          q_norm = math.sqrt(sum(x * x for x in query))
+          scored = []
+          for i, d in enumerate(docs):
+              d_norm = math.sqrt(sum(x * x for x in d))
+              dot = sum(a * b for a, b in zip(query, d))
+              cos = dot / (q_norm * d_norm) if q_norm and d_norm else float("-inf")
+              scored.append((-cos, i))          # sort ascending: highest cosine, then lowest index
+          return [i for _, i in sorted(scored)[:k]]
+    reveal: |
+      Cosine divides by both lengths, so `[6, 8]` and `[3, 4]` score exactly 1 even though one is twice as long, and
+      ties are broken by index. With unit vectors you could skip the division and sort by the dot product alone,
+      which is what vector indexes do for inner-product search.
+mistakes:
+  - mistake: Using a chat model, or its hidden states, as the embedding model because it is already deployed.
+    fix: Use a model trained contrastively for embeddings; in the worked example it doubled MRR at less than half the size.
+  - mistake: Forgetting the query and document prompts, or putting the query prompt on documents.
+    fix: Wrap the prompts in one embedding function used by both the indexer and the query path, and store the prompt version with the vectors.
+  - mistake: Building the index with one measure (L2) and evaluating with another (cosine) on vectors that are not unit length.
+    fix: Normalise both sides, then use one measure everywhere; for unit vectors, inner product gives the cosine order at the lowest cost.
+  - mistake: Comparing or mixing vectors from two models, or two versions of one model, in the same index.
+    fix: Vectors from different models live in unrelated spaces; record model ID, version and dimensions with every vector and re-embed everything on a change.
+  - mistake: Truncating vectors to fewer dimensions without re-normalising, or truncating a model that was not trained with Matryoshka learning.
+    fix: Check the model card for MRL support, keep the first k numbers, re-normalise, and measure recall at the new size.
+  - mistake: Reading a similarity score as a probability, or using one fixed threshold such as 0.8 for every language.
+    fix: Scores are model-specific; calibrate any "no good match" threshold on labelled queries for each language slice.
+production: |
+  Pravah Mitra uses one multilingual embedding model for English, Hindi and Hinglish, so a Devanagari question can
+  reach an English manual section without a translation step. Lesson 4.2 checks each language slice before that
+  choice is final, and M6 adds query translation where a slice falls short.
+
+  Treat the embedding configuration as a versioned contract: model ID and digest, dimensions, prompts, normalisation
+  and chunking version. Store it next to every vector. A mismatch between the indexing and the query side is a
+  silent quality bug, not an error, so a test that embeds a fixed sentence and compares it with a stored vector
+  belongs in CI.
+
+  Cost and latency are modest. Embedding is one forward pass of a small model: on the 8 CPU cores of the build
+  sandbox {{model:local.embed}} handles 12 to 14 FAQ-length texts per second (measured in lesson 4.2), so a query embedding
+  adds tens of milliseconds per request, and hosted embedding is priced at {{price:openai.embed:input}}. The bigger
+  costs are storage (768 × 4 bytes, about 3 KB per vector in float32, before index overhead) and re-embedding the
+  whole corpus whenever the contract changes.
+
+  Embeddings of customer messages are personal data in derived form. Research on embedding inversion reports
+  {{fact:m04.inversion}}, so protect a vector store like the text it came from: the same access controls, retention
+  and DPDP obligations (M11). Finally, similarity scores are not probabilities: unrelated Pravah texts scored about
+  0.1 here, not 0, and relevant ones rarely approach 1. Any "not in the documents" cut-off (M5) must be calibrated on
+  labelled queries.
+deeper: |
+  - **Why raw hidden states make weak embeddings.** States of a model trained only on next-token prediction occupy
+    a narrow cone and are dominated by a few frequent directions, so most pairs of texts look alike. Contrastive
+    training spreads the space out; the EmbeddingGemma paper adds an explicit spread-out regulariser for the same
+    reason.
+  - **Pooling must match training.** Mean pooling, a special token's vector and last-token pooling (common for
+    decoder-based embedders) produce different spaces. Use what the model was trained with; sentence-transformers and
+    Ollama read it from the model's configuration.
+  - **Bi-encoders and cross-encoders.** An embedding model is a bi-encoder: query and document are embedded
+    separately, so documents can be embedded once, ahead of time. A cross-encoder reads both together and scores the
+    pair; it is more accurate but cannot be precomputed. M6 uses one as a reranker.
+  - **Late interaction.** Models such as ColBERT keep one vector per token and score with MaxSim (the sum of each query
+    token's best match). They catch exact terms better and cost far more storage; Qdrant stores them as multivectors.
+  - **Temperature and batch size.** In InfoNCE a low `τ` sharpens the softmax so hard negatives dominate the gradient,
+    and larger batches supply more negatives per step, which is why embedding training runs use very large batches.
+  - **Dimensions carry no individual meaning.** Rotate the whole space and every similarity stays the same, so
+    "dimension 17 means battery" is never a valid reading.
+interview:
+  answer: |
+    The dot product multiplies and sums, cosine divides that by both lengths so it measures only the angle, and L2
+    is the straight-line distance. Expanding the squared distance gives ‖q‖² plus ‖d‖² minus twice the dot product.
+    The query's length is the same for every document, so if all document vectors have the same length, all three
+    give the same ranking; for unit vectors, squared L2 is exactly two minus two times the cosine. Ollama and OpenAI
+    both return unit vectors, so I use inner product in the index because it is cheapest. If lengths vary, the dot
+    product favours long vectors and L2 penalises them, so I follow the measure the model was trained with and
+    normalise both sides.
+  followups:
+    - q: When would you deliberately not normalise?
+      a: When the vector length carries a signal the model was trained to use, for example popularity in some recommendation models; then maximum inner product search is the right objective and normalising would throw that signal away.
+    - q: Relevant documents score 0.55 and irrelevant ones 0.45. Is the model bad?
+      a: Not necessarily. Absolute scores are model-specific; judge it by ranking metrics such as recall@k on labelled queries, and calibrate any threshold per language on that data.
+recall:
+  line: Embeddings put meaning in direction; with unit vectors, dot, cosine and L2 rank alike, so normalise, apply the model's prompts and keep one measure everywhere.
+  cards:
+    - front: When do cosine similarity, dot product and L2 distance give the same ranking?
+      back: When every document vector has the same length, for example unit vectors. Then ‖q − d‖² = ‖q‖² + c − 2 q·d, and for unit vectors ‖q − d‖² = 2 − 2 cos.
+    - front: What does a contrastive (InfoNCE) loss train an embedding model to do?
+      back: Score each query's matching passage above every other passage in the batch, so vectors encode the distinctions present in the training pairs and blur the rest.
+    - front: What are Matryoshka embeddings, and what must you do after truncating one?
+      back: Embeddings trained so that their first k dimensions work on their own (for example 512, 256 or 128 of 768). Keep the first k numbers and re-normalise; only for models trained that way.
+    - front: Why must query and document prefixes be applied consistently?
+      back: The model was trained with them; a missing or wrong prefix raises no error but lowers recall (about ten points on Pravah's questions in lesson 4.2).
+quick:
+  - id: m04-l1-k1
+    type: single
+    q: Two unit vectors have cosine similarity 0.5. What is their squared L2 distance?
+    options:
+      - text: "1.0"
+        why: Correct. 2 − 2 × 0.5 = 1.
+      - text: "0.5"
+        why: That is 1 − cosine, the cosine distance pgvector's `<=>` returns, not the squared L2 distance.
+      - text: "0.25"
+        why: That is the square of 0.5, which has no meaning here.
+    answer: 0
+  - id: m04-l1-k2
+    type: multi
+    q: Which changes force you to re-embed the whole Pravah corpus? (Choose all that apply.)
+    options:
+      - text: Moving to a new embedding model or a new version of the same model
+        why: Correct. Vectors from different models or versions are not comparable.
+      - text: Changing the document prompt template
+        why: Correct. The prompt is part of the input, so every document vector changes.
+      - text: Switching the index from cosine distance to inner product on unit vectors
+        why: Both give the same order on unit vectors; rebuild the index, but the vectors stay the same.
+      - text: Lowering `ef_search` for faster queries
+        why: A query-time index setting; the vectors are untouched.
+    answer: [0, 1]
+  - id: m04-l1-k3
+    type: short
+    q: What is the training method called that makes the first k dimensions of an embedding usable on their own?
+    accept: [matryoshka, mrl, matryoshka representation learning, matryoshka embeddings, matryoshka learning]
+    why: Matryoshka Representation Learning (MRL), named after the nested Russian dolls.
+refs:
+  - title: EmbeddingGemma model card (inputs, outputs, MTEB results and prompts)
+    url: https://gemma.ai/models/embeddinggemma/model-card-v1/
+  - title: "Kusupati et al., Matryoshka Representation Learning"
+    url: https://arxiv.org/abs/2205.13147
+  - title: Ollama documentation, Generate embeddings (/api/embed)
+    url: https://docs.ollama.com/api/embed

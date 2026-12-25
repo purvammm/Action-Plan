@@ -1,0 +1,352 @@
+id: m04
+num: 4
+title: Embeddings and vector search
+phase: 2
+tagline: Builds the retrieval layer from first principles before any framework hides it.
+story: |
+  Pravah Mitra launches in M5, and before it can answer from the manuals it needs a retrieval layer. The pilot's chat
+  logs show how customers really ask: "E-17 aa raha hai, kya karun?", "BRK-03 ka price", questions in Devanagari and
+  in English, and many that start with a dashboard code. This module builds that layer on Pravah's 400 FAQ entries,
+  40 error codes and 17 documents, and measures every choice before it ships.
+intro: |
+  M1 to M3 taught you to call models and shape their output. From here the question changes: which text does the
+  model get to see? This module builds the retrieval layer under Pravah Mitra from first principles, before any
+  framework hides it.
+
+  You start with what an embedding model is and what its vectors capture (4.1), then choose and run one by testing
+  it on your own questions rather than trusting a leaderboard (4.2). Lesson 4.3 searches vectors exactly with NumPy
+  and approximately with HNSW and IVF. Lesson 4.4 moves the same ideas into PostgreSQL with pgvector 1.0 and into
+  Qdrant, with filters, permissions and real EXPLAIN plans. Lesson 4.5 brings back the oldest method, BM25, because
+  customers type error codes and part numbers that vectors blur.
+
+  Every number comes from a real run on the course data: {{model:local.embed}} through Ollama, PostgreSQL with
+  pgvector, Qdrant and `rank-bm25`. You will see recall@5 per language for five embedding candidates, plans before
+  and after an HNSW index, a filtered query that returns half its rows without iterative scans, BM25 computed by
+  hand, and code lookups where pure vector search fails. Lab 4, "Search the error codes", turns this into one script
+  that indexes the 400 FAQ entries and 40 error codes with exact NumPy search, pgvector HNSW and Qdrant, and reports
+  recall@10 against exact search and p95 latency at three `ef_search` values, plus BM25 on code lookups.
+
+  Chunking waits for M5, and fusion and reranking for M6. Here you get each building block right on its own.
+objectives:
+  - Explain what an embedding model captures, how contrastive training shapes it, and when cosine, dot product and L2 distance give the same ranking.
+  - Choose an embedding model by measuring recall@k per language on your own queries, and run it with batching, caching, truncation checks and a re-embedding plan.
+  - Search vectors exactly with NumPy and approximately with HNSW and IVF, tuning `ef_search` or probes against measured recall, latency and memory.
+  - Build filtered, permission-aware vector search in PostgreSQL with pgvector (HNSW, iterative scans, EXPLAIN, row-level security) and in Qdrant (payload indexes, named and sparse vectors, snapshots).
+  - Compute BM25, tokenise Hindi and Hinglish correctly, and route error codes and part numbers to exact matching.
+  - Decide between pgvector and a dedicated vector database, and defend the decision with measurements.
+summary: |
+  | Decision | What Pravah Mitra does | Evidence from this module |
+  |---|---|---|
+  | Embedding model | one multilingual model, run locally, with its query and document prompts | recall@5 on 400 questions: 0.787 with prompts, 0.690 without; Hindi and Hinglish within five points of English |
+  | Similarity | unit vectors, so inner product gives the cosine order | ‖q − d‖² = 2 − 2 cos held to 10⁻⁶ on real vectors |
+  | Dimensions | 768, with 256 (Matryoshka) as the documented fallback | 0.760 at 256 dimensions, a third of the storage |
+  | Index | exact search while small, HNSW above about 100,000 vectors, `ef_search` tuned against exact search | IVF recall rose from 0.79 to 0.986 with probes (4.3); HNSW recall@10 about 0.95 at `ef_search` 40 (4.4) |
+  | Store | PostgreSQL with pgvector, `halfvec(768)`, RLS for staff bulletins | iterative scans returned 10 of 10 filtered rows against 5 without; RLS shows as a filter on the HNSW scan |
+  | Codes | an exact-match router in front of BM25 and vectors | vector search ranked the right code first for 28% of Hinglish code queries; the router for all of them |
+
+  Rules you can defend in an interview:
+
+  - Shortlist on MTEB, decide on recall@k per language on your own labelled queries, with a BM25 baseline.
+  - Store the embedding contract (model, version, runtime, dimensions, prompts) with every vector; any change means
+    re-embedding as a migration.
+  - Measure recall against exact search for every index setting you ship, including filtered queries.
+  - Stay in PostgreSQL until scale, combined filters or features justify a second database, and enforce permissions
+    in the database, never in the prompt.
+  - Identifiers go through an exact path; meaning through vectors; keywords through BM25; M6 fuses them.
+cheatsheets:
+  - id: cs-hnsw-pgvector
+    title: HNSW, IVF and pgvector SQL
+    body: |
+      **HNSW: the knobs** (defaults in pgvector 1.0 and Qdrant 1.21)
+
+      | Knob | pgvector | Qdrant | Raising it | Changeable |
+      |---|---|---|---|---|
+      | links per node | `m` = 16 | `m` = 16 | recall up; memory and build time up | rebuild |
+      | build candidate list | `ef_construction` = 64 | `ef_construct` = 100 (`indexing_effort: medium`) | better graph; slower build | rebuild |
+      | search candidate list | `hnsw.ef_search` = 40 | `hnsw_ef` (defaults to `ef_construct`) | recall up; latency up | per query |
+      | filtered search | `hnsw.iterative_scan` = `strict_order`, `hnsw.max_scan_tuples` = 20,000 | payload indexes, filterable HNSW, ACORN | keeps k results under filters | per query |
+
+      Tune `ef_search` first; change one knob at a time; record recall@k against exact search and p95 next to every
+      setting.
+
+      **IVF (IVFFlat)**
+
+      | Knob | Rule of thumb |
+      |---|---|
+      | `lists` | rows / 1,000 up to 1M rows; the square root of rows above |
+      | `ivfflat.probes` | default `sqrt(lists)` since 1.0 (shown as -1); raise for recall; `= lists` means exact |
+      | iterative scans | off by default; `SET ivfflat.iterative_scan = relaxed_order` and `ivfflat.max_probes` |
+
+      Build IVFFlat after loading representative data, and rebuild when the data drifts.
+
+      **Memory and storage**
+
+      | Item | Formula | 1M vectors × 768 dimensions |
+      |---|---|---|
+      | `vector` | 4 × d + 8 bytes | about 3.1 GB |
+      | `halfvec` | 2 × d + 8 bytes | about 1.5 GB |
+      | `bit` (binary quantised) | d / 8 + 8 bytes | about 0.1 GB |
+      | `sparsevec` | 8 × non-zero + 16 bytes | depends on non-zero count |
+      | HNSW index | vectors plus graph links | measured: 13 MB index for an 11 MB table (10,000 × 256) |
+
+      Indexable maximums: `vector` 2,000 dims, `halfvec` 4,000, `bit` 64,000, `sparsevec` 1,000 non-zero (HNSW).
+
+      **Operators**: `<->` L2, `<#>` negative inner product, `<=>` cosine distance (1 − cosine), `<+>` L1,
+      `<~>` Hamming, `<%>` Jaccard. One index per operator class (`vector_cosine_ops`, `halfvec_cosine_ops`, …).
+
+      **pgvector SQL**
+
+      ```sql
+      CREATE EXTENSION IF NOT EXISTS vector;
+      CREATE TABLE kb (id bigint PRIMARY KEY, language text, access text, body text, embedding halfvec(768));
+      CREATE INDEX ON kb USING hnsw (embedding halfvec_cosine_ops) WITH (m = 16, ef_construction = 64);
+
+      -- k nearest: ORDER BY the operator, ascending, with LIMIT (an expression disables the index)
+      SELECT id, 1 - (embedding <=> $1) AS cosine FROM kb WHERE language = 'hi' ORDER BY embedding <=> $1 LIMIT 5;
+
+      BEGIN; SET LOCAL hnsw.ef_search = 100; /* query */ COMMIT;        -- per query
+      BEGIN; SET LOCAL enable_indexscan = off; /* query */ COMMIT;      -- exact search, for recall checks
+
+      -- distance thresholds after the 1.0 upgrade: order and limit first, filter outside
+      WITH nn AS MATERIALIZED (SELECT id, embedding <=> $1 AS d FROM kb ORDER BY d LIMIT 20)
+      SELECT * FROM nn WHERE d < 0.35 ORDER BY d;
+
+      -- binary quantisation with re-ranking
+      CREATE INDEX ON kb USING hnsw ((binary_quantize(embedding)::bit(768)) bit_hamming_ops);
+      SELECT * FROM (SELECT * FROM kb ORDER BY binary_quantize(embedding)::bit(768) <~> binary_quantize($1) LIMIT 40) c
+      ORDER BY embedding <=> $1 LIMIT 5;
+
+      -- permissions in the database: the app connects as app_customer, never as the owner
+      ALTER TABLE kb ENABLE ROW LEVEL SECURITY;
+      CREATE POLICY public_only ON kb FOR SELECT TO app_customer USING (access = 'public');
+
+      EXPLAIN (ANALYZE, BUFFERS, SETTINGS) SELECT id FROM kb ORDER BY embedding <=> $1 LIMIT 5;
+      ```
+
+      **Reading the plan**: `Index Scan using …hnsw` with `Order By:` = approximate search; `Sort` over `Seq Scan` =
+      exact search (no usable index, small table or an ORDER BY expression); `Rows Removed by Filter:` = work the
+      iterative scan did for a filter; `Settings:` = pgvector knobs you changed.
+
+      **Qdrant equivalents** (Python client)
+
+      ```python
+      client.create_collection("kb",
+          vectors_config={"dense": models.VectorParams(size=768, distance=models.Distance.COSINE)},
+          sparse_vectors_config={"bm25": models.SparseVectorParams(modifier=models.Modifier.IDF)})
+      client.create_payload_index("kb", "language", models.PayloadSchemaType.KEYWORD)   # before loading data
+      client.query_points("kb", query=vector, using="dense", limit=5,
+          query_filter=models.Filter(must=[models.FieldCondition(key="language", match=models.MatchValue(value="hi"))]),
+          search_params=models.SearchParams(hnsw_ef=128))                                # exact=True for recall checks
+      client.create_snapshot("kb")                                                     # per node; test restores
+      ```
+refs:
+  - title: pgvector README (types, HNSW, IVFFlat, iterative scans, filtering, upgrade notes)
+    url: https://github.com/pgvector/pgvector
+  - title: Qdrant documentation, Indexing
+    url: https://qdrant.tech/documentation/concepts/indexing/
+  - title: "Malkov and Yashunin, Efficient and robust approximate nearest neighbour search using HNSW graphs"
+    url: https://arxiv.org/abs/1603.09320
+  - title: "Enevoldsen et al., MMTEB: Massive Multilingual Text Embedding Benchmark"
+    url: https://arxiv.org/abs/2502.13595
+quiz:
+  - id: m04-q01
+    type: single
+    q: "`kb.embedding` has an HNSW index built with `vector_cosine_ops`. Which query can use it?"
+    options:
+      - text: "`SELECT id FROM kb ORDER BY embedding <=> $1 LIMIT 10`"
+        why: Correct. ORDER BY on the matching distance operator, ascending, with a LIMIT.
+      - text: "`SELECT id FROM kb ORDER BY 1 - (embedding <=> $1) DESC LIMIT 10`"
+        why: An expression around the operator, in descending order, falls back to an exact scan.
+      - text: "`SELECT id FROM kb ORDER BY embedding <-> $1 LIMIT 10`"
+        why: "`<->` is L2 distance; a cosine index cannot serve it."
+      - text: "`SELECT id FROM kb ORDER BY embedding <=> $1`"
+        why: Without a LIMIT there is no top-k for the index to return.
+    answer: 0
+  - id: m04-q02
+    type: multi
+    q: In which situations do cosine similarity, dot product and L2 distance rank documents identically for every query? (Choose all that apply.)
+    options:
+      - text: All document vectors are unit length.
+        why: Correct. Then ‖q − d‖² = ‖q‖² + 1 − 2 q·d, and cosine is q·d divided by a constant.
+      - text: All document vectors have the same length, 3.7 for example.
+        why: Correct. Any common length works; the query's own length never changes a ranking.
+      - text: The query is normalised but the documents are not.
+        why: The documents' lengths are what split the orders; normalising the query changes nothing.
+      - text: All vectors have 768 dimensions.
+        why: Equal dimensions are required to compare vectors at all, but say nothing about lengths.
+    answer: [0, 1]
+  - id: m04-q03
+    type: single
+    q: On pgvector 0.8, a query with `WHERE language = 'hi'` (10% of rows) and `LIMIT 10` returned 5 rows. Why does the same query return 10 rows on pgvector 1.0?
+    options:
+      - text: HNSW iterative index scans are on by default (`strict_order`), so the scan keeps walking the graph until the LIMIT is met.
+        why: Correct. Without them, the filter removes most of the ef_search candidates and the query comes up short.
+      - text: pgvector 1.0 raised the default `hnsw.ef_search` to 400.
+        why: The default is still 40; the change is the iterative scan.
+      - text: pgvector 1.0 pre-filters every query with a B-tree index automatically.
+        why: The planner may choose a B-tree for very selective filters, but that is not what changed in 1.0.
+      - text: PostgreSQL 17 applies filters before the index scan.
+        why: The filter is applied during the index scan, as the plan's "Rows Removed by Filter" shows.
+    answer: 0
+  - id: m04-q04
+    type: order
+    q: Put the steps of testing an embedding candidate on your own queries in order.
+    items:
+      - Collect questions labelled with the section that answers each, per language
+      - Embed the corpus and the questions with the candidate and its prompts
+      - Retrieve the top k sections for each question
+      - Compute recall@k for each language slice
+      - Compare with the other candidates and a BM25 baseline, and pick the cheapest within noise of the best
+    why: Labels first, then the same retrieval for every candidate, metrics per slice and a decision rule that accounts for noise and cost.
+  - id: m04-q05
+    type: match
+    q: Match each pgvector value to its storage size.
+    pairs:
+      - {left: "`vector(768)`", right: "3,080 bytes"}
+      - {left: "`halfvec(768)`", right: "1,544 bytes"}
+      - {left: "`bit(768)` from binary quantisation", right: "104 bytes"}
+      - {left: "`sparsevec` with 100 non-zero elements", right: "816 bytes"}
+    why: "vector 4 × d + 8, halfvec 2 × d + 8, bit d / 8 + 8, sparsevec 8 × non-zero + 16."
+  - id: m04-q06
+    type: short
+    q: Which pgvector setting do you raise, per query or per transaction, to get higher HNSW recall at the cost of latency?
+    accept: [hnsw.ef_search, ef_search, "hnsw ef_search", "set local hnsw.ef_search"]
+    why: "`hnsw.ef_search` (default 40) sets the candidate list size at query time; no rebuild is needed."
+  - id: m04-q07
+    type: single
+    q: '"How much does BRK-03 cost?" retrieves the BRK-05 row with vector search. What is the root cause?'
+    options:
+      - text: The embedding model was never trained to separate identifiers that differ by one character, so the two rows' vectors are nearly identical.
+        why: Correct. Contrastive training rewards meaning; codes that look alike end up close together.
+      - text: The HNSW index has too low an `ef_search`.
+        why: Exact search over the vectors gives the same answer; this is a representation problem, not an index-recall problem.
+      - text: The vectors were not normalised.
+        why: Ollama returns unit vectors; normalisation does not separate near-identical vectors.
+      - text: The price list is longer than the model's input window.
+        why: Each row was embedded on its own, far below the 2,048-token limit.
+    answer: 0
+  - id: m04-q08
+    type: multi
+    q: Which needs would justify adding a dedicated vector database such as Qdrant next to PostgreSQL? (Choose all that apply.)
+    options:
+      - text: Hundreds of millions of vectors that need sharding and replication built for search
+        why: Correct. That is beyond a comfortable single PostgreSQL node.
+      - text: Many payload filters combined at high query rates with high recall
+        why: Correct. Filterable HNSW and payload indexes are built for this.
+      - text: Vectors that must change in the same transaction as their source rows
+        why: That is a reason to stay in PostgreSQL.
+      - text: Native fusion of sparse and dense vectors on the server
+        why: Correct. A second engine can earn its place for features PostgreSQL lacks.
+      - text: Row-level security on the same tables as your business data
+        why: That is a PostgreSQL strength; a separate store has no knowledge of your users' roles.
+    answer: [0, 1, 3]
+  - id: m04-q09
+    type: single
+    q: You truncate {{model:local.embed}}'s 768-dimension vectors to 256 to save memory. What else must you do?
+    options:
+      - text: Re-normalise the truncated vectors (and measure recall at 256 on your own queries).
+        why: Correct. The first 256 numbers of a unit vector are not a unit vector; Ollama's `dimensions` option does both steps for you.
+      - text: Nothing; the first 256 numbers are already a unit vector.
+        why: Truncation shortens the vector, so its length falls below 1.
+      - text: Retrain the model on Pravah data.
+        why: The model was trained with Matryoshka learning; truncation works without retraining.
+      - text: Switch the index from cosine to L2 distance.
+        why: The metric should stay what the model was trained for; re-normalising keeps cosine and inner product equivalent.
+    answer: 0
+  - id: m04-q10
+    type: short
+    q: In Qdrant, what lets one point carry both a 768-dimension dense vector and a sparse BM25 vector?
+    accept: [named vectors, named vector, "named vectors and sparse vectors", "multiple named vectors"]
+    why: Named vectors give each point several vector spaces, dense or sparse, each queried with `using=`.
+  - id: m04-q11
+    type: single
+    q: '`re.findall(r"\w+", "बैटरी चार्ज नहीं")` returns fragments such as `["ब", "टर", ...]`. Why?'
+    options:
+      - text: Devanagari vowel signs are combining marks, and Python's `\w` does not match marks.
+        why: Correct. Add the Devanagari block (U+0900 to U+0963) to the character class or use a Unicode-aware tokeniser.
+      - text: The text is not UTF-8.
+        why: Python strings are Unicode; the problem is the character class.
+      - text: Python's `re` module cannot read Hindi.
+        why: It matches Devanagari letters; only the marks between them are excluded by `\w`.
+      - text: The text needs stemming first.
+        why: Stemming happens after tokenisation; it cannot repair split words.
+    answer: 0
+  - id: m04-q12
+    type: single
+    q: The Pravah Mitra API connects to PostgreSQL as the role that owns the `chunks` table, and RLS is enabled with a policy for `access = 'public'`. What happens when a customer's question matches a staff-only bulletin?
+    options:
+      - text: The bulletin can be returned, because table owners bypass RLS unless FORCE ROW LEVEL SECURITY is set.
+        why: Correct. Connect as an unprivileged role so that the policy applies.
+      - text: The HNSW index hides the bulletin automatically.
+        why: Indexes do not know about policies; the policy is applied as a filter for roles it covers.
+      - text: The policy blocks it, because RLS applies to every role.
+        why: Owners (without FORCE), superusers and BYPASSRLS roles are exempt.
+      - text: The query fails with a permission error.
+        why: The owner has every privilege on its own table, so the query succeeds.
+    answer: 0
+  - id: m04-q13
+    type: single
+    q: When should Qdrant payload indexes be created for a collection that will hold millions of points?
+    options:
+      - text: Right after creating the collection, before ingesting data.
+        why: Correct. Filterable HNSW only builds filter-aware edges when the graph is built after the payload index exists.
+      - text: After all points are loaded, so the index build is faster.
+        why: The HNSW graph then lacks the filter-aware edges until it is rebuilt.
+      - text: Never; Qdrant indexes every payload field automatically.
+        why: Qdrant leaves the choice to you, because payload indexes cost memory.
+      - text: Only when a filter becomes slow in production.
+        why: By then the graph must be rebuilt; plan them with the schema.
+    answer: 0
+review:
+  id: m04-review
+  title: Review — embeddings and vector search
+  minutes: 60
+  spoken:
+    prompt: |
+      An interviewer says: "Customers of an electric-scooter maker ask in English, Hindi and Hinglish, and many
+      messages contain dashboard error codes and part numbers. Design the retrieval layer: the embedding model, the
+      index, the store (pgvector or a dedicated vector database) and how you handle the codes. Then tell me how you
+      would prove it works." Answer aloud for about ten minutes using Pravah Mitra, then compare with the points
+      below.
+    points:
+      - The embedding model is chosen by recall@k per language on labelled Pravah questions, with prompts, a Matryoshka size and a local-versus-hosted decision on cost, privacy and throughput
+      - Unit vectors, so inner product gives the cosine order, with one metric used in the index, the query and the evaluation
+      - Exact search while small, HNSW above that, with M, ef_construction and ef_search tuned against exact-search recall and a memory estimate
+      - pgvector by default (relational filters, row-level security, transactions, one system to run) and the concrete triggers for a dedicated engine
+      - Filters without short results (iterative scans in pgvector, payload indexes in Qdrant) and permissions enforced in the database, never in the prompt
+      - An exact path for identifiers, BM25 with a Devanagari-safe tokeniser, vectors for meaning, and fusion in M6
+      - Proof through recall@k per slice, recall against exact search, p95 latency, and regression checks on every model or index change
+    model_answer: |
+      I would start with the embedding model, because everything else stores its output. I shortlist a few
+      multilingual models from MTEB's retrieval columns, then decide on our own data: for Pravah I used 400 FAQ
+      questions in English, Hindi and Hinglish, each labelled with the section that answers it, and measured recall@5
+      per language. The local model with its query and document prompts reached about 0.79, with Hindi and Hinglish
+      within five points of English; without the prompts it lost ten points; 256 Matryoshka dimensions cost under
+      three. It runs locally, so customer text stays in-house and there is no per-token bill, and I record the model
+      version, runtime, prompts and dimensions with every vector, because any change means re-embedding.
+
+      The vectors are unit length, so inner product gives the cosine order. At a few thousand chunks an exact scan is
+      enough; as we grow, an HNSW index with the defaults, tuning ef_search first and measuring recall@10 against exact
+      search, including filtered queries.
+
+      I would store everything in PostgreSQL with pgvector: chunks, metadata such as model, language, effective date
+      and access level, and a halfvec column, written in one transaction. Row-level security keeps staff-only
+      bulletins away from the customer role whatever the prompt says, and pgvector 1.0's iterative scans stop
+      filtered queries from coming back short. I would move to a dedicated engine like Qdrant only for hundreds of
+      millions of vectors, heavy combined filters at high query rates, or server-side sparse and dense fusion, and
+      then I would keep it in sync from PostgreSQL through an outbox.
+
+      Codes need their own path. Embeddings blur identifiers: on our price list, vector search answered "BRK-03" with
+      BRK-05, and Hinglish code questions found the right code first only about a quarter of the time. So a router
+      detects codes and part numbers with patterns, normalises spellings like E17, looks them up exactly and pins
+      them; BM25 with a tokeniser that keeps Devanagari words whole covers keywords; vectors cover meaning and other
+      languages; and the lists are fused and reranked.
+
+      To prove it, I keep the labelled set as a regression suite: recall@k per language and per query type, recall
+      against exact search for the index, p95 latency, and a check that runs on every model, prompt or index change.
+  focus: |
+    If the embedding part was weak (prompts, multilingual behaviour, when the metrics agree), redo lesson
+    [4.1](#/learn/m04/l1) and its worked example. If you could not justify the model choice with numbers, revisit the
+    bake-off in [4.2](#/learn/m04/l2). For index trade-offs (ef_search, probes, memory, filters), go back to
+    [4.3](#/learn/m04/l3); for pgvector, Qdrant, RLS and the store decision, [4.4](#/learn/m04/l4); for codes, BM25 and
+    tokenisation, [4.5](#/learn/m04/l5). Then run Lab 4 again and explain its recall and p95 table aloud.

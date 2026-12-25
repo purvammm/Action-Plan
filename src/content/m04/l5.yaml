@@ -1,0 +1,605 @@
+id: m04-l5
+num: "4.5"
+title: Lexical and sparse retrieval
+minutes: 60
+label: High priority
+prereqs: [m04-l1]
+summary: BM25 from first principles, why error codes such as E-17 and part numbers need exact matching, how to tokenise Hindi and Hinglish, PostgreSQL full-text search and its traps for codes, and learned sparse retrieval (SPLADE) as awareness.
+simple: |
+  Lexical search finds the documents that contain the words you typed, and counts rare words for more than common
+  ones. It is old, cheap and exact, and it never mistakes part BRK-03 for BRK-05. Vector search understands
+  paraphrases and other languages but blurs exact identifiers. A production assistant needs both, plus a rule that
+  sends a typed code straight to an exact lookup.
+analogy:
+  text: |
+    The parts counter at the Hadapsar centre has two helpers. One has read every manual and understands "the thing
+    that stops the scooter in the rain", but sometimes hands over BRK-05 when you asked for BRK-03 because the two
+    look alike. The other knows nothing about scooters but finds any catalogue number instantly. You want both behind
+    the counter, and you send anyone who reads out a part number straight to the second.
+  limit: |
+    The second helper only matches the characters you give it: if the catalogue says "E-17" and the customer writes
+    "E17", or a Hindi word is split differently on each side, it finds nothing, and it never says why.
+how: |
+  ### BM25 in one formula
+
+  **BM25** scores a document `d` for a query `q` by adding one term per query word `t`:
+
+  `score(q, d) = Σ IDF(t) × tf(t, d) × (k1 + 1) / (tf(t, d) + k1 × (1 − b + b × |d| / avgdl))`
+
+  - **Term frequency** `tf(t, d)` is how often `t` occurs in `d`. The fraction saturates: with `k1` near 1, the fifth
+    "charging" adds far less than the first. `k1` = 0 makes BM25 binary (present or not); a large `k1` makes it
+    almost linear in `tf`.
+  - **Length normalisation**: `|d|` is the document's length and `avgdl` the average. With `b` = 0.75 a long
+    document needs more occurrences for the same score, because long documents mention everything a little;
+    `b` = 0 switches this off.
+  - **Inverse document frequency** rewards rare words. Lucene, and so Elasticsearch and OpenSearch, uses
+    {{fact:m04.lucene.bm25}}. The `rank-bm25` package used in this course has {{fact:m04.rank_bm25}}, so its scores
+    differ from Lucene's on the same corpus, mostly for common words.
+
+  BM25 needs no training and no vectors: an **inverted index** maps each term to the documents that contain it, so
+  scoring touches only those documents. Scores have no fixed scale; compare them within one query, never across
+  queries or libraries. The second tab computes every part by hand for a six-document corpus and checks the order
+  against `rank-bm25`.
+
+  ### Why codes and part numbers need exact matching
+
+  Pravah's customers type codes: "E-17 aa raha hai", "BRK-03 ka price", a booking ID such as `PRV-PNQ-2027-004512`
+  or a registration such as `MH12ZZ0042`. To an embedding model, `BRK-03` is a few sub-word tokens (lesson
+  [1.1](#/learn/m01/l1)), and contrastive training almost never had to separate it from `BRK-05` (lesson
+  [4.1](#/learn/m04/l1)), so the two vectors are nearly identical and the surrounding words decide the ranking. The
+  first tab measures this on the 58 price-list rows and 40 error codes: the vector model answers "How much does
+  BRK-03 cost?" with BRK-05, "What does E-36 mean?" with E-35, and "dashboard pe E-01 aa raha hai" with E-21,
+  the code whose description is about the dashboard.
+
+  BM25 matches the code token exactly, but it is not a complete fix. When the query carries other words ("Swift
+  Pro", "dashboard", Hinglish fillers), a short document that repeats them can outscore the long document that
+  contains the code once: term saturation and length normalisation at work.
+
+  {{diagram:code-lookup-grid}}
+
+  The reliable fix is a **router** in front of retrieval:
+
+  1. Detect identifiers with patterns built from the catalogue: `E-\d{2}`, `[A-Z]{3}-\d{2}`, booking and vehicle ID
+     formats.
+  2. Normalise the variants customers type (`E17`, `e 17`, `E-17`) to one canonical form, on both the index and the
+     query side.
+  3. Look the code up exactly (`WHERE code = 'E-17'`) and pin that document first, or use it as a filter.
+  4. Run hybrid retrieval, BM25 plus vectors, for the rest of the question, and fuse the rankings (M6).
+
+  An exact match is not an authorisation: a typed booking ID must still belong to the customer who typed it,
+  checked in the tool or the query, never by the model (M11).
+
+  {{diagram:identifier-routing}}
+
+  ### Tokenising Hindi and Hinglish
+
+  Lexical search is only as good as its tokeniser, and the same tokeniser must run on documents and queries.
+
+  - **Devanagari vowel signs are combining marks.** In `बैटरी` the signs `ै` and `ी` belong to Unicode's mark
+    categories, and Python's `\w` does not match marks, so `re.findall(r"\w+", "बैटरी")` returns the fragments
+    `['ब', 'टर']`. Add the Devanagari block to the class, as in `[\w\u0900-\u0963]+` (which keeps the danda `।` out),
+    or use a Unicode-aware tokeniser. Normalise text to NFC first, and strip zero-width characters that PDF
+    extraction leaves behind.
+  - **Stemming Hindi is a trade-off.** PostgreSQL ships {{fact:m04.postgres.fts.hindi}}. The `hindi` configuration
+    stems `पानी` (water) to `पान` (a betel leaf) and `नहीं` to `नह`; the `simple` configuration keeps words whole, which
+    is often safer for short support questions. Measure both.
+  - **Hinglish has no standard spelling.** `karun`, `karoon` and `karu`; `nahi`, `nahin` and `nhi`; `paani` and `pani`.
+    English stemmers leave these words alone and stop-word lists do not know `hai` or `kya`. Character n-grams
+    (PostgreSQL's `pg_trgm`) tolerate spelling variants; a small variant dictionary fixes the frequent ones; and M6
+    rewrites Hinglish queries before retrieval.
+  - **Scripts do not meet.** BM25 cannot match a Devanagari question to an English section: in lesson
+    [4.2](#/learn/m04/l2) its recall@5 on Hindi questions was a fraction of the vector model's. Cross-lingual
+    questions need vectors or translation.
+
+  ### PostgreSQL full-text search
+
+  PostgreSQL has lexical search built in. `to_tsvector(config, text)` turns text into normalised **lexemes** with
+  positions; `websearch_to_tsquery(config, text)` parses what a user typed; `@@` tests a match; a GIN index on a
+  stored `tsvector` column makes it fast; `ts_rank` and `ts_rank_cd` order the matches. Three traps matter for
+  Pravah, and the third tab shows each one:
+
+  - **The parser splits codes.** In this sandbox it turned {{fact:m04.postgres.fts.parser}}. Apply one canonical
+    form for codes before `to_tsvector` and before `websearch_to_tsquery`, or keep codes in their own column with a
+    B-tree index for exact lookup.
+  - **Matching is Boolean.** `websearch_to_tsquery` joins words with AND, so "E-17 water problem" matches nothing
+    when no document contains "problem". Use it for precise filters, or build an OR query and rank.
+  - **Ranking is not BM25.** The ranking functions use {{fact:m04.postgres.fts.rank}}, so a filler word that
+    appears everywhere counts as much as the code. For BM25 inside PostgreSQL you need an extension or a separate
+    search engine; within this course, `rank-bm25` in Python and Qdrant's sparse vectors (lesson 4.4) fill the gap.
+
+  ### Learned sparse retrieval, as awareness
+
+  **SPLADE** is {{fact:m04.splade}}. A document about water ingress can get weight on "rain" or "leak" even when
+  it never uses those words, while exact terms such as codes keep their own weights. The output is a sparse vector,
+  stored as `sparsevec` in pgvector or as a Qdrant sparse vector (no IDF modifier needed, because the weights are
+  learned). The costs: a transformer pass for every document and query, a vocabulary tied to the model's tokeniser,
+  and weaker guarantees for languages the model saw little of. For Pravah, BM25 plus vectors plus the identifier
+  router comes first; consider SPLADE only if hybrid retrieval still misses on measured slices.
+diagrams:
+  - id: identifier-routing
+    title: Route identifiers before searching
+    alt: >-
+      The customer's message goes to an identifier detector. If it finds a known code such as E-17 or BRK-03, an exact
+      lookup in the code table pins that document first. In parallel the message goes to BM25 and to vector search.
+      All three result lists meet in a fusion and reranking step, covered in M6, which produces the final top k.
+    type: flow
+    direction: lr
+    nodes:
+      - {id: msg, label: Message, icon: user, sub: "E-01 aa raha hai"}
+      - {id: detect, label: Find codes, icon: code, sub: "normalise E17"}
+      - {id: exact, label: Exact lookup, icon: sql, sub: "code = 'E-01'"}
+      - {id: bm25, label: BM25, icon: doc, sub: keywords}
+      - {id: vec, label: Vectors, icon: db, sub: meaning}
+      - {id: fuse, label: Fuse, icon: chart, sub: "rerank (M6)"}
+    edges:
+      - {from: msg, to: detect}
+      - {from: detect, to: exact, label: code found}
+      - {from: detect, to: bm25}
+      - {from: detect, to: vec}
+      - {from: exact, to: fuse, label: pinned first}
+      - {from: bm25, to: fuse}
+      - {from: vec, to: fuse}
+  - id: code-lookup-grid
+    title: Share of code queries answered by the right document first
+    alt: >-
+      A heatmap from the worked example. For "How much does code cost?" vector search scores 0.88, BM25 1.00 and exact
+      lookup plus vectors 1.00. For "code price for Swift Pro" the scores are 0.43, 0.64 and 1.00. For "What does code
+      mean?" they are 0.97, 0.65 and 1.00. For the Hinglish "dashboard pe code aa raha hai" they are 0.28, 0.35 and 1.00.
+    type: grid
+    rows: ["How much does {code} cost?", "{code} price for Swift Pro", "What does {code} mean?", "dashboard pe {code} aa raha hai"]
+    cols: [vector, BM25, exact + vector]
+    values:
+      - [0.88, 1.00, 1.00]
+      - [0.43, 0.64, 1.00]
+      - [0.97, 0.65, 1.00]
+      - [0.28, 0.35, 1.00]
+    caption: Top-1 accuracy on 98 codes (worked example)
+example:
+  intro: |
+    Three tabs. The first is the failure this lesson is about: 98 short documents (the 58 rows of the 2026 price
+    table, each with a code such as BRK-03, and the 40 error codes), four query templates filled with every code,
+    and the share of queries whose own document ranks first under vector search with {{model:local.embed}}, BM25
+    from `rank-bm25`, and an exact-match router in front of vector search. It takes about 30 seconds.
+
+    The second computes BM25 by hand for "E-17 charging" over six documents, shows what `k1` and `b` do, and
+    compares the order with `rank-bm25`. The third runs PostgreSQL full-text search on codes, Hindi and Hinglish,
+    including a canonical form for codes in a generated, GIN-indexed `tsvector` column.
+  tabs:
+    - id: codes
+      label: Codes, vectors and BM25
+      lang: python
+      file: codes.py
+      run: python
+      services: [ollama]
+      deterministic: false
+      model: local.embed
+      params: {endpoint: /api/embed, dimensions: 768}
+      timeout: 600
+      code: |
+        import json
+        import re
+
+        import httpx
+        import numpy as np
+        from rank_bm25 import BM25Okapi
+
+        OLLAMA, MODEL = "http://127.0.0.1:11434", "{{model:local.embed}}"
+
+        # 98 short documents: the 58 rows of the price table (service and part codes) and the 40 error codes.
+        docs = []
+        for line in open("data/docs/price-list-2026.md", encoding="utf-8"):
+            m = re.match(r"\| ([A-Z]{3}-\d{2}) \| (.+)", line)
+            if m:
+                docs.append((m.group(1), f"Price list: {m.group(1)} | {m.group(2)}"))
+        for c in map(json.loads, open("data/error-codes.jsonl", encoding="utf-8")):
+            docs.append((c["code"], f"{c['code']} {c['title']}. {c['meaning']}"))
+        ids = [code for code, _ in docs]
+
+
+        def embed(texts, prompt):
+            r = httpx.post(f"{OLLAMA}/api/embed", timeout=600, json={"model": MODEL, "input": [prompt + t for t in texts]})
+            r.raise_for_status()
+            return np.array(r.json()["embeddings"])
+
+
+        D = embed([text for _, text in docs], "title: none | text: ")
+        TOKEN = re.compile(r"[a-z]{1,3}-\d+|[\w\u0900-\u0963]+")          # keeps E-17 and BRK-03 whole
+        bm25 = BM25Okapi([TOKEN.findall(text.lower()) for _, text in docs])
+        CODE = re.compile(r"\b([A-Z]{1,3})[- ]?(\d{2})\b")                   # E-17, E17, BRK 03 ...
+
+
+        def exact_first(query, ranked):
+            """Pin every known code the customer typed to the top, then keep the retriever's order."""
+            found = [f"{a}-{b}" for a, b in CODE.findall(query.upper()) if f"{a}-{b}" in ids]
+            return found + [r for r in ranked if r not in found]
+
+
+        parts = [i for i in ids if not i.startswith("E-")]
+        errors = [i for i in ids if i.startswith("E-")]
+        tests = {"How much does {} cost?": parts, "{} price for Swift Pro": parts,
+                 "What does {} mean?": errors, "dashboard pe {} aa raha hai": errors}
+        print(f"{len(docs)} documents; share of queries whose own code ranks first")
+        print(f"{'query template':<30}{'vector':>8}{'BM25':>8}{'exact + vector':>16}")
+        misses = []
+        for template, gold in tests.items():
+            queries = [template.format(g) for g in gold]
+            S = embed(queries, "task: search result | query: ") @ D.T
+            vec = [[ids[j] for j in np.argsort(-row)] for row in S]
+            lex = [[ids[j] for j in np.argsort(-bm25.get_scores(TOKEN.findall(q.lower())))] for q in queries]
+            hyb = [exact_first(q, v) for q, v in zip(queries, vec)]
+            top1 = lambda ranked: np.mean([r[0] == g for r, g in zip(ranked, gold)])
+            print(f"{template:<30}{top1(vec):>8.2f}{top1(lex):>8.2f}{top1(hyb):>16.2f}")
+            misses += [(q, v[0], l[0]) for q, v, l, g in zip(queries, vec, lex, gold) if v[0] != g][:2]
+        print("\nvector misses (query -> vector top 1 | BM25 top 1):")
+        for q, v, l in misses:
+            print(f"  {q:<34} -> {v:<7} | {l}")
+    - id: bm25-by-hand
+      label: BM25 by hand
+      lang: python
+      file: bm25_by_hand.py
+      run: python
+      deterministic: true
+      timeout: 120
+      code: |
+        import math
+        import re
+        from collections import Counter
+
+        from rank_bm25 import BM25Okapi
+
+        docs = {
+            "d1": "E-17 water ingress detected at the charging port. Stop charging and dry the port.",
+            "d2": "FastCharge takes the Swift Pro battery from 10% to 80% in about 50 minutes of charging.",
+            "d3": "Charging, charging, charging: the portable charger, the charging cable and charging at home.",
+            "d4": "Monsoon care: after riding through water, check the dashboard for E-17 before charging. Wipe the "
+                  "port, close the cover and let the scooter dry under a roof for one hour before you ride again.",
+            "d5": "A periodic service costs 899 rupees and is due every 5,000 km or 6 months.",
+            "d6": "Front brake pads cost 650 rupees for the Swift and 750 rupees for the Swift Pro.",
+        }
+        tokenise = lambda text: re.findall(r"[a-z]{1,3}-\d+|\w+", text.lower())
+        corpus = {name: tokenise(text) for name, text in docs.items()}
+        N, avgdl = len(corpus), sum(map(len, corpus.values())) / len(corpus)
+        query = tokenise("E-17 charging")
+        df = {t: sum(t in doc for doc in corpus.values()) for t in query}
+
+
+        def idf(t):                          # Lucene's form: log(1 + (N - n + 0.5) / (n + 0.5)), never negative
+            return math.log(1 + (N - df[t] + 0.5) / (df[t] + 0.5))
+
+
+        def bm25(doc, k1=1.2, b=0.75):
+            tf, norm = Counter(doc), k1 * (1 - b + b * len(doc) / avgdl)
+            return {t: idf(t) * tf[t] * (k1 + 1) / (tf[t] + norm) if tf[t] else 0.0 for t in query}
+
+
+        print(f"N = {N} documents, avgdl = {avgdl:.1f} tokens, query = {query}")
+        print("document frequency, IDF:", {t: (df[t], round(idf(t), 3)) for t in query})
+        for name, doc in corpus.items():
+            parts = bm25(doc)
+            detail = "   ".join(f"{t} tf {Counter(doc)[t]} -> {p:.3f}" for t, p in parts.items())
+            print(f"{name} ({len(doc):>2} tokens) score {sum(parts.values()):.3f}   {detail}")
+
+        print("\nk1 sets saturation: the 'charging' part of d3 (tf 5) against d2 (tf 1)")
+        for k1 in (0.1, 0.5, 1.2, 3.0, 100.0):
+            d3, d2 = bm25(corpus["d3"], k1=k1)["charging"], bm25(corpus["d2"], k1=k1)["charging"]
+            print(f"  k1 = {k1:<5}  d3 {d3:.3f}  d2 {d2:.3f}  ratio {d3 / d2:.2f}")
+        print("b sets length normalisation: the 'e-17' part of short d1 against long d4")
+        for b in (0.0, 0.75, 1.0):
+            print(f"  b = {b:<4}  d1 {bm25(corpus['d1'], b=b)['e-17']:.3f}  d4 {bm25(corpus['d4'], b=b)['e-17']:.3f}")
+
+        lib = BM25Okapi(list(corpus.values()))        # k1=1.5, b=0.75 and its own IDF with a floor
+        scores = dict(zip(corpus, lib.get_scores(query)))
+        raw = math.log((N - df["charging"] + 0.5) / (df["charging"] + 0.5))
+        print(f"\nrank_bm25 IDF: e-17 {lib.idf['e-17']:.3f}, charging {lib.idf['charging']:.3f} (floored from {raw:.3f})")
+        print("top 4, rank_bm25:", sorted(scores, key=scores.get, reverse=True)[:4],
+              "| by hand:", sorted(corpus, key=lambda d: sum(bm25(corpus[d]).values()), reverse=True)[:4])
+    - id: postgres-fts
+      label: PostgreSQL full-text search
+      lang: sql
+      file: postgres_fts.sql
+      run: sql
+      services: [pg]
+      deterministic: true
+      timeout: 120
+      code: |
+        \set QUIET on
+        \pset footer off
+        \pset tuples_only on
+
+        \echo '1. How the default parser splits codes and IDs (simple configuration)'
+        SELECT format('   %-20s -> %s', t, to_tsvector('simple', t))
+        FROM unnest(ARRAY['E-17', 'E17', 'E 17', 'BRK-03', 'PRV-PNQ-2027-004512', 'MH12ZZ0042']) AS t;
+
+        \echo '2. Configurations on Hindi and on Hinglish'
+        SELECT format('   %-8s %s', cfg, to_tsvector(cfg::regconfig, 'बैटरी चार्ज नहीं हो रही, पोर्ट में पानी'))
+        FROM unnest(ARRAY['simple', 'hindi']) AS cfg;
+        SELECT format('   %-8s %s', cfg, to_tsvector(cfg::regconfig, 'Charging port mein paani, E-17 aa raha hai'))
+        FROM unnest(ARRAY['simple', 'english']) AS cfg;
+
+        CREATE TABLE kb (id text PRIMARY KEY, body text NOT NULL);
+        INSERT INTO kb VALUES
+          ('FAQ-0131', 'How soon must I report code E-17? Within 48 hours of the code first appearing.'),
+          ('FAQ-0390', 'Paani se nikalne ke baad dashboard pe E-17 aa raha hai, kya karun?'),
+          ('E-12',     'E-12 Throttle sensor fault. Power is limited until the throttle reading is plausible.'),
+          ('E-17',     'E-17 Water ingress detected at the charging port or battery connector.'),
+          ('BRK-03',   'BRK-03 Rear brake shoes (set) for the Swift: 450 rupees plus 200 for fitting.');
+        -- One canonical spelling for codes (E17, E 17 and E-17 all become E17), used for indexing and for queries.
+        CREATE FUNCTION canonical_codes(t text) RETURNS text LANGUAGE sql IMMUTABLE
+          RETURN regexp_replace(t, '\m([A-Za-z]{1,3})[- ]?([0-9]{2})\M', '\1\2', 'g');
+        ALTER TABLE kb ADD COLUMN tsv tsvector GENERATED ALWAYS AS (to_tsvector('simple', canonical_codes(body))) STORED;
+        CREATE INDEX kb_tsv ON kb USING gin (tsv);
+
+        \echo '3. A customer types E17 without the hyphen'
+        SELECT format('   raw text:       %s matches %s', websearch_to_tsquery('simple', 'E17'),
+               coalesce((SELECT string_agg(id, ', ') FROM kb
+                         WHERE to_tsvector('simple', body) @@ websearch_to_tsquery('simple', 'E17')), 'nothing'));
+        SELECT format('   canonical form: %s matches %s', websearch_to_tsquery('simple', canonical_codes('E17')),
+               (SELECT string_agg(id, ', ' ORDER BY id) FROM kb
+                WHERE tsv @@ websearch_to_tsquery('simple', canonical_codes('E17'))));
+
+        \echo '4. Every word must match: websearch_to_tsquery joins words with AND'
+        SELECT format('   %s matches %s', q, coalesce((SELECT string_agg(id, ', ') FROM kb WHERE tsv @@ q), 'nothing'))
+        FROM websearch_to_tsquery('simple', canonical_codes('E-17 aa raha hai, kya karun?')) AS q;
+        SELECT format('   %s matches %s', q, coalesce((SELECT string_agg(id, ', ') FROM kb WHERE tsv @@ q), 'nothing'))
+        FROM websearch_to_tsquery('simple', canonical_codes('E-17 water problem')) AS q;
+
+        \echo '5. ts_rank_cd for an OR query: no IDF, so a filler word counts as much as the code'
+        SELECT format('   %-9s %s', id, round(ts_rank_cd(tsv, q)::numeric, 3))
+        FROM kb, to_tsquery('simple', 'e17 | hai | the') AS q WHERE tsv @@ q ORDER BY ts_rank_cd(tsv, q) DESC, id;
+
+        \echo '6. The GIN index serves the match (sequential scans discouraged on this five-row table)'
+        SET enable_seqscan = off;
+        EXPLAIN (COSTS OFF) SELECT id FROM kb WHERE tsv @@ to_tsquery('simple', 'e17');
+  after: |
+    **Codes.** The table is the argument for this lesson. Vector search ranks the right code first for 97% of "What
+    does E-NN mean?" queries, because the question carries little else, but for only 43% of "BRK-03 price for Swift
+    Pro" and 28% of the Hinglish "dashboard pe E-01 aa raha hai": the extra words pull the vector towards documents
+    about Swift Pro prices or about the dashboard, and neighbouring codes look alike (SRV-03 becomes SRV-01, BRK-03
+    becomes BRK-05, E-36 becomes E-35). BM25 is perfect on "How much does BRK-03 cost?" but also stumbles when other
+    words dominate: for the Hinglish template it returns E-21, "Dashboard communication error", whose short
+    description says "dashboard" three times. The exact-match router scores 1.00 on every template. That number is
+    only as good as the code patterns, but it shows where the fix belongs: before retrieval, not inside it.
+
+    **BM25 by hand.** "e-17" occurs in two of six documents and gets IDF 1.03; "charging" occurs in four and gets
+    0.442, so the code is worth more than twice as much per occurrence. d1 wins (1.786) because it is short and has
+    both terms; d4 has both too but is 34 tokens long, so its "e-17" part shrinks from 1.136 to 0.759. d3 repeats
+    "charging" five times and still scores only 0.818: saturation. The `k1` sweep shows the dial, from 1.07 times d2's
+    contribution at `k1` = 0.1 (nearly binary) to 5.5 times at `k1` = 100 (nearly linear); the `b` sweep shows length
+    normalisation switched off at 0 and full at 1. `rank-bm25` gives "charging" a negative raw IDF (−0.588) and floors
+    it to 0.275, yet produces the same order here; on larger corpora the two IDF forms can reorder results.
+
+    **PostgreSQL.** The parser turns `E-17` into `e` and `-17`, `E17` into `e17` and `E 17` into `e` and `17`; the
+    booking ID ends in the negative number `-004512`. The `hindi` configuration over-stems (`पानी` to `पान`), and the
+    English stemmer only touches "charging" in the Hinglish sentence. On raw text, "E17" matches nothing; with the
+    canonical form applied on both sides it finds all three E-17 documents. The AND semantics show next: the full
+    Hinglish question matches only the one FAQ entry that contains every word, and "E-17 water problem" matches
+    nothing. In the ranking, a document that contains only "the" scores half as much as one with the code and "the",
+    and three documents tie at 0.2: no IDF. The last plan uses the GIN index through a bitmap index scan.
+tryit:
+  - id: idf
+    type: numeric
+    prompt: |
+      A corpus has 98 documents and the token `e-28` appears in exactly one of them. What is its IDF with Lucene's
+      formula, `ln(1 + (N − n + 0.5) / (n + 0.5))`? Give two decimal places.
+    answer: 4.19
+    abs_tol: 0.01
+    reveal: |
+      `ln(1 + 97.5 / 1.5) = ln(66) ≈ 4.19`. A token in half the documents gets about `ln 2 ≈ 0.69`, and one in every
+      document about 0.01: the code dominates the score unless other words pile up, as they did in the worked example.
+  - id: router
+    type: choose
+    prompt: |
+      Pilot logs show "dashboard pe E-01 aa raha hai" retrieving E-21 (dashboard communication error) with both vector
+      search and BM25. What is the most reliable fix?
+    options:
+      - text: Detect the code with a pattern, normalise it, look it up exactly and pin that document, then run hybrid retrieval for the rest.
+        why: Correct. Identifiers deserve exact handling; retrieval then supplies the context around them.
+      - text: Raise `ef_search` so the vector index finds E-01.
+        why: The exact search already ranks E-21 first; this is a representation problem, not an index-recall problem.
+      - text: Switch to a larger embedding model.
+        why: It may narrow the gap, but no embedding model guarantees that one digit separates two codes.
+      - text: Tell the model in the system prompt to pay attention to error codes.
+        why: The generator never sees E-01's document if retrieval did not return it.
+    answer: 0
+    reveal: |
+      This is the core of the interview answer on hybrid search: exact identifiers through an exact path, meaning
+      through vectors, keywords through BM25, and fusion on top (M6).
+  - id: bm25-score
+    type: python
+    prompt: |
+      Write `bm25_scores(query_terms, docs, k1=1.2, b=0.75)` that returns one BM25 score per document, using Lucene's
+      IDF `ln(1 + (N − n + 0.5) / (n + 0.5))`. `docs` is a list of token lists and `query_terms` a list of tokens; a
+      term that appears in no document contributes 0.
+    file: bm25_scores.py
+    starter: |
+      import math
+      from collections import Counter
+
+
+      def bm25_scores(query_terms, docs, k1=1.2, b=0.75):
+          """Return a list with one BM25 score per document."""
+          raise NotImplementedError
+    tests: |
+      import math
+
+      docs = [["e-17", "water", "port"], ["charging", "port", "port", "port"], ["brake", "pads"]]
+      s = bm25_scores(["e-17"], docs)
+      assert s[0] > 0 and s[1] == 0 and s[2] == 0
+      s = bm25_scores(["port"], docs)
+      assert s[1] > s[0] > 0          # more occurrences score higher ...
+      assert s[1] < 3 * s[0]          # ... but saturate
+      assert abs(bm25_scores(["e-17"], [["e-17"], ["x"]])[0] - math.log(2)) < 1e-9
+      assert bm25_scores(["missing"], docs) == [0.0, 0.0, 0.0]
+      long_docs = [["e-17"] + ["filler"] * 20, ["e-17", "filler"]]
+      assert bm25_scores(["e-17"], long_docs)[1] > bm25_scores(["e-17"], long_docs)[0]
+      no_norm = bm25_scores(["e-17"], long_docs, b=0)
+      assert abs(no_norm[0] - no_norm[1]) < 1e-12
+    solution: |
+      import math
+      from collections import Counter
+
+
+      def bm25_scores(query_terms, docs, k1=1.2, b=0.75):
+          """Return a list with one BM25 score per document."""
+          n_docs = len(docs)
+          avgdl = sum(len(d) for d in docs) / n_docs
+          df = Counter(t for d in docs for t in set(d))
+          scores = []
+          for d in docs:
+              tf = Counter(d)
+              norm = k1 * (1 - b + b * len(d) / avgdl)
+              score = 0.0
+              for t in query_terms:
+                  if tf[t]:
+                      idf = math.log(1 + (n_docs - df[t] + 0.5) / (df[t] + 0.5))
+                      score += idf * tf[t] * (k1 + 1) / (tf[t] + norm)
+              scores.append(score)
+          return scores
+    reveal: |
+      Count document frequencies once, then score each document. The `(k1 + 1)` factor only rescales scores, so some
+      implementations leave it out without changing any ranking, and the `if tf[t]` guard keeps absent terms at
+      exactly zero.
+  - id: tokenise
+    type: python
+    prompt: |
+      Write `tokenise(text)` for Pravah's lexical index. Lower-case the text; turn codes written as `E-17`, `E17`,
+      `BRK-03` or `brk03` into one canonical token with a hyphen (`e-17`, `brk-03`); keep Devanagari words whole,
+      including their vowel signs, but not the danda `।`; split on everything else. A registration such as
+      `MH12ZZ0042` stays one token.
+    file: tokenise.py
+    starter: |
+      import re
+
+
+      def tokenise(text):
+          """Return the list of search tokens in text."""
+          raise NotImplementedError
+    tests: |
+      assert tokenise("बैटरी चार्ज नहीं हो रही") == ["बैटरी", "चार्ज", "नहीं", "हो", "रही"]
+      assert tokenise("E-17 aa raha hai") == ["e-17", "aa", "raha", "hai"]
+      assert tokenise("e17 ya E-17?") == ["e-17", "ya", "e-17"]
+      assert tokenise("BRK-03 ka price") == ["brk-03", "ka", "price"]
+      assert tokenise("Swift Pro: 28 psi") == ["swift", "pro", "28", "psi"]
+      assert tokenise("MH12ZZ0042 ki booking") == ["mh12zz0042", "ki", "booking"]
+      assert tokenise("स्कूटर रुक गया। E17") == ["स्कूटर", "रुक", "गया", "e-17"]
+    solution: |
+      import re
+
+      CODE = re.compile(r"\b([a-z]{1,3})-?(\d{2})\b")          # e17, e-17, brk03 -> e-17, brk-03
+      TOKEN = re.compile(r"[a-z]{1,3}-\d{2}\b|[\w\u0900-\u0963]+")
+
+
+      def tokenise(text):
+          """Return the list of search tokens in text."""
+          return TOKEN.findall(CODE.sub(r"\1-\2", text.lower()))
+    reveal: |
+      Python's `\w` skips Devanagari vowel signs, so `[\w\u0900-\u0963]` adds the block up to U+0963 and leaves the
+      danda (U+0964) out. The `\b` boundaries stop `MH12ZZ0042` from being cut into a fake code. Use the same function
+      for documents and queries, or codes will not meet.
+mistakes:
+  - mistake: Relying on vector search alone for error codes, part numbers and booking IDs.
+    fix: Detect identifiers with patterns, normalise them and look them up exactly, then add BM25 and vectors for the rest of the question.
+  - mistake: Tokenising Hindi with `\w+`, which cuts words at vowel signs.
+    fix: Add the Devanagari block to the character class (or use a Unicode-aware tokeniser) and normalise to NFC first.
+  - mistake: Normalising codes in documents but not in queries, or the other way round.
+    fix: Put one tokeniser or canonical-form function in a shared module and use it on both sides; test E17, E 17 and E-17.
+  - mistake: Using the `english` text-search configuration for Hinglish and Hindi.
+    fix: Use `simple` (or `hindi` after measuring) for those columns, and keep a separate column per language if stemming helps English.
+  - mistake: Treating `ts_rank` as BM25, or comparing BM25 scores across queries and libraries.
+    fix: PostgreSQL's ranking has no IDF; use a BM25 implementation for ranking, and compare scores only within one query.
+  - mistake: Passing a whole Hinglish question to `websearch_to_tsquery` and getting no rows.
+    fix: It joins words with AND; build an OR query for ranking, or extract the key terms (codes, product words) first.
+production: |
+  Pravah Mitra's retrieval gets three paths before launch: the identifier router (codes, part numbers, booking and
+  vehicle IDs), BM25 over chunks with the shared tokeniser, and vector search with {{model:local.embed}}. M6 fuses them
+  with reciprocal rank fusion and a reranker; this lesson's job is to make each path correct on its own.
+
+  Keep the identifier patterns in code generated from the catalogue (the error-code list and the price table), not
+  hand-written in a prompt, and test them with real spellings from logs: `E17`, `e 17`, `E-17`, `e-l7` with a
+  letter l. Log every query where the router fired but the code was unknown; those are typos, new codes or
+  attempts to probe other customers' bookings.
+
+  BM25 is cheap: an inverted index over Pravah's few thousand chunks fits in memory and scores a query in well under
+  a millisecond, so it costs nothing next to the embedding call. Watch two things instead. **Freshness:** the IDF
+  statistics change as documents are added, so rebuild or update the index with every ingestion run. **Language:**
+  report lexical recall per language slice, because BM25 is strong on English and codes and weak across scripts.
+
+  Security: an exact match on an identifier is a lookup, not a permission. A booking ID typed into the chat must be
+  checked against the logged-in customer inside the tool or the SQL query (M7, M11); the router must never return
+  another customer's record just because the ID matched.
+deeper: |
+  - **Where the formula comes from.** BM25 descends from the Robertson–Spärck Jones probabilistic model: the IDF
+    term is the log-odds of a term appearing in relevant against non-relevant documents with no relevance
+    information, and the 0.5s are smoothing. BM25F extends it to fields (title, body) with separate weights and
+    length normalisation.
+  - **Variants.** BM25+ adds a small constant so long documents never score below a short document that lacks the
+    term; BM25L adjusts length normalisation. `rank-bm25` implements both. The differences matter less than the
+    tokeniser.
+  - **Fuzzy matching.** `pg_trgm` scores strings by shared three-character sequences, so "karoon" and "karun", or
+    "E-l7" and "E-17", still overlap; use it for spelling tolerance on short fields, not as a ranking model.
+  - **Zero-shot strength.** The BEIR benchmark found {{fact:m04.beir}}, one reason hybrid search is the default in
+    production.
+  - **Learned sparse in practice.** SPLADE-style vectors usually have a few hundred non-zero entries per document;
+    pgvector indexes `sparsevec` with HNSW up to 1,000 non-zero elements, so check the length of your vectors first.
+interview:
+  answer: |
+    Embedding models learn meaning from training pairs, and almost none of those pairs teach that E-28 and E-29, or
+    BRK-03 and BRK-05, are different things, so their vectors are nearly identical and the surrounding words decide
+    the ranking. On our price list, vector search answered "How much does BRK-03 cost?" with BRK-05. BM25 matches
+    the exact token and weights rare codes highly, but extra words can still outscore a code. So I detect
+    identifiers with patterns, normalise spellings like E17, look them up exactly and pin them, and run hybrid
+    retrieval, BM25 plus vectors fused with reciprocal rank fusion, for the rest of the question, measured per
+    language slice.
+  followups:
+    - q: Why not just raise the BM25 weight in the fusion?
+      a: Weights help on average but do not guarantee an exact identifier wins, and they hurt paraphrased and Hindi queries; an exact path for identifiers plus balanced fusion fixes codes without breaking semantic search.
+    - q: How does BM25 handle Hindi and Hinglish?
+      a: Only as well as its tokeniser. Devanagari needs a tokeniser that keeps vowel signs, Hinglish needs spelling normalisation or character n-grams, and BM25 cannot cross scripts at all, so Hindi questions against English documents need vectors or translation.
+recall:
+  line: BM25 is IDF times saturated, length-normalised term frequency; route identifiers to an exact lookup, tokenise Devanagari carefully, and combine lexical and vector retrieval.
+  cards:
+    - front: Write the BM25 term score and name its three ingredients.
+      back: "IDF(t) × tf × (k1 + 1) / (tf + k1 × (1 − b + b × |d| / avgdl)): inverse document frequency, saturating term frequency (k1) and length normalisation (b)."
+    - front: Why does vector search confuse BRK-03 with BRK-05 or E-36 with E-35?
+      back: Training pairs rarely require separating identifiers that differ by one character, so their vectors are nearly identical and surrounding words decide the ranking.
+    - front: What does PostgreSQL's default parser do to "E-17", and how do you fix it?
+      back: It splits it into the word "e" and the signed integer "-17" (while "E17" stays "e17"). Apply one canonical form to documents and queries, or keep codes in their own column.
+    - front: Why does `re.findall(r"\w+", "बैटरी")` break the word?
+      back: Devanagari vowel signs are combining marks, which `\w` does not match; add the Devanagari block (U+0900 to U+0963) to the class.
+quick:
+  - id: m04-l5-k1
+    type: single
+    q: In BM25, what does the parameter `b` control?
+    options:
+      - text: How strongly document length normalises term frequency
+        why: Correct. b = 0 ignores length; b = 1 normalises fully; 0.75 is the usual default.
+      - text: How quickly repeated occurrences of a term saturate
+        why: That is k1.
+      - text: The base of the logarithm in IDF
+        why: The base only rescales scores; b is the length-normalisation weight.
+    answer: 0
+  - id: m04-l5-k2
+    type: multi
+    q: Which statements about PostgreSQL full-text search are true? (Choose all that apply.)
+    options:
+      - text: The default parser splits "E-17" into "e" and the signed integer "-17".
+        why: Correct. The worked example shows it, and "E17" becomes a different token.
+      - text: "`ts_rank` and `ts_rank_cd` use no corpus-wide statistics such as IDF."
+        why: Correct. The documentation says the ranking functions use no global information.
+      - text: "`websearch_to_tsquery` returns rows that match any of the words."
+        why: It joins words with AND, so every word must be present.
+      - text: A GIN index on a stored tsvector column speeds up `@@` matches.
+        why: Correct. The last plan in the worked example uses it.
+    answer: [0, 1, 3]
+  - id: m04-l5-k3
+    type: short
+    q: Name the learned sparse retrieval model that predicts weights for vocabulary terms, including expansion terms absent from the text.
+    accept: [splade, "splade v2", "splade++"]
+    why: SPLADE learns sparse term weights with a sparsity regulariser, so its vectors work with inverted indexes.
+refs:
+  - title: Lucene BM25Similarity (defaults and IDF)
+    url: https://lucene.apache.org/core/10_0_0/core/org/apache/lucene/search/similarities/BM25Similarity.html
+  - title: PostgreSQL documentation, Controlling Text Search (parsing queries and ranking)
+    url: https://www.postgresql.org/docs/current/textsearch-controls.html
+  - title: "Formal et al., SPLADE: Sparse Lexical and Expansion Model for First Stage Ranking"
+    url: https://arxiv.org/abs/2107.05720
