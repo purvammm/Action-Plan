@@ -612,7 +612,7 @@ function checkPlaceholders() {
 function checkSpelling() {
   // British/Indian English in prose. Proper names (AWS Organizations, Cost Optimization Hub, Compute Optimizer, exam domain titles) are allowed.
   const AMERICAN = /\b(optimiz(e|es|ed|ing|ation|ations)|behavior(s|al)?|analyz(e|es|ed|ing)|favorite|labeled|labeling|modeling|modeled|catalog(?!ue)|initializ(e|ed|es|ing)|centralized|prioritiz(e|ed|es|ing)|summariz(e|ed|es|ing)|utiliz(e|ed|es|ing|ation)|minimiz(e|ed|es|ing)|maximiz(e|ed|es|ing)|categoriz(e|ed)|customiz(e|ed|able)|authoriz(e|ed|ation|er|ers)|organiz(e|ed|ing)|recogniz(e|ed)|standardiz(e|ed)|serializ(e|ed|ation)|license(d)? to|defense|offense|practicing|practiced)\b/i;
-  const ALLOW = /(AWS Organizations|Cost Optimization Hub|Compute Optimizer|Cost-Optimized|Optimized for|Lambda authorizer|JWT authorizer|authorizer(s)?\b|Authorization header|OAuth|authorization code|Design Cost-Optimized|optimized-|catalog-service|catalogue)/i;
+  const ALLOW = /(Service Authorization Reference|encoded authorization message|DecodeAuthorizationMessage|decode-authorization-message|price-capacity-optimized|capacity-optimized|lowest-price|Authorization:|Authorization header|Retry behavior|AWS Organizations|Cost Optimization Hub|Compute Optimizer|Cost-Optimized|Optimized for|Lambda authorizer|JWT authorizer|authorizer(s)?\b|Authorization header|OAuth|authorization code|Design Cost-Optimized|optimized-|catalog-service|catalogue)/i;
   walk(C, (obj, trail) => {
     if (['outputs', 'labFiles', 'facts'].includes(trail[0])) return;
     for (const [k, v] of Object.entries(obj)) {
