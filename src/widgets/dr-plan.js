@@ -146,7 +146,7 @@
   function storeRpo(id, q) {
     switch (id) {
       case 's3': return q.rtc
-        ? { min: 15, max: 15 * MIN, why: 'S3 RTC replicates most new objects in seconds and 99.99% of them within 15 minutes, backed by an SLA.', src: 's3repl' }
+        ? { min: 15, max: 15 * MIN, why: 'S3 RTC replicates most new objects in seconds and 99.9% of them within 15 minutes (the figure on the RTC page and in its SLA).', src: 's3repl' }
         : { min: MIN, max: 3 * HOUR, estimate: true, why: 'Without RTC replication has no time commitment: the majority of objects replicate within 15 minutes, but large objects can take several hours.', src: 's3trouble' };
       case 'ddb-global': return { min: 1, max: MIN, estimate: true, why: 'A global table (MREC) copies each change to the other replicas typically within a second or less; the RPO is the replication delay at the moment of failure (watch the ReplicationLatency metric).', src: 'ddbMrec' };
       case 'aurora-global': return { min: 1, max: MIN, estimate: true, why: 'Aurora Global Database replicates with a typical lag under a second, and its RPO is typically measured in seconds; Aurora PostgreSQL can enforce an upper bound with the rds.global_db_rpo parameter.', src: 'aurora' };
@@ -393,7 +393,7 @@
     if (aa && m.stores['aurora-global']) warnings.push('Aurora Global Database has one writer Region: writes from ' + REGIONS.recovery.code + ' are forwarded to it, and wait for a failover if that Region is lost.');
     if (m.entry === 'cloudfront') warnings.push('CloudFront fails over only GET, HEAD and OPTIONS requests. The storefront fails over by itself; POST /orders needs Route 53 failover or an ARC routing control in front of the API.');
     if (m.decision === 'auto' && !aa) notes.push('Automatic failover reacts in seconds but also to false alarms; the whitepaper advises caution and a manually initiated, automated runbook.');
-    if (m.stores.s3 && !m.stores.s3.rtc && rpo.target > 0 && rpo.target < 3 * HOUR) notes.push('S3 replication without RTC has no time commitment. Turn on RTC (99.99% of new objects within 15 minutes, with an SLA) if objects need a bounded RPO.');
+    if (m.stores.s3 && !m.stores.s3.rtc && rpo.target > 0 && rpo.target < 3 * HOUR) notes.push('S3 replication without RTC has no time commitment. Turn on RTC (99.9% of new objects within 15 minutes, with an SLA) if objects need a bounded RPO.');
     if (m.stores['ddb-global'] && rpo.target > 0 && rpo.target <= MIN) notes.push('For an RPO of zero, DynamoDB multi-Region strong consistency (MRSC) replicates each write before acknowledging it, but it needs exactly three Regions from a list of 15 that includes ' + REGIONS.primary.code + ' and not ' + REGIONS.recovery.code + '.');
     if (c.type === 'lambda' && (st === 'pilot-light' || st === 'warm-standby')) notes.push('Lambda costs nothing while idle, so a pilot light and a warm standby cost the same for compute; the difference is whether the functions are deployed, configured and tested.');
     if (rto.biggest === 'decide') notes.push('The human decision is the largest step: rehearse it, agree the trigger in advance and keep the runbook to one command.');

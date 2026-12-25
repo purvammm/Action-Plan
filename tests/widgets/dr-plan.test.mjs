@@ -109,7 +109,7 @@ test('documented replication facts drive the RPO estimates', () => {
   const one = (id, q) => D.plan({ strategy: 'pilot-light', stores: { [id]: q || {} }, compute: { type: 'lambda' }, entry: 'route53' }, PRICES).rpo;
   const rtc = one('s3', { rtc: true });
   assert.equal(rtc.max, 15 * MIN);
-  assert.match(rtc.by[0].why, /99\.99% of them within 15 minutes/);
+  assert.match(rtc.by[0].why, /99\.9% of them within 15 minutes/);
   const noRtc = one('s3', { rtc: false });
   assert.ok(noRtc.max > 15 * MIN && noRtc.by[0].estimate, 'no time commitment without RTC');
   assert.match(noRtc.by[0].why, /majority of objects replicate within 15 minutes/);
