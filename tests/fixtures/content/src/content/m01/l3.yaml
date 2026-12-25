@@ -1,0 +1,176 @@
+id: m01-l3
+num: "1.3"
+kind: walkthrough
+title: "Design walkthrough: a link shortener (SangamLink)"
+minutes: 60
+label: Core
+prereqs: [m01-l1, m01-l2]
+assist: worked
+prompt: |
+  Design a link shortener for SangamLink: one million daily users, ten opens per user a day.
+simple: |
+  Store each long link under a short code and redirect anyone who opens the code.
+analogy:
+  text: |
+    A cloakroom gives you a token and hands back your coat when you return it.
+  limit: |
+    A cloakroom token is used once; a short link is opened many times by many people.
+design:
+  requirements: |
+    Create a short link, open it, and count clicks. Availability 99.9%, p99 redirect under 50 ms.
+  estimates:
+    preset: fixture-link
+    expect: { peakReadQps: 347.2, servers: 2, storageYear1: 71175000000 }
+    discussion: |
+      About 347 reads a second at the peak and 71 GB in the first year: one cache in front of one database.
+
+      {{widget:estimator preset=fixture-link}}
+  api: |
+    `POST /links` returns a code; `GET /{code}` answers 302 with the long URL.
+  data: |
+    Table `links (code primary key, url, created_at)`; reads look up by code.
+  diagram: m01-l3-hld
+  flow: |
+    The phone opens the code, the service reads Valkey, falls back to PostgreSQL and redirects.
+  deepdives:
+    - title: "Short codes"
+      body: |
+        A counter encoded in base62 gives seven characters for 3.5 trillion links.
+    - title: "Caching hot links"
+      body: |
+        Cache-aside with a one-day TTL keeps the hot links in memory.
+  failures: |
+    If Valkey fails, reads go to PostgreSQL at 347 QPS, which one primary handles.
+  tradeoffs: |
+    302 keeps click counts accurate; 301 lets browsers cache the redirect and hides clicks.
+  levels:
+    sde1: |
+      A working API and table with prompting.
+    sde2: |
+      Numbers that choose the cache, and the 301 versus 302 trade-off.
+    senior: |
+      Cost, abuse protection and a second region with its recovery time.
+  rubric:
+    requirements: { two: "Lists features without targets", four: "States p99 and availability targets" }
+    estimation: { two: "Guesses the rate", four: "Derives 347 QPS and 71 GB" }
+    api: { two: "One endpoint", four: "Both endpoints with status codes" }
+    hld: { two: "Boxes without data flow", four: "Cache and database on the read path" }
+    deepdives: { two: "Names short codes", four: "Explains base62 capacity" }
+    tradeoffs: { two: "One option", four: "Compares 301 and 302 on clicks" }
+    reliability: { two: "Mentions replicas", four: "Explains cache failure load" }
+    communication: { two: "Follows prompts", four: "Drives and summarises" }
+example:
+  sde2: |
+    A strong SDE-2 answer derives the numbers, draws cache and database, and picks 302 for analytics.
+  senior: |
+    A senior answer adds abuse limits, the cost per month and a recovery plan for a region outage.
+tryit:
+  - id: t1
+    type: design
+    prompt: |
+      Design SangamLink on the canvas in 25 minutes.
+    minutes: 25
+    checklist:
+      - "Numbers for reads and storage"
+      - "A cache on the read path"
+    model: |
+      One stateless service, Valkey for hot links, PostgreSQL for all links, 302 redirects.
+  - id: t2
+    type: single
+    q: "Which redirect keeps click counts accurate?"
+    options:
+      - { text: "302", correct: true, why: "Browsers ask again each time, so every click reaches the service." }
+      - { text: "301", why: "Browsers cache it and skip the service." }
+mistakes:
+  - mistake: "Hashing the URL without collision checks"
+    fix: |
+      Check for an existing code or use a counter.
+  - mistake: "Caching without a TTL"
+    fix: |
+      Give entries a TTL so deleted links expire.
+  - mistake: "Choosing 301 when clicks matter"
+    fix: |
+      Use 302 when the product needs click analytics.
+production: |
+  Teams rate-limit link creation to stop spam and scan targets for malware.
+deeper: |
+  Pre-allocated code ranges let several servers create codes without coordination.
+interview:
+  answer: |
+    I would start with requirements: create a short link, open it fast and count clicks, with a p99 under 50
+    milliseconds and three nines of availability. The numbers come next. One million daily users opening ten
+    links each is ten million reads a day, about 116 a second on average and about 347 at the peak, with a
+    hundred reads for every write. Storage is about 71 gigabytes in the first year once I add index overhead
+    and three replicas, so storage does not drive the design; the read rate does.
+
+    The API has two calls. A POST creates a link and returns a seven-character code, and a GET on the code
+    answers with a 302 so that every click reaches us and we can count it. The data model is one table keyed
+    by the code, which matches the only access pattern, a lookup by code.
+
+    The high-level design is a stateless redirect service behind a load balancer, with Valkey in front of
+    PostgreSQL. Hot links stay in the cache with a one-day time to live, and a cache miss reads the primary.
+
+    For the deep dives, I would explain the short codes first: a counter encoded in base62 gives seven
+    characters for about three and a half trillion links, with no collisions to check. Then caching: cache-aside
+    keeps the hot links in memory, and if Valkey fails the database still serves 347 reads a second.
+
+    The trade-offs I would call out are 302 against 301, which trades browser caching for accurate clicks,
+    and a single region, which keeps the design simple at this scale. To go further I would add rate limits
+    on link creation, malware scanning of target URLs, and a second region with a stated recovery time and
+    recovery point. I would close by checking the numbers against the targets and summarising each choice
+    in one sentence so the interviewer can pick the next deep dive, and by saying which part I would
+    measure first: the cache hit ratio, because it decides how much load reaches the database during the
+    evening peak and whether one primary is still enough when traffic doubles.
+  followups:
+    - q: "What changes at ten times the traffic?"
+      a: |
+        More cache memory and read replicas; the service stays stateless.
+    - q: "How do you stop abuse?"
+      a: |
+        Rate-limit creation per user and scan target URLs.
+recall:
+  line: "Counter plus base62, cache-aside, 302 for click counts."
+  cards:
+    - front: "Why 302 for a shortener?"
+      back: "Every click reaches the service, so clicks can be counted."
+    - front: "Seven base62 characters give how many codes?"
+      back: "About 3.5 trillion"
+quick:
+  - id: q1
+    type: single
+    q: "Which store holds the hot links?"
+    options:
+      - { text: "Valkey", correct: true, why: "An in-memory cache in front of the database." }
+      - { text: "Object storage", why: "Too slow for a redirect path." }
+  - id: q2
+    type: text
+    q: "Which encoding turns a counter into a short code?"
+    accept: ["base62", "base 62"]
+    why: |
+      Base62 uses digits and both letter cases.
+  - id: q3
+    type: number
+    q: "Peak reads a second for SangamLink in this walkthrough?"
+    answer: 347
+    tolerance: { rel: 0.1 }
+    unit: "reads a second"
+    why: |
+      116 average × 3.
+references:
+  - { title: "RFC 9110: HTTP Semantics", url: "https://www.rfc-editor.org/rfc/rfc9110", publisher: "IETF" }
+diagrams:
+  - id: m01-l3-hld
+    kind: arch
+    title: "SangamLink high-level design"
+    alt: "A phone calls the redirect service through a load balancer; the service reads Valkey first and PostgreSQL on a miss."
+    nodes:
+      - { id: phone, type: client, label: "Phone", at: [0, 0] }
+      - { id: lb, type: lb, label: "Load balancer", at: [1, 0] }
+      - { id: api, type: service, label: "Redirect service", at: [2, 0] }
+      - { id: cache, type: cache, label: "Valkey", at: [3, 0] }
+      - { id: db, type: db, label: "PostgreSQL", at: [3, 1] }
+    edges:
+      - { from: phone, to: lb, label: "GET /aZ3k9" }
+      - { from: lb, to: api }
+      - { from: api, to: cache, label: "347 QPS" }
+      - { from: api, to: db, label: "miss" }

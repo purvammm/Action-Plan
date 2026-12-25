@@ -13,7 +13,7 @@ Run `node tools/validate.mjs --only <id-or-path>` while you write; it must repor
 - **Honest labels:** anything not executed is "Illustrative (not run)"; simulators say "Simulated"; checks the learner does by hand say "Self-checked".
 - **Scenario:** use SangamOne (`docs/SCENARIO.md`): its products, users (Kavya, Arjun, Farhan, Lena), ids (`SGM-PAY-2027-000042`) and the reserved `sangam.example` domain for every URL and e-mail. Never describe a real organisation's internal architecture. Public figures (NPCI volumes, rail booking capacity, streaming peaks) appear only as dated calibration numbers with their source, taken from `src/content/facts.yaml`.
 - **Original writing.** Do not copy text from books, courses, blogs or problem sites. Link to official documentation and papers.
-- **No placeholders:** never write TODO, TBD, lorem ipsum, "coming soon", "FIXME" or stub sections. The validator fails on them.
+- **No placeholders:** never write TODO, TBD, lorem ipsum, "coming soon", "FIXME" or stub sections. The validator fails on them, and on the word "placeholder" itself in prose (write "bind parameter" for SQL `?`/`$1`, "template variable", "stand-in" and so on).
 - **Interview voice:** "Say this in the interview" answers are spoken English, first person, 30–45 seconds (about 80–120 words; walkthrough summaries are 3 minutes, about 350–450 words).
 
 ## 2. Files and ids
@@ -282,6 +282,7 @@ example:
 ```
 
 - A tab is either runnable (`run`) or `status: illustrative`, or plain configuration that is exercised by a runnable tab (`status: config`, with `usedBy: <tabId>`).
+- Runner options: `run.file` names the file an inline `code:` block is written to before running (for example `run: { file: "Demo.java", cmd: "java Demo.java" }`); `run.expectExit` (and `commands[].expectExit`) declares a non-zero exit code that is expected (for example a program that demonstrates a failure); `run.cwd` is resolved relative to the copied example folder, then the source file's folder, then the repository root (only folders under `examples/` and `labs/` may be used); `compare` defaults to `exact`. The recording hash covers every file in the copied folder except `*.md`, so editing a helper file makes the recording stale.
 - `node tools/run-examples.mjs --only m04-l7` runs the page's examples and records `generated/examples/m04-l7.json` (`{ tabId: { output, exitCode, ms, ranAt, sha } }`). The build shows the recorded output; the validator fails if a runnable tab has no recording or its source changed since (`sha`).
 - Services (`needs`): the runner starts the sandbox's PostgreSQL 19, Valkey 9, Kafka 4.4 and HAProxy (docs/ENV.md) and passes `PGHOST`, `PGPORT`, `PGUSER`, `PGDATABASE` (a fresh database per example), `VALKEY_HOST`, `VALKEY_PORT` (database flushed first), `KAFKA_BOOTSTRAP`. Examples must read these variables (with the course defaults `localhost:5432`, `localhost:6379`, `localhost:9092` as fallbacks), so the same file works on the learner's machine with Docker Compose.
 - `console` tabs show each command with its recorded output in a terminal block. Commands that need network may only talk to public endpoints the course names (example.com, cloudflare.com, the documentation sites) with a handful of requests; never scan or load-test anything.

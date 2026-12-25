@@ -8,6 +8,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import crypto from 'node:crypto';
+import { pathToFileURL } from 'node:url';
 import { loadContent, ROOT } from './lib/content.mjs';
 
 const args = process.argv.slice(2);
@@ -31,16 +32,16 @@ function walk(dir, ext) {
   return out;
 }
 
-const { course, issues } = loadContent({ dev });
+const loaded = loadContent({ dev });
+const { course, issues } = loaded;
 
-// Validation (tools/validate.mjs exports validate({ course, raw, ... }) → issues)
+// Validation (tools/validate.mjs exports validate(loaded, { dev }) → issues; it does not modify `loaded`)
 let allIssues = [...issues];
 const validatorPath = path.join(ROOT, 'tools', 'validate.mjs');
 if (fs.existsSync(validatorPath)) {
   try {
-    const mod = await import(validatorPath + '?t=' + Date.now());
+    const mod = await import(pathToFileURL(validatorPath).href + '?t=' + Date.now());
     if (typeof mod.validate === 'function') {
-      const loaded = loadContent({ dev });
       allIssues = await mod.validate(loaded, { dev });
     }
   } catch (e) {
@@ -49,7 +50,7 @@ if (fs.existsSync(validatorPath)) {
 }
 const errors = allIssues.filter((i) => i.level === 'error');
 const warnings = allIssues.filter((i) => i.level !== 'error');
-const show = (i) => `  ${i.level === 'error' ? 'ERROR' : 'warn '} ${i.file || ''}${i.file ? ': ' : ''}${i.msg}`;
+const show = (i) => `  ${i.level === 'error' ? 'ERROR' : 'warn '} ${i.file || ''}${i.file ? ': ' : ''}${i.id ? `[${i.id}] ` : ''}${i.msg}`;
 if (errors.length && !dev) {
   console.error(`Validation failed with ${errors.length} error(s):`);
   errors.slice(0, 200).forEach((i) => console.error(show(i)));

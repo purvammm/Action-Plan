@@ -108,7 +108,9 @@ export function createMarkdown(ctx = {}) {
     const lines = String(text).replace(/\s+$/, '').split('\n');
     const out = [];
     for (const line of lines) {
-      const m = /^(\$|PS>|PS [^>]*>|#)\s(.*)$/.exec(line);
+      // Command lines start with `$ ` (AUTHORING §7) or a PowerShell prompt. `# ` lines are output
+      // (shell comments, Prometheus `# HELP` lines), not a root prompt.
+      const m = /^(\$|PS>|PS [^>]*>)\s(.*)$/.exec(line);
       if (m) out.push(`<span class="t-line"><span class="t-prompt">${esc(m[1])} </span><span class="t-cmd">${esc(m[2])}</span></span>`);
       else out.push(`<span class="t-out">${esc(line)}</span>`);
     }
@@ -138,29 +140,50 @@ export function createMarkdown(ctx = {}) {
   }
 
   // Block-level embeds on their own line become placeholders the app hydrates.
+  // Every inserted HTML block is surrounded by blank lines: a CommonMark HTML block runs until the next
+  // blank line, so without them the Markdown that follows (up to a blank line) would be emitted as raw text.
+  // Lines inside fenced code blocks are left alone, so a fence can show embed syntax literally.
   function preprocess(src) {
-    let s = String(src ?? '');
-    // ::: rev-hide … ::: (revision mode) and ::: rev-only … :::
-    s = s.replace(/^:::\s*(rev-hide|rev-only)\s*\n([\s\S]*?)\n:::\s*$/gm, (_, cls, body) =>
-      `<div class="${cls}">\n\n${body}\n\n</div>`);
-    s = s.replace(/^[ \t]*\{\{diagram:([\w-]+)\}\}[ \t]*$/gm, (_, id) => {
-      refs.diagrams.add(id);
-      return `<div class="sd-embed sd-diagram" data-diagram="${esc(id)}"></div>`;
-    });
-    s = s.replace(/^[ \t]*\{\{widget:([\w-]+)([^}]*)\}\}[ \t]*$/gm, (_, name, rest) => {
-      const config = parseConfig(rest || '');
-      refs.widgets.push({ name, config });
-      return `<div class="sd-embed sd-widget" data-widget="${esc(name)}" data-config="${esc(JSON.stringify(config))}"></div>`;
-    });
-    return s;
+    const lines = String(src ?? '').split('\n');
+    const out = [];
+    let fence = null;        // the open fence marker (``` or ~~~, with its length) while inside a code block
+    let openDivs = 0;        // ::: rev-hide / rev-only blocks currently open
+    for (const line of lines) {
+      const f = /^[ \t]*(`{3,}|~{3,})/.exec(line);
+      if (fence) {
+        if (f && f[1][0] === fence[0] && f[1].length >= fence.length && /^[ \t]*[`~]+[ \t]*$/.test(line)) fence = null;
+        out.push(line);
+        continue;
+      }
+      if (f) { fence = f[1]; out.push(line); continue; }
+      let m;
+      if ((m = /^([ \t]*):::[ \t]*(rev-hide|rev-only)[ \t]*$/.exec(line))) {
+        openDivs++;
+        out.push('', `${m[1]}<div class="${m[2]}">`, '');
+      } else if (openDivs && (m = /^([ \t]*):::[ \t]*$/.exec(line))) {
+        openDivs--;
+        out.push('', `${m[1]}</div>`, '');
+      } else if ((m = /^([ \t]*)\{\{diagram:([\w-]+)\}\}[ \t]*$/.exec(line))) {
+        // Keep the indentation so an embed inside a list item stays in that item.
+        refs.diagrams.add(m[2]);
+        out.push('', `${m[1]}<div class="sd-embed sd-diagram" data-diagram="${esc(m[2])}"></div>`, '');
+      } else if ((m = /^([ \t]*)\{\{widget:([\w-]+)([^}]*)\}\}[ \t]*$/.exec(line))) {
+        const config = parseConfig(m[3] || '');
+        refs.widgets.push({ name: m[2], config });
+        out.push('', `${m[1]}<div class="sd-embed sd-widget" data-widget="${esc(m[2])}" data-config="${esc(JSON.stringify(config))}"></div>`, '');
+      } else out.push(line);
+    }
+    // An unclosed ::: block is closed at the end of the field (the validator reports it).
+    while (openDivs-- > 0) out.push('', '</div>', '');
+    return out.join('\n');
   }
 
-  // Inline embeds (facts, lesson links, terms) are resolved at build time.
+  // Inline embeds (facts, lesson links, terms) are resolved at build time, outside <pre> and <code>.
   function inlineEmbeds(html) {
-    return html
+    return String(html).split(/(<pre[\s>][\s\S]*?<\/pre>|<code[\s>][\s\S]*?<\/code>)/).map((part, i) => (i % 2 ? part : part
       .replace(/\{\{fact:([\w-]+)\}\}/g, (_, id) => factText(id))
       .replace(/\{\{lesson:([\w-]+)\}\}/g, (_, id) => lessonLink(id))
-      .replace(/\{\{term:([\w-]+)\}\}/g, (_, id) => termLink(id));
+      .replace(/\{\{term:([\w-]+)\}\}/g, (_, id) => termLink(id)))).join('');
   }
 
   return {
