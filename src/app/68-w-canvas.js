@@ -488,6 +488,8 @@
       const info = SD.sessions && SD.sessions.lessonInfo ? SD.sessions.lessonInfo(m[1]) : null;
       return { label: info ? `Lesson ${info.num} ${info.title}` : m[1], href: SD.quiz && SD.quiz.routeFor ? SD.quiz.routeFor(quizId) : `#/learn/${m[1].slice(0, 3)}/${m[1]}` };
     }
+    const lb = /^(m\d\d-lab)/.exec(quizId);
+    if (lb) return { label: (C().labs && C().labs[lb[1]] && C().labs[lb[1]].title) || 'Lab', href: `#/lab/${lb[1]}` };
     const r = /^(m\d\d-review)/.exec(quizId);
     if (r) return { label: (C().reviews && C().reviews[r[1]] && C().reviews[r[1]].title) || 'Review', href: `#/review/${r[1]}` };
     const k = /^(m\d\d-checkpoint)/.exec(quizId);
@@ -515,6 +517,11 @@
     if (m) {
       const mod = (C().modules || []).find((x) => x.id === m[1]);
       return mod ? fromQ(findQ(mod.quiz), mod.title) : null;
+    }
+    m = /^(m\d\d-lab)/.exec(quizId);
+    if (m) {
+      const lab = C().labs && C().labs[m[1]];
+      return lab ? fromQ(findQ(lab.tryit), lab.title) : null;
     }
     m = /^(m\d\d-review)/.exec(quizId);
     if (m) {

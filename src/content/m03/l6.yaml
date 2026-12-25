@@ -1,0 +1,674 @@
+id: m03-l6
+num: "3.6"
+kind: walkthrough
+title: "Design walkthrough: a live leaderboard for a fantasy-cricket contest"
+minutes: 60
+label: Core
+prereqs: [m03-l4, m03-l5]
+topics: [leaderboards, sorted-sets, fan-out, ranking, caching]
+assist: worked
+notesPrompt: "Write the fan-out number for one ball and the two choices it forced. Then write how your design ranks two entries with equal points, and which command gives the rank."
+
+prompt: |
+  "SangamOne Fantasy runs a free contest for the T20 final between the Mumbai Mavericks and the Bengaluru Blasters. **2 million players** each pick 11 of the 22 cricketers before the match starts, with a captain who earns double points and a vice-captain who earns one and a half times. Points change on **every ball**. During the match, players want their own rank, the top 100 and the people just above and below them, live. After the match, the final standings decide the badges. Design the leaderboard."
+
+simple: |
+  A fantasy leaderboard ranks 2 million teams by points while a cricket match is being played. Every ball changes the points of one or two cricketers, and with them the score of every team that picked those cricketers, often more than a million teams at once. The design has to absorb that burst within seconds, answer "what is my rank?" for anyone at any moment, treat equal scores fairly, and produce exact final standings when the match ends.
+
+analogy:
+  text: |
+    A board-exam merit list. The school sorts every student by marks, students with equal marks share a rank, and the printed list shows them in roll-number order. The top of the list goes up on the notice board for everyone; every other student looks for their own line.
+  limit: |
+    A merit list is computed once, after the marks are final, while a live leaderboard changes for over a million teams on every ball and two million people keep asking for their line as it changes.
+
+design:
+  requirements: |
+    **In scope (v1).** The final's free contest: 2 million entries, locked when the match starts (no new entries or team changes after that). After every ball, each entry has its points, its **rank** (shared by equal points), its **position** in the list, the five entries above and below it, and the top 100. A "My contests" card shows the rank in every contest a player joined. Corrections from the official scorer (a "four" that was really four leg-byes) reach every rank within a minute. After the match: final standings computed from the official scorecard, badges for every entry ranked in the top 100 and the top 1%, and the standings kept for the season table.
+
+    **Non-goals (v1).** Building teams and the rush before the deadline (the contest service, a separate design). Money: entry is free and the prizes are badges, because India's Promotion and Regulation of Online Gaming Act, 2025 bans online money games and its Rules have applied since 1 May 2026 ([PIB, Release ID 288150](https://www.pib.gov.in/newsite/archiveContent.aspx?lang=2&reg=48&relid=288150), checked 25 December 2026). Private leagues among friends (the timed exercise adds them), chat and predictions.
+
+    **Journeys.** Arjun in Bengaluru watches the final on SangamPlay and checks his rank after every over. Kavya in Pune opens the leaderboard after a wicket to see who overtook her. Farhan, at a wedding in Hyderabad, opens the app only after the match to see his final rank and badge.
+
+    **Reads and writes.** Players only read during the match: about 400 million leaderboard requests. The writes come from the match itself: about 250 deliveries, but each one can rewrite the score of 1.6 million entries. That fan-out, not the request rate, is the hard part.
+
+    | Requirement | Target | Why |
+    |---|---|---|
+    | Read availability | 99.95% during the match window | about 7 seconds in a four-hour final; this is the day that matters |
+    | Rank card latency | p99 under 100 ms at the load balancer; top 100 under 50 ms | the card is opened after almost every ball |
+    | Freshness | 99% of balls reflected in every rank within 5 s of the event reaching SangamOne | fans compare the app with the broadcast; the live-score push itself targets 2 s |
+    | Consistency | a rank may be one ball behind; while a ball is being applied (under 2 s) ranks can mix two balls | the next refresh is right, and nobody acts on a mid-ball rank |
+    | Final standings | exact: equal to a full recomputation from the official scorecard; equal points share a rank | badges and the season table depend on them |
+    | Durability | entries and final standings are never lost (PostgreSQL with a synchronous standby); the live board can be lost and rebuilt in seconds | the board is derived data |
+    | Privacy | the board shows the display name a player chose, never a phone number or e-mail address | a public list of 2 million people is personal data under the DPDP Act |
+
+  estimates:
+    preset: m03-l6-final
+    expect:
+      readsPerDay: 400000000
+      readQps: 4629.63
+      peakReadQps: 111111.11
+      egressBps: 6944444.44
+      peakEgressBps: 166666666.67
+      egressGbMonth: 18000
+      cacheBytes: 177000000
+      servers: 186
+      costMonthlyInr: 1575129.21
+      "costBreakdown.servers": 1395000
+      "costBreakdown.egress": 180000
+      "driver.factor": 1.995
+    discussion: |
+      The inputs: 2 million players who each make about **200 leaderboard requests** during the match (a rank card after most balls while the screen is open, the top 100 about once an over, "My contests" when the app opens), 1.5 KB per response on average, and a **peak factor of 24**: the day's requests fall inside four hours (×6), and the minute after a wicket runs at four times the match average (×4). The board is sized with the item rule: 2 million members at the 59 bytes each that the worked example measures, with 1.5× headroom. For calibration, the public record for one cricket match's live-streaming audience is {{fact:stream-peak-concurrency}}; 2 million players is under 3% of that.
+
+      | Output | Value | What it decides |
+      |---|---|---|
+      | Requests | 4,630/s averaged over the day, **111,111/s at the peak** | the read path: stateless pods, Valkey replicas, and a CDN for the page everyone shares |
+      | Egress | 6.94 MB/s on average, 167 MB/s (1.33 Gbit/s) at the peak | the top-100 page is most of the bytes and is identical for everyone: a CDN job |
+      | Board memory | 177 MB | one Valkey node holds it many times over |
+      | Servers | 186 at the course default of 1,000 requests a second each | to be replaced by a measured number |
+      | Cost | ₹15.8 lakh a month if every day were a final: servers ₹13.95 lakh, egress ₹1.8 lakh, cache ₹129 | one final costs a thirtieth of that, about ₹52,500 |
+
+      Storage shows 0 because players write nothing during the match. The entries were written before it started: 2,000,000 × 300 bytes × 1.3 for indexes × 3 copies = 2.34 GB, too small to matter.
+
+      **The number that drives this design is one the calculator cannot see.** A ball is not a request from a player. When the opener, picked by 79% of teams, hits a four, **1,578,117 entries get a new score** in the worked example below, and all of them must land within the 5-second freshness target: at least 316,000 sorted-set updates a second for that one ball. About 250 deliveries arrive, one every 40 seconds or so, for over three hours, so the write load is a train of bursts, not a rate.
+
+      Two refinements a strong candidate says out loud:
+
+      - **The board is small; the burst is not.** 2 million members take 117 MB in Valkey 9.2 (59 bytes each, measured), so memory never forces a second node. The update burst decides when boards are split (deep dive 3).
+      - **186 servers is conservative, and only for five hours.** A rank card is one Valkey round trip and about 300 bytes of JSON. If a load test shows 5,000 rank cards a second per pod at 60% busy, the fleet is 38 pods (111,111 ÷ 3,000). Pre-scale before the start ({{lesson:m03-l2}}) and scale down after the presentation: 186 servers for five hours cost about ₹9,600 at ₹7,500 a server-month, 38 pods about ₹2,000. The estimator's sensitivity check says the cost moves with the number of players: doubling them multiplies it by 1.995.
+
+      {{widget:estimator preset=m03-l6-final}}
+
+  api: |
+    ```http
+    GET  /v1/contests/{contestId}/top?seq={seq}&limit=100      top 100 after one ball; immutable, CDN-cached     200 | 404
+    GET  /v1/contests/{contestId}/entries/{entryNo}/rank       points, shared rank, position, asOfOver           200 | 404
+    GET  /v1/contests/{contestId}/entries/{entryNo}/around?n=5 the 5 entries above and the 5 below              200 | 404
+    GET  /v1/me/contests?matchId={matchId}                     my entries in this match, a rank card each         200
+    GET  /v1/contests/{contestId}/standings?cursor=…&limit=50  final standings, after the snapshot               200 | 409
+    SSE  /v1/live/{matchId}                                    the live-score stream; event "board" {contestId, seq, over}
+    ```
+
+    A rank card:
+
+    ```http
+    GET /v1/contests/42/entries/1234567/rank HTTP/2
+    Host: api.sangam.example
+    Authorization: Bearer eyJhbGciOi...
+
+    HTTP/2 200
+    content-type: application/json
+    cache-control: private, max-age=5
+
+    {"contestId": 42, "entryNo": 1234567, "displayName": "kavya_pune", "points": 424.5,
+     "rank": 957489, "tiedWith": 9089, "position": 963129, "of": 2000000,
+     "seq": 87, "asOfOver": "14.3", "provisional": true}
+    ```
+
+    The top 100 after ball 87 (over 14.3):
+
+    ```http
+    GET /v1/contests/42/top?seq=87&limit=100 HTTP/2
+    Host: api.sangam.example
+
+    HTTP/2 200
+    content-type: application/json
+    cache-control: public, max-age=31536000, immutable
+
+    {"contestId": 42, "seq": 87, "asOfOver": "14.3",
+     "entries": [{"rank": 1, "position": 1, "entryNo": 88213, "displayName": "blasters_bhakt", "points": 588.5}, …]}
+    ```
+
+    - **Versioned top page.** The push event names the ball (`seq: 87`), so the URL of that ball's top 100 never changes and the CDN can keep it for as long as it likes. Two million phones asking for one object become one origin request per CDN edge per ball ({{lesson:m03-l3}} covers versioned URLs). A request without `seq` gets a `302` to the latest one, with `max-age=2`.
+    - **Freshness is visible.** Every response carries `seq` and the over (`asOfOver`), and `provisional: true` until the final snapshot, so a stale card says it is stale.
+    - **Rank versus position.** `rank` is shared by equal points (1 + entries with more points); `position` is the order on screen, earlier entries first among equals; `tiedWith` says how many share the rank.
+    - **Who reads what.** The contest board is public to its players, so any participant can read the top 100 and any rank card; `/v1/me/contests` needs the player's own token. Responses carry display names only.
+    - **Errors** use RFC 9457 problem details: 404 for an unknown contest or entry, 409 for standings before the snapshot, 429 with `Retry-After` beyond 60 rank requests a minute per player.
+    - **No writes.** The contest service creates entries before the start; nothing in this API changes data.
+
+  data: |
+    | # | Access pattern | Peak rate | Store and key |
+    |---|---|---|---|
+    | AP1 | rank card: points, rank, position | about 90,000/s | Valkey `board:{c42}`: `ZREVRANK … WITHSCORE`, then `ZCOUNT`, in one function call |
+    | AP2 | five above and five below | about 10,000/s | `ZREVRANK`, then `ZREVRANGE pos−5 pos+5 WITHSCORES` |
+    | AP3 | top 100 after a ball | one origin read per CDN edge per ball | `top:{c42}:87` (JSON, 10-minute TTL), built by the publisher |
+    | AP4 | apply a ball | up to 2 million members in a burst every 40 s or so | `ZADD` with new totals, 1,000 members a command |
+    | AP5 | load entries at the start | 2 million rows, once | PostgreSQL `entries` by `(contest_id, entry_no)` |
+    | AP6 | final standings, page by page | after the match | PostgreSQL `standings` by `(contest_id, position)` |
+
+    ```sql
+    CREATE TABLE contests (
+      contest_id  bigint      PRIMARY KEY,
+      match_id    bigint      NOT NULL,
+      locks_at    timestamptz NOT NULL,                  -- the scheduled first ball: no entries or edits after it
+      status      text        NOT NULL DEFAULT 'open'    -- open | live | provisional | final
+    );
+    -- entry_no comes from a per-contest sequence when a player joins: increasing in joining order,
+    -- gaps are harmless, and MAXVALUE 4194303 (2^22 - 1) keeps it inside the composite score
+    CREATE TABLE entries (
+      contest_id   bigint      NOT NULL REFERENCES contests,
+      entry_no     integer     NOT NULL CHECK (entry_no BETWEEN 0 AND 4194303),
+      user_id      bigint      NOT NULL,
+      picks        smallint[]  NOT NULL CHECK (cardinality(picks) = 11),
+      captain      smallint    NOT NULL,
+      vice_captain smallint    NOT NULL,
+      joined_at    timestamptz NOT NULL,
+      PRIMARY KEY (contest_id, entry_no),                -- AP5
+      UNIQUE (contest_id, user_id)                       -- one entry per player in this contest
+    );
+    CREATE TABLE standings (                             -- the final snapshot
+      contest_id   bigint  NOT NULL,
+      entry_no     integer NOT NULL,
+      points_half  integer NOT NULL,                     -- points × 2: vice-captains earn 1.5×
+      rank         integer NOT NULL,                     -- 1 + entries with more points
+      position     integer NOT NULL,                     -- rank, then entry_no
+      PRIMARY KEY (contest_id, entry_no)
+    );
+    CREATE UNIQUE INDEX standings_by_position ON standings (contest_id, position);   -- AP6
+    ```
+
+    **In Valkey.** `board:{c42}` is a sorted set: member `e<entry_no>` (a short member keeps the board at 59 bytes an entry), score the **composite** `points × 2 × 2^22 + (2^22 − 1 − entry_no)`, explained in deep dive 2. `applied:{c42}` is a hash of each writer's last applied ball, and `top:{c42}:<seq>` holds the published top 100. The braces are a hash tag: every key of one contest lands in the same cluster slot, so the publisher can read the markers and the board on one node, while different contests spread across the cluster.
+
+    **Why not PostgreSQL for ranks.** An index on `(contest_id, points)` gives ordered pages, but "the rank of entry 1234567" means counting every row ahead of it, up to 2 million index entries per request, at 90,000 requests a second. And a ball would rewrite 1.6 million rows, with their index entries and WAL, every 40 seconds. Valkey documents `ZREVRANK` and `ZCOUNT` as O(log N), and the worked example measures about 3 µs of Valkey time for each on 2 million members. PostgreSQL keeps what must survive: entries and the final standings.
+
+  diagram: m03-l6-hld
+
+  flow: |
+    ### One ball, from the scorer to Kavya's phone
+
+    {{diagram:m03-l6-ball}}
+
+    1. **Feed.** A licensed scoring feed sends ball 14.3: the opener hits a four. The match-event service checks the sequence number (87), drops duplicates and appends the event to the match's Kafka topic (one partition, so every consumer sees balls in order).
+    2. **Points.** The points engine applies SangamOne's points table (a four is 4 runs plus a 1-point boundary bonus) and publishes every cricketer's running total for seq 87. Publishing totals rather than changes means a consumer that missed an event still ends up right.
+    3. **Fan-out.** Each of the 8 board writers owns 250,000 entries in memory. It walks its list of entries that picked the opener (about 197,000), recomputes each total from all 11 picks, and sends `ZADD board:{c42} XX <score> e<no> …` with 1,000 members a command and 50 commands in flight. `XX` updates existing members only, so a stray write can never add a non-entry.
+    4. **Mark.** When its last `ZADD` is acknowledged, a writer records `HSET applied:{c42} w3 87`. Valkey spent about 1.4 s of CPU on the ball's 1.58 million updates.
+    5. **Publish.** The board publisher sees all 8 writers at 87, reads `ZREVRANGE board:{c42} 0 99 WITHSCORES`, adds display names from its cache and writes `top:{c42}:87`. It then sends a `board` event on the live-score stream from the Phase 1 checkpoint: `{contestId: 42, seq: 87, over: "14.3"}`.
+    6. **Fetch.** Each phone with the leaderboard open waits a random 0–5 seconds, then asks for its rank card. If 600,000 phones have it open after a wicket, the jitter turns their simultaneous refreshes into about 120,000 a second, close to what the peak factor assumed.
+
+    ### A rank card, hop by hop
+
+    Kavya's phone sends `GET /v1/contests/42/entries/1234567/rank` through the CDN, which forwards requests for private answers to the L7 load balancer in Mumbai and on to a stateless API pod. The pod calls `FCALL_RO rank_card 1 board:{c42} e1234567` on a Valkey replica: a small function that runs `ZREVRANK … WITHSCORE` and then `ZCOUNT` for entries with more points, in one round trip and with nothing in between. The pod decodes the composite score into 424.5 points, reads the lowest applied seq from `applied:{c42}` (cached for a second), and answers in about 2 ms inside the service: rank 957,489, shared by 9,089 entries, position 963,129, after over 14.3. Neighbours add `ZREVRANGE` around the position; the top 100 comes from the pod's memory or the CDN.
+
+    ### After the last ball: the final snapshot
+
+    The board turns `provisional`. The official scorer may still correct the scorecard, so the results job waits for the feed's "scorecard final" message (SangamOne allows up to 60 minutes). Then it loads the 2 million entries from PostgreSQL, computes every entry's points from the final scorecard **from scratch** (an independent path, not a copy of the board), sorts by points and then entry number, and assigns rank and position. It compares the result with the live board, page by page; any difference stops publication and pages the on-call engineer, because it means the live path missed a correction or lost writes. Otherwise it writes `standings` with `COPY` in one transaction, awards badges through the badge service (idempotent per entry), stores a CSV copy with its SHA-256 in object storage for disputes, and marks the contest `final`. From then on the API serves standings from PostgreSQL, the CDN can cache those pages for days, and `EXPIRE board:{c42} 86400` lets the live board go a day later.
+
+  deepdives:
+    - title: "One ball, 1.6 million score changes: the write path"
+      body: |
+        **Why one ball touches so many entries.** An entry's points are the sum over its 11 picks of each cricketer's points times a multiplier: 2 for the captain, 1.5 for the vice-captain, 1 otherwise. A ball changes one to three cricketers, and every entry that picked any of them changes. In the seeded contest of the worked example, the opener is in 79% of teams, so one four rewrites 1,578,117 scores. A wicket changes the bowler and the fielder, and the union of their teams can be larger still.
+
+        **Who computes it.** The 8 board writers split the entries by `entry_no mod 8`. When the contest locks, each one loads its 250,000 entries from PostgreSQL as a 22-bit mask of picks plus the captain and vice-captain (about 8 bytes an entry, 2 MB a writer) and builds an inverted index from each cricketer to the entries that picked them (11 × 250,000 = 2.75 million entry numbers, about 11 MB). On each ball it walks the lists of the cricketers that changed, recomputes each affected entry from all 11 picks, and writes the new total. Recomputing from the current points of all 22 cricketers, rather than adding a delta to a stored total, means a writer can never drift.
+
+        **Totals, not increments.** `ZINCRBY` looks natural, but the commands tab shows the trap: when Kafka redelivers ball 14.3 after a writer restarts, `ZINCRBY` adds the four a second time. `ZADD` with the new total gives the same board however many times it runs, and a correction ("that four was leg-byes") becomes "recompute and write" instead of "work out what to subtract". `ZADD GT` is no use either: corrections can lower a score.
+
+        **Batching is the design, not a tuning step.** The measurement on 2 million members:
+
+        | How the ball is sent | Time for 1,578,117 updates |
+        |---|---|
+        | one `ZADD` per member, waiting for each reply (58 µs a round trip) | 91.4 s |
+        | 1,000 members per `ZADD`, 50 commands in flight | 1.67 s |
+        | Valkey's own CPU for the ball (0.90 µs a member) | about 1.4 s |
+
+        {{diagram:m03-l6-batching}}
+
+        One command per member misses the 5-second target by more than ten times. With batches, the round trips disappear and Valkey's CPU is the limit: about 1.1 million members a second on one primary. Eight writers sending in parallel do not raise that limit, because Valkey executes commands on one thread; they cut the writers' own CPU time and keep the network busy.
+
+        **Order and restarts.** Balls carry a sequence number. The points engine reads the single-partition topic in order, and each writer applies balls in sequence order. A writer that restarts reloads its entries, recomputes all 250,000 totals from the latest points and writes them (about 0.2 s of Valkey time), then resumes. Because writes are totals, the order in which writers finish does not matter.
+
+        **The cost accepted.** For up to 2 s per ball the board holds a mix: some entries already have ball 87, others still have ball 86, so a rank read in that window can be off by a ball's worth of movement. The writers' markers make it visible: the API reports the lowest applied seq, and the requirements allow it. Building a fresh board per ball and switching atomically would remove the mix, but it means copying 117 MB and rewriting 2 million members every ball instead of 1.6 million; "Go deeper" covers a design without the mix.
+    - title: "Ranks, ties and neighbours on one sorted set"
+      body: |
+        **Ties are the normal case.** Fantasy points come in half-points (the vice-captain's 1.5×), and most teams share most of their picks. In the seeded contest, 2 million entries have only **912 distinct scores**, and the most common score is shared by 8,297 entries. Any rule that pretends ties are rare will be wrong millions of times.
+
+        **SangamOne's rule: shared ranks.** Entries with equal points share a rank, and the next rank skips ("1, 2, 2, 4"). The rank is therefore 1 + the number of entries with strictly more points, which `ZCOUNT` gives in O(log N). The **position** is where the entry appears in the list, `ZREVRANK` + 1. Kavya's entry has 424.5 points, **rank 957,489, shared by 9,089 entries, and position 963,129**. Badges go to every entry whose rank is 100 or better, so a tie on the boundary can mean 104 badges, which the product team accepted.
+
+        **A composite score makes the order mean something.** Without help, Valkey orders equal scores by the member's bytes: `e3` before `e17` in `ZREVRANGE`, an order no player can explain. SangamOne lists equal points in joining order, and encodes that in the score:
+
+        ```text
+        score = halfPoints × 2^22 + (2^22 − 1 − entry_no)
+        ```
+
+        - `halfPoints` is points × 2, so 424.5 points is 849 and every value is a whole number.
+        - The low 22 bits hold the reversed entry number (entry numbers stay below 2^22 = 4,194,304), so on equal points the earlier entry has the higher score and sorts first in `ZREVRANGE`.
+        - "More points than 424.5" is exactly "score ≥ 850 × 2^22", so `ZCOUNT board:{c42} 3565158400 +inf` counts the entries ahead.
+        - Scores are 64-bit doubles, exact for every whole number up to 2^53 (about 9 × 10^15). Even 10,000 points (20,000 half-points, below 2^15) gives a score below 2^37, far inside the exact range.
+
+        Two tempting alternatives fail. A fractional tie-break (`424.5 + 1/joinTime`) is inexact in binary floating point, so equal entries can swap or collide. Fixed-width member names (`e0001234`) make byte order follow entry numbers, but `ZREVRANGE` then lists later entries first among equals, every member grows by a few bytes, and changing the rule would mean renaming 2 million members.
+
+        **Neighbours.** `ZREVRANK` gives the position; `ZREVRANGE board:{c42} pos−5 pos+5 WITHSCORES` returns the 11 entries around it (about 5 µs of Valkey time). The API decodes each score into points and computes each neighbour's shared rank from the first one's `ZCOUNT` and the ties between them, so no extra calls are needed.
+
+        **One round trip, one moment.** The rank card needs the score before it can count the entries ahead. A small Valkey function (`rank_card` in the commands tab) runs `ZREVRANK … WITHSCORE` and `ZCOUNT` on the server back to back. Valkey runs a function without interleaving other commands, so no ball can land between the two answers, and its `no-writes` flag lets replicas run it through `FCALL_RO`.
+
+        **Read capacity.** With 32 clients at once, one Valkey process answered about 35,000 rank cards a second on 2 million members in the recorded run (timings on the shared sandbox move by a third between runs, so a load test on the real nodes decides). The peak needs about 90,000 rank cards and 10,000 neighbour reads a second, so the design uses **four replicas** for reads (about 70% busy at the peak) and keeps the primary for the writers. Valkey's I/O threads, off by default, are the first thing to try before adding a fifth. Replicas also replay every ball's 1.6 million updates, so their spare capacity is checked during a replayed match, not on an idle board.
+
+        **The top 100 is a hot key.** Every player wants the same 100 rows. Reading them from Valkey per request would cost about 11 µs of Valkey time each and concentrate on one key ({{lesson:m03-l5}}). The publisher builds the page once per ball, pods keep the last few in memory, and the CDN caches the versioned URL, so Valkey serves the top 100 once per ball.
+    - title: "When one board is not enough: shards, top-K merge and approximate ranks"
+      body: |
+        **The trigger is the burst, not memory.** One primary applies about 1.1 million members a second. If the final's contest had 20 million entries, a four by a 79% pick would mean 15.8 million updates, about 14 s per ball, far over the 5-second target, while the board would still fit in memory (about 1.2 GB). The other trigger is the platform: the final also has thousands of smaller contests, and what a Valkey node must absorb per ball is the total of the entries it holds. The `{c42}` hash tags already spread contests across the cluster; a single giant contest needs more.
+
+        **Split by entry.** The board becomes 8 sub-boards, `board:c42:s0` to `board:c42:s7`, deliberately without a shared hash tag so the cluster places them on different primaries. Writer *w* owns the entries with `entry_no mod 8 = w` and writes only shard *w*: 2 million updates each per ball, about 1.8 s, in parallel.
+
+        {{diagram:m03-l6-shards}}
+
+        **The top K by merging.** The publisher reads each shard's top K once per ball (`ZREVRANGE … 0 K−1 WITHSCORES`) and merges the 8 sorted lists with a heap. The merge is exact: an entry in the global top K has fewer than K entries above it anywhere, so fewer than K above it in its own shard, so it is in its shard's top K. With K = 10,000 that is 80,000 candidates per ball, a few milliseconds per shard, stored as a merged sorted set that answers exact ranks and neighbours for the badge zone.
+
+        **Ranks for everyone else.** An exact rank now needs `ZCOUNT` on all 8 shards: 8 calls per rank card, about 720,000 calls a second at 90,000 cards a second. Two cheaper answers for the long tail:
+
+        - **A points histogram.** After each ball, each writer counts its entries per half-point value (about 1,000 distinct values) and writes the counts. The API sums the 8 histograms once per ball, keeps running totals from the top, and answers "entries with more points" with one array lookup after one `ZSCORE` on the player's own shard. Here that is exact, because the buckets are single half-point values. With fine-grained scores (a game timed in milliseconds) the buckets would be ranges, and the rank would be approximate within a bucket: the error is at most that bucket's count.
+        - **Sampling one shard.** Shards are chosen by entry number, which has nothing to do with points, so each shard behaves like a random eighth of the board, and 1 + 8 × `ZCOUNT(own shard)` estimates the rank. If *C* entries are ahead, the estimate's standard deviation is about √(7C): ±2,600 at rank 10 lakh (0.26%), ±265 at rank 10,000 (2.6%) and ±26 at rank 100 (26%). That is invisible in the long tail and unacceptable at the top.
+
+        **What SangamOne would ship at 20 million.** Exact ranks and neighbours for the top 10,000 from the merged board; histogram ranks below that, still exact for half-points; and "players near you" drawn from the player's own shard, which are near in points but skip about seven entries in eight, so the app shows their ranks and not "five above you". At 2 million entries none of this is needed, which is why the design starts with one board.
+
+  failures: |
+    | What fails | What players see | What the design does | How we know |
+    |---|---|---|---|
+    | One board writer | an eighth of the entries lag a ball or two | the writer restarts, reloads its 250,000 entries, writes all their totals and resumes; totals make the replay harmless | applied seq per writer, lag alerts after 2 balls |
+    | The Valkey primary | ranks stop changing for a few seconds | a replica in another zone is promoted; asynchronous replication may have lost the last few hundred milliseconds of writes, so every writer re-writes all its totals (2 million members in a few seconds) | failover event, board freshness |
+    | A Valkey replica | nothing | the other three take its reads, near their limit, until a replacement syncs | replica health, CPU |
+    | Every copy of the board | ranks unavailable for about 10 seconds | rebuild on a fresh node: the writers still hold every entry and write all 2 million totals in a few seconds (after a full restart they reload entries from PostgreSQL first); phones keep showing their last card | rank card error rate |
+    | The points engine or the feed | ranks freeze at the last ball | the card shows "after 14.3"; when events resume, totals catch up in one pass | event age |
+    | A scorer correction | a few entries jump | the engine republishes totals for the affected cricketers with a new seq; writers rewrite those entries | correction count |
+    | A duplicate or out-of-order event | nothing | sequence numbers in the match-event service and the engine; totals in the writers | duplicates dropped |
+    | A wicket spike | slower cards for a few seconds | push plus 0–5 s jitter; pods pre-scaled; shed neighbours before rank cards, and serve the previous ball's top 100 from the CDN | rank card p99, shed count |
+    | PostgreSQL | nothing during the match | entries are already in the writers' memory; the standings write retries after failover to the synchronous standby | write errors |
+    | The live board disagrees with the recomputation | standings wait | publication stops and the on-call engineer is paged; nothing is awarded from the board | mismatch count |
+    | The Mumbai region | the leaderboard stops | Hyderabad has the entries (asynchronous replication, confirmed caught up at the lock), re-reads the event log and rebuilds boards in seconds: an RTO of about 15 minutes, dominated by DNS and scaling; nothing to lose after the lock | probes from three cities |
+
+    **Degrading on purpose.** Under overload the API drops work in this order: neighbour lists, then "My contests" beyond the first three contests, then the top 100 falls back to the previous ball from the CDN. The rank card goes last, because it is the one thing every player opens.
+
+  tradeoffs: |
+    | Decision | Chosen | Rejected | Why | Cost accepted |
+    |---|---|---|---|---|
+    | Where ranks live | a Valkey sorted set per contest | PostgreSQL with an index on points | rank and count in O(log N), about 3 µs; 1.6 million updates a ball in about 1.4 s | the board lives in memory and is rebuilt after a loss |
+    | How a ball is written | `ZADD XX` of new totals, 1,000 members a command, pipelined | `ZINCRBY` of deltas; one command per member | replays and corrections are harmless; 1.67 s instead of 91.4 s | writers keep every entry's picks in memory |
+    | Ties | shared rank from `ZCOUNT`, composite score for the order | rank = position; ties ordered by member name | fair to equal scores, and an order players can understand | 22 bits of the score spent on the entry number |
+    | Consistency | apply in place and report the lowest applied ball | a new board per ball, switched atomically | one 117 MB board, no copy per ball | ranks can mix two balls for under 2 s |
+    | Top 100 | built once per ball under a versioned URL | each request reads Valkey | 2 million phones, one origin read per CDN edge | the page waits for the slowest writer |
+    | Board split | one board at 2 million; shard by entry past about 4 million | shard from day one | measured: about 1.4 s of Valkey time per ball at 2 million | re-sharding work when a contest outgrows one node |
+    | Telling phones | push "ball applied", phones fetch with 0–5 s jitter | poll every few seconds | no polls between balls, and bursts spread out | depends on the live-score stream |
+
+  levels:
+    sde1: |
+      A working main flow with prompting: a sorted set keyed by contest, `ZADD` and `ZREVRANK`, the top 100 with `ZREVRANGE`, and an endpoint for "my rank". Often updates every player with `ZINCRBY` one command at a time without counting how many updates a ball creates, and treats `ZREVRANK + 1` as the rank until ties come up. Rough numbers with help.
+    sde2: |
+      Drives the round. Sets numeric targets (5-second freshness, a p99 under 100 ms, exact final standings), derives about 111,000 requests a second at the peak and, unprompted, the fan-out: 1.6 million score changes for one ball. Writes totals with `ZADD`, batched and pipelined, and explains why `ZINCRBY` breaks on redelivery. Handles ties with shared ranks from `ZCOUNT` and a composite score for the order, caches the top 100 once per ball, and walks through a writer restart, a Valkey failover with a rebuild, and a scorer correction.
+    senior: |
+      Everything at SDE-2, quicker, with judgement on top: one board at 2 million because the measured burst fits, and the exact point where sharding starts; the top-K merge with its correctness argument; histogram and sampled ranks with the error stated; the mixed-ball window named and accepted against the SLO; final standings recomputed independently and reconciled before any badge; private leagues as views rather than more fan-out; the PROG Act constraint that keeps money out of scope; cost (about ₹10,000 of pre-scaled servers for the final); and Hyderabad as a standby whose entries are confirmed at the lock.
+
+  rubric:
+    requirements:
+      two: "Lists \"show rank and top 100\" with no freshness target, never asks about ties, corrections or what happens after the match"
+      four: "Asks about ties, corrections and final standings, then states 5-second freshness, a 100 ms p99 for the rank card and exact standings from the official scorecard"
+    estimation:
+      two: "Estimates only the request rate and never notices that one ball rewrites a million scores"
+      four: "Derives about 111,000 requests a second at the peak and the 1.6 million updates per ball, and says the burst, not memory or QPS, drives the design"
+    api:
+      two: "One \"get leaderboard\" endpoint that returns everything, with no ball version, no shared rank and no paging"
+      four: "Rank card with rank, position and ties, neighbours, a versioned and cacheable top 100, asOfOver on every response, and keys chosen from the access patterns"
+    hld:
+      two: "A scoring service that loops over 2 million players and updates a database row each"
+      four: "Feed, points engine, partitioned writers, a Valkey board with replicas, a publisher and a push signal, with rates on the arrows and nothing extra"
+    deepdives:
+      two: "Says \"Redis sorted sets are fast\" without the update count, batching or what ZREVRANK means for ties"
+      four: "Quantifies batching (about 90 s against under 2 s), explains totals versus increments, and builds shared ranks with a composite score and ZCOUNT"
+    tradeoffs:
+      two: "Picks a sorted set and never says what it costs or what was rejected"
+      four: "Defends one board against sharding, totals against increments and in-place updates against per-ball copies, each with the cost accepted"
+    reliability:
+      two: "Says Valkey has replicas and stops"
+      four: "Walks through a writer restart, primary failover with rewritten totals, a full rebuild in seconds, a scorer correction, and reconciliation before standings are published"
+    communication:
+      two: "Draws boxes in silence and never checks which deep dive the interviewer wants"
+      four: "States the plan, checks in before the deep dives, absorbs the private-league interruption, and closes with a three-minute summary"
+
+example:
+  sde2: |
+    What a strong SDE-2 candidate says and draws in 45 minutes.
+
+    **Minutes 0–5: requirements.** "Before I design: entries lock when the match starts? How are ties ranked, and what do the final standings decide? Can the official scorer correct a ball later?" The interviewer answers: yes, ties share a rank, badges depend on the final standings, and corrections happen. The candidate writes the targets: every ball reflected in every rank within 5 seconds, a rank card p99 under 100 ms, 99.95% during the match, exact final standings from the official scorecard.
+
+    **Minutes 5–10: estimates.** "2 million players, about 200 requests each during the match, so 400 million requests. Over a day that is 4,600 a second, but they all fall inside four hours and the minute after a wicket is four times busier: a peak factor of 24, about 111,000 a second. The board is 2 million members, a little over 100 MB. The real number is the fan-out: a popular batter is in four teams out of five, so one four changes about 1.6 million scores, and they have to land in a few seconds. That burst drives the design."
+
+    **Minutes 10–18: API and data.** The rank card endpoint with points, shared rank, position and `asOfOver`; neighbours; the top 100 with the ball's sequence number in the URL so the CDN can cache it; final standings with a cursor. Then the `entries` and `standings` tables, and the Valkey keys: one sorted set per contest with a hash tag, members by entry number.
+
+    **Minutes 18–30: high-level design.** The feed into a match-event log, a points engine, 8 board writers that hold the entries in memory, Valkey with a primary and four replicas, stateless API pods behind the load balancer, the CDN, a publisher and the live-score push. Rates on the arrows: 1.6 million updates a ball into Valkey, 111,000 requests a second at the peak into the pods. Then one ball traced end to end, with the jitter on the phones.
+
+    **Minutes 30–42: two deep dives.** "I'd like to go deep on the write path and on ranks with ties. Is there something you'd rather see?"
+
+    - *Write path*: totals with `ZADD`, never `ZINCRBY`, because a redelivered ball would double count; 1,000 members a command and 50 in flight, because one command per member at about 60 µs a round trip would take a minute and a half per ball; sequence numbers, and a restart that rewrites a writer's totals.
+    - *Ranks*: "Fantasy points tie constantly, so rank is 1 plus `ZCOUNT` of entries with more points, and the order among equals comes from a composite score: half-points shifted left 22 bits plus the reversed entry number, exact as a double." Neighbours with `ZREVRANGE` around the position, and the top 100 built once per ball.
+
+    When the interviewer asks what happens if the Valkey primary dies, the candidate answers: a replica is promoted, the writers rewrite all their totals in a few seconds because the board is derived data, and the cards show the last ball meanwhile.
+
+    **Minutes 42–45: wrap-up.** A three-minute summary in the order scope, numbers, write path, read path, ties, risks (the "Say this in the interview" answer below), ending with "Where would you like to go deeper?"
+
+    Why this scores as a hire at SDE-2: the candidate found the hidden multiplier, tied each choice to it with numbers, and handled ties and redelivery as correctness problems rather than details.
+  senior: |
+    A senior candidate covers the SDE-2 answer in about 35 minutes and spends the rest on the hardest questions, with numbers.
+
+    - **Right-sizing out loud.** "At 2 million entries one primary absorbs a ball in about 1.4 s of CPU, so I would not shard. At 20 million the same ball takes 14 s; that is where I split by entry into 8 sub-boards, merge their top 10,000 once per ball, and switch long-tail ranks to a histogram, which is exact for half-points."
+    - **Naming the inconsistency.** In-place updates mean ranks mix two balls for under 2 s. The candidate reports the lowest applied ball on every response, explains why that meets the SLO, and names the alternative (a per-ball snapshot) with its price.
+    - **Correctness of the result.** Final standings come from the official scorecard by an independent computation, are reconciled against the live board, and only then award badges. Corrections after the match are why the job waits for "scorecard final".
+    - **The private-league trap.** Friends' leagues look like more boards, but half a million leagues of 10 friends would more than triple the fan-out. A league is a view: `ZMSCORE` on the main board for its members, sorted in the API.
+    - **Context and cost.** India's PROG Act bans online money games, so the contest is free and badges carry no money value; that removes payments from scope but not fairness. Servers are needed for five hours: pre-scaled, about ₹10,000 for the final at the default per-server rate, far less with a measured one.
+    - **Region failure.** At the lock, the results job checks that the Hyderabad standby has replayed past the lock's WAL position (PostgreSQL 19's `WAIT FOR LSN` on the standby), so a region loss during the match loses no entries; boards rebuild from entries and the event log in seconds, and the RTO is DNS and scaling, about 15 minutes.
+
+    What this adds over SDE-2: the candidate leads with when the design would change, quantifies the alternatives, and protects the one output that must be exact.
+  intro: |
+    Two runnable demonstrations against Valkey 9.2. The first is a script of `valkey-cli` commands: the board, a ball, the double-counting trap, shared ranks with a composite score, and the rank card as a function. The second is a Java 25 program that loads a seeded 2-million-entry contest, applies one ball, and measures memory, the update rate and the cost of each read; `Valkey.java`, a 90-line RESP client, sits next to it in `examples/m03/l6/scale/`.
+  tabs:
+    - id: commands
+      label: valkey-cli
+      lang: bash
+      source: examples/m03/l6/commands/leaderboard.sh
+      run: { cmd: "bash leaderboard.sh", needs: [valkey], compare: exact }
+      note: |
+        With the course's Docker Compose file: `VALKEY_CLI="docker compose exec -T valkey valkey-cli --no-raw" bash leaderboard.sh`. The function's source is `rank_card.lua` in the same folder.
+    - id: scale
+      label: "Java 25: 2 million entries"
+      lang: java
+      source: examples/m03/l6/scale/RankAtScale.java
+      run: { cmd: "java RankAtScale.java", needs: [valkey], compare: digits, timeout: 300 }
+      note: |
+        Recorded on the course sandbox, where the program and Valkey share a machine with other work, so timings move by a third between runs; the counts, ties and ranks come from a fixed seed and do not change. Run it against the Compose file's Valkey with `java RankAtScale.java` (it needs about 1 GB of heap and 150 MB in Valkey).
+  after: |
+    In the script, read the second `ZINCRBY e17`: the replayed ball pushes e17 to 422.5, and only writing the total puts it back at 417.5. With composite scores, `e2` and `e3` share rank 1 (no entries ahead, two tied) and are listed in joining order, while `ZREVRANK` alone would have called them first and second.
+
+    In the Java run, the numbers behind the design: 912 distinct scores for 2 million entries, so ties are everywhere; 117 MB for the whole board, 59 bytes a member in Valkey 9.2's B+ tree encoding; one ball's 1,578,117 updates in 1.67 s when batched against 91.4 s one round trip at a time; about 3 µs of Valkey time for a rank or a count; and about 35,000 rank cards a second from one Valkey process, which sizes the replicas. Run it twice and the timings move; the counts, ties and ranks do not.
+
+tryit:
+  - id: t1
+    type: design
+    prompt: |
+      Close the design sections above. On the canvas, design the SangamOne Fantasy leaderboard from memory in **25 minutes**: targets, the estimate including the fan-out, the API, the Valkey keys and the PostgreSQL tables, the high-level design and two deep dives.
+
+      At minute 20 the interviewer adds: **"Players can now create private leagues of up to 50 friends, ranked by the same points. Expect half a million leagues of about 10 friends each during the final."** Fit that into your design and finish with a one-minute summary.
+    minutes: 25
+    checklist:
+      - "Targets with numbers: 5-second freshness, a rank card p99 under 100 ms, exact final standings"
+      - "The estimate: about 111,000 requests a second at the peak, and about 1.6 million score changes for one ball"
+      - "Totals written with ZADD, batched and pipelined, and why ZINCRBY fails on redelivery"
+      - "Shared ranks from ZCOUNT and a composite score for the order"
+      - "A sorted set per contest, entries and standings tables in PostgreSQL"
+      - "Feed, points engine, partitioned writers, Valkey with replicas, publisher, push"
+      - "The top 100 built once per ball and cached under a versioned URL"
+      - "The leagues: computed on read from the main board, not stored and updated every ball"
+      - "Two failures with what players see (writer restart, Valkey failover or rebuild)"
+      - "A one-minute summary"
+    model: |
+      **Base design.** As in this walkthrough: 5-second freshness, the 111,111/s peak and the 1.6-million-update ball; 8 writers that hold entries in memory and send `ZADD` totals, 1,000 members a command; shared ranks with `ZCOUNT` and a composite score; Valkey with four read replicas; the top 100 published per ball under a versioned URL; final standings recomputed from the official scorecard.
+
+      **The private-league extension.**
+
+      - **Do not add boards.** 500,000 leagues of about 10 friends is 5 million league memberships, 2.5 per player. Storing a sorted set per league and updating it every ball would add 79% × 5 million ≈ 4 million updates to a 1.6-million-update ball: about 3.6 s more Valkey time per ball, which breaks the 5-second target.
+      - **A league is a view.** Store memberships in PostgreSQL (`league_members (league_id, entry_no)`, cached in Valkey as a small set per league). To show a league, read its members' scores from the main board with one `ZMSCORE board:{c42} e5 e8 e42 …` (up to 50 members, a few microseconds of Valkey time), decode them and sort in the API pod. Ranks within the league come from that sort; each friend's overall rank, if shown, comes from the same rank card as before.
+      - **Caching.** A league page changes only when a ball lands, so the pod can cache it per league and seq for the few seconds until the next ball.
+      - **Final standings.** The results job computes league standings from the `standings` table with one query per league (or one `GROUP BY` job), no live state needed.
+
+      **One-minute summary.** "The board is one Valkey sorted set per contest, 117 MB for 2 million entries. Eight writers turn each ball into about 1.6 million new totals and write them in batches in under two seconds. Ranks are 1 plus the entries with more points, with a composite score for the order among equals. Leagues are views: one ZMSCORE on the main board and a sort, so they add reads, not fan-out."
+  - id: t2
+    type: estimate
+    q: "Estimate the peak leaderboard requests a second for the final: 2 million players, about 200 requests each over the match, a peak factor of 24."
+    preset: m03-l6-final
+    ask: peakReadQps
+    why: |
+      2,000,000 × 200 = 400 million requests ÷ 86,400 s = 4,630 a second averaged over the day. The match packs them into four hours (×6) and a wicket's minute is four times the match average (×4), so the peak is 4,630 × 24 ≈ **111,000 a second**.
+  - id: t3
+    type: number
+    task: predict
+    q: "A bowler picked by 45% of the 2 million entries takes a wicket, caught by a fielder picked by 30%; 12% of entries have both. How many sorted-set updates must the writers send for this ball?"
+    answer: 1260000
+    tolerance: { rel: 0.05 }
+    unit: "updates"
+    why: |
+      Every entry that has the bowler, the fielder or both gets one `ZADD` with its new total: 45% + 30% − 12% = 63% of 2 million = **1,260,000**. Counting per cricketer (1.5 million) double-counts the 240,000 entries with both, and sending deltas per cricketer would send them two increments instead of one total.
+  - id: t4
+    type: single
+    task: predict
+    q: "Writer 3 restarts and Kafka delivers ball 14.3 to it a second time. Which write leaves the board correct?"
+    options:
+      - text: "ZADD XX with each affected entry's total, recomputed from the current points"
+        correct: true
+        why: "Writing a total gives the same board however many times it runs, and corrections that lower a score work too."
+      - text: "ZINCRBY with each entry's change for the ball"
+        why: "The second delivery adds the four again, so every affected entry ends 5 points (or 10 for a captain) too high."
+      - text: "ZADD GT with each entry's total"
+        why: "It survives the replay, but a correction that lowers a score (a four that was leg-byes) would be ignored."
+      - text: "ZADD NX with each entry's total"
+        why: "NX only adds new members; every existing entry would keep its old score."
+
+mistakes:
+  - mistake: "Updating each player with one ZINCRBY at a time, ball by ball"
+    fix: |
+      Count the updates first: one four by a popular batter is 1.6 million of them. One command per member at 58 µs a round trip takes 91.4 s; 1,000 members per `ZADD` with 50 commands in flight takes 1.67 s. Send totals, not increments, so redelivery is harmless.
+  - mistake: "Treating ZREVRANK + 1 as the rank"
+    fix: |
+      That is the position. With 912 distinct scores among 2 million entries, thousands share each score, and two of them with equal points must not get different ranks. Rank = 1 + `ZCOUNT` of entries with more points; position orders equals.
+  - mistake: "Breaking ties with a fraction added to the points"
+    fix: |
+      Fractions such as 1/joinTime are inexact in binary floating point. Use whole numbers: half-points shifted left 22 bits plus the reversed entry number, which stays exact far below 2^53.
+  - mistake: "A sorted set per private league, updated on every ball"
+    fix: |
+      Every league membership becomes another update per ball: at 2.5 leagues a player, a ball's 1.6 million updates grow to about 5.5 million. Compute a league on read with `ZMSCORE` over its members and sort the scores in the API.
+  - mistake: "Reading the top 100 from Valkey for every request"
+    fix: |
+      Two million phones on one key make it the hottest key in the cluster. Build it once per ball, keep it in pod memory and cache the versioned URL at the CDN.
+  - mistake: "Awarding badges from the live board when the match ends"
+    fix: |
+      The board can miss a late correction or lose writes in a failover. Wait for the scorer's final scorecard, recompute every entry independently, compare with the board, and only then publish standings and badges.
+
+production: |
+  - **Match day is a release freeze.** Pre-scale the API pods and add Valkey replicas the day before, run a game-day rehearsal that replays a previous final's event log against staging at 1× and 10× speed (the events are a log, so a replay is free), and keep the replay as the regression test for the writers.
+  - **What to watch**: time from ball event to the lowest applied seq (p99 against the 5-second target), applied seq per writer, Valkey primary CPU during bursts, replica lag, rank card p99 per hop, the top-100 CDN hit ratio, shed requests, and the reconciliation mismatch count after the match.
+  - **Cost is small; mistakes are not.** About ₹10,000 of pre-scaled servers serve the final at the default per-server rate, and the board costs ₹129 of memory a month. The expensive failures are wrong badges, a season table built on a board that missed a correction, and 2 million people looking at a public list that is wrong, so put the effort into reconciliation.
+  - **Fair play.** The Online Gaming Rules list fair-play and integrity monitoring among the user safety features a provider discloses. Lock entries server-side at the scheduled start, keep the lock time from the contest service's clock rather than the phone's, and flag accounts that create many entries from one device.
+  - **Valkey versions differ.** Valkey 9.2 stores large sorted sets in a B+ tree (`OBJECT ENCODING` says `btree`); Redis 8 keeps the skiplist. The commands and their complexity are the same, but memory per member is not: measure on the version you run.
+  - **Names are personal data.** The board shows chosen display names only, the standings keep entry numbers rather than phone numbers, and a player who deletes their account is shown as "deleted player" in past standings.
+
+deeper: |
+  **A board without the mixed-ball window.** Because entries are fixed after the start, the whole leaderboard is a function of 22 numbers (the cricketers' points). A scorer process can hold all 2 million entries (about 12 MB as pick masks plus captain and vice-captain), recompute every total after each ball (22 million multiply-adds, tens of milliseconds in Java), sort them (a fraction of a second) and publish an immutable snapshot per ball: an array of entries in rank order and an array of positions by entry, about 16 MB. API pods load each snapshot and answer every query from memory, and every reader sees exactly one ball. The cost is a purpose-built service, about 16 MB per contest per ball shipped to every pod, and a design that interviewers will probe hard. It becomes attractive when the burst outgrows even a sharded board.
+
+  **Valkey's encodings.** A sorted set with at most 128 members of at most 64 bytes (`zset-max-listpack-entries`, `zset-max-listpack-value`) is a compact listpack, where operations are linear but tiny. Past that, Valkey 9.2 uses a B+ tree plus a hash table (member to score); `ZSCORE` is a hash lookup, and `ZRANK` and `ZCOUNT` are O(log N). Small contests, and private leagues if they were ever stored as sets, stay in listpacks at a few bytes a member.
+
+  **Scripts and functions.** `FCALL_RO` on a replica runs a function registered with the `no-writes` flag. Functions are stored with the dataset and replicated, so a failover keeps them. A script must name the keys it touches (`numkeys`), which in a cluster must share a slot: one more reason for the `{c42}` hash tag.
+
+  **The season table.** After each match, the results job writes each player's new season total to a season sorted set with `ZADD`, recomputed from the standings of every match so far, so a rerun is harmless. It updates once per match, not per ball, so it needs none of the burst machinery.
+
+  **Leaderboards elsewhere.** Game leaderboards where the earliest achiever wins use the same composite idea with the time in the low bits. Leaderboards with millions of updates a second from players themselves (not from a shared event) shard by player from the start, because there is no 22-number shortcut.
+
+interview:
+  answer: |
+    Let me summarise. SangamOne Fantasy's final has a free contest with two million entries, locked when the match starts. Every ball changes the points of one or two cricketers, and of every entry that picked them. Players want their rank, the top hundred and their neighbours live, and exact final standings decide the badges. My targets are 99.95% availability for reads during the match, a p99 under 100 milliseconds for the rank card, and every ball reflected in every rank within five seconds.
+
+    The request numbers are moderate: about 400 million leaderboard requests over the match, 111,000 a second at the peak after a wicket. The number that shapes the design is the fan-out: when the opener, picked by 79% of teams, hits a four, 1.6 million entries change score in one ball.
+
+    So the board is a Valkey sorted set per contest, 117 megabytes for two million entries. Eight board writers each hold a quarter of a million entries in memory. On every ball they recompute the new totals and write them with ZADD, a thousand members per command, pipelined. That takes under two seconds; one command per member would take about a minute and a half. Writing totals rather than increments makes a replayed or corrected ball harmless.
+
+    Ties are the normal case: about 900 distinct scores among two million entries. Equal points share a rank, which is one plus the number of entries with more points, a ZCOUNT. The score is a composite, half-points shifted left 22 bits plus the reversed entry number, so equals are listed in joining order and everything stays an exact integer.
+
+    Reads go through stateless API pods to four Valkey replicas, and a small Valkey function returns the rank card in one round trip. The top hundred is the same for everyone, so a publisher builds it once per ball and the CDN caches it under a URL with the ball number. A push on the live-score stream tells phones the ball is applied, and they fetch with up to five seconds of jitter.
+
+    After the match, a results job recomputes every entry from the official scorecard, independently of the board, compares the two, and only then writes the standings to PostgreSQL and awards badges.
+
+    If the Valkey primary fails, a replica takes over and the writers rewrite their totals; rebuilding the whole board takes a few seconds. At ten times the entries I would shard the board eight ways, merge the shards' top lists once per ball, and use a points histogram for ranks. Where would you like to go deeper?
+  followups:
+    - q: "The contest grows to 20 million entries. What changes?"
+      a: |
+        The burst: a four by a 79% pick becomes 15.8 million updates, about 14 s on one primary, so I split the board by entry number into 8 sub-boards on different primaries, each written by its own writer in under 2 s. The publisher merges the shards' top 10,000 once per ball, which is exact, and serves exact ranks and neighbours there. Below that, ranks come from a per-ball points histogram, exact for half-points, and "players near you" from the player's own shard.
+    - q: "The scorer changes a four into leg-byes 20 minutes later. What happens?"
+      a: |
+        The match-event service receives a correction with a new sequence number; the points engine recomputes the batter's points and republishes the totals. Writers rewrite the affected entries' totals with `ZADD`, so the board is right within a couple of seconds, with no subtraction logic. The board stays provisional, and the final standings wait for the scorecard to be declared final, then are recomputed from scratch and reconciled before any badge is awarded.
+
+recall:
+  line: "A fantasy board is a Valkey sorted set per contest: writers turn each ball into about 1.6 million ZADD totals in batches, ranks are 1 + ZCOUNT with a composite score for ties, and final standings are recomputed and reconciled."
+  cards:
+    - front: "Why does one ball create about 1.6 million updates in a 2-million-entry contest?"
+      back: "Every entry that picked a cricketer whose points changed gets a new total; a batter picked by 79% of teams changes 79% of entries."
+    - front: "Why write ZADD totals instead of ZINCRBY deltas?"
+      back: "Totals are idempotent: a redelivered or corrected ball leaves the board right, while ZINCRBY adds the ball again."
+    - front: "How do you get a shared rank from a sorted set?"
+      back: "Rank = 1 + ZCOUNT of scores above the entry's points band; ZREVRANK + 1 is only the position."
+    - front: "How is the composite score built, and why is it exact?"
+      back: "Half-points × 2^22 + (2^22 − 1 − entry number): whole numbers far below 2^53, which doubles represent exactly."
+
+quick:
+  - id: q1
+    type: single
+    q: "Two entries both have 424.5 points. What does the design show for them?"
+    options:
+      - text: "The same rank; the one that joined first appears first in the list"
+        correct: true
+        why: "Rank is 1 + entries with more points; the composite score's low bits order equals by entry number."
+      - text: "Consecutive ranks, ordered by entry number"
+        why: "That is position, not rank; SangamOne's rule is that equal points share a rank."
+      - text: "Consecutive ranks, ordered by member name"
+        why: "Byte order of member names is what Valkey falls back to without a composite score, and it means nothing to players."
+      - text: "The same rank and an arbitrary order that may change between refreshes"
+        why: "The composite score makes the order stable and explainable: joining order."
+  - id: q2
+    type: number
+    q: "Batched writes apply one ball's 1,578,117 updates in 1.67 s; one ZADD per member at 58 µs a round trip takes 91.4 s. Roughly how many times faster is batching?"
+    answer: 55
+    tolerance: { rel: 0.1 }
+    unit: "times"
+    why: |
+      91.4 ÷ 1.67 ≈ 55. The batched time is close to Valkey's own CPU for the ball (about 1.4 s), so the round trips were almost all of the unbatched time.
+  - id: q3
+    type: multi
+    q: "Which choices keep a replayed or corrected ball from corrupting the board?"
+    options:
+      - text: "Writers send each affected entry's new total with ZADD"
+        correct: true
+        why: "A total written twice is the same total."
+      - text: "The points engine publishes running totals per cricketer with a sequence number"
+        correct: true
+        why: "A consumer that misses or repeats an event still converges on the latest totals."
+      - text: "Writers send ZINCRBY with the change for each ball"
+        why: "A repeated ball adds its points twice."
+      - text: "Writers use ZADD GT so scores only go up"
+        why: "Corrections can lower a score, and GT would ignore them."
+
+references:
+  - { title: "Sorted sets", url: "https://valkey.io/topics/sorted-sets/", publisher: "Valkey" }
+  - { title: "ZADD: options and the range of exact integer scores", url: "https://valkey.io/commands/zadd/", publisher: "Valkey" }
+  - { title: "Valkey 9.2.0 release notes (sorted sets backed by a B+ tree)", url: "https://github.com/valkey-io/valkey/releases/tag/9.2.0", publisher: "Valkey project" }
+
+presets:
+  - id: m03-l6-final
+    title: "SangamOne Fantasy final: 2 million players, 200 leaderboard requests each"
+    note: "Players only read during the match; their entries were saved before it started. 1.5 KB per response on average. Peak factor 24: the day's requests fall inside four hours (×6) and the minute after a wicket runs at four times the match average (×4). The board is 2 million members at 59 bytes each (measured on Valkey 9.2) with 1.5 times headroom. Egress and the monthly cost assume a final every day: divide by 30 for one match."
+    inputs: { dau: 2000000, readsPerUser: 200, readSize: 1500, peakFactor: 24, cacheRule: items, cacheItems: 2000000, cacheItemSize: 59 }
+
+diagrams:
+  - id: m03-l6-hld
+    kind: arch
+    title: SangamOne Fantasy live leaderboard
+    alt: >-
+      The write path runs along the top: a licensed scoring feed sends about 250 balls to a Kafka match-event log, a
+      points engine publishes the 22 cricketers' points per ball, and 8 board writers holding the entries (loaded from
+      PostgreSQL at the start) send about 1.6 million ZADD updates per ball to Valkey. The read path runs along the
+      bottom: 2 million phones reach the CDN, the load balancer and stateless API pods, which read rank cards from
+      Valkey replicas at up to 111,000 requests a second; a publisher builds the top 100 once per ball and tells phones
+      through the live-score push, and a results job writes the final standings to PostgreSQL.
+    nodes:
+      - { id: feed, type: external, label: "Scoring feed", sub: "ball by ball", at: [0, 0] }
+      - { id: events, type: log, label: "Match events", sub: "Kafka, 1 partition", at: [1, 0] }
+      - { id: points, type: worker, label: "Points engine", sub: "22 cricketers", at: [2, 0] }
+      - { id: writers, type: worker, label: "Board writers", sub: "8 × 250K entries", at: [3, 0] }
+      - { id: pg, type: db, label: "PostgreSQL", sub: "entries, standings", at: [4, 0] }
+      - { id: push, type: service, label: "Live-score push", sub: "SSE", at: [0, 1] }
+      - { id: publisher, type: worker, label: "Board publisher", sub: "once per ball", at: [1, 1] }
+      - { id: valkey, type: cache, label: "Valkey", sub: "primary + 4 replicas", at: [3, 1] }
+      - { id: results, type: worker, label: "Results job", sub: "after the match", at: [4, 1] }
+      - { id: phones, type: client, label: "Phones", sub: "2M players", at: [0, 2] }
+      - { id: cdn, type: cdn, label: "CDN", sub: "top 100 per ball", at: [1, 2] }
+      - { id: lb, type: lb, label: "L7 load balancer", at: [2, 2] }
+      - { id: api, type: service, label: "Leaderboard API", sub: "stateless pods", at: [3, 2] }
+    edges:
+      - { from: feed, to: events, kind: event, label: "≈ 250 balls" }
+      - { from: events, to: points, kind: event }
+      - { from: points, to: writers, kind: event, label: "points, seq" }
+      - { from: pg, to: writers, label: "entries at the start" }
+      - { from: writers, to: valkey, label: "1.6M ZADD a ball", tone: accent }
+      - { from: publisher, to: valkey, label: "top 100, applied seq" }
+      - { from: publisher, to: push, kind: event, label: "ball applied" }
+      - { from: push, to: phones, kind: event, label: "board 14.3" }
+      - { from: phones, to: cdn, label: "111K/s peak" }
+      - { from: cdn, to: lb, label: "rank cards" }
+      - { from: lb, to: api }
+      - { from: api, to: valkey, label: "rank card", tone: accent }
+      - { from: results, to: pg, label: "standings" }
+      - { from: results, to: valkey, label: "reconcile" }
+    notes:
+      - { at: [4, 2], text: "Mumbai, 3 zones; standby in Hyderabad" }
+  - id: m03-l6-ball
+    kind: seq
+    title: One ball, from the board writers to a rank card
+    alt: >-
+      Ball 87 (over 14.3) arrives from the points engine. Each of the 8 board writers recomputes the totals of its
+      entries that picked the opener and sends them to Valkey in batches of 1,000 members, 50 commands in flight, then
+      records its applied sequence number, about 1.4 seconds after the event. The publisher sees every writer at 87,
+      stores the top 100 and pushes a board event; Kavya's phone waits a random 0 to 5 seconds and fetches her rank
+      card, which the API answers from a Valkey replica with one function call.
+    actors:
+      - { id: writer, label: "Writer ×8", type: worker }
+      - { id: valkey, label: "Valkey", type: cache }
+      - { id: api, label: "API", type: service }
+      - { id: pub, label: "Publisher", type: worker }
+      - { id: phone, label: "Kavya's phone", type: client }
+    steps:
+      - { note: "seq 87 (14.3) from the points engine", over: [writer], tone: muted }
+      - { from: writer, to: writer, label: "re-score ≈197,000 entries", time: "0 ms" }
+      - frame: loop
+        label: "1,000 members a ZADD, 50 in flight"
+        steps:
+          - { from: writer, to: valkey, label: "ZADD … XX" }
+          - { from: valkey, to: writer, kind: return, label: "ok" }
+      - { from: writer, to: valkey, label: "HSET applied w3 87", time: "+1.7 s" }
+      - { from: pub, to: valkey, label: "all at 87? read top 100" }
+      - { from: pub, to: valkey, label: "SET top:87" }
+      - { from: pub, to: phone, kind: event, label: "board, seq 87", time: "+1.8 s" }
+      - { note: "waits 0–5 s", over: [phone], tone: muted }
+      - { from: phone, to: api, label: "GET …/rank", time: "+1.8–6.8 s" }
+      - { from: api, to: valkey, label: "FCALL_RO rank_card" }
+      - { from: api, to: phone, kind: return, label: "rank 957,489", tone: ok }
+  - id: m03-l6-batching
+    kind: bars
+    title: Time to apply one ball (1,578,117 updates)
+    alt: >-
+      On a logarithmic scale: sending one ZADD per member and waiting for each reply takes 91.4 seconds, far over the
+      5-second freshness target; batching 1,000 members per ZADD with 50 commands in flight takes 1.67 seconds, close
+      to the 1.4 seconds of CPU Valkey itself spends on the ball.
+    caption: "Measured on 2 million members in the worked example. Batching removes the round trips; what remains is Valkey's own work."
+    scale: log
+    unit: s
+    bars:
+      - { label: "One ZADD per member", value: 91.4, display: "91.4 s", tone: hot }
+      - { label: "Freshness target", value: 5, display: "5 s", tone: muted }
+      - { label: "1,000 per ZADD, pipelined", value: 1.67, display: "1.67 s", tone: accent }
+      - { label: "Valkey CPU for the ball", value: 1.42, display: "≈ 1.4 s" }
+  - id: m03-l6-shards
+    kind: arch
+    title: A 20-million-entry contest split into 8 sub-boards
+    alt: >-
+      The points engine feeds 8 writers, each writing about 2 million updates per ball to its own sub-board and a
+      points histogram. Once per ball the publisher reads each sub-board's top 10,000 and merges them into an exact
+      top 10,000. The API answers ranks in the top 10,000 from the merged board and ranks below it from the summed
+      histograms plus one ZSCORE on the player's own sub-board.
+    nodes:
+      - { id: engine, type: worker, label: "Points engine", at: [0, 0] }
+      - { id: writers, type: worker, label: "Writers 0–7", sub: "one per sub-board", at: [1, 0] }
+      - { id: shards, type: cache, label: "8 sub-boards", sub: "2.5M entries each", badge: "×8", at: [2, 0] }
+      - { id: merge, type: worker, label: "Publisher", sub: "merge 8 × top 10,000", at: [3, 0] }
+      - { id: hist, type: cache, label: "Points histograms", sub: "≈ 1,000 buckets each", at: [1, 1] }
+      - { id: top, type: cache, label: "Merged top 10,000", sub: "exact ranks, neighbours", at: [3, 1] }
+      - { id: api, type: service, label: "Leaderboard API", at: [2, 2] }
+    edges:
+      - { from: engine, to: writers, kind: event, label: "points" }
+      - { from: writers, to: shards, label: "2M ZADD each", tone: accent }
+      - { from: writers, to: hist, label: "counts per ball" }
+      - { from: shards, to: merge, label: "top 10,000 each" }
+      - { from: merge, to: top, label: "once per ball" }
+      - { from: api, to: top, label: "ranks ≤ 10,000" }
+      - { from: api, to: hist, label: "ranks below" }
+      - { from: api, to: shards, label: "ZSCORE, own shard" }

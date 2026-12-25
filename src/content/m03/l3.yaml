@@ -1,0 +1,379 @@
+id: m03-l3
+num: "3.3"
+kind: concept
+title: "CDNs and edge caching"
+minutes: 60
+label: Core
+prereqs: [m03-l2]
+topics: [cdn, caching, http, cost]
+notesPrompt: "Write the Cache-Control header you would send for SangamPlay's live score, a player photo, the HLS media playlist and Kavya's order status, and one sentence on how each is invalidated."
+
+simple: |
+  A content delivery network (CDN) is a set of caching servers in many cities. A phone in Kolkata gets the scorecard from a server in Kolkata instead of from SangamOne's servers in Mumbai, which is faster for the phone and saves the origin from answering the same question millions of times. The origin's response headers tell the CDN how long a copy stays good, and the hard part is making sure nobody keeps seeing an old score, an old price or somebody else's data.
+
+analogy:
+  text: |
+    A newspaper is printed once in Mumbai, but nobody drives to the press for a copy. Trucks carry bundles to depots in every city, and the paperwala at the corner hands you one from his stack. The morning edition is good until the evening edition replaces it; if the evening bundle is late, he keeps selling the morning one rather than leaving you with nothing. Special supplements go only to subscribers who show their card.
+  limit: |
+    A newspaper changes twice a day and every reader gets the same copy, while a CDN may hold an object for one second or one year, keep separate copies for each language or device, and must never hand one user's personal page to another.
+
+how: |
+  ### Final-day traffic at the edge
+
+  During the T20 final, about 10 million phones follow SangamPlay's live score. If each asks for it every 2 seconds, that is 5 million requests a second for a 300-byte response that changes once per ball. The video is bigger again: at the public record of {{fact:stream-peak-concurrency}}, each viewer pulling 3 Mbit/s adds up to about 217 Tbit/s (lesson 1.4). No origin should serve either. A **CDN** puts caching reverse proxies (lesson 3.2) in hundreds of points of presence (PoPs) close to users; phones reach the nearest one through anycast or DNS steering (lesson 2.1). Each PoP answers from its cache when it can and asks the **origin**, SangamPlay's own servers in Mumbai, only when it must.
+
+  ### Pull or push
+
+  - **Pull** (origin pull): the edge fetches an object the first time someone asks for it and keeps it as long as the headers allow. Nothing to upload, and the cache holds only what people want; the first request in each PoP pays the trip to the origin.
+  - **Push**: you place content on the CDN before anyone asks: upload it to the CDN's storage, or ask the CDN to prefetch it. It suits large files with a known release time, such as an app update or the highlights package published at the end of the match, because the origin never sees the rush. You pay for storage and must remove what you no longer want.
+
+  Most designs pull, often from an object storage bucket that acts as the origin, and prefetch only the few objects whose release causes a stampede.
+
+  ### Cache keys and `Vary`
+
+  The **cache key** decides which requests share a stored copy. By default it is roughly the scheme, host, path and query string. Two mistakes dominate:
+
+  - **Too much in the key.** A score link shared on WhatsApp gains `?utm_source=whatsapp`; every variant becomes its own key and its own miss. Drop tracking parameters and sort the rest at the edge (the worked example does this).
+  - **Too little in the key.** If the response differs by something that is not in the key, users get each other's responses. Kavya's order page cached under `/v1/orders/latest` would be served to the next person who asks.
+
+  `Vary` names the request headers that select different stored copies of the same URL. `Vary: Accept-Encoding` is normal: one compressed copy per encoding. `Vary: User-Agent` or `Vary: Cookie` creates a copy per browser build or per user, so nothing is ever reused. When a response really depends on such a header, compute a small key at the edge instead: a device class (`mobile`, `desktop`) or a language (`hi`, `en`).
+
+  ### `Cache-Control`
+
+  The origin states the policy in response headers (RFC 9111). How long a copy may be served without asking the origin is its freshness lifetime, usually called its TTL (time to live). The directives you will use:
+
+  | Directive | Meaning |
+  |---|---|
+  | `max-age=60` | the response is fresh for 60 seconds in any cache |
+  | `s-maxage=60` | the same, for shared caches (CDNs, proxies) only; overrides `max-age` there |
+  | `public` / `private` | any cache may store it / only the user's own browser may |
+  | `no-cache` | may be stored, but must be revalidated with the origin before every use |
+  | `no-store` | must not be stored anywhere |
+  | `must-revalidate` | once stale, must not be served without revalidating |
+  | `immutable` | will never change while fresh, so do not even revalidate (RFC 8246) |
+  | `stale-while-revalidate=10` | for 10 seconds after going stale, serve the old copy and refresh in the background (RFC 5861) |
+  | `stale-if-error=60` | for 60 seconds after going stale, serve the old copy if the origin fails (RFC 5861) |
+
+  A stale copy is revalidated with a **conditional request**: the cache sends `If-None-Match` with the stored `ETag` (or `If-Modified-Since` with `Last-Modified`), and the origin answers `304 Not Modified` with no body if nothing changed. `Age` tells the client how long the copy has been in caches. To give the CDN a different policy than browsers, send `CDN-Cache-Control` (RFC 9213) next to `Cache-Control`: for example, browsers keep a score page 5 seconds, the CDN 60 seconds, and a purge clears the CDN copy when needed.
+
+  A policy for SangamPlay's final (HLS, HTTP Live Streaming, is the video format explained under Video segments below):
+
+  | Resource | Header | Why |
+  |---|---|---|
+  | Live score JSON | `public, max-age=1, stale-while-revalidate=5, stale-if-error=60` | identical for everyone; a second of staleness is fine; old beats nothing |
+  | Scorecard page HTML | `public, max-age=5`, plus `CDN-Cache-Control: max-age=60` | the CDN copy is purged when a wicket falls |
+  | JavaScript, CSS, player photos | `public, max-age=31536000, immutable` at versioned URLs | a new version gets a new URL |
+  | HLS media playlist | `public, max-age=2` (about half a 4-second segment) | lists the newest segments |
+  | HLS video segments | `public, max-age=86400, immutable` | a segment never changes once written |
+  | Kavya's order status, wallet balance | `private, no-store` | personal; never in a shared cache |
+
+  ### `stale-while-revalidate` and request collapsing
+
+  {{diagram:m03-l3-swr}}
+
+  Without `stale-while-revalidate`, the request that arrives just after expiry waits for the origin, and so does every other request that arrives during that fetch. With it, the edge answers at once from the stale copy and sends one background request; users see no latency spike at expiry. **Request collapsing** (also called coalescing) handles the empty-cache case: when 200 phones ask for the same missing object at the same moment, the edge sends one request to the origin and the other 199 wait for its answer. Both behaviours appear in the worked example: 200 phones at the toss cause one origin request, and 208 client requests over 90 seconds cause 5.
+
+  {{diagram:m03-l3-revalidate}}
+
+  `stale-if-error` turns the cache into a degradation tool: if the origin fails during the final, phones keep getting the last good score for up to a minute instead of errors. Choose its window from the product: a minute-old score is acceptable, a minute-old seat map for a sale is not.
+
+  ### Purges and versioned URLs
+
+  Two ways to change what users see before a copy expires:
+
+  - **Purge** (invalidation): tell the CDN to drop copies, by URL, by prefix or wildcard, or by tag (a label the origin attaches to responses, such as `match:t20f-2027-mm-bb`, so one call clears every page about the match). Purges reach every PoP within seconds on some CDNs and a minute or two on others, and never atomically. Some CDNs charge for them: CloudFront gives 1,000 invalidation paths a month free and charges for each one after that, a wildcard or a tag counting as one path ([AWS](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/PayingForInvalidation.html)).
+  - **Versioned URLs**: put a content hash or version in the URL (`/static/app.3f9c2e.js`, `/players/p_mm_7.v12.jpg`) and cache it for a year with `immutable`. A deploy changes the URL in the HTML, which itself has a short TTL. Nothing needs purging, old pages keep working with old assets, and rollback is instant.
+
+  Use versioned URLs for everything that has a build step, and purges for content that must change in place, such as a scorecard or a price. Never purge everything in the middle of a peak: every PoP misses at once, and the origin receives the whole audience's first requests together. Prefer targeted purges, and "soft" purges that mark copies stale so `stale-while-revalidate` refreshes them one request at a time.
+
+  ### Origin shield and tiered caching
+
+  {{diagram:m03-l3-tiers}}
+
+  Each PoP fetches misses on its own. With 300 cache locations and a 1-second TTL on the score, the origin still sees about 300 requests a second, and an object that is new everywhere at once (a video segment, a purged scorecard) arrives as 300 simultaneous misses. A **tiered cache** sends edge misses to a few regional caches, and an **origin shield** makes one location, close to the origin, the only cache that talks to it: Mumbai, for SangamPlay. The shield collapses everyone's misses into about one origin request per object per TTL. CloudFront's Origin Shield, for example, consolidates requests so that "as few as one request" reaches the origin, and suits live streaming and multi-CDN set-ups ([AWS](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/origin-shield.html)). The cost is one more hop for misses and a charge per shield request.
+
+  ### Signed URLs and signed cookies
+
+  Subscriber-only streams still go through the CDN, but the edge must check access without calling the origin. The origin signs a policy (which URL or prefix, until when), and the edge verifies the signature with a public key it trusts. A **signed URL** carries the policy in its query string: CloudFront's form ends in `Expires=…&Signature=…&Key-Pair-Id=…` ([AWS](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/private-content-creating-signed-url-canned-policy.html)). A **signed cookie** carries the same policy for many URLs, which suits HLS, where one stream is thousands of segment requests. Keep expiry short (minutes to a few hours), scope it to the match's path, keep the private key in the backend, and avoid binding to the client's IP address, because phones change addresses when they move from Wi-Fi to 4G. Apple's HLS rules say segment URLs should not be completely static, but issued per device or changed over time, which signed URLs and cookies provide ([Apple](https://developer.apple.com/documentation/http-live-streaming/hls-authoring-specification-for-apple-devices)).
+
+  ### Caching API responses
+
+  A CDN helps an API when responses are **identical for many users** and **a little staleness is acceptable**: live scores, fixtures, the top of a leaderboard (lesson 3.6), suggestions for short search prefixes (lesson 3.7). Even a 1-second TTL turns 5 million requests a second into about one per cache per second; this is often called microcaching. Leave out everything personal or authenticated unless the key includes the user (rarely worth it), every non-GET request, and anything where a stale answer is wrong, such as a seat being free. GraphQL queries sent as POST are not cacheable by default; persisted queries sent as GET are (lesson 2.6). Write the expected hit ratio into the design, and check the CDN's cache-status header (`cf-cache-status`, `x-cache`) in tests.
+
+  ### Edge compute
+
+  CDNs run small programs in the PoPs: Cloudflare Workers, CloudFront Functions and Lambda@Edge, Fastly Compute. Good uses are cheap, per-request decisions that avoid a trip to Mumbai: normalising cache keys, redirects, A/B bucketing, verifying a token or a signed URL, choosing a language variant. CloudFront's documentation positions its lightweight functions exactly there: sub-millisecond runs, 2 MB of memory, 10 KB of code ([AWS](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/edge-functions-choosing.html)). Business logic that needs the database stays at the origin, because the data is in Mumbai and the edge would pay the round trip anyway.
+
+  ### Multi-CDN
+
+  Large live events often use two or more CDNs: for resilience (a CDN-wide outage or a bad configuration push is rare but not impossible), for capacity on a record night, for better performance on particular mobile networks, and for a stronger position in price negotiations. Traffic is steered by DNS (weighted, or by measured performance from real users) or by the video player, which switches CDN when segment downloads fail. The costs are real: every feature used must exist on every CDN, configurations and cache keys must match, purges go to all of them, each CDN warms its own cache (more origin load, so a shield in front of the origin helps), and logs arrive in different formats.
+
+  ### Video segments
+
+  Live video (HLS, or MPEG-DASH, the other common format) is cut into **segments** a few seconds long, in several bitrates, listed in **playlists** that change as new segments arrive. Apple recommends 6-second segments and, for low-latency HLS, 1-second parts ([Apple](https://developer.apple.com/documentation/http-live-streaming/hls-authoring-specification-for-apple-devices)); SangamPlay's model uses 4-second segments. Segments are immutable, so they get long TTLs; media playlists change every segment, so they get a TTL of about half a segment. Live video is an extreme cache workload: millions of viewers request the same newest segment within a few seconds of its creation, so request collapsing at the edges and the shield is what keeps the origin to a few requests per segment and bitrate.
+
+  ### What a CDN costs
+
+  CDNs bill per GB delivered, per request and for extras (shield requests, invalidations, edge functions, security features). AWS's price list for CloudFront, published 18 December 2026, charges in India USD 0.109 per GB for the first 10 TB a month, falling in steps to USD 0.072 per GB above 5 PB, and USD 0.012 per 10,000 HTTPS requests; Origin Shield in Mumbai adds USD 0.009 per 10,000 requests. At {{fact:fx-usd-inr}}, that is about ₹10.1 per GB at first, ₹6.7 per GB at volume and ₹1.11 per 10,000 requests. Data from a Mumbai origin to CloudFront costs nothing in AWS's data-transfer price list, against {{fact:price-egress-gb}} for serving users directly, so at small volumes a CDN is not a bandwidth discount; it buys latency, offload and protection.
+
+  Two estimates for the final:
+
+  - **Polling the score.** 10 million phones every 2 seconds for a 4-hour match make 72 billion requests: about ₹80 lakh in request charges, while the 21.6 TB of 300-byte bodies cost about ₹2 lakh. Small API responses are billed by requests, so a 5-second interval or push (lesson 2.5) changes the bill far more than compression.
+  - **The video.** If every viewer of the public record watched all 4 hours at 3 Mbit/s (an upper bound), that is 5.4 GB each and about 390 PB for the match: roughly ₹260 crore at the lowest list rate. Services at that scale negotiate committed prices far below list and place caches inside internet providers' networks.
+
+example:
+  intro: |
+    `EdgeCache.java` runs an origin and a caching proxy in one JVM, both on the JDK's `HttpServer`. The origin serves the live score with an `ETag` and `Cache-Control: public, max-age=2, stale-while-revalidate=10, stale-if-error=60` (longer windows than the table's policy, so the printout has room between steps), and takes 150 ms per request. The edge follows those directives, revalidates with `If-None-Match`, drops `utm_` parameters from the cache key and collapses concurrent misses. A virtual clock moves the time, so the run is repeatable. The console tab asks a real CDN the same questions about `example.com`, which is served through Cloudflare.
+  tabs:
+    - id: edge
+      label: EdgeCache.java
+      lang: java
+      source: examples/m03/l3/edge-cache/EdgeCache.java
+      run: { cmd: "java EdgeCache.java", compare: digits }
+    - id: real-cdn
+      label: A real CDN (bash)
+      lang: console
+      commands:
+        - cmd: "curl -s -o /dev/null -D - https://example.com/ | grep -i -E '^(HTTP|cache-control|age|cf-cache-status|last-modified|etag)'"
+        - cmd: "sleep 2; curl -s -o /dev/null -D - https://example.com/ | grep -i -E '^(age|cf-cache-status)'"
+        - cmd: "LM=$(curl -s -o /dev/null -D - https://example.com/ | grep -i '^last-modified' | cut -d' ' -f2- | tr -d '\\r'); echo \"$LM\""
+        - cmd: "curl -s -o /dev/null -w '%{http_code}, %{size_download} bytes of body\\n' -H \"If-Modified-Since: $LM\" https://example.com/"
+        - cmd: "Q=\"utm_source=sangam-$(date +%s)\"; for i in 1 2; do curl -s -o /dev/null -D - \"https://example.com/?$Q\" | grep -i -E '^(age|cf-cache-status)' | tr -d '\\r' | tr '\\n' ' '; echo; done"
+      run: { needs: [network], compare: none }
+      note: |
+        Six small requests to `example.com`, the domain reserved for documentation. The last command adds a query parameter no one else has used, so the first request with it must miss.
+  after: |
+    At the toss, 200 phones arrived while the cache was empty: one became the `MISS` that went to the origin, the other 199 waited for it (`COALESCED`), and the origin saw a single request. At 1.5 s a link with `utm_source=whatsapp` was still a `HIT`, because the edge drops tracking parameters from the key. At 2.5 s the copy was 2 seconds old, so the edge served it as `STALE` and revalidated in the background; the origin answered `304 Not Modified`, which reset the age, so the request at 3.0 s was a `HIT` with age 0.
+
+    After the boundary, the request at 5.0 s still received version 1 (stale, inside the 10-second window) while the background request brought version 2, which the next request at 5.1 s received. At 20 s the copy was 15 seconds old, past `stale-while-revalidate`, so the edge had to ask the origin; the origin failed with 503, and `stale-if-error` let the edge serve version 2 rather than an error. At 90 s every window had passed, so the request waited for a blocking revalidation (`REVALIDATED`). In total 208 client requests cost the origin 5.
+
+    The real CDN shows the same mechanisms. `cf-cache-status: HIT` and `age` mean the page came from Cloudflare's cache; `example.com` sends no `Cache-Control` at all, so the CDN's own configuration sets how long it is kept. The two `age` values (1, then 2 more than two seconds later) do not move in step with the clock: a PoP has many cache servers with their own copies, and with tiered caching `Age` reports the copy's age in the upper tier. The conditional request with `If-Modified-Since` got `304` and no body. The new query parameter made a new cache key: the first request was a `MISS`, the second a `HIT` with age 0.
+
+tryit:
+  - id: t1
+    type: multi
+    q: "SangamPlay's CDN sits in front of these responses. Which may it store and serve to other users?"
+    options:
+      - text: "`GET /v1/matches/t20f-2027-mm-bb/score` with `Cache-Control: public, max-age=1`"
+        correct: true
+        why: "Public, identical for everyone and fresh for a second: the textbook microcache."
+      - text: "`GET /v1/wallet` for Kavya with `Cache-Control: private, no-store`"
+        why: "`private` forbids shared caches and `no-store` forbids storing it anywhere: it is Kavya's balance."
+      - text: "`GET /static/app.3f9c2e.js` with `Cache-Control: public, max-age=31536000, immutable`"
+        correct: true
+        why: "A versioned asset: a new build gets a new URL, so a year-long TTL is safe."
+      - text: "`POST /v1/contests/final-mega/teams` with no caching headers"
+        why: "Writes are never served from a cache; the CDN passes them to the origin."
+      - text: "`GET /v1/scorecard` with `Cache-Control: public, no-cache` and an `ETag`"
+        correct: true
+        why: "`no-cache` allows storing; the CDN must revalidate before each use, which costs a cheap 304 instead of a full response."
+  - id: t2
+    type: single
+    task: predict
+    q: "A score is cached with `max-age=2, stale-while-revalidate=10`. It was last refreshed at t = 3.0 s, and the origin has had a new version since t = 4.0 s. What does a phone asking at t = 5.0 s receive?"
+    options:
+      - text: "The new version, after the edge waits for the origin"
+        why: "That is what happens once the copy is past both windows. At 2 seconds old it is inside the stale-while-revalidate window."
+      - text: "The old version at once, while the edge fetches the new one in the background"
+        correct: true
+        why: "The copy is exactly 2 seconds old, so it is stale but inside the 10-second window. The next request gets the new version, as at t = 5.1 s in the worked example."
+      - text: "An error, because the cached copy is stale"
+        why: "Stale is not an error; caches may serve it within the windows the origin allowed."
+      - text: "The old version, and the edge keeps it until a purge"
+        why: "Every stale serve triggers a background revalidation; no purge is needed."
+  - id: t3
+    type: number
+    q: "10 million phones poll SangamPlay's score through the CDN every 2 seconds during a 4-hour match. At ₹1.11 per 10,000 HTTPS requests, what do the requests alone cost, in lakh rupees?"
+    answer: 80
+    tolerance: { rel: 0.1 }
+    unit: lakh rupees
+    why: |
+      4 hours is 14,400 s, so each phone makes 7,200 requests: 72 billion in total. 72 × 10⁹ ÷ 10,000 × ₹1.11 ≈ ₹80 lakh. The bytes, 21.6 TB at 300 bytes each, cost only about ₹2 lakh, so the polling interval drives this bill.
+  - id: t4
+    type: open
+    q: "Two hours before the final, a bad deploy publishes a scorecard page with yesterday's team line-ups, and phones keep seeing it. Write what you do now, and what you change so it cannot recur, with the headers you would set."
+    model: |
+      **Now.** Fix the origin first (roll back), or a purge only re-caches the bad page. Then purge by tag (`match:t20f-2027-mm-bb`) or by the page's URLs rather than everything, so the origin does not take every PoP's misses at once; with the shield in place, each object is fetched once. Check from several networks that `age` resets and the content is right. Browsers that cached the page keep it for its browser TTL, which is why that TTL is short.
+
+      **Headers.** `Cache-Control: public, max-age=5` for browsers and `CDN-Cache-Control: max-age=60, stale-while-revalidate=30` for the CDN on the scorecard HTML; versioned URLs with `max-age=31536000, immutable` for scripts, styles and photos; an `ETag` on every page so revalidation is cheap.
+
+      **Process.** Purge by tag as part of every content deploy; a smoke test that fetches through the CDN and checks the version; a deploy freeze from two hours before the toss; and an alert when the CDN's version differs from the origin's for more than a minute.
+    checklist:
+      - "Fixes or rolls back the origin before purging"
+      - "Targeted purge (tag or URL), not a purge of everything at the peak"
+      - "Short browser TTL with a longer CDN TTL (CDN-Cache-Control)"
+      - "Versioned URLs for static assets"
+      - "A check through the CDN after each deploy"
+
+mistakes:
+  - mistake: Caching personalised or authenticated responses in a shared cache
+    fix: |
+      Mark them `private, no-store` and keep them out of the cache key rules entirely. Test with two accounts through the CDN: if the second user ever sees the first user's data, it is a security incident, not a cache bug.
+  - mistake: "`Vary: Cookie` or `Vary: User-Agent` on cacheable pages"
+    fix: |
+      Every user or browser build gets its own copy and the hit ratio collapses. Derive a small key at the edge (device class, language) and vary on that, or strip cookies from cacheable routes.
+  - mistake: Purging everything during a peak
+    fix: |
+      Every PoP misses at once and the origin takes the whole audience's first requests together. Purge by tag or URL, use soft purges with stale-while-revalidate, and keep an origin shield with request collapsing in front of the origin.
+  - mistake: Long TTLs on URLs whose content changes in place
+    fix: |
+      A day-long TTL on `/app.js` leaves users on the old build after a deploy. Put a hash in the URL of every built asset and give only versioned URLs long TTLs; HTML that references them stays short.
+  - mistake: Assuming the CDN makes bandwidth cheaper at any volume
+    fix: |
+      At list prices the first tier per GB costs about what origin egress costs, and small API responses are billed per request. Estimate requests and bytes separately, and count the latency, offload and flood protection as the benefit.
+
+production: |
+  **Hit ratio is the number to watch.** Track it by route and by PoP, together with origin requests a second, origin bandwidth and the CDN's error rate. A sudden fall usually means a new query parameter, a `Vary` header or a `Set-Cookie` that made responses uncacheable. Many CDNs bypass the cache for responses that set cookies, so keep cookie-setting routes apart from cacheable ones.
+
+  **Test through the CDN.** Smoke tests after every deploy should fetch key pages through the CDN and compare the version with the origin's, and alerting should fire when they disagree. Load tests for the final must include the CDN's behaviour on misses: what reaches the origin when a new segment appears or a purge runs.
+
+  **Security.** A CDN in front of the origin also absorbs floods, filters with a web application firewall and hides the origin's address; lock the origin so it accepts traffic only from the CDN (allow-listed address ranges or a secret header), or attackers simply go around the CDN. Watch for cache deception: a URL such as `/account/profile.css` that the CDN treats as a static file while the origin returns a personal page.
+
+  **Cost control.** Requests often cost more than bytes for APIs; batch, lengthen intervals or push. Bytes dominate for video and images; choose bitrates and image sizes per device. Committed-use contracts and multi-CDN negotiation lower unit prices at scale, and egress from origins to the CDN is free on some clouds, which makes a shield cheaper than it looks.
+
+deeper: |
+  ### Heuristic freshness
+
+  When a response has no explicit expiry (`max-age`, `s-maxage` or `Expires`), RFC 9111 lets caches guess a lifetime, typically 10% of the time since `Last-Modified`. A page last changed ten days ago may then be served for a day. Always send an explicit policy, even `no-cache`, rather than letting each cache guess.
+
+  ### Why `no-cache` can be faster than `no-store`
+
+  With `no-cache` the CDN keeps the body and asks the origin "still `v41`?" on every use. The origin answers `304` with no body, so the expensive part (rendering and bytes from Mumbai) is skipped while freshness is guaranteed. `no-store` forces a full fetch every time.
+
+  ### Cache stampedes at the edge
+
+  A CDN without collapsing behaves like the stampede of lesson 3.5: when a popular object expires, every request in flight goes to the origin. Collapsing, `stale-while-revalidate` and a shield are the edge's versions of the same fixes, and TTL jitter matters less because each object is fetched by few caches.
+
+  ### Choosing a TTL for live data
+
+  For a value that changes at random moments, a TTL of T seconds means a viewer sees an update on average T ÷ 2 seconds late (plus the polling interval, if the phone polls). A 1-second TTL on the score adds about half a second, invisible next to the broadcast's own delay; a 10-second TTL would put the app visibly behind the television.
+
+interview:
+  answer: |
+    A CDN helps an API when many users ask for the same response and a little staleness is fine, like a live score or fixtures. Even a one-second TTL turns millions of requests a second into about one per edge cache, and an origin shield with request collapsing brings the origin down to roughly one request per object per TTL. I'd add stale-while-revalidate so expiry never blocks a user, and stale-if-error so an origin failure still serves the last score. Personal data stays private, no-store. To invalidate safely, I version static URLs so they never need purging, and purge in-place content by tag, never everything at the peak.
+  followups:
+    - q: How would you protect paid streams that are served from the CDN?
+      a: |
+        With signed cookies or signed URLs: the backend signs a policy for the match's path that expires within hours, and the edge verifies the signature with a public key it trusts, without calling the origin. Cookies suit HLS because one stream is thousands of segment URLs. I wouldn't bind to the IP address, because phones change networks.
+    - q: Your hit ratio dropped from 95% to 60% after a release. Where do you look?
+      a: |
+        At what entered the cache key or made responses uncacheable: a new query parameter, a `Vary` header such as `Vary: Cookie`, a `Set-Cookie` on a cacheable route, or `no-store` from a changed default. I'd compare cache-status headers before and after on a few URLs and check the CDN's logs by route.
+
+recall:
+  line: "Pull by default; key on what changes the response and nothing else; max-age, s-maxage and CDN-Cache-Control set the TTLs, stale-while-revalidate hides expiry, stale-if-error hides origin failures; version static URLs, purge by tag; shield the origin; sign private content; requests, not bytes, dominate API bills."
+  cards:
+    - front: What does stale-while-revalidate=10 let a cache do?
+      back: Serve a stale copy for up to 10 seconds after expiry while it refreshes in the background, so no user waits at expiry.
+    - front: Versioned URLs or purges?
+      back: Versioned URLs (with immutable, year-long TTLs) for built assets; purges by tag or URL for content that changes in place.
+    - front: What does an origin shield do?
+      back: Makes one cache location the only one that talks to the origin, collapsing all PoPs' misses into about one origin request per object per TTL.
+    - front: What dominates a CDN bill for a polled API, and for video?
+      back: Requests for small API responses (about ₹1.11 per 10,000 at CloudFront's India list price); gigabytes for video.
+
+quick:
+  - id: q1
+    type: single
+    q: "Which header lets the origin give the CDN a 60-second TTL while browsers keep the page only 5 seconds?"
+    options:
+      - text: "`CDN-Cache-Control: max-age=60` next to `Cache-Control: max-age=5`"
+        correct: true
+        why: "RFC 9213 targeted cache control: CDNs that support it use it instead of Cache-Control; browsers ignore it. `s-maxage` also targets shared caches, but it applies to every shared cache, not only the CDN."
+      - text: "`Vary: CDN`"
+        why: "Vary selects stored variants by request header; it does not set lifetimes."
+      - text: "`Cache-Control: private, max-age=60`"
+        why: "`private` forbids the CDN from storing it at all."
+      - text: "`Age: 60`"
+        why: "Age reports how old a copy is; caches set it, it is not a policy."
+  - id: q2
+    type: text
+    q: "What status code does an origin return to a conditional request when the cached copy is still current?"
+    accept: ["304", "304 Not Modified", "Not Modified"]
+    why: |
+      `304 Not Modified`, with no body. The cache keeps its stored body, takes the new headers and treats the copy as fresh again.
+  - id: q3
+    type: multi
+    q: "Which statements are true?"
+    options:
+      - text: "An origin shield reduces the number of requests that reach the origin when many PoPs miss at once"
+        correct: true
+        why: "All PoPs' misses pass through one location, which collapses them."
+      - text: "Purging everything just before the toss is a safe way to make sure users see fresh content"
+        why: "Every PoP then misses at the same moment and the origin takes the whole audience's first requests."
+      - text: "Video segments can have long TTLs because they never change once written"
+        correct: true
+        why: "Only the playlists change; segments are immutable."
+      - text: "Signed cookies suit HLS better than signed URLs because one stream is thousands of segment requests"
+        correct: true
+        why: "One cookie covers the whole path; signing every segment URL needs the playlist to carry signatures."
+
+references:
+  - { title: "RFC 9111: HTTP Caching", url: "https://www.rfc-editor.org/rfc/rfc9111", publisher: "IETF" }
+  - { title: "RFC 5861: HTTP Cache-Control Extensions for Stale Content", url: "https://www.rfc-editor.org/rfc/rfc5861", publisher: "IETF" }
+  - { title: "Use Amazon CloudFront Origin Shield", url: "https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/origin-shield.html", publisher: "Amazon Web Services" }
+
+diagrams:
+  - id: m03-l3-tiers
+    kind: arch
+    title: Edges, the shield and the origin during the final
+    alt: >-
+      About 10 million phones send 5 million score requests a second to edge caches across India. The edges send
+      their misses, about 300 a second, to an origin shield in Mumbai, which sends about one request a second to
+      SangamPlay's origin balancer and score API, and fetches each new video segment once from object storage.
+    caption: "Simplified: a 1-second TTL on the score, 300 edge cache locations, request collapsing at the shield. The origin is SangamPlay's, in Mumbai."
+    nodes:
+      - { id: phones, type: client, label: "Phones", sub: "10 million", at: [0, 1] }
+      - { id: edge, type: cdn, label: "Edge caches", sub: "300 in India", at: [1, 1] }
+      - { id: shield, type: cdn, label: "Origin shield", sub: "Mumbai", at: [2, 1] }
+      - { id: lb, type: lb, label: "Balancer", at: [3, 1] }
+      - { id: api, type: service, label: "Score API", at: [4, 1] }
+      - { id: store, type: objstore, label: "Segments", sub: "object storage", at: [3, 2] }
+    edges:
+      - { from: phones, to: edge, label: "5M req/s", tone: accent }
+      - { from: edge, to: shield, label: "≈ 300 req/s" }
+      - { from: shield, to: lb, label: "≈ 1 req/s" }
+      - { from: lb, to: api }
+      - { from: shield, to: store, label: "segments, once" }
+    groups:
+      - { label: "Origin", nodes: [lb, api, store] }
+  - id: m03-l3-swr
+    kind: timeline
+    title: "One cached score: max-age=2, stale-while-revalidate=10, stale-if-error=60"
+    alt: >-
+      For the first 2 seconds the copy is fresh and served as a hit. From 2 to 12 seconds it is stale but served at
+      once while the edge refreshes it in the background. From 12 to 62 seconds it may be served only if the origin
+      fails. After 62 seconds every request must wait for the origin.
+    caption: "Seconds since the copy was stored or last revalidated. A successful revalidation restarts the clock."
+    unit: s
+    rows:
+      - { label: "fresh: HIT", start: 0, end: 2, tone: ok }
+      - { label: "stale-while-revalidate", start: 2, end: 12, tone: accent }
+      - { label: "stale-if-error", start: 12, end: 62, tone: warn }
+      - { label: "must revalidate", start: 62, end: 80, tone: muted }
+    marks:
+      - { at: 2, label: "stale" }
+      - { at: 12, label: "SWR window ends" }
+      - { at: 62, label: "no stale left" }
+  - id: m03-l3-revalidate
+    kind: seq
+    title: Request collapsing, then a background revalidation
+    alt: >-
+      At the toss 200 phones ask the edge for the score at once; the edge sends one request to the origin and answers
+      all of them with its response. Later a phone asks for the now stale score; the edge answers at once with the
+      stale copy and sends a conditional request with If-None-Match, and the origin answers 304 Not Modified, which
+      makes the copy fresh again.
+    actors:
+      - { id: phones, label: "Phones", type: client }
+      - { id: edge, label: "Edge cache", type: cdn }
+      - { id: origin, label: "Origin", type: service }
+    steps:
+      - { from: phones, to: edge, label: "200 × GET /score (empty cache)" }
+      - { from: edge, to: origin, label: "one GET", tone: accent }
+      - { from: origin, to: edge, kind: return, label: "200, ETag v1, max-age=2" }
+      - { from: edge, to: phones, kind: return, label: "200 × the same response" }
+      - { divider: "2.5 s later: the copy is stale" }
+      - { from: phones, to: edge, label: "GET /score" }
+      - { from: edge, to: phones, kind: return, label: "stale copy, at once", tone: warn }
+      - { from: edge, to: origin, label: "If-None-Match: v1 (background)" }
+      - { from: origin, to: edge, kind: return, label: "304 Not Modified" }
+      - { note: "The copy is fresh again for 2 s", over: [edge, origin], tone: ok }

@@ -1,0 +1,424 @@
+id: m03-l1
+num: "3.1"
+kind: concept
+title: "Load balancers"
+minutes: 60
+label: Core
+prereqs: [m02-l3]
+topics: [load-balancing, availability, networking]
+notesPrompt: "For SangamPlay's match-centre API on the day of the final, write which algorithm you would pick, the health-check numbers (interval, fall, rise) and how long one deploy step takes with draining. Which number would you change first if errors appeared during deploys?"
+
+simple: |
+  A load balancer sits in front of a group of identical servers and decides which one handles each new connection or request. It spreads the work, stops sending traffic to servers that have failed, and lets you take one server out for a deploy without dropping anyone's request. Because every request passes through it, the balancer must itself never be the one box whose failure takes the product down.
+
+analogy:
+  text: |
+    Think of the token counter at a busy Udupi restaurant in Bengaluru on a Sunday morning. The person at the counter hands each family a table number: round the room in turn when the tables are alike, to the table that will be free first when some families linger, and never to a table whose waiter has gone home. When a waiter's shift ends, the counter stops seating families at that table but lets the ones already eating finish their dosas. The restaurant also keeps a second person who can take over the counter if the first one steps away.
+  limit: |
+    The counter can see every table, but a real balancer knows only what its health checks and connection counts tell it, a second or two late, and there are often many balancers deciding at once without talking to each other.
+
+how: |
+  ### Final-day traffic
+
+  On the day of the T20 final, SangamPlay's match-centre API and SangamOne Fantasy's team API each run on dozens of stateless pods in the Mumbai region. A pod is Kubernetes' unit of deployment, here one container running one JVM; stateless means any pod can serve any request, because nothing about the user lives in the pod's memory (lesson 3.2 shows how). A **load balancer** gives the phones one address and spreads their requests over the pods. It does three jobs, and an interviewer will probe each one: **distribute** load so no pod is overloaded while others idle, **detect** failed pods and stop using them within seconds, and **drain** pods gently so deploys and scale-in drop nothing. It must also be **highly available itself**, because every request passes through it.
+
+  ### Layer 4 or layer 7
+
+  The layer numbers come from the OSI model. A layer 4 balancer works on TCP or UDP: it sees addresses and ports, picks a server when a connection opens, and then forwards that connection's packets without reading them. A layer 7 balancer terminates the connection, reads each HTTP request and opens its own connections to the servers.
+
+  | | Layer 4 (transport) | Layer 7 (application) |
+  |---|---|---|
+  | Decides per | connection (or UDP flow) | request |
+  | Sees | addresses and ports | method, path, headers, cookies, body |
+  | TLS | passed through untouched (some can terminate it without reading HTTP) | terminated, so it can read HTTP |
+  | Can do | spread connections, survive server loss, very high packet rates | route by path or header, retries, rate limits, compression, per-request metrics |
+  | Client address | kept (forwarding or direct server return), or sent in a PROXY protocol header (one line before the data) | sent in `X-Forwarded-For` or `Forwarded` (RFC 7239) |
+  | Cost | little CPU per byte | TLS and HTTP parsing per request |
+  | Examples | HAProxy `mode tcp`, Linux IPVS, cloud network balancers | HAProxy `mode http`, nginx, Envoy, cloud application balancers |
+
+  The distinction matters most for **long-lived, multiplexed connections**. One HTTP/2 or gRPC connection carries thousands of requests (lesson 2.3). A layer 4 balancer balances connections, so a client that opened its connection when only three pods existed keeps all its requests on those three after the autoscaler adds twenty more. A layer 7 balancer, or a client that balances its own requests across pods, spreads the requests themselves. WebSockets are long-lived too: after a scale-out the new pods get only new connections, which is why live-score gateways rebalance slowly (lesson 2.5).
+
+  Large systems use both, in two tiers:
+
+  {{diagram:m03-l1-tiers}}
+
+  The layer 4 tier is cheap per packet and spreads connections over the layer 7 tier, which terminates TLS and routes by path. Each tier has several machines, so losing one costs capacity, not availability.
+
+  ### Algorithms
+
+  | Algorithm | Picks | Needs to know | Good for | Watch out |
+  |---|---|---|---|---|
+  | Round robin | the next server in turn | nothing | identical servers, similar requests | a slow server gets the same share and queues |
+  | Weighted round robin | in turn, in proportion to weights | static weights | mixed instance sizes, a canary (a new build) at 5% | weights do not follow a server that slows down |
+  | Least connections | the server with the fewest open connections | live connection counts | long or uneven sessions | a server that fails instantly looks idle (below) |
+  | Least outstanding requests | the server with the fewest requests in progress | live request counts (layer 7) | requests whose cost varies | needs one shared view of the counts |
+  | Power of two choices | two servers at random, the less busy of them | counts for two servers | many balancers with stale views | slightly worse than a perfect global view |
+  | Consistent hashing | the server that owns the hash of a key | the server list | cache affinity: the same key reaches the same server | hot keys stay hot; load follows key popularity |
+  | Maglev | the owner of the hash's slot in a lookup table | the server list | layer 4 tiers: connections stay put when balancers change | the same hot-key caveat |
+
+  "Least outstanding requests" is the layer 7 form of least connections: an HTTP/2 connection can carry many requests, so the balancer counts requests in flight rather than sockets. AWS's application balancer offers round robin, least outstanding requests and weighted random ([AWS](https://docs.aws.amazon.com/elasticloadbalancing/latest/application/edit-target-group-attributes.html)); HAProxy's `leastconn` also counts queued connections.
+
+  **Power of two choices** solves a problem that appears when there are many balancers. If 30 balancer processes each send the next request to "the least loaded server" using counts that are a moment old, they all pick the same server at once and overload it, then all move to the next one: herding. Picking two servers at random and keeping the less busy one avoids herding and still steers away from the worst server. In the classic analysis of throwing n requests at n servers, the busiest server's load drops from about log n ÷ log log n with one random choice to about log log n with two ([Mitzenmacher](https://www.eecs.harvard.edu/~michaelm/postscripts/handbook2001.pdf)). Envoy's least-request balancer uses it by default, and HAProxy's `balance random(2)` is the same idea.
+
+  Try the algorithms on four servers where C runs at three-quarters speed and D at half speed, 120 requests a second at 20 ms each (the "Uneven servers" chip):
+
+  {{widget:lb-sim preset=uneven}}
+
+  Round robin gives D 30 requests a second, but D can finish only 25, so its queue grows for the whole run: 11.4% of requests time out and the p99 is 897 ms. Weighted round robin, with weights equal to the speeds, removes the errors (p99 268 ms). Least connections reads the queues directly and does best, p99 193 ms; power of two choices comes close at 217 ms with information about only two servers per request. The worked example shows the same effect on real HAProxy with two Java backends.
+
+  ### Consistent hashing and Maglev
+
+  Hashing sends the same key (a user id, a cache key, a connection's addresses and ports) to the same server. With `hash mod N`, changing N from 4 to 3 moves 75% of keys, which empties every cache at once or breaks every layer 4 connection. **Consistent hashing** places servers and keys on a ring so that removing one server moves only the keys it owned, about 1/N; lesson 4.7 covers rings and virtual nodes in depth.
+
+  **Maglev hashing**, published in a 2016 paper on software network load balancers ([NSDI 2016](https://www.usenix.org/conference/nsdi16/technical-sessions/presentation/eisenbud)), builds a lookup table instead of a ring. The table has a prime number of slots M (Envoy uses 65,537). Each server derives a preference order over the slots from two hashes of its name (an offset and a step), and the servers take turns claiming their most preferred free slot until the table is full. Lookup is one array read: `table[hash(key) mod M]`. Every server owns M/N slots, give or take one, and when one server leaves almost only its slots change owner. The worked example builds the table: with four servers, removing one changes 16,402 of 65,537 slots, its own 16,384 plus 18 others, while `hash mod N` moves 75% of connections. Envoy's documentation notes the trade-off: table builds and lookups are faster than a large ring, but about twice as many keys move when hosts change ([Envoy](https://www.envoyproxy.io/docs/envoy/latest/intro/arch_overview/upstream/load_balancing/load_balancers)).
+
+  A layer 4 tier needs this property. Routers spread packets over the balancer machines with ECMP (equal-cost multipath: the router hashes each packet's addresses and ports onto one of several equal routes). When a balancer joins or leaves, some connections arrive at a different balancer mid-stream. If every balancer computes the same Maglev table, the new one picks the same backend server as the old one, and the connection survives; a small connection-tracking table covers the rare slots that did move.
+
+  ### Health checks: active and passive
+
+  An **active** health check is a probe the balancer sends to every server on a timer: open a TCP connection, or send `GET /health` and expect a 200. Three numbers define it: the interval, how many failures in a row mark a server down (`fall`), and how many passes bring it back (`rise`). HAProxy's defaults are a 2-second interval, `fall 3` and `rise 2`, so a crashed server keeps receiving traffic for up to about 6 seconds.
+
+  {{diagram:m03-l1-health}}
+
+  Detection time is roughly interval × fall, and every request sent in that window fails unless the balancer retries it elsewhere. Shorter intervals detect faster but multiply probe traffic: 400 pods probed every second by 6 balancers is 2,400 probes a second, all hitting the same endpoint.
+
+  Keep the health endpoint **shallow**: it should say "this process can serve requests", not "PostgreSQL is reachable". If every pod's check calls the database, one database blip marks every pod down at once, and the balancer has nothing left to send traffic to. Envoy guards against this with a **panic threshold**: when fewer than 50% of hosts look healthy, it ignores health and balances over all of them ([Envoy](https://www.envoyproxy.io/docs/envoy/latest/intro/arch_overview/upstream/load_balancing/panic_threshold)). Kubernetes separates the two ideas: a liveness probe decides when to restart a container, and a readiness probe decides whether it receives traffic.
+
+  A **passive** health check watches real traffic instead of sending probes: connection failures, time-outs or 5xx responses in a row eject the server. HAProxy enables it per server with `check observe layer7 error-limit 10 on-error mark-down`; Envoy calls it outlier detection, with defaults of 5 consecutive 5xx responses, a 30-second first ejection and at most 10% of hosts ejected ([Envoy](https://www.envoyproxy.io/docs/envoy/latest/api-v3/config/cluster/v3/outlier_detection.proto)). Passive checks react within a few requests and catch servers that answer `/health` but fail real work; active checks are still needed to notice when an ejected or idle server recovers. Use both.
+
+  > [!WATCH]
+  > A dead server that refuses connections at once has zero open connections, so least connections prefers it. In the simulator's "Kill a server" chip (least connections, 120 requests a second), C crashes at 5 s and the third failed check marks it down at 7.5 s; 104 requests fail in between, against 79 with round robin in the same scenario, and at 180 requests a second 204 against 106. Retries to another server and passive checks close the gap.
+
+  {{widget:lb-sim preset=kill}}
+
+  A **slow** server is harder than a dead one: its health checks pass. Least connections and power of two choices route around it because its queue grows; latency-based outlier detection can eject it; round robin keeps feeding it.
+
+  ### Connection draining and zero-downtime deploys
+
+  Removing a server abruptly fails every request it is processing. **Draining** removes it from rotation for new requests while the requests already in flight finish:
+
+  {{diagram:m03-l1-deploy}}
+
+  1. **Drain**: stop sending new requests. In HAProxy, `set server be_api/app1 state drain` on the runtime API; in AWS, deregister the target, which waits up to the deregistration delay (300 seconds by default) for in-flight requests ([AWS](https://docs.aws.amazon.com/elasticloadbalancing/latest/application/edit-target-group-attributes.html)).
+  2. **Let in-flight work finish**, then close idle keep-alive connections: `Connection: close` on HTTP/1.1, `GOAWAY` on HTTP/2 and HTTP/3 (lesson 2.3). Long-lived streams (SSE, WebSockets) need a longer drain or a request to reconnect with jitter.
+  3. **Stop** the process with SIGTERM (the signal that asks a process to exit) and a graceful shutdown in the application.
+  4. **Start** the new version and pass the readiness check; health checks must pass `rise` times before traffic returns.
+  5. **Warm up**: a fresh JVM has not compiled its hot code yet, so a slow start (HAProxy `slowstart 30s`) ramps its share over the first seconds.
+
+  Kubernetes adds one subtlety: when a pod starts terminating, removing it from the Service's endpoints happens in parallel with sending SIGTERM, so some balancers still route to it for a moment. A `preStop` hook (a step Kubernetes runs before it signals the container) that sleeps 5 to 10 seconds keeps the pod serving until everyone has noticed; the whole sequence must fit in `terminationGracePeriodSeconds` (30 seconds by default) ([Kubernetes](https://kubernetes.io/docs/concepts/workloads/pods/pod-termination/)).
+
+  Draining also moves load. In the worked example, while app1 drains, the slow app2 carries everything and its p50 jumps from 121 ms to 242 ms. Drain one server at a time, and only when the rest of the pool can carry the peak without it (N + 1 capacity).
+
+  ### Sticky sessions, and why to avoid them
+
+  A **sticky session** sends every request from one user to the same server, usually through a cookie the balancer adds (HAProxy `cookie SERVERID insert indirect nocache`) or by hashing the client's IP address. Teams add it when the server keeps session state in memory: a login, a cart, a half-built fantasy team. It causes four problems:
+
+  - **Uneven load.** Heavy users pin their server, and least-loaded algorithms can no longer help.
+  - **Lost state.** When the server crashes or is replaced, every session on it is gone.
+  - **Slow deploys and slow scale-out.** A draining server keeps its sticky users until their sessions expire; new pods receive only new users, so a scale-out at the toss barely helps.
+  - **Address hashing misfires on mobile networks.** Mobile operators, in India as elsewhere, put many phones behind one public IPv4 address (carrier-grade NAT), so source-IP stickiness piles thousands of users onto one server, and a phone that moves from Wi-Fi to 4G lands on another.
+
+  The fix is to make servers stateless: keep sessions in a shared store such as Valkey, or in a signed token the client carries (lesson 3.2). Two kinds of affinity remain useful. A WebSocket stays on the server that accepted it for as long as the connection lasts. And consistent hashing for cache locality is a performance preference, not a correctness requirement: if the owner is down, another server answers, more slowly.
+
+  ### Keeping the balancer itself available
+
+  A single balancer is a single point of failure, and it also has finite capacity: connection tables, TLS handshakes per second, bandwidth. Three patterns, often combined:
+
+  - **Active-passive pair.** Two machines share a virtual IP address through VRRP, the Virtual Router Redundancy Protocol (keepalived is the common tool); the standby takes the address within a few seconds when the active one stops sending heartbeats. Simple, but half the hardware idles, connections on the failed machine are lost unless their state was synchronised, and one machine's capacity is the ceiling.
+  - **Active-active behind ECMP.** Every balancer announces the same address to the routers over BGP (the protocol routers use to exchange routes), and the routers spread packets across all of them. Capacity grows by adding machines; consistent hashing such as Maglev keeps connections on the right backend when a balancer leaves. Across regions, the same address can be announced from several places: anycast (lesson 2.1).
+  - **Managed balancers.** Cloud load balancers run as a fleet spread across availability zones behind DNS names. They still have limits: some scale up gradually, so before a known spike such as the final, load-test them and ask the provider to pre-provision capacity.
+
+  DNS with several addresses spreads clients over balancers too, but resolvers and phones cache answers, so it fails over in minutes, not seconds (lesson 2.1). Size the balancer tier for the peak with one machine lost, monitor it from outside the data centre, and give it the same health checks and capacity planning as any other tier. The M3 lab builds the HAProxy half of this design and measures round robin against least connections with one slow instance.
+
+example:
+  intro: |
+    Two programs. The console session puts HAProxy 3.4 in front of two backends written with the JDK's `HttpServer`: app1 needs 10 ms per request and app2 60 ms, each with 4 worker threads. It sends the same load through a round-robin backend and a `leastconn` backend, drains app1 through the runtime API while requests are in flight, and then kills app2 to watch the health checks remove it. `Maglev.java` builds Maglev lookup tables and counts how many slots and connections move when a balancer leaves or joins.
+  tabs:
+    - id: haproxy
+      label: HAProxy (bash)
+      lang: console
+      commands:
+        - cmd: "export LB_PORT=${HAPROXY_PORT:-8080} CLI_PORT=${HAPROXY_STATS_PORT:-9999}"
+        - cmd: "java LbDemo.java backend app1 10 > app1.log 2>&1 & APP1_PID=$!; java LbDemo.java backend app2 60 > app2.log 2>&1 & APP2_PID=$!"
+        - cmd: "until [ -s app1.port ] && [ -s app2.port ]; do sleep 0.2; done; cat app1.log app2.log; export APP1_PORT=$(cat app1.port) APP2_PORT=$(cat app2.port)"
+        - cmd: "haproxy -dR -f haproxy.cfg > haproxy.log 2>&1 & HAPROXY_PID=$!; sleep 1.5"
+        - cmd: "hap() { exec 3<>/dev/tcp/127.0.0.1/\"$CLI_PORT\"; printf '%s\\n' \"$*\" >&3; cat <&3; exec 3<&-; }"
+        - cmd: "hap show stat be_api 4 -1 | cut -d, -f2,5,8,18"
+        - cmd: "java LbDemo.java load /rr/work 400 16"
+        - cmd: "java LbDemo.java load /work 400 16"
+        - cmd: "java LbDemo.java load /work 600 16 > during.txt & LOAD_PID=$!; sleep 1.2; hap set server be_api/app1 state drain; wait $LOAD_PID; cat during.txt"
+        - cmd: "hap show stat be_api 4 -1 | cut -d, -f2,5,8,18"
+        - cmd: "hap set server be_api/app1 state ready; kill $APP2_PID; java LbDemo.java load /work 200 8"
+        - cmd: "sleep 1; grep 'be_api/app2 is' haproxy.log; hap show stat be_api 4 -1 | cut -d, -f2,5,8,18"
+        - cmd: "kill $HAPROXY_PID $APP1_PID; wait 2>/dev/null; echo stopped"
+      run: { cwd: examples/m03/l1/haproxy-drain, needs: [haproxy], compare: digits, timeout: 180 }
+      note: |
+        `hap` sends one runtime API command over a TCP socket using only bash; with `socat` installed, `echo "show stat" | socat stdio tcp4-connect:127.0.0.1:9999` does the same. `show stat be_api 4 -1` prints the servers of `be_api` as CSV, and `cut` keeps the name, current sessions, total sessions and status. `-dR` turns off `SO_REUSEPORT`, so a second HAProxy cannot silently share the port. On a laptop, `sudo apt install haproxy` in Ubuntu 26.04 installs HAProxy 3.2.25 (the previous LTS branch); the configuration uses only long-standing keywords. The recorded run used HAProxy 3.4.11, with ports chosen by the build sandbox.
+    - id: cfg
+      label: haproxy.cfg
+      lang: text
+      source: examples/m03/l1/haproxy-drain/haproxy.cfg
+      status: config
+      usedBy: haproxy
+    - id: backend
+      label: LbDemo.java
+      lang: java
+      source: examples/m03/l1/haproxy-drain/LbDemo.java
+      status: config
+      usedBy: haproxy
+    - id: maglev
+      label: Maglev.java
+      lang: java
+      source: examples/m03/l1/maglev/Maglev.java
+      run: { cmd: "java Maglev.java", compare: exact }
+  after: |
+    In the recorded run, round robin split the 400 requests 200 and 200. app2's 4 threads then held 8 requests at a time, so its requests waited behind each other: p50 231 ms, against 13 ms on app1. `leastconn` sent 336 of the same 400 requests to app1, because app1 finished its connections sooner and always had fewer open; the overall p50 fell from 87 ms to 21 ms and the p99 from 244 ms to 123 ms. Nothing in the configuration told HAProxy that app2 was slow.
+
+    The drain arrived 1.2 seconds after the 600-request run was launched. app1 had answered 132 requests by then and got no new ones afterwards; all 600 requests succeeded, and `show stat` reports app1 as `DRAIN` with no current sessions, which is the signal that it can be stopped. The cost is visible too: app2 alone answered at a p50 of 242 ms.
+
+    Killing app2 lost no requests: all 200 were answered by app1. Any attempt that reached app2 before the checks noticed would have been refused at once, and `retries 2` with `option redispatch 1` would have sent it to app1. Within about a second (`inter 500ms`, `fall 2`), HAProxy logged app2 as `DOWN` with the reason.
+
+    `Maglev.java` prints a 13-slot table you can follow by hand, then the production size: four balancers own 16,385, 16,384, 16,384 and 16,384 slots. When one leaves, 16,402 slots change owner, its own and 18 others; when a fifth joins, it takes 13,107 slots and only 63 others move. Of 200,000 connections, Maglev moves 24.9% (those of the balancer that left), `hash mod N` 75%.
+
+tryit:
+  - id: t1
+    type: match
+    q: "Match each situation with the balancing choice that fits it best."
+    pairs:
+      - { left: "Ten identical pods serving short, uniform API calls", right: "Round robin" }
+      - { left: "A canary build should get 5% of traffic", right: "Weighted round robin" }
+      - { left: "Requests range from 2 ms reads to 800 ms report exports", right: "Least outstanding requests" }
+      - { left: "Thirty independent balancers, each with slightly stale load counts", right: "Power of two choices" }
+      - { left: "A cache tier where the same key should reach the same node", right: "Consistent hashing" }
+      - { left: "An L4 tier behind ECMP where connections must survive a balancer leaving", right: "Maglev" }
+    why: |
+      Round robin is fine when servers and requests are alike. Weights express planned differences such as a canary. Counting requests in progress handles uneven request costs. Two random choices avoid herding when many balancers decide on stale data. Hashing gives key affinity, and Maglev gives it with an even, quickly computed table that changes little when the balancer set changes.
+  - id: t2
+    type: single
+    task: predict
+    q: "Before you press play on the \"Kill a server\" chip: with least connections, where do most requests go in the 2.5 seconds after server C crashes and before the health checks mark it down?"
+    options:
+      - text: "Evenly to A, B and D, because the balancer sees that C is gone"
+        why: "The balancer learns that C is gone only from its health checks, which need three failures in a row."
+      - text: "Disproportionately to C, because a crashed server has no open connections"
+        correct: true
+        why: "Its connections fail instantly, so its count stays at zero and least connections keeps choosing it. The run fails 104 requests, against 79 with round robin."
+      - text: "Nowhere: requests queue in the balancer until the checks finish"
+        why: "The balancer does not hold requests while it waits; it sends them to the server it picks."
+      - text: "To C, but they succeed after a retry inside the server"
+        why: "A crashed process cannot retry anything. Only the balancer or the client can retry elsewhere."
+  - id: t3
+    type: number
+    q: "SangamPlay's match-centre API receives 3,000 requests a second spread over 10 pods. The balancer uses HAProxy's default health checks (every 2 s, fall 3) and no retries. One pod crashes. About how many requests fail before the pod is marked down, in the worst case?"
+    answer: 1800
+    tolerance: { rel: 0.2 }
+    unit: requests
+    why: |
+      The pod gets 3,000 ÷ 10 = 300 requests a second. Three failed checks 2 seconds apart take up to about 6 seconds, so up to 300 × 6 = 1,800 requests fail. Checks every 500 ms with fall 2 cut the window to about 1 second (300 failures), and a retry on another server (`retries` with `option redispatch`) turns most of those into successes.
+  - id: t4
+    type: open
+    q: "The match-centre API must be deployed at 15:00 on the day of the final, four hours before the toss. Write the deploy procedure for one pod behind the layer 7 balancer, with numbers for each step, and say what you would watch to stop the rollout."
+    model: |
+      **Capacity first.** Confirm the pool can carry the expected peak with one pod out (N + 1), and deploy one pod (or 10% of pods) at a time.
+
+      **Per pod:**
+      1. Readiness probe starts failing (or the pod is deregistered); a `preStop` sleep of about 10 s lets every balancer stop routing to it.
+      2. Drain: no new requests; wait for in-flight requests to finish. The API's p99 is about 200 ms and its slowest calls about 5 s, so a 30 s drain timeout is generous.
+      3. Close keep-alive connections (`Connection: close`, HTTP/2 `GOAWAY`); SSE clients get a reconnect hint with jitter.
+      4. SIGTERM; graceful shutdown in the app; `terminationGracePeriodSeconds` of 60 s to cover the sleep, the drain and the shutdown.
+      5. Start the new version; readiness passes only after warm-up (caches loaded, a few hundred warm-up requests); health checks rise twice at a 1 s interval; slow start over 30 s.
+
+      **Stop conditions.** 5xx rate per pod and per version above 0.1%, p99 above the 300 ms budget, any rise in 502 or 503 at the balancer (a sign of connections cut mid-request), health-check flapping, or pods that never become ready. Roll back automatically on any of these; keep the previous version's image warm.
+
+      **Why 15:00.** Far from the toss, with time to roll back, and a change freeze from 17:00.
+    checklist:
+      - "Checks N + 1 capacity and limits how many pods change at once"
+      - "Stops new traffic before stopping the process (deregister or drain, preStop sleep)"
+      - "Waits for in-flight requests with a stated time-out"
+      - "Handles keep-alive and long-lived connections (Connection: close, GOAWAY, SSE reconnects)"
+      - "Readiness, rise count and slow start before full traffic"
+      - "Names the metrics that stop or roll back the deploy"
+
+mistakes:
+  - mistake: Health checks that call the database or every dependency
+    fix: |
+      One dependency blip then marks every server down at once and the balancer has nothing to send traffic to. Keep `/health` shallow (the process can serve), report dependency health separately on dashboards, and let a panic threshold or fail-open setting protect you if checks still fail together.
+  - mistake: Stopping the process and then removing it from the balancer
+    fix: |
+      The order is reversed: stop new traffic (drain or deregister, plus a `preStop` sleep in Kubernetes), wait for in-flight requests, close keep-alive connections, and only then send SIGTERM.
+  - mistake: Using sticky sessions to hide in-memory session state
+    fix: |
+      Stickiness makes load uneven, loses sessions when a server dies, slows drains and leaves new pods idle after a scale-out. Move the state to a shared store or a signed token, and the balancer can use any algorithm.
+  - mistake: Balancing gRPC or HTTP/2 at layer 4 and expecting even load
+    fix: |
+      Layer 4 balances connections, and one long-lived connection carries thousands of requests. Use a layer 7 balancer, client-side balancing over the pod list, or limit connection lifetime so clients reconnect and spread.
+  - mistake: Treating the load balancer as a box that cannot fail
+    fix: |
+      Draw it with its redundancy: an active-passive pair with a floating IP, an active-active tier behind ECMP, or a managed balancer across zones. Size it for the peak with one node lost and load-test it before known spikes.
+
+production: |
+  **Settings that matter.** Health-check interval, fall and rise; connect and server time-outs (longer than the slowest legitimate request, shorter than the client's patience); retries only for failures that are safe to repeat (connection failures, or idempotent requests: lesson 1.5); the drain timeout and the termination grace period; slow start for JVM services. Write the numbers into the runbook rather than relying on defaults, because defaults differ between HAProxy, Envoy, nginx and cloud balancers.
+
+  **Retries need limits.** A balancer that retries every failed request on another server doubles the load at the moment a pool is struggling. Retry connection failures freely, retry time-outs only for idempotent requests, cap retries at one or two, and prefer a retry budget (for example at most 10% extra requests) so a partial outage does not turn into a full one.
+
+  **Watch the balancer, not only the servers.** Per-backend request rates, response codes generated by the balancer itself (502 and 503 mean "no healthy server" or "connection cut"), queue time, health-check state changes and the number of servers in rotation. A rising count of balancer-generated 503s during a deploy means draining is broken.
+
+  **Cost.** A managed layer 7 balancer is billed per hour plus capacity units (new connections, active connections, bytes and rule evaluations), so very chatty APIs and many short connections cost more than the same bytes over long connections. Self-run HAProxy or Envoy on a few servers is cheaper at high volume but needs on-call ownership.
+
+  **Security.** The layer 7 balancer usually holds the TLS private keys, so it is a high-value target: patch it quickly, restrict its admin interface (the runtime API should be a Unix socket readable only by operators), and put request-size and connection limits on it to blunt floods.
+
+deeper: |
+  ### Why least connections can herd too
+
+  Least connections with one balancer and accurate counts is close to ideal. With many balancers, each sees only its own connections, so a newly added server looks empty to all of them at once and receives a burst from every balancer. Slow start (ramping the weight of a new server over 30 to 60 seconds) and power of two choices both soften this.
+
+  ### Direct server return
+
+  In a layer 4 balancer with direct server return, requests pass through the balancer but responses go straight from the server to the client, because the server owns the virtual IP on a loopback interface. Downloads and video are mostly response bytes, so the balancer then carries only a small fraction of the traffic. The cost: the balancer cannot see responses, so it cannot do layer 7 work or passive health checks on them.
+
+  ### Client-side balancing
+
+  gRPC clients can resolve the list of pods (from DNS or a control plane) and balance their own requests with round robin or least requests, skipping a proxy hop. The cost moves into every client library: each language needs the same algorithm, health handling and configuration, which is the problem a service mesh (lesson 3.2) solves by putting a proxy next to each client.
+
+  ### Maglev's table size
+
+  Because the servers take turns claiming slots, their counts differ by at most one, so the imbalance is at most N ÷ M: with M of 100 × N or more, every share is within 1% of 1/N. The table should therefore be much larger than the number of backends. Envoy fixes M at 65,537, so beyond tens of thousands of backends some hosts would get one entry or none.
+
+interview:
+  answer: |
+    A layer 4 balancer picks a server per TCP connection and forwards packets; it's cheap and fast but can't read HTTP. A layer 7 balancer terminates TLS and routes each request by path or header, so it balances HTTP/2 and gRPC properly and can retry. For deploys I'd rely on two things. Health checks: a shallow endpoint every second or so, two failures to mark a server down, plus passive ejection on real errors. And draining: stop new requests, let in-flight ones finish, send GOAWAY, then SIGTERM, and only bring the new version back after readiness and a slow start. One pod at a time, with N + 1 capacity.
+  followups:
+    - q: Why not just use least connections everywhere?
+      a: |
+        It needs fresh counts. With many balancers each sees only its own connections, so they herd onto the same server, and a crashed server that refuses connections instantly looks idle and attracts traffic. Power of two choices avoids herding with information about only two servers, and passive health checks remove the fast-failing server within a few requests.
+    - q: How do you keep the load balancer itself from being a single point of failure?
+      a: |
+        Run it as a tier: either an active-passive pair sharing a virtual IP through VRRP, or several active balancers announcing the same address so routers spread traffic with ECMP, with Maglev-style hashing so connections stay on the same backend when a balancer leaves. In the cloud, a managed balancer across zones, load-tested and pre-provisioned before known spikes.
+
+recall:
+  line: "L4 balances connections, L7 balances requests; least outstanding requests or power of two choices for uneven work; health checks detect in about interval × fall; drain before stop; avoid sticky sessions; run the balancer as a redundant tier."
+  cards:
+    - front: How long does a balancer keep sending traffic to a crashed server?
+      back: About the health-check interval × fall (HAProxy defaults 2 s × 3 ≈ 6 s), unless retries or passive checks catch it sooner.
+    - front: Why does least connections send traffic to a crashed server?
+      back: Its connections fail instantly, so its count stays at zero and it looks like the least loaded server until health checks mark it down.
+    - front: The draining sequence for one server?
+      back: Stop new requests (drain or deregister), let in-flight requests finish, close keep-alive (GOAWAY), SIGTERM, start the new version, pass readiness, slow start.
+    - front: What does Maglev hashing give a layer 4 tier?
+      back: An even lookup table that every balancer computes identically, so connections keep their backend when balancers join or leave; almost only the leaver's slots move.
+
+quick:
+  - id: q1
+    type: single
+    q: "Why does a layer 4 balancer spread gRPC traffic unevenly after the autoscaler adds pods?"
+    options:
+      - text: "It balances connections, and each long-lived HTTP/2 connection keeps carrying requests to the pod it was opened to"
+        correct: true
+        why: "New pods receive only new connections. Layer 7 or client-side balancing spreads the requests themselves."
+      - text: "It cannot see the new pods until DNS caches expire"
+        why: "Balancers learn new targets from their configuration or service discovery, not from client DNS caches."
+      - text: "gRPC requires sticky sessions"
+        why: "gRPC needs no stickiness; the imbalance comes from connection-level balancing."
+      - text: "Layer 4 balancers do not support HTTP/2"
+        why: "They do not need to understand it; they forward the bytes. That is exactly why they balance per connection."
+  - id: q2
+    type: text
+    q: "Which HAProxy runtime API command stops new requests to app1 in backend be_api while letting its current ones finish?"
+    accept: ["set server be_api/app1 state drain"]
+    why: |
+      `set server be_api/app1 state drain` removes the server from load balancing but keeps its health checks and existing connections. `state ready` returns it to rotation; `state maint` also stops checks.
+  - id: q3
+    type: multi
+    q: "Which statements about health checks are true?"
+    options:
+      - text: "Detection time is roughly the check interval multiplied by the fall count"
+        correct: true
+        why: "Three failures 2 seconds apart take up to about 6 seconds."
+      - text: "A health endpoint should check every dependency so the balancer knows the whole request will work"
+        why: "Then one dependency failure marks every server down at once. Keep it shallow."
+      - text: "Passive checks eject servers based on errors in real traffic"
+        correct: true
+        why: "Connection failures or 5xx responses in a row eject the server within a few requests."
+      - text: "A slow server always fails its health checks"
+        why: "A slow server usually answers a cheap /health quickly; only latency-aware balancing or outlier detection notices it."
+
+references:
+  - { title: "HAProxy 3.4 Configuration Manual", url: "https://docs.haproxy.org/3.4/configuration.html", publisher: "HAProxy" }
+  - { title: "Maglev: A Fast and Reliable Software Network Load Balancer (NSDI 2016)", url: "https://www.usenix.org/conference/nsdi16/technical-sessions/presentation/eisenbud", publisher: "USENIX" }
+  - { title: "Envoy load balancers (least request, ring hash, Maglev)", url: "https://www.envoyproxy.io/docs/envoy/latest/intro/arch_overview/upstream/load_balancing/load_balancers", publisher: "Envoy project" }
+
+diagrams:
+  - id: m03-l1-tiers
+    kind: arch
+    title: Two tiers of load balancing for the final
+    alt: >-
+      Phones connect to a layer 4 tier of three balancers that share one anycast address and spread connections
+      with Maglev hashing. The layer 4 tier forwards connections to four layer 7 balancers, which terminate TLS and
+      route each request by path: match-centre reads to the match-centre API and team saves to the fantasy team API,
+      all in the Mumbai region.
+    caption: "Each tier has several machines, so one failure costs capacity, not availability. Pod counts are the course's assumptions for the final."
+    nodes:
+      - { id: phones, type: client, label: "Phones", at: [0, 1] }
+      - { id: l4, type: lb, label: "L4 balancers", sub: "anycast IP, Maglev", badge: "×3", at: [1, 1] }
+      - { id: l7, type: lb, label: "L7 balancers", sub: "TLS, routes, retries", badge: "×4", at: [2, 1] }
+      - { id: api, type: service, label: "Match centre", sub: "40 pods", at: [3, 0] }
+      - { id: fantasy, type: service, label: "Fantasy teams", sub: "60 pods", at: [3, 2] }
+    edges:
+      - { from: phones, to: l4, label: "port 443" }
+      - { from: l4, to: l7, label: "connections" }
+      - { from: l7, to: api, label: "GET /matches", tone: accent }
+      - { from: l7, to: fantasy, label: "POST /teams" }
+    groups:
+      - { label: "Mumbai region", nodes: [l4, l7, api, fantasy] }
+  - id: m03-l1-health
+    kind: state
+    title: Active health checks with fall 3 and rise 2
+    alt: >-
+      A server starts UP. Each failed check moves it one step towards DOWN; a passing check returns it to UP. The third
+      failure in a row marks it DOWN and removes it from rotation. While DOWN, one passing check moves it to a rising
+      state, and the second pass in a row returns it to UP.
+    caption: "HAProxy's defaults: a check every 2 s, fall 3, rise 2. Detection takes up to about interval × fall."
+    states:
+      - { id: up, label: "UP", sub: "in rotation", at: [0, 0], initial: true, tone: ok }
+      - { id: f1, label: "UP, 1 failed", at: [1, 0] }
+      - { id: f2, label: "UP, 2 failed", at: [2, 0], tone: warn }
+      - { id: down, label: "DOWN", sub: "out of rotation", at: [2, 1], tone: hot }
+      - { id: r1, label: "DOWN, 1 passed", at: [0, 1] }
+    transitions:
+      - { from: up, to: f1, label: "check fails" }
+      - { from: f1, to: f2, label: "check fails" }
+      - { from: f2, to: down, label: "3rd failure" }
+      - { from: f1, to: up, label: "passes", curve: 0.4 }
+      - { from: down, to: r1, label: "check passes" }
+      - { from: r1, to: up, label: "2nd pass" }
+  - id: m03-l1-deploy
+    kind: timeline
+    title: One pod's deploy with draining
+    alt: >-
+      At 10 s the pod is drained and stops receiving new requests. In-flight requests finish by 18 s, then the process
+      receives SIGTERM and stops. The new version starts and warms up until 35 s, passes two health checks by 36 s,
+      and its share of traffic ramps up during a 30-second slow start until 66 s.
+    caption: "Illustrative timings for a JVM service. No request is cut, because the pod stops receiving new work before the process stops."
+    unit: s
+    rows:
+      - label: "New requests to the pod"
+        segments:
+          - { start: 0, end: 10, label: "full share", tone: ok }
+          - { start: 10, end: 36, label: "none", tone: muted }
+          - { start: 36, end: 66, label: "slow start", tone: accent }
+          - { start: 66, end: 76, label: "full", tone: ok }
+      - label: "In-flight requests"
+        segments:
+          - { start: 10, end: 18, label: "finishing", tone: warn }
+      - label: "Process"
+        segments:
+          - { start: 0, end: 19, label: "old version" }
+          - { start: 19, end: 35, label: "new version starting", tone: muted }
+          - { start: 35, end: 76, label: "new version" }
+      - label: "Health checks"
+        segments:
+          - { start: 35, end: 36, label: "rise 2", tone: ok }
+    marks:
+      - { at: 10, label: "drain" }
+      - { at: 18, label: "SIGTERM" }
+      - { at: 36, label: "back in rotation" }

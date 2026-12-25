@@ -1,0 +1,221 @@
+id: m03
+num: 3
+title: "Load balancing, CDNs and caching"
+short: "LB, CDNs and caching"
+phase: 2
+
+intro: |
+  Final day. The T20 final between the Mumbai Mavericks and the Bengaluru Blasters brings SangamOne its busiest evening yet: millions of phones follow the live score, SangamOne Fantasy locks two million teams at the toss and then reranks them after every ball, and SangamEats takes its dinner rush in the twenty minutes of the innings break, with fans searching for food between overs. No single server survives that night, and no database should see most of it. The platform team's job is to spread the load over stateless servers and to answer as many requests as possible from copies, without ever serving a wrong price, a wrong rank or a stale score for long.
+
+  This module teaches how a stateless tier scales and how caches cut latency and load without serving wrong data. Lessons 3.1 and 3.2 put load balancers, gateways, service discovery and autoscaling in front of the pods: layer 4 or layer 7, the algorithm that copes with a slow server, health checks and draining for safe deploys, and pre-scaling before a spike you can see coming. Lesson 3.3 moves copies to the edge with CDNs, cache keys and `Cache-Control`. Lessons 3.4 and 3.5 are the heart of the module: caching patterns, invalidation and eviction, then the failure modes that turn a cache into a hazard, from stampedes and hot keys to inconsistency windows across regions. Two walkthroughs apply it all: a live fantasy leaderboard (3.6) and search autocomplete for SangamEats (3.7).
+
+  The lab puts three instances of a Java service behind HAProxy, compares algorithms with one slow instance, kills one mid-test, then adds Valkey cache-aside with request coalescing and replays a stampede. The review ends with a 25-minute mini-round: a results page that 30 million people refresh on counting day.
+
+objectives:
+  - "Choose layer 4 or layer 7 balancing and an algorithm for a workload, and set health checks and draining so that a deploy drops no requests"
+  - "Place a gateway, service discovery and autoscaling in a design, and size pre-scaling for a known spike with numbers"
+  - "Write a CDN caching policy for public API responses and media: cache keys, Cache-Control, stale-while-revalidate, versioned URLs or purges, and an origin shield"
+  - "Choose a caching pattern, TTL, invalidation and eviction policy, and compute database load and cache memory from the hit ratio"
+  - "Protect a cache against stampedes, hot keys, penetration, avalanches and cold starts, and state how long cache and database can disagree"
+  - "Design a live leaderboard and a search autocomplete for final-night traffic with sorted sets, tries and edge caching"
+
+quiz:
+  - id: m03-q01
+    type: single
+    q: "SangamPlay's match-centre clients use gRPC over long-lived HTTP/2 connections through a layer 4 balancer. After the autoscaler adds 20 pods, the new pods receive almost nothing. Why?"
+    options:
+      - text: "A layer 4 balancer picks a server per connection, and the existing connections, each carrying thousands of requests, stay on the old pods"
+        correct: true
+        why: "Layer 4 balances connections, not requests. A layer 7 balancer, or client-side balancing per request, spreads the requests themselves (lesson 3.1)."
+      - text: "New pods fail their health checks for the first ten minutes"
+        why: "Readiness takes seconds, not minutes; and a healthy new pod would still get only new connections."
+      - text: "gRPC cannot be load-balanced at all"
+        why: "It can, per request, by a layer 7 proxy or by the client."
+      - text: "Round robin skips pods it has not seen before"
+        why: "Round robin includes every healthy server; the problem is that no new connections are opened."
+  - id: m03-q02
+    type: number
+    q: "A balancer checks each pod every 2 seconds and marks it down after 3 failed checks in a row (HAProxy's defaults). A pod crashes. For up to about how many seconds can it still be sent requests?"
+    answer: 6
+    tolerance: { abs: 1 }
+    unit: "seconds"
+    why: |
+      Detection takes about interval × fall = 2 s × 3 = 6 s. Requests sent in that window fail unless the balancer retries them on another pod or passive checks eject the pod sooner (lesson 3.1).
+  - id: m03-q03
+    type: order
+    q: "Put the steps of replacing one pod during a deploy, without dropping requests, in order."
+    items:
+      - "Stop sending it new requests (drain or deregister)"
+      - "Let in-flight requests finish"
+      - "Close idle keep-alive connections (HTTP/2 GOAWAY)"
+      - "Send SIGTERM and stop the old process"
+      - "Start the new version and wait until it passes readiness"
+      - "Bring it back with a slow start"
+    why: |
+      Traffic leaves before the process does, and returns only after the new process is ready, ramping up gently so a cold JVM is not flooded (lesson 3.1).
+  - id: m03-q04
+    type: single
+    q: "With least connections, a pod whose database driver is broken answers every request with an instant 500. What happens?"
+    options:
+      - text: "Its connections close at once, so it always looks least loaded and attracts more traffic until health checks or passive ejection remove it"
+        correct: true
+        why: "Fast failures look like spare capacity. Passive health checks (outlier ejection on errors) catch it sooner than a shallow active check that still passes."
+      - text: "Least connections notices the errors and stops sending it requests"
+        why: "The algorithm counts connections, not errors; error-based ejection is a separate feature."
+      - text: "It gets the same share as every other pod"
+        why: "That is round robin; least connections actively prefers it."
+      - text: "The balancer retries every request on the same pod"
+        why: "Retries go to another server, if retries are enabled at all."
+  - id: m03-q05
+    type: number
+    q: "The Kubernetes Horizontal Pod Autoscaler sees 40 pods at an average of 90% CPU against a 60% target. How many pods does it ask for?"
+    answer: 60
+    tolerance: { abs: 0 }
+    unit: "pods"
+    why: |
+      desired = ceil(current × currentMetric ÷ target) = ceil(40 × 90 ÷ 60) = 60. It then waits for new pods to start, and scales down only to the highest recommendation of the last 5 minutes (lesson 3.2).
+  - id: m03-q06
+    type: single
+    q: "SangamOne Fantasy expects 60,000 requests a second in the minute before the toss, against 6,000 on an ordinary evening. Why pre-scale to the full count 30 to 45 minutes ahead instead of relying on the autoscaler?"
+    options:
+      - text: "Reactive scaling lags by minutes (metrics, scheduling, image pull, JVM warm-up), while this spike builds in about a minute"
+        correct: true
+        why: "By the time the metric rises and pods are ready, the rush is over and requests have failed. A known spike is scheduled capacity, not a scaling decision (lesson 3.2)."
+      - text: "The autoscaler cannot add more than ten pods at once"
+        why: "It can add 100% of the current pods (or 4) every 15 seconds; the delay is in noticing and starting pods, not in a cap of ten."
+      - text: "Pre-scaled pods are cheaper per hour"
+        why: "They cost the same per hour; pre-scaling spends a little more to avoid failures."
+      - text: "CPU metrics are not available during a spike"
+        why: "They are available, just late: averaged over windows and reported after the load has already arrived."
+  - id: m03-q07
+    type: multi
+    q: "Which statements about serving SangamPlay's live score through a CDN are true?"
+    options:
+      - text: "`stale-while-revalidate` lets an edge answer from a just-expired copy while it refreshes in the background"
+        correct: true
+        why: "So no user waits at expiry, and one background request replaces the stampede (RFC 5861, lesson 3.3)."
+      - text: "An origin shield collapses misses from all edges into about one origin request per object per TTL"
+        correct: true
+        why: "Only the shield talks to the origin, so 300 edges with a 1-second TTL cost about one request a second, not 300."
+      - text: "`Vary: Cookie` on the score response lets every phone share one cached copy"
+        why: "It does the opposite: one copy per distinct cookie, which means almost nothing is reused."
+      - text: "Purging everything at the peak is safe because the next requests refill the cache"
+        why: "Every edge misses at once and the whole audience's first requests reach the origin together. Purge by tag or version URLs instead."
+  - id: m03-q08
+    type: match
+    q: "Match each SangamPlay or SangamPay response to the caching policy it should carry."
+    pairs:
+      - left: "app.3f9c2e.js, a built JavaScript bundle"
+        right: "public, max-age=31536000, immutable"
+        why: "A versioned URL never changes; a new build gets a new URL."
+      - left: "The live score JSON during the final"
+        right: "public, max-age=1, stale-while-revalidate=5"
+        why: "Identical for everyone and fine one second old."
+      - left: "Arjun's wallet balance"
+        right: "private, no-store"
+        why: "Personal and money: never in a shared cache."
+      - left: "A 4-second HLS video segment"
+        right: "public, max-age=86400, immutable"
+        why: "A segment never changes once written."
+    why: |
+      The policy follows two questions: is the response the same for everyone, and how wrong is an old copy? (lesson 3.3)
+  - id: m03-q09
+    type: number
+    q: "SangamEats serves 20,800 menu reads a second at the innings break. If the cache hit ratio is 97.5%, how many reads a second reach PostgreSQL?"
+    answer: 520
+    tolerance: { rel: 0.05 }
+    unit: "reads a second"
+    why: |
+      (1 − 0.975) × 20,800 = 520. At 95% it would be 1,040: halving the miss ratio halves the database load (lesson 3.4).
+  - id: m03-q10
+    type: single
+    q: "Two editors change the same restaurant's prices a moment apart. Why does the menu service delete `menu:42` after each commit instead of writing the new menu into Valkey?"
+    options:
+      - text: "Two SETs can reach Valkey in the opposite order to the commits and leave the older menu cached; deletes in any order leave nothing wrong"
+        correct: true
+        why: "The next read loads whatever committed last. Delete after the commit, never before it (lesson 3.4)."
+      - text: "DEL is faster than SET"
+        why: "Both take microseconds inside Valkey; the reason is ordering, not speed."
+      - text: "Valkey cannot store JSON"
+        why: "Valkey stores any bytes as a string value."
+      - text: "Deleting removes the need for a TTL"
+        why: "Keep the TTL: a delete can be lost when a pod crashes after its commit, and some writes bypass the code."
+  - id: m03-q11
+    type: text
+    q: "What is Valkey's default `maxmemory-policy`, the one that makes writes fail with an OOM error once memory is full?"
+    accept: ["noeviction", "no eviction", "no-eviction"]
+    why: |
+      `noeviction`. A cache needs a `maxmemory` limit and a policy such as `allkeys-lru` or `allkeys-lfu`; with the defaults (`maxmemory 0`, `noeviction`) Valkey behaves as a database (lesson 3.4).
+  - id: m03-q12
+    type: number
+    q: "A key is read 4,000 times a second and takes 250 ms to rebuild from the database. With no guard, how many requests rebuild it each time it expires?"
+    answer: 1000
+    tolerance: { rel: 0.1 }
+    unit: "rebuilds"
+    why: |
+      Request rate × rebuild time = 4,000 × 0.25 = 1,000 duplicate rebuilds, each holding a database connection. Single-flight, a rebuild lock, serving stale or early refresh cut that to about one (lesson 3.5).
+  - id: m03-q13
+    type: multi
+    q: "`contest:final:meta` takes 60,000 reads a second before the toss, 60% of one Valkey shard on its own. Which measures reduce the load on that shard?"
+    options:
+      - text: "A local copy of the key in each API pod with a 1-second TTL"
+        correct: true
+        why: "250 pods × one refresh a second is about 250 reads a second instead of 60,000."
+      - text: "Copies `contest:final:meta#0` … `#7` read at random"
+        correct: true
+        why: "The suffixes hash to different slots, so the reads spread over shards."
+      - text: "Read replicas for that shard"
+        correct: true
+        why: "Replicas add read capacity to the shard, at the cost of replication lag."
+      - text: "Adding more shards to the cluster"
+        why: "The key still lives in one slot on one shard; more shards spread other keys, not this one."
+      - text: "Copies named `{contest:final:meta}#0` … `#7`"
+        why: "The braces make a hash tag: every copy hashes to the same slot and shard."
+  - id: m03-q14
+    type: single
+    q: "A fantasy contest's leaderboard is a Valkey sorted set of total points. Two entries are tied on 412 points. How do you show both the same rank?"
+    options:
+      - text: "Rank = 1 + the number of entries with strictly more points (ZCOUNT over the scores above the tied band)"
+        correct: true
+        why: "ZREVRANK gives a position, which differs for tied entries; counting the scores above gives a shared rank (lesson 3.6)."
+      - text: "ZREVRANK + 1 for each entry"
+        why: "That is the position in the set: tied entries get different numbers."
+      - text: "Sort the whole set in the application on every request"
+        why: "That is O(N) per request on a board of millions; the sorted set already holds the order."
+      - text: "Store the rank as a separate key and update it on every ball"
+        why: "One ball can change millions of ranks; ranks are computed on read from the scores."
+  - id: m03-q15
+    type: single
+    q: "SangamEats autocomplete must answer within a 50 ms p99. Why does the trie store the top suggestions at every prefix node?"
+    options:
+      - text: "A query then reads one node instead of walking the whole subtree under the prefix, so the time does not grow with the number of matching dishes"
+        correct: true
+        why: "Precomputed top K moves the work offline; the read path is a lookup, and short prefixes can also be cached in the browser and at the CDN (lesson 3.7)."
+      - text: "It removes the need to update the trie when new dishes appear"
+        why: "The top K lists still have to be rebuilt from fresh query logs."
+      - text: "It lets every user see personalised suggestions without extra data"
+        why: "Personalisation is a separate step that reranks the shared candidates."
+      - text: "It makes the trie smaller than the list of dish names"
+        why: "It makes it larger: every node carries a list."
+
+summary: |
+  **Balancing.** Layer 4 balances connections, layer 7 balances requests; long-lived HTTP/2, gRPC and WebSocket connections need request-level balancing or rebalancing. Round robin suits identical work; least outstanding requests or power of two choices copes with a slow server; consistent hashing and Maglev keep keys or connections on the same backend. Health checks detect a dead server in about interval × fall (HAProxy's defaults: 6 seconds); passive checks catch servers that fail fast. Drain before you stop, and run the balancer itself as a redundant tier.
+
+  **Gateways and scaling.** An API gateway at the edge terminates TLS, authenticates, rate-limits and routes; a mesh secures and observes calls between services. Discover pods through a watched registry or a balancer, not raw DNS. The HPA scales on ceil(current × metric ÷ target) with a 5-minute scale-down window; pre-scale for known spikes such as the toss, and scale the database pooling with the pods.
+
+  **CDNs.** Key the cache on what changes the response and nothing else; `max-age`, `s-maxage` and `CDN-Cache-Control` set TTLs, `stale-while-revalidate` hides expiry and `stale-if-error` hides origin failures. Version static URLs, purge in-place content by tag, never purge everything at the peak, and shield the origin. Personal data is `private, no-store`.
+
+  **Caching.** Cache-aside with a jittered TTL and delete-after-commit covers most read-heavy data; write-through suits read-after-write data, write-behind only data you can lose, refresh-ahead a few hot keys. Database load is (1 − hit ratio) × reads, a key's hit ratio with a TTL is λT ÷ (1 + λT), and the p99 is a miss once more than 1% of reads miss. LRU by default, LFU or W-TinyLFU when scans hurt. Valkey (BSD-3-Clause) and Redis 8 (RSALv2, SSPLv1 or AGPLv3) both start as databases: set `maxmemory` and an `allkeys-*` policy.
+
+  **Failure modes.** Stampede: coalesce, lock with `SET … NX PX`, serve stale, refresh early (XFetch). Hot key: local copies, split copies without hash tags, replicas, the CDN. Penetration: validate, cache "not found" briefly, Bloom filters (9.6 bits per id at 1%). Avalanche: TTL jitter, replicas, a limited fallback. Inconsistency: bounded by TTLs, second deletes, leases and versions; money and stock are read from the database.
+
+  **Walkthroughs.** A live leaderboard keeps a sorted set per contest, writes idempotent totals in batches and computes shared ranks from scores. Autocomplete precomputes top suggestions per trie node offline and caches short prefixes at the edge to stay inside 50 ms.
+
+cheatsheets: [cs-load-balancing, cs-caching]
+
+references:
+  - { title: "RFC 9111: HTTP Caching", url: "https://www.rfc-editor.org/rfc/rfc9111.html", publisher: "IETF" }
+  - { title: "HAProxy 3.4 Configuration Manual", url: "https://docs.haproxy.org/3.4/configuration.html", publisher: "HAProxy" }
+  - { title: "Horizontal Pod Autoscaling", url: "https://kubernetes.io/docs/concepts/workloads/autoscaling/horizontal-pod-autoscale/", publisher: "Kubernetes" }
+  - { title: "Valkey documentation: Key eviction", url: "https://valkey.io/topics/lru-cache/", publisher: "Valkey" }
+  - { title: "Optimal Probabilistic Cache Stampede Prevention", url: "https://www.vldb.org/pvldb/vol8/p886-vattani.pdf", publisher: "Proceedings of the VLDB Endowment" }

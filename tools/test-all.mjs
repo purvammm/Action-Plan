@@ -44,6 +44,7 @@ const STEPS = [
   { name: 'examples', what: 'example runner (compare with recordings)', cmd: () => [node, 'tools/run-examples.mjs', '--check'] },
   { name: 'models', what: 'JS models against the Java mirrors', cmd: () => (fs.existsSync(path.join(ROOT, 'tools', 'compare-models.mjs')) ? [node, 'tools/compare-models.mjs'] : null), missing: 'tools/compare-models.mjs is not there yet' },
   { name: 'labdocs', what: 'lab READMEs up to date', cmd: () => [node, 'tools/gen-lab-docs.mjs', '--check'] },
+  { name: 'sprint', what: 'M1 lab model ranges match the estimator', cmd: () => (fs.existsSync(path.join(ROOT, 'labs', 'm01-estimation-sprint', 'solution', 'make-model-values.mjs')) ? [node, 'labs/m01-estimation-sprint/solution/make-model-values.mjs', '--check'] : null), missing: 'the M1 lab is not there yet' },
   { name: 'build', what: `build system-design-course.html${dev ? ' (dev)' : ''}`, cmd: () => [node, 'tools/build.mjs', ...(dev ? ['--dev'] : [])] },
   { name: 'e2e', what: `browser tests on a scratch build${dev ? ' (dev)' : ''}`, cmd: () => (fs.existsSync(path.join(ROOT, 'tests', 'e2e', 'run.mjs')) ? [node, 'tests/e2e/run.mjs', ...(dev ? [] : ['--full'])] : null), missing: 'tests/e2e/run.mjs is not there yet' },
 ];

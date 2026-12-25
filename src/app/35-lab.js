@@ -81,7 +81,7 @@
               <div class="lab-fail-row is-sym"><dt>${icon('alert', { size: 14 })}Symptom</dt><dd>${raw(f.symptom || '')}</dd></div>
               <div class="lab-fail-row is-cause"><dt>${icon('search', { size: 14 })}Cause</dt><dd>${raw(f.cause || '')}</dd></div>
               <div class="lab-fail-row is-fix"><dt>${icon('check', { size: 14 })}Fix</dt><dd>${L.prose(f.fix)}</dd></div></dl></li>`)}</ol>`)}
-          ${part('cleanup', 'Clean-up', html`${SD.ui.callout('watch', `<p>${lab.memory ? `Free the ${U.esc(lab.memory)} this lab uses: ` : ''}stop and remove the containers and their volumes when you finish, even after a failed run. Everything runs locally, so there is no cloud bill, but memory and disk stay in use until you clean up.</p>`, { title: 'Free the memory' })}${L.prose(lab.cleanup)}`)}
+          ${part('cleanup', 'Clean-up', html`${(lab.fileList || []).some((f) => /(^|\/)compose\.ya?ml$/.test(f)) ? SD.ui.callout('watch', `<p>${lab.memory ? `This lab uses ${U.esc(String(lab.memory).replace(/^About/, 'about'))} of memory. ` : ''}Stop and remove the containers and their volumes when you finish, even after a failed run. Everything runs locally, so there is no cloud bill, but memory and disk stay in use until you clean up.</p>`, { title: 'Free the memory' }) : ''}${L.prose(lab.cleanup)}`)}
           ${isMc ? part('rubric', 'Score it with the machine-coding rubric', rub.body) : ''}
           ${(lab.tryit || []).length ? part('check', 'Check yourself', html`<div class="lab-quiz" data-quiz-host="lab"></div>`) : ''}
           ${part('reflection', 'Reflection', html`${lab.reflection ? html`<p class="lab-reflect-q">${icon('pen', { size: 18 })}<span>${raw(lab.reflection)}</span></p>` : ''}

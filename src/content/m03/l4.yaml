@@ -1,0 +1,422 @@
+id: m03-l4
+num: "3.4"
+kind: concept
+title: "Caching patterns, invalidation and eviction"
+minutes: 60
+label: Core
+prereqs: [m01-l4, m03-l3]
+topics: [caching]
+notesPrompt: "Pick one read path you know well. Write its caching pattern, TTL, invalidation trigger and eviction policy, the hit ratio you expect, and the database load if that ratio fell by five points."
+
+simple: |
+  A cache keeps a copy of data that is slow or expensive to fetch close to the code that reads it, so most reads never reach the database. Two decisions make or break it: when to throw a copy away because the original changed (invalidation), and which copies to drop when the cache is full (eviction). The share of reads the cache answers, its hit ratio, decides how much work the database still does.
+
+analogy:
+  text: |
+    A chaiwala outside a busy office in Pune keeps a big kettle of cutting chai brewed and ready instead of boiling water for every cup, and makes lemon tea only when someone asks. The kettle is the cache: most customers are served from it in seconds. When the tea has stood too long, he brews a fresh pot (a TTL). When the price goes up, he rewrites the board at once rather than waiting for complaints (invalidation on write). And when his small counter is full, he puts away the flask nobody has asked for lately (eviction).
+  limit: |
+    The chaiwala sees every order himself; a cache shared by forty servers does not, so two servers can briefly disagree about what is current, which is the subject of lesson 3.5.
+
+how: |
+  ### Where caches live
+
+  On the night of the T20 final, Kavya opens a restaurant's menu in SangamEats during the innings break. Her request can be answered at five places, each closer to her and harder to keep fresh than the one behind it:
+
+  | Layer | Cost of a hit | Shared by | Who can drop a stale copy | Good for |
+  |---|---|---|---|---|
+  | Client: browser HTTP cache, app storage | nothing: no request is sent | one phone | nobody; you wait for `max-age` or change the URL | images, scripts, versioned API responses |
+  | CDN edge (lesson 3.3) | a round trip to a nearby edge, a few ms | everyone near that edge | a purge call, or a new versioned URL | public, identical responses: images, scorecards, menus |
+  | In-process: a map, or the Caffeine library for Java, inside each pod | well under a microsecond | one pod | each pod on its own, so usually a short time to live (TTL) | small, very hot data; configuration; hot keys |
+  | Distributed: Valkey, Redis, Memcached | a round trip inside the zone, {{fact:lat-same-zone-rtt}} | every pod | one `DEL` | menus, sessions, profiles: anything shared |
+  | The database's own buffer cache | the query still runs | the database | the database itself | pages and index blocks |
+
+  {{diagram:m03-l4-layers}}
+
+  The further out a copy sits, the cheaper the hit and the less control you keep: you cannot reach into a million phones to delete a menu. So data that must change quickly stays in caches you can invalidate (in-process with a short TTL, or Valkey), and the outer layers get either long TTLs on versioned URLs or very short ones. The rest of this lesson is about the distributed cache in the middle, which most designs need first.
+
+  ### Five patterns: who loads, who writes
+
+  **Cache-aside** (also called lazy loading) puts the application in charge. On a read it asks the cache; on a miss it reads the database, stores the value with a TTL (how long the copy may be served) and returns it. On a write it commits to the database, then deletes the cached key. If the cache is down, reads still work, only slower. It caches only what is actually read, and it is the default for read-heavy data such as menus.
+
+  {{diagram:m03-l4-aside}}
+
+  **Read-through** moves the loading into the cache layer: you register a loader, and the cache calls it on a miss. Java's Caffeine does this with a `LoadingCache`, and it also runs one load per key when many threads miss together. Valkey has no loader of its own, so read-through in front of a database means a library in each pod or a separate caching service.
+
+  **Write-through** sends writes through the cache layer, which writes the database and then the cached copy before it answers. The next read is always a hit, which suits data read straight after it changes, such as the cart Kavya just edited. The costs: each write waits for both stores, and you cache values nobody may read, so keep a TTL. Write the database first: a cache updated before a failed commit serves a value that never existed.
+
+  **Write-behind** (write-back) acknowledges a write once it is in the cache and flushes batches to the database later. Writes become fast and bursts are absorbed: a view counter for the final's stream that changes 5,000 times a second can become one database write a second per counter. But a cache node that dies before flushing loses writes that were already acknowledged, so never use it for orders, payments or anything you must not lose.
+
+  **Refresh-ahead** reloads hot entries before they expire, so readers never wait for a miss. Caffeine's `refreshAfterWrite` starts an asynchronous reload on the first read after the refresh age and keeps serving the old value until the new one arrives; a small scheduler can do the same in Valkey for keys you know are hot, such as the final's scorecard every two seconds. The cost is reloads that nobody reads.
+
+  | Pattern | Read miss | Write | Main risk | Fits |
+  |---|---|---|---|---|
+  | Cache-aside | the app loads and sets | commit, then delete the key | stale until the delete or TTL | read-heavy data: menus, profiles |
+  | Read-through | the cache's loader | (usually paired with cache-aside writes) | the loader hides slow loads | in-process caches with Caffeine |
+  | Write-through | rare | DB, then cache, synchronously | slower writes; cold data cached | read-after-write data: carts |
+  | Write-behind | rare | cache now, DB later | acknowledged writes lost | counters, analytics, "last seen" |
+  | Refresh-ahead | none for hot keys | any of the above | reloads nobody reads | a few very hot keys |
+
+  ### Invalidation: delete on write, a TTL, or a new version
+
+  **A TTL alone** bounds staleness: a menu cached for 300 seconds is at most five minutes old, and the write path needs no extra code. That is enough for data people accept slightly old, such as ratings or a list of nearby restaurants.
+
+  **Delete on write** shortens the window to the moment after the commit. Delete rather than overwrite: if two editors save prices one after the other, their two `SET`s can reach Valkey in the opposite order and leave the older price cached for the whole TTL, while two `DEL`s in any order leave nothing to go wrong, and the next read loads the committed row. Delete after the commit, not before it: deleting first lets a reader re-cache the old row while the transaction is still open. Lesson 3.5 shows the small race that remains.
+
+  **Keep the TTL anyway.** A delete is lost when the pod crashes between the commit and the `DEL`, and some writes never pass through your code: a migration, a support engineer's SQL, a batch job. The TTL is the upper bound on how long such a miss stays wrong. Teams that need every write path covered run **change data capture** (CDC): a consumer reads the database's change stream (PostgreSQL logical decoding, often through Debezium) and deletes the affected keys, retrying until each delete succeeds.
+
+  **Versioned keys** avoid deletes altogether. The restaurant row carries `menu_version`, bumped in the same transaction as every menu change, and readers build the key from it: `menu:42:v8`. A new version is simply a new key; the old one stops being read and ages out through its TTL or LRU. One small counter can invalidate thousands of keys at once: bump `search:pune:v` and every cached search result for Pune is bypassed. Versioned URLs on a CDN (lesson 3.3) are the same idea. The cost is one extra lookup for the current version (usually cached for a second or two) and memory held by old versions until they are evicted.
+
+  > [!TIP]
+  > Start with cache-aside, a TTL with jitter, and delete after commit. Add versioned keys when one change must invalidate many entries, and CDC when writes come from more than one code path.
+
+  ### Eviction: LRU, LFU and W-TinyLFU
+
+  Expiry removes entries whose TTL has passed; **eviction** removes live entries because memory is full. A cache whose hot set fits never evicts; one whose hot set does not fit evicts all the time, and its policy decides the hit ratio.
+
+  **LRU** (least recently used) evicts the entry untouched for longest. In Java a `LinkedHashMap` in access order with `removeEldestEntry` is a complete LRU, and lesson 9.7 builds one from scratch. Its weakness is a one-off **scan**: a reporting job that reads every menu once makes thousands of cold entries "recent" and pushes the hot set out. Valkey approximates LRU: for each eviction it samples `maxmemory-samples` keys (default 5) and keeps a pool of good candidates, which its documentation shows is close to true LRU, and closer still with 10 samples.
+
+  **LFU** (least frequently used) evicts the entry with the fewest hits. It survives scans, but it needs ageing or yesterday's favourites stay forever. Valkey's LFU keeps an 8-bit logarithmic counter per key, a Morris counter that reaches about 10 after 100 hits, 18 after 1,000 and 142 after 100,000 with the default `lfu-log-factor 10`; it decays by one for every `lfu-decay-time` minute (default 1) that the key is idle, and new keys start at 5 so that they are not evicted at once.
+
+  **W-TinyLFU**, the policy of Java's Caffeine library ([Caffeine](https://github.com/ben-manes/caffeine/wiki/Efficiency)), combines both. New entries enter a small LRU **window** (1% of the capacity to start with; Caffeine adapts the split as the workload changes). When the window overflows, its oldest entry becomes a candidate for the **main** area, a segmented LRU (an LRU split into a probation part for new entries and a protected part for entries that were hit again), and is admitted only if a frequency sketch estimates that it is used more often than main's own eviction victim. The sketch is a Count-Min sketch, a small table of 4-bit counters that estimates how often each key was requested, about 8 bytes per cache entry; its counters are halved periodically so old popularity fades. A scanned key is seen once, loses the comparison and never displaces a hot entry.
+
+  {{diagram:m03-l4-wtinylfu}}
+
+  The worked example replays one seeded stream of SangamEats menu reads through all three, for a 1,000-entry cache over 100,000 menus with Zipf popularity (s = 1.0, the skew lesson 1.4 introduced). No policy can beat a cache that always holds the 1,000 most popular menus, which would answer 61.9% of reads:
+
+  {{diagram:m03-l4-policies}}
+
+  LRU loses a fifth of its hits while a report job scans 50,000 menus. LFU shrugs off the scan but collapses when dinner brings different restaurants, because the lunch favourites keep their large counts. W-TinyLFU stays within about four points of the ideal at lunch and at dinner and loses only a few points during the scan. Try the same comparison on your own streams:
+
+  {{widget:cache-sim stream=zipf skew=1.1 policy=lru}}
+
+  Switch the policy to `lfu` and `wtinylfu`, then choose the scan scenario and watch LRU's hit ratio fall during the scan.
+
+  ### Hit-ratio maths
+
+  Five formulas cover what interviewers ask about cache numbers.
+
+  **Database load** = (1 − hit ratio) × reads. The `food-orders` preset gives SangamEats 150 million reads a day (menus, carts and order tracking), 1,736 a second on average; assume the innings break of the final brings 12 times that average, mostly menus: **20,800 menu reads a second**. At 95% hits PostgreSQL sees 1,040 of them, at 90% it sees 2,080, at 99% only 208. Think in misses: going from 95% to 97.5% halves the database load.
+
+  **Mean latency** = h × t(hit) + (1 − h) × t(miss). With 0.5 ms hits and 6 ms misses at 95%, the mean is 0.78 ms. The tail behaves differently: once more than 1% of requests miss, the p99 *is* a miss, so the p99 tracks the database, not the cache. Interviewers listen for that.
+
+  **One key with a TTL.** If a key is read at a steady rate λ and cached for T seconds after each miss, every miss is followed by about λT hits, so its hit ratio is λT ÷ (1 + λT). A popular restaurant read every 6 seconds with a 300-second TTL has λT = 50 and a 98% hit ratio; a small one read every 10 minutes has λT = 0.5 and only 33%. A longer TTL helps the middle of the popularity curve; the long tail barely benefits.
+
+  **Many keys.** Under Zipf popularity the top C of N keys receive H(C) ÷ H(N) of the reads, where H(n) = 1 + 1/2ˢ + … + 1/nˢ; for s = 1, H(n) ≈ ln n + 0.58. The top 1,000 of 100,000 menus get (6.91 + 0.58) ÷ (11.51 + 0.58) = 62% of reads, and each doubling of the cache adds only about ln 2 ÷ 12.1 ≈ 6 points. Memory buys hits ever more slowly.
+
+  **Layers multiply misses.** A 5-second in-process cache that answers 60% of reads in front of Valkey at 95% leaves 0.4 × 0.05 = 2% for the database: 98% overall.
+
+  Count items before you count bytes. If SangamEats lists 4 lakh (400,000) restaurants with 3 KB menus, the whole catalogue needs 400,000 × 3 KB × 1.5 = 1.8 GB, about ₹1,300 a month at {{fact:price-cache-gb-month}}. When everything fits, cache all of it and let invalidation keep it fresh; eviction then only matters for data that does not fit, such as per-user search results.
+
+  ### Redis and Valkey
+
+  Valkey and Redis speak the same protocol and share most commands, so clients such as Jedis work with both. They differ in licence and, since 2024, in new features:
+
+  | | Redis 7.2 and earlier | Redis 7.4 | Redis 8 and later | Valkey (all versions) |
+  |---|---|---|---|---|
+  | Licence | BSD-3-Clause | RSALv2 or SSPLv1 (source-available, not open source) | RSALv2, SSPLv1 or AGPLv3, the user's choice | BSD-3-Clause |
+  | Current release (December 2026) | | | [8.12.2](https://github.com/redis/redis/releases/tag/8.12.2) (8 December 2026) | [9.2.2](https://github.com/valkey-io/valkey/releases/tag/9.2.2) (9 December 2026) |
+
+  Redis Ltd. moved Redis to RSALv2 and SSPLv1 in March 2024; on 28 March 2024 the Linux Foundation announced Valkey, which continued from Redis 7.2.4 under BSD-3-Clause ([Linux Foundation](https://www.linuxfoundation.org/press/linux-foundation-launches-open-source-valkey-community)). Redis 8 added AGPLv3, an OSI-approved but copyleft licence: if you modify Redis and offer it over a network, you must publish your changes. For a team that only runs either one, the practical differences are features and managed-service prices.
+
+  Both offer the same core data types: strings (with `INCR` counters and `SET … NX | XX | EX | PX | KEEPTTL | GET`), hashes, lists, sets, sorted sets (lesson 3.6's leaderboard), streams, bitmaps, HyperLogLog and geospatial indexes. Valkey 9.0 added per-field expiry on hashes (`HSETEX`, `HEXPIRE`) and the conditional delete `DELIFEQ` that lesson 3.5 uses for locks ([Valkey](https://valkey.io/blog/introducing-valkey-9/)); Bloom filters come as the official `valkey-bloom` module. Redis 8 ships JSON, search, time series and probabilistic types inside Redis Open Source.
+
+  Out of the box both are configured as a database, not a cache: `maxmemory 0` (no limit on 64-bit systems) and `maxmemory-policy noeviction`, which rejects writes once a limit is set and reached. Valkey 9.2 has eight policies:
+
+  | Policy | Evicts | Use it when |
+  |---|---|---|
+  | `noeviction` (default) | nothing; commands that add data fail with an out-of-memory (OOM) error | the data must not vanish (a queue, a lock store) |
+  | `allkeys-lru` | the least recently used key, sampled | the safe default for a cache with power-law popularity |
+  | `allkeys-lfu` | the least frequently used key, sampled | scans or batch jobs touch many cold keys |
+  | `allkeys-random` | a random key | every key is read about equally, or in a cycle |
+  | `volatile-lru`, `volatile-lfu`, `volatile-random` | as above, among keys with a TTL only | cache and persistent keys share one instance (better: two instances) |
+  | `volatile-ttl` | the key closest to expiring | you rank keys by giving them different TTLs |
+
+  The `volatile-*` policies behave like `noeviction` when no key has a TTL.
+
+  > [!NOTE]
+  > Redis differs here. Redis 8.6 added `allkeys-lrm` and `volatile-lrm` (least recently *modified*: only writes refresh a key's age), and Redis 8.12 added `BLESS SET key NO-EVICT` to protect single keys from eviction ([Redis](https://redis.io/docs/latest/develop/reference/eviction/)). Valkey 9.2 has neither; `CONFIG SET maxmemory-policy allkeys-lrm` fails on it.
+
+example:
+  intro: |
+    Three runs. The Valkey script shows TTLs, what the default policy does when memory runs out, and what `allkeys-lru` and `allkeys-lfu` keep when a one-off job writes more menus than fit. The Java program is cache-aside for SangamEats menus with Jedis, Valkey and PostgreSQL: it measures hits and misses, prints the TTL jitter and shows the write path deleting after the commit. `Policies.java` replays one seeded stream through LRU, LFU and a simplified W-TinyLFU. Latencies differ between machines; the shape of each output is what matters.
+  tabs:
+    - id: valkey
+      label: "Valkey 9.2: TTLs and eviction"
+      lang: bash
+      source: examples/m03/l4/valkey-eviction/eviction.sh
+      run: { cmd: "bash eviction.sh", needs: [valkey], compare: digits, timeout: 120 }
+      note: |
+        The script prints each command after `valkey>` and then its reply; an empty line is an empty (nil) reply. With the course's Compose file running, use `VALKEY_CLI="docker compose exec -T valkey valkey-cli" bash eviction.sh`.
+    - id: aside
+      label: "Cache-aside in Java (Jedis)"
+      lang: java
+      source: examples/m03/l4/menu-cache/src/main/java/example/sangam/menus/MenuCache.java
+      run: { cmd: "./mvnw -q -B compile exec:java", cwd: ".", needs: [postgres, valkey], compare: digits, timeout: 300 }
+      note: |
+        A Maven project (`examples/m03/l4/menu-cache`: Java 25, Jedis 8.1.0, PostgreSQL JDBC 42.7.15). It reads `PGHOST`, `PGPORT`, `VALKEY_HOST` and `VALKEY_PORT`, with `localhost:5432` and `localhost:6379` as defaults, so it runs unchanged against the course's Compose file. Here PostgreSQL and Valkey share one machine, so there is no network round trip; in production add about 0.3 ms to every call.
+    - id: policies
+      label: "LRU, LFU, W-TinyLFU"
+      lang: java
+      source: examples/m03/l4/policies/Policies.java
+      run: { cmd: "java Policies.java", compare: digits, timeout: 120 }
+  after: |
+    In the Valkey run, section 1 shows the trap that catches many teams: a plain `SET` on an existing key removes its TTL (`TTL` answers -1, no expiry), so code that refreshes a value must pass `EX` again or use `KEEPTTL`. Section 2 is the default configuration once a limit exists: about 740 menus fit and the rest fail with an OOM error, because `noeviction` refuses writes rather than dropping data. Sections 3 and 4 replay one story under two policies. The 100 hot menus were read 100 times each, two seconds before a job wrote 700 others once: `allkeys-lru` judges only age, so it evicted about two thirds of the hot menus, while `allkeys-lfu` kept all 100 because their counters (about 10) beat the newcomers' 5.
+
+    The Java run is cache-aside measured. Hits take about 0.04 ms and misses about 0.23 ms on one machine, and the hit ratio of 91% comes entirely from cold misses, the first read of each menu, because nothing expires or is evicted during the run. The formula h × hit + (1 − h) × miss lands close to the measured mean. The TTLs spread from about 300 to 330 seconds because of the jitter, and the write path shows the new price on the very next read, which is a miss by design.
+
+    `Policies.java` gives the numbers in the chart above. Look at the second table: the policy choice moves the database load at the innings break between about 8,200 and 16,000 reads a second for the same cache memory.
+
+tryit:
+  - id: t1
+    type: number
+    q: "At the innings break SangamEats serves 20,800 menu reads a second with a 95% hit ratio. A deploy changes the key format, so for ten minutes the hit ratio drops to 80% while the new keys fill. How many menu reads a second reach PostgreSQL during those minutes?"
+    answer: 4160
+    tolerance: { rel: 0.05 }
+    unit: "reads a second"
+    why: |
+      (1 − 0.80) × 20,800 = 4,160 reads a second, four times the usual 0.05 × 20,800 = 1,040. A deploy that renames keys is a cache flush in disguise; lesson 3.5 covers how to roll it out without the jump.
+  - id: t2
+    type: match
+    q: "Match each piece of SangamOne data to the caching pattern that fits it best."
+    pairs:
+      - left: "Restaurant menus, read 50 times for every edit"
+        right: "Cache-aside with a TTL and delete on write"
+        why: "Read-heavy and tolerant of a few seconds of staleness: lazy loading caches only what is read."
+      - left: "Kavya's cart, read straight after every change"
+        right: "Write-through"
+        why: "The read that follows each write is a hit, and the cart is small."
+      - left: "The live view counter of the final's stream, 5,000 updates a second"
+        right: "Write-behind"
+        why: "Batching turns thousands of increments into one database write a second; losing a few seconds of counts is acceptable."
+      - left: "The scorecard summary everyone reads every two seconds"
+        right: "Refresh-ahead"
+        why: "One background reload keeps the hottest key from ever expiring under load."
+      - left: "Feature flags held in each pod"
+        right: "Read-through in-process (Caffeine LoadingCache)"
+        why: "A loader per key, one load per key even when many threads miss, and no network hop."
+    why: |
+      The pattern follows the read-to-write ratio and what a lost or stale write costs. Money and orders never use write-behind.
+  - id: t3
+    type: number
+    q: "A small restaurant's menu is read about once every 2 minutes, at a steady rate, and cached for 10 minutes after each miss. What hit ratio should you expect for that key, in per cent?"
+    answer: 83.3
+    tolerance: { abs: 2 }
+    unit: "%"
+    why: |
+      λ = 1 read per 120 s and T = 600 s, so λT = 5. Hit ratio = λT ÷ (1 + λT) = 5 ÷ 6 = 83.3%. Halving the TTL to 5 minutes gives 2.5 ÷ 3.5 = 71%.
+  - id: t4
+    type: open
+    task: choose
+    q: |
+      Design the caching for SangamPlay's match centre during the final: the scorecard summary (changes every ball, about every 40 seconds, read by millions), ball-by-ball commentary (append-only), and player profiles (change a few times a season). For each, give the layer, pattern, key, TTL, invalidation and eviction policy, and estimate the Valkey memory.
+    model: |
+      **Scorecard summary.** Hot, public and identical for everyone, so it belongs at the CDN with `max-age=2` and `stale-while-revalidate` (lesson 3.3), and in Valkey behind it under a versioned key `score:final:v{ball}`. The ingest service writes the new version on every ball and moves a small pointer key `score:final:current`; nothing is deleted, old versions expire after 60 seconds. Refresh-ahead is natural here: the writer pushes each new version, so readers never miss. Memory: a few KB.
+
+      **Commentary.** Append-only, so cached pages never go stale; cache-aside on `commentary:final:page:{n}` with a 10-minute TTL, and only the newest page has a 2-second TTL (or is rebuilt on each ball). Clients poll the newest page with `If-None-Match` and get `304` when nothing changed.
+
+      **Player profiles.** Rarely changed and read on every scorecard tap: cache-aside on `player:{id}` with a 6-hour TTL plus jitter, delete on write, and a 10,000-entry in-process cache for the 22 players of the final. 5,000 profiles × 2 KB × 1.5 is about 15 MB.
+
+      **Policy and sizing.** The whole set is tens of MB, so set `maxmemory` with headroom and `allkeys-lru`; nothing should be evicted in normal running, and an eviction alert means something unexpected is being cached. The hit ratio, not memory, is what to watch: the scorecard must stay near 100% at the origin, because a miss there is multiplied by every edge.
+    checklist:
+      - "Puts the scorecard at the CDN and keeps a versioned or pushed copy in Valkey"
+      - "Uses append-only immutability for commentary instead of invalidation"
+      - "Gives profiles cache-aside, a long TTL with jitter and delete on write"
+      - "States TTLs with reasons and an eviction policy"
+      - "Estimates memory from items × size × overhead"
+
+mistakes:
+  - mistake: "Writing the new value into the cache on every update instead of deleting the key"
+    fix: |
+      Two concurrent updates can reach the cache in the opposite order to their commits and leave the older value cached until the TTL. Commit, then `DEL`; the next read loads the committed row. Overwrite only when a single writer owns the key, or with versioned keys.
+  - mistake: "Running Valkey as a cache with its default memory settings"
+    fix: |
+      The defaults are `maxmemory 0` (grow until the machine runs out) and `noeviction` (fail writes once a limit is reached). Set `maxmemory` to about 75% of the node's memory, leaving room for replication buffers and fragmentation, and choose `allkeys-lru` or `allkeys-lfu`.
+  - mistake: "Deleting on write and leaving out the TTL"
+    fix: |
+      A delete is lost when a pod crashes after its commit, and migrations or manual fixes skip your code entirely. Without a TTL those entries stay wrong forever. Keep a TTL as the bound on staleness, even when you delete on write or run CDC.
+  - mistake: "Refreshing a value with a plain SET and losing its TTL"
+    fix: |
+      `SET key value` on an existing key removes its expiry, so the entry never expires again, as the worked example shows. Pass `EX`/`PX` on every `SET`, or `KEEPTTL` when the TTL must stay.
+  - mistake: "Using write-behind for orders or payments"
+    fix: |
+      Write-behind acknowledges writes that exist only in cache memory; a node failure before the flush loses them. Use it for counters and analytics; orders and payments commit to the database before the user sees success.
+  - mistake: "Giving every pod a large in-process cache"
+    fix: |
+      Forty pods with a 2 GB cache each use 80 GB, hold forty copies that go stale independently, add garbage-collection pauses and start empty after every deploy. Keep in-process caches small (thousands of entries) with TTLs of a few seconds, for hot keys only, and share the rest in Valkey.
+
+production: |
+  **Size and cost.** Measure, do not guess: `MEMORY USAGE` gives the bytes of one key (about 1,056 for a 1 KB menu in the worked example), and small values carry tens of bytes of overhead each. Managed Valkey costs about {{fact:price-cache-gb-month}}, a replica doubles it, and Redis OSS nodes on the same service cost about a quarter more. Set `maxmemory` near 75% of the node's RAM: replication buffers, fragmentation and snapshot forks need the rest.
+
+  **Watch the right numbers.** Hit ratio per cache (Valkey's `keyspace_hits` and `keyspace_misses` are global, so count per key prefix in the application), `evicted_keys` and `expired_keys`, the p99 of cache calls, and above all the database's read rate, which is what a falling hit ratio costs. `valkey-cli --bigkeys` and `--memkeys` find oversized values; keep values small, because a command that copies a 5 MB value delays every other command on that node.
+
+  **Clients.** Give every cache call a short time-out (tens of milliseconds) and a pooled connection: Jedis 8.1's `RedisClient` pools connections, and Lettuce or valkey-glide are asynchronous alternatives. When the cache times out, read the database, but through a limit (lesson 2.7's bulkhead), or a cache outage becomes a database outage.
+
+  **Security and privacy.** Never expose port 6379 to the internet; use ACL users per service and TLS between pods and Valkey. Cached personal data is still personal data under India's DPDP Act and the GDPR: Lena's EU profile is cached only in the Frankfurt region, and an erasure request must delete the cached copies too, which is one more reason to keep a TTL on every personal key.
+
+  **Licences.** Valkey's BSD-3-Clause licence has no obligations beyond keeping the notice. Running Redis 8 unmodified is unaffected by AGPLv3, but a team that patches Redis and offers it over a network must publish the patch; check with your legal team before forking either.
+
+deeper: |
+  ### How Valkey's approximate LRU and LFU work
+
+  Each key carries 24 bits of policy state. Under LRU it is a clock in seconds of the last access (the worked example's `OBJECT IDLETIME` answers 2 after a two-second pause); under LFU it is 16 bits of time in minutes plus the 8-bit counter. On eviction Valkey samples `maxmemory-samples` keys, keeps the best candidates in a small pool across rounds and evicts the oldest or least frequent. The LFU counter grows with probability 1 ÷ ((counter − 5) × `lfu-log-factor` + 1), which is why 100 reads give about 10 and a million about 255. By default (`lazyfree-lazy-eviction yes`) evicted values are freed in a background thread, so memory can stay above the limit for a moment after a burst and later commands evict a few more keys.
+
+  ### W-TinyLFU in more detail
+
+  TinyLFU (Einziger, Friedman and Manes) counts every access in a Count-Min sketch: d rows of small counters, each key mapped to one counter per row, the estimate being the minimum. After a sample of accesses (about 10 times the cache size) every counter is halved, so the sketch reflects recent popularity. The paper adds a doorkeeper, a Bloom filter that absorbs keys seen only once so that they use no counters. Caffeine also admits about 1% of rejected candidates at random, so that an attacker cannot use hash collisions to make every newcomer lose. Caffeine also sizes the window by hill climbing on the observed hit ratio: recency-heavy workloads get a larger window.
+
+  ### The upper bound
+
+  Bélády's optimal policy evicts the entry that will next be used furthest in the future. It needs the future, so no cache can run it, but simulators replay traces with it to show how far a real policy is from perfect. On static Zipf popularity the bound is close to "keep the most popular C keys", the 61.9% in the worked example.
+
+  ### Client-side caching with invalidation
+
+  Valkey can tell clients when keys they cached change (`CLIENT TRACKING`). In the default mode the server remembers which keys each client read and sends an invalidation message when one changes; in broadcast mode (`BCAST PREFIX menu:`) it remembers nothing and notifies every subscriber of a prefix. An in-process cache then needs no guessed TTL, but the client must flush its local copy whenever the connection drops, because it can no longer hear invalidations.
+
+  ### Memcached
+
+  Memcached is the simpler alternative: multi-threaded, strings only, no persistence or replication, with a slab allocator and a segmented LRU. It remains a good pure cache; Valkey wins when you also need data types, replication or atomic commands such as `SET … NX`.
+
+interview:
+  answer: |
+    For read-heavy data like restaurant menus I'd use cache-aside in Valkey: read the cache, and on a miss read PostgreSQL and set the value with a TTL plus jitter. On a write I commit first and then delete the key instead of updating it, so two writers can't leave an old value behind, and the TTL bounds staleness if a delete is ever lost. I'd set maxmemory with allkeys-lru, or LFU if scans hurt. The number I'd quote is the miss rate: at 20,000 reads a second, 95% hits leaves 1,000 database reads a second, and every point lost adds 200.
+  followups:
+    - q: "Why delete the key on a write instead of writing the new value into the cache?"
+      a: |
+        Because cache writes can arrive out of order. If two price changes commit one after the other but their SETs reach Valkey the other way round, the old price stays cached for the whole TTL. A delete is idempotent and order-free: the next reader loads whatever committed last. I delete after the commit, never before, so a reader can't re-cache the old row mid-transaction.
+    - q: "How do you choose between LRU and LFU?"
+      a: |
+        I start with LRU: it's cheap and right for most power-law traffic. I switch to LFU, or W-TinyLFU in an in-process Caffeine cache, when something touches many cold keys once, like a report job or a crawler, because LRU lets those scans flush the hot set. Then I check the choice with the hit ratio and evictions before and after, on real traffic.
+
+recall:
+  line: "Cache-aside with a jittered TTL and delete-after-commit; database load = (1 − hit ratio) × reads; LRU by default, LFU or W-TinyLFU when scans hurt; give Valkey a maxmemory and an allkeys policy."
+  cards:
+    - front: "Cache-aside: what happens on a read miss, and on a write?"
+      back: "Miss: read the database, SET with a TTL (plus jitter), return. Write: commit to the database, then DEL the key."
+    - front: "How many reads reach the database behind a cache?"
+      back: "(1 − hit ratio) × reads. 20,800 reads a second at 95% hits leaves 1,040; at 99%, 208."
+    - front: "Hit ratio of one key read at rate λ and cached for T seconds after each miss?"
+      back: "λT ÷ (1 + λT). Read every 6 s with T = 300 s: 50 ÷ 51 = 98%."
+    - front: "Valkey's default memory settings, and what a cache needs instead?"
+      back: "maxmemory 0 (no limit) and noeviction. A cache needs a maxmemory and allkeys-lru or allkeys-lfu."
+
+quick:
+  - id: q1
+    type: single
+    q: "A Valkey node used as a cache has `maxmemory 12gb` and the default eviction policy. What happens when it reaches 12 GB?"
+    options:
+      - text: "Commands that add data fail with an OOM error; reads still work"
+        correct: true
+        why: "The default policy is noeviction: Valkey refuses to grow rather than drop data."
+      - text: "It evicts the least recently used keys"
+        why: "Only if you choose allkeys-lru or volatile-lru; the default evicts nothing."
+      - text: "It keeps growing until the operating system kills it"
+        why: "That happens with maxmemory 0, the default when no limit is set at all."
+      - text: "It writes the oldest keys to disk"
+        why: "Valkey never pages keys out to disk; persistence is a separate feature."
+  - id: q2
+    type: text
+    q: "Which Valkey eviction policy evicts, among keys that have a TTL, the ones closest to expiring?"
+    accept: ["volatile-ttl", "volatile ttl"]
+    why: |
+      `volatile-ttl`. It lets you rank keys by giving them different TTLs; like every `volatile-*` policy, it behaves like `noeviction` when no key has a TTL.
+  - id: q3
+    type: multi
+    q: "Which statements about W-TinyLFU are true?"
+    options:
+      - text: "A key leaving the window enters the main area only if it is estimated to be more frequent than main's eviction victim"
+        correct: true
+        why: "That admission test is the TinyLFU part of the policy."
+      - text: "A one-off scan cannot push the hot entries out the way it does with LRU"
+        correct: true
+        why: "Scanned keys are seen once, lose the frequency comparison and are dropped."
+      - text: "It keeps an exact access count for every key ever seen"
+        why: "It keeps small 4-bit counters in a sketch and halves them periodically, about 8 bytes per cache entry."
+      - text: "It is Valkey's default eviction policy"
+        why: "Valkey offers sampled LRU and LFU, and its default is noeviction. W-TinyLFU is Caffeine's policy, inside the JVM."
+
+references:
+  - { title: "Valkey documentation: Key eviction", url: "https://valkey.io/topics/lru-cache/", publisher: "Valkey" }
+  - { title: "TinyLFU: A Highly Efficient Cache Admission Policy", url: "https://arxiv.org/abs/1512.00727", publisher: "arXiv (Einziger, Friedman and Manes)" }
+  - { title: "Redis licences", url: "https://redis.io/legal/licenses/", publisher: "Redis Ltd." }
+
+diagrams:
+  - id: m03-l4-layers
+    kind: arch
+    title: Where a menu can be cached
+    alt: >-
+      Kavya's phone asks a CDN edge for a restaurant menu; on a miss the edge forwards to the menu service pods in
+      the Mumbai region, which check their in-process cache, then Valkey about 0.3 ms away, and only on a miss
+      PostgreSQL. Each layer closer to the phone is cheaper to hit and harder to invalidate.
+    caption: "A hit at any layer ends the request there. The phone and the CDN cannot be invalidated as easily as Valkey."
+    nodes:
+      - { id: phone, type: client, label: "Phone", sub: "HTTP cache", at: [0, 1] }
+      - { id: cdn, type: cdn, label: "CDN edge", sub: "Pune", at: [1, 1] }
+      - { id: pods, type: service, label: "Menu service", sub: "in-process, 5 s", at: [2, 1] }
+      - { id: valkey, type: cache, label: "Valkey", sub: "shared copy", at: [3, 0] }
+      - { id: db, type: db, label: "PostgreSQL", sub: "buffer cache", at: [3, 2] }
+    edges:
+      - { from: phone, to: cdn, label: "a few ms", step: 1 }
+      - { from: cdn, to: pods, label: "miss", step: 2 }
+      - { from: pods, to: valkey, label: "≈ 0.3 ms", step: 3, tone: accent }
+      - { from: pods, to: db, label: "miss 2–6 ms", step: 4 }
+    groups:
+      - { label: "Mumbai region", nodes: [pods, valkey, db] }
+  - id: m03-l4-aside
+    kind: seq
+    title: "Cache-aside: a read miss, then a write"
+    alt: >-
+      The menu service asks Valkey for menu:42 and gets nothing, reads the menu from PostgreSQL and stores it in
+      Valkey with a 300-second TTL plus jitter. Later the restaurant app's API updates a price, commits in
+      PostgreSQL and only then deletes menu:42, so the next read misses and loads the new price.
+    caption: "Reads fill the cache lazily; writes commit first and then delete, never overwrite."
+    actors:
+      - { id: svc, label: "Menu service", type: service }
+      - { id: cache, label: "Valkey", type: cache }
+      - { id: db, label: "PostgreSQL", type: db }
+      - { id: api, label: "Restaurant API", type: service }
+    steps:
+      - { from: svc, to: cache, label: "GET menu:42", num: true }
+      - { from: cache, to: svc, kind: return, label: "(nil): a miss" }
+      - { from: svc, to: db, label: "SELECT menu 42", num: true }
+      - { from: db, to: svc, kind: return, label: "12 items" }
+      - { from: svc, to: cache, label: "SET menu:42 EX 300–330", num: true }
+      - { divider: "later: the restaurant changes a price" }
+      - { from: api, to: db, label: "UPDATE …; COMMIT", num: true }
+      - { from: api, to: cache, label: "DEL menu:42 after COMMIT", num: true, tone: accent }
+      - { note: "The next GET misses and loads the new price", over: [svc, cache] }
+  - id: m03-l4-wtinylfu
+    kind: arch
+    title: "W-TinyLFU: a window, a frequency filter and a main area"
+    alt: >-
+      A new key enters a small LRU window holding 1% of the entries. When the window is full, its oldest key goes
+      to the TinyLFU filter, a 4-bit Count-Min sketch, which compares its estimated frequency with that of the main
+      area's eviction victim. The more frequent of the two stays in the segmented LRU main area; the other is
+      dropped.
+    caption: "Scanned keys are seen once, lose the comparison and never reach the main area."
+    nodes:
+      - { id: req, type: box, label: "New key", sub: "after a miss", at: [0, 0] }
+      - { id: win, type: cache, label: "Window LRU", sub: "1% of entries", at: [1, 0] }
+      - { id: filter, type: box, label: "TinyLFU filter", sub: "4-bit sketch", at: [2, 0] }
+      - { id: main, type: cache, label: "Main area", sub: "segmented LRU", at: [3, 0] }
+      - { id: gone, type: note, label: "Dropped", sub: "the less frequent key", at: [2, 1] }
+    edges:
+      - { from: req, to: win, label: "insert" }
+      - { from: win, to: filter, label: "oldest leaves" }
+      - { from: filter, to: main, label: "admit if more frequent", tone: accent }
+      - { from: filter, to: gone, kind: return, label: "otherwise" }
+  - id: m03-l4-policies
+    kind: bars
+    title: "Hit ratio by policy: lunch, a scan, then dinner"
+    alt: >-
+      Grouped bars from the worked example's recorded run, a 1,000-entry cache over 100,000 menus with Zipf
+      popularity. At lunch LRU hits 50.6%, LFU 59.2% and W-TinyLFU 58.8%. During a 50,000-key scan LRU falls to
+      41.9%, LFU holds 59.3% and W-TinyLFU 55.4%. At dinner, when popularity shifts, LRU is back at 50.6%, LFU
+      collapses to 19.6% and W-TinyLFU reaches 58.2%.
+    caption: "From Policies.java (recorded run). The best possible fixed set of the 1,000 most popular menus answers 61.9%."
+    scale: linear
+    unit: "%"
+    series: [LRU, LFU, W-TinyLFU]
+    bars:
+      - { label: "Lunch", values: [50.6, 59.2, 58.8] }
+      - { label: "Lunch during a scan", values: [41.9, 59.3, 55.4] }
+      - { label: "Dinner (new favourites)", values: [50.6, 19.6, 58.2] }

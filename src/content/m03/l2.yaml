@@ -1,0 +1,399 @@
+id: m03-l2
+num: "3.2"
+kind: concept
+title: "Gateways, service discovery and autoscaling"
+minutes: 60
+label: Core
+prereqs: [m03-l1]
+topics: [load-balancing, gateways, autoscaling, service-discovery]
+notesPrompt: "Write SangamOne Fantasy's match-day scaling plan in five lines: the peak you expect at the toss, the pods it needs, when you pre-scale, what else must scale with the pods, and when you scale back down."
+
+simple: |
+  Behind the load balancer, three more pieces keep a fleet of servers usable. An API gateway is the front door that checks who is calling, how often, and which service should answer. Service discovery keeps an up-to-date list of where each service's servers are, because servers come and go all day. Autoscaling adds servers when load rises and removes them when it falls, and for a spike you know is coming, such as the toss of the T20 final, you add them before it arrives.
+
+analogy:
+  text: |
+    Picture the entrance of a cricket stadium in Mumbai on final day. Security at the gate checks every ticket and stops anyone trying to rush through ten times. The stewards inside carry a radio list of which stands are open and how full they are, updated every few minutes, so they can direct people. And the organisers do not wait for the crowd to arrive before opening extra gates: they open them an hour before the toss, because they know when everyone will come.
+  limit: |
+    Stadium gates open in seconds, but a new server takes a minute or more to start and warm up, and it starts cold, which is why waiting for the crowd works even worse for servers than for gates.
+
+how: |
+  ### Final-day traffic behind the balancer
+
+  Lesson 3.1 spread requests over pods. On final day SangamOne also has to decide, for every request, who the caller is and whether it is allowed (a fantasy team save needs a signed-in user; the public score does not), which service answers (the match centre, the fantasy team API, the points service), where that service's pods are right now, and how many pods there should be when SangamOne Fantasy locks every team at the toss. Those are the jobs of the gateway, service discovery and autoscaling.
+
+  ### Reverse proxy, API gateway, service mesh
+
+  The three overlap, and interviewers check that you can place each one.
+
+  | | Reverse proxy | API gateway | Service mesh |
+  |---|---|---|---|
+  | What it is | a server that accepts client connections on behalf of other servers | a reverse proxy with API policy, at the edge | a proxy next to every service, run by a control plane |
+  | Traffic | north-south (clients to services) | north-south | east-west (service to service) |
+  | Typical jobs | TLS termination, routing by host and path, compression, buffering slow clients, static files | authentication, rate limits and quotas per client, API keys, request validation, routing by API version, one public entry point | mutual TLS between services, retries and time-outs, traffic splitting, per-call metrics and traces |
+  | Owned by | the platform team | the platform or API team | the platform team |
+  | Examples | nginx, HAProxy, Envoy | Kong, Envoy Gateway, cloud API gateways | Istio, Linkerd |
+
+  The layers are not exclusive: an API gateway is usually built on a reverse proxy, and many teams run a gateway at the edge and a mesh inside. In Kubernetes, the community's Ingress NGINX controller was retired in March 2026 ([Kubernetes](https://kubernetes.io/blog/2025/11/11/ingress-nginx-retirement/)), and the Gateway API (v1.7.1 in December 2026) is the recommended way to describe routes for gateways from several vendors.
+
+  {{diagram:m03-l2-edge}}
+
+  A **service mesh** puts a proxy in the path of every call between services. In the classic form it is a sidecar (a helper container running beside the application in the same pod, usually Envoy); Istio's ambient mode instead runs one layer 4 proxy per node for mutual TLS and telemetry, and adds layer 7 "waypoint" proxies only where routing rules need them ([Istio](https://istio.io/latest/docs/ambient/overview/)). A mesh earns its cost when there are dozens of services in several languages that all need mTLS, retries and tracing configured the same way. With five Java services it is often simpler to use a shared library and a good internal CA (lesson 2.4). Either way, every proxy hop adds latency and memory per pod, so measure it.
+
+  ### TLS termination
+
+  TLS can end at three places, and a design usually uses more than one (lesson 2.4 covers the protocol):
+
+  - **At the CDN edge**, close to the user, so the handshakes cost a metro round trip instead of a trip to Mumbai. The CDN then sees plaintext, so it must be trusted with the data.
+  - **At the gateway or layer 7 balancer**, so certificates live in one place and the gateway can read requests to apply policy. Public certificates now last at most 200 days, so renewal must be automated with ACME (lesson 2.4).
+  - **End to end**, re-encrypting from the gateway to each pod, usually with mTLS from the mesh or an internal CA. Payment and personal data are often required to stay encrypted on every hop.
+
+  ### Authentication and rate limits at the edge
+
+  The gateway rejects bad requests before they cost anything downstream. The order matters, cheapest check first:
+
+  1. **Connection and address limits** at the CDN or balancer: requests per IP address and a web application firewall stop crude floods without any lookup.
+  2. **Authentication**: verify the token's signature, expiry and audience. For a JWT (a JSON Web Token, RFC 7519: a signed set of claims such as the user id and expiry) signed with a key the gateway already holds, this is a local computation with no database call: tens of microseconds of CPU. The gateway passes the verified identity on (a header such as `X-User-Id`, or a short-lived internal token) and strips the raw credential.
+  3. **Rate limits per user or API key**: a token bucket per user, for example a burst of 3 team saves and 1 more each second. Over the limit, answer `429 Too Many Requests` with `Retry-After`. With 20 gateway pods, each pod's local bucket sees only a share of a user's requests, so exact global limits need shared counters in Valkey (lesson 5.5); a common compromise is a local limit per pod plus a coarser global one. The IETF `RateLimit` and `RateLimit-Policy` response fields are still a draft (revision -12, November 2026), so treat them as optional.
+  4. **Routing** to the right service, with a request id that every hop logs, so one request can be followed through all of them.
+
+  The gateway authenticates; it does not authorise individual objects. Whether Arjun may edit team `tm_1842` depends on who owns that team, which only the fantasy service knows. Checking ownership in every service (lesson 6.8) prevents the classic bug where any signed-in user can edit anyone's data by changing an id.
+
+  The worked example runs this path in about 150 lines of Java: a public read passes without a token, a missing or edited token gets 401, Arjun's fourth and fifth saves within a second get 429, and an expired token is rejected 15 minutes later.
+
+  ### Service discovery
+
+  Pods appear and disappear all day: deploys replace them, the autoscaler adds and removes them, nodes fail. A caller needs the current list of healthy addresses for a service. A **registry** holds that list: the Kubernetes API (its EndpointSlices list the ready pods behind each Service), Consul, or etcd and ZooKeeper underneath other tools. Instances get into the registry in two ways: they register themselves and send heartbeats, and a missed heartbeat past a time-to-live removes them; or the platform registers them, as Kubernetes does from readiness probes.
+
+  {{diagram:m03-l2-discovery}}
+
+  | | Client-side discovery | Server-side discovery |
+  |---|---|---|
+  | How | the caller reads (or watches) the registry, caches the list and balances its own requests | the caller sends to a stable name or virtual IP; a balancer or proxy looks up the registry |
+  | Extra hop | none | one (the balancer) |
+  | Balancing | per request, in the client, with its own algorithm | in the balancer |
+  | Cost | logic in every client library and language; stale caches | the balancer must be highly available and sized |
+  | Examples | gRPC clients fed by xDS (the discovery protocol Envoy and gRPC share), a Java client library that watches the registry | a Kubernetes Service (kube-proxy forwards its virtual IP to ready pods), a cloud load balancer target group, a mesh sidecar |
+
+  **DNS-based discovery** uses names as the registry interface: a Kubernetes headless Service returns the pod addresses for `fantasy.fantasy.svc.cluster.local`, and SRV records can also carry ports. It works with every client, but DNS was built for answers that change rarely:
+
+  - **Caching ignores your intent.** The JVM caches successful lookups for 30 seconds by default, whatever the record's TTL says (`networkaddress.cache.ttl` in the JDK's `java.security` file), and failed lookups for 10 seconds.
+  - **Connection pools resolve once.** A pool opened at start-up keeps talking to the addresses it resolved then, so new pods receive nothing until connections are recycled. Give pooled connections a maximum lifetime of a few minutes.
+  - **No load or health information.** Clients get a list and usually take the first address; DNS round robin is not load balancing.
+
+  So DNS is fine for discovering a balancer's address, or a slowly changing set of stateful nodes; for pods that change by the minute, use a watched registry or a balancer in front.
+
+  ### Autoscaling: signals and cool-downs
+
+  An autoscaler compares a metric with a target and changes the number of pods. The Kubernetes Horizontal Pod Autoscaler (HPA) runs every 15 seconds and computes ([Kubernetes](https://kubernetes.io/docs/concepts/workloads/autoscaling/horizontal-pod-autoscale/)):
+
+  ```text
+  desiredReplicas = ceil(currentReplicas × currentMetric ÷ targetMetric)
+  40 pods at 90% CPU with a 60% target → ceil(40 × 90 ÷ 60) = 60 pods
+  ```
+
+  It ignores changes within 10% of the target (the tolerance), adds at most 100% of the current pods or 4 pods every 15 seconds, whichever is more, and scales down only to the highest recommendation of the last 5 minutes. That last rule is the **cool-down**: without it, a brief dip removes pods that the next surge needs again, and the fleet flaps.
+
+  Choose the signal by what limits the service:
+
+  | Signal | Use it when | Weakness |
+  |---|---|---|
+  | CPU utilisation | CPU-bound services, most JVM APIs | ignores I/O waits; a cold JVM burns CPU while compiling |
+  | Requests a second per pod | load is uniform and you know one pod's capacity | the capacity must be measured and kept current |
+  | Requests in flight per pod | latency varies; by Little's law in-flight = rate × time | needs metrics from the app or a proxy |
+  | Queue length or consumer lag | workers pulling from Kafka or a queue | needs the external metrics API |
+  | Latency | only as an alarm | it lags, and has many causes that more pods do not fix |
+
+  Then add up the delay before new capacity helps: the metric lags 15 to 60 seconds; the decision waits for the next 15-second cycle; a new pod needs scheduling, an image pull, JVM start-up and a passing readiness probe; if the nodes are full, a new node takes one to three minutes first; and a fresh JVM runs its hot code in the interpreter until the JIT compiler catches up. Several minutes in total, while a deadline spike rises in seconds. Java 25 can shorten start-up with an ahead-of-time cache recorded during a training run (`-XX:AOTCacheOutput=app.aot`, then `-XX:AOTCache=app.aot`, JEPs 483 and 514), but it does not remove node provisioning or the other delays.
+
+  ### Pre-scaling before the T20 final
+
+  SangamOne Fantasy expects about 60,000 requests a second in the minute before the toss, because every player rushes to change captains before teams lock. At 400 requests a second per pod and a 60% target, that is 250 pods, against 25 on an ordinary evening. The worked example simulates the hour around the toss:
+
+  {{diagram:m03-l2-prescale}}
+
+  Reactive scaling alone reaches only 134 ready pods when the toss arrives, so in the simulation 1.04 million requests fail and 11.6 million are served too slowly, 27.9% of the window's traffic. Then it overshoots to 269 pods after the lock, because pods ordered during the rush keep arriving, and the cool-down keeps them for 5 minutes. Pre-scaling to 250 pods 30 minutes before the toss serves everything. The extra 100 pod-hours cost about ₹1,000 at the course's price for a 2 vCPU server, {{fact:price-server-month}}.
+
+  A pre-scaling plan for a known event:
+
+  1. **Forecast** from last year's event and this year's growth, convert to pods with the per-pod capacity you measured, and add headroom for forecast error (1.5 to 2 times).
+  2. **Schedule** the floor: raise `minReplicas` (or schedule scaling in the cloud) 30 to 60 minutes ahead, early enough for new nodes and warm-up. Keep reactive autoscaling on above the floor for surprises.
+  3. **Scale what pods depend on.** 250 pods with 20 database connections each is 5,000 connections, more than most PostgreSQL servers accept; put a pooler such as PgBouncer in front or shrink per-pod pools. Check cache cluster capacity, gateway rate limits, cloud quotas, and the load balancers' own capacity (lesson 3.1).
+  4. **Warm** the new pods: run warm-up traffic or an AOT cache, and fill local caches before readiness passes.
+  5. **Load-test** at two to three times the forecast the week before, and freeze deploys on the day.
+  6. **Scale down slowly** after the peak, and not before the second innings; the HPA example below uses a 10-minute window instead of the default 5.
+
+  ### Stateless servers and session stores
+
+  All of this assumes that any pod can serve any request. A pod that keeps a user's session, a half-built fantasy team or a cart in its own memory breaks that: the balancer needs sticky sessions (lesson 3.1), draining loses work, and scale-in deletes it. Keep the state elsewhere:
+
+  | Where the session lives | Read cost | Strengths | Weaknesses |
+  |---|---|---|---|
+  | Shared store (Valkey: `session:<id>` with a TTL) | one round trip, about 0.3 ms in the same zone plus server time | revoke instantly; any data size; one place to look | the store must be replicated and sized: 2 million active sessions × 1 KB = 2 GB |
+  | Signed token (JWT) carried by the client | none: verify a signature | no lookup, scales with the clients | hard to revoke before expiry; travels on every request; readable by anyone (signed, not encrypted) |
+  | Database row | a query | durable | too slow for every request without a cache |
+
+  A common split: a short-lived signed access token (5 to 15 minutes) that the gateway verifies locally, a refresh token checked against the store when the access token expires, and a deny-list in Valkey for tokens revoked early. Drafts such as Arjun's half-built team go to Valkey with a TTL or straight to the database, never to pod memory. Stateful connections remain where the protocol needs them (WebSocket gateways, lesson 2.5); keep those servers thin and make reconnects cheap.
+
+example:
+  intro: |
+    Two runnable programs and one configuration. `Gateway.java` starts two upstream services and an API gateway in front of them, then sends a sequence of requests through it: a public read, a missing token, a token whose payload was edited, five quick saves and two later ones. `Autoscale.java` simulates SangamOne Fantasy's team API around the toss with a lagging CPU signal, a 15-second decision cycle, pod start-up, node provisioning, JVM warm-up and the 5-minute scale-down window, once purely reactive and once pre-scaled. The HPA manifest shows the settings the match-day runbook changes.
+  tabs:
+    - id: gateway
+      label: Gateway.java
+      lang: java
+      source: examples/m03/l2/edge-gateway/Gateway.java
+      run: { cmd: "java Gateway.java", compare: exact }
+    - id: prescale
+      label: Autoscale.java
+      lang: java
+      source: examples/m03/l2/prescale/Autoscale.java
+      run: { cmd: "java Autoscale.java", compare: exact }
+    - id: hpa
+      label: hpa.yaml
+      lang: yaml
+      source: examples/m03/l2/hpa/hpa.yaml
+      status: illustrative
+      note: |
+        Needs a Kubernetes cluster with the metrics server, which the build sandbox does not have. The fields follow the `autoscaling/v2` API and the behaviour defaults documented by Kubernetes; the `kubectl patch` line in the comment is the scheduled pre-scaling step.
+  after: |
+    The gateway answers the public score without any token and tags it `via scores`. The fantasy route needs one: no token gives 401, and so does Kavya's token after she changed the user in its payload, because the HMAC signature no longer matches. Arjun's first three saves pass and the fourth and fifth get 429 with `Retry-After 1`; one second later his bucket holds one token again. Fifteen minutes later his token has expired and the gateway refuses it, without asking any database. Every response carries a request id, and the fantasy service received `X-User-Id`, never the token.
+
+    The simulation shows why reactive scaling fails at a deadline. Ten minutes before the toss it keeps up (60 pods for a need of 63), but the need then quadruples in ten minutes while each new pod takes a minute to start and three once the spare nodes run out. At the toss it has 134 pods for a need of 250, and it serves 27.9% of the window's requests badly: 1.04 million fail and 11.6 million are slow. After the lock it overshoots to 269 pods and holds them for 5 minutes. The pre-scaled run uses 171 pod-hours instead of 71, about ₹1,000 more, and serves everything.
+
+tryit:
+  - id: t1
+    type: order
+    q: "Put the steps a team save from Arjun's phone passes through in order, from the phone to the fantasy pod."
+    items:
+      - "DNS resolves api.sangam.example to the nearest CDN edge"
+      - "The CDN edge terminates TLS and applies per-IP limits"
+      - "The API gateway verifies the token's signature and expiry"
+      - "The gateway checks Arjun's rate-limit bucket"
+      - "The gateway routes /v1/contests/… to the fantasy service"
+      - "The fantasy service checks that Arjun owns the team"
+    why: |
+      Cheapest and broadest checks come first: per-IP limits need no lookup, signature checks need only a key, a per-user bucket needs the verified identity, and routing happens only for requests that passed. Ownership is checked last, by the service that owns the data, because the gateway cannot know who owns team `tm_1842`.
+  - id: t2
+    type: number
+    q: "The fantasy team API runs 40 pods averaging 90% CPU, and its HPA targets 60%. How many replicas does the HPA ask for?"
+    answer: 60
+    tolerance: { abs: 0 }
+    unit: pods
+    why: |
+      desiredReplicas = ceil(40 × 90 ÷ 60) = ceil(60) = 60. The scale-up policy allows up to 100% more or 4 pods per 15 seconds, so 60 is reachable in one step, but the pods still need a minute or more to become ready.
+  - id: t3
+    type: estimate
+    q: "SangamOne Fantasy has 8 million players on final day, each making about 45 requests. About 10% of the day's requests arrive in the 10 minutes before the toss, a peak factor of 0.10 × 144 = 14.4. One pod serves 400 requests a second at full CPU and you plan pods at 60%. Estimate the pods needed at the toss."
+    inputs: { dau: 8000000, readsPerUser: 45, peakFactor: 14.4, perServerQps: 400 }
+    ask: servers
+    unit: pods
+    why: |
+      8 million × 45 = 360 million requests a day, about 4,170 a second on average; × 14.4 ≈ 60,000 a second in the rush. Each pod is planned at 400 × 0.6 = 240 a second, so 60,000 ÷ 240 = 250 pods, ten times an ordinary evening's 25. That number, not the daily average, is what you pre-scale to.
+  - id: t4
+    type: open
+    q: "Write the match-day scaling plan for the fantasy team API: when you scale, to what, what else must change with the pods, how you warm them, and when you scale back down."
+    model: |
+      **Forecast.** 60,000 requests a second at the toss from the estimate; plan 250 pods at 60% CPU and allow headroom to 375 (1.5 times) with `maxReplicas` 400.
+
+      **Schedule.** At toss − 45 minutes raise the HPA floor to 250 (a scheduled job running `kubectl patch`), which gives new nodes and JVM warm-up 30 minutes or more before the rush starts. Reactive autoscaling stays on above the floor.
+
+      **Dependencies.** 250 pods × 20 connections would be 5,000 PostgreSQL connections: route through PgBouncer with a pool of a few hundred server connections, or cut per-pod pools to 4. Check the Valkey cluster's CPU and connections, the gateway's capacity and rate limits (a burst of 3 saves and 1 a second per user), cloud quotas for nodes and IP addresses, and the load balancers.
+
+      **Warm-up.** Readiness passes only after a warm-up script has sent a few thousand requests and loaded the contest and player data into local caches; the image uses an AOT cache to start faster.
+
+      **Before the day.** A load test at 120,000 to 180,000 requests a second the week before; a deploy freeze from the morning of the final.
+
+      **After.** Teams lock at the toss, so traffic falls to browsing; keep the floor until the second innings has started, then lower it in steps with a 10-minute scale-down window.
+    checklist:
+      - "A forecast converted to pods with stated per-pod capacity and target"
+      - "Pre-scaling scheduled early enough for nodes and warm-up"
+      - "Database connections or other dependencies scaled or pooled"
+      - "Warm-up before readiness"
+      - "Load test and deploy freeze"
+      - "A slow, scheduled scale-down"
+
+mistakes:
+  - mistake: Relying on reactive autoscaling for a spike you know is coming
+    fix: |
+      Metrics lag, decisions run every 15 seconds, pods take a minute to start and nodes several minutes. Schedule the capacity 30 to 60 minutes before the toss, the sale or the 10:00 window, and keep autoscaling on top.
+  - mistake: Scaling pods without scaling what they depend on
+    fix: |
+      Ten times the pods means ten times the database connections, cache connections and outbound calls. Pool connections (PgBouncer), check quotas and limits on every dependency, and load-test the whole path.
+  - mistake: Letting the gateway decide object-level access
+    fix: |
+      The gateway can verify who the caller is and how often they call; only the owning service knows whether Arjun owns team `tm_1842`. Check ownership in the service on every request.
+  - mistake: Using DNS answers as if they were live service discovery
+    fix: |
+      The JVM caches lookups for 30 seconds by default, connection pools resolve once, and DNS carries no health or load data. Use a watched registry or a balancer for pods; give pooled connections a maximum lifetime.
+  - mistake: Keeping sessions or drafts in pod memory
+    fix: |
+      Scale-in, deploys and crashes delete them, and they force sticky sessions. Store sessions in Valkey with a TTL or in signed tokens, and drafts in the database.
+
+production: |
+  **Gateways are shared infrastructure.** Every team's routes and limits live in one component, so changes need review and staged rollout like code, and a bad rule can take down every API at once. Keep per-route configuration owned by the service team (Gateway API `HTTPRoute` objects in their namespace) and the shared listener and certificates owned by the platform team.
+
+  **Measure the cost of every proxy hop.** A gateway plus a mesh sidecar on both ends adds three proxies to each call. Measure the added p99 under real load and the memory per pod before rolling a mesh out, and keep the proxies' CPU limits generous; a throttled sidecar shows up as unexplained tail latency.
+
+  **Autoscaling bounds.** `maxReplicas` is a safety limit as much as a capacity one: a retry storm or a bug that burns CPU can otherwise scale to hundreds of pods, exhaust database connections and multiply the bill. Alert when a service sits at its maximum.
+
+  **Cost.** Pre-scaling for a few hours costs little next to a failed event: the simulation's extra 100 pod-hours are about ₹1,000. Scaling down slowly and keeping floors for known daily peaks wastes some money every day; review the floors monthly against the real traffic curve.
+
+  **Security.** The gateway holds signing keys or the means to fetch them (JWKS), TLS keys and the rate-limit state; restrict who can change its routes, log every 401 and 429 with the request id, and rate-limit unauthenticated endpoints such as login and OTP far more tightly than authenticated ones.
+
+deeper: |
+  ### Global rate limits without a round trip per request
+
+  A shared counter in Valkey per request adds a round trip and makes Valkey a hot spot at 60,000 requests a second. Gateways often keep local token buckets and synchronise usage every 100 ms or so, accepting a small overshoot, or give each pod a share of the global limit that is recalculated as pods come and go. Lesson 5.5 compares the algorithms and their error bounds.
+
+  ### Why the HPA ignores CPU right after start-up
+
+  A starting JVM uses a lot of CPU for class loading and JIT compilation. If the HPA counted it, every scale-out would look like more load and trigger another scale-out. The controller therefore sets aside CPU samples from pods in their first 5 minutes unless the pod is ready and the sample was taken while ready, and treats not-yet-ready pods as using 0% when deciding a scale-up.
+
+  ### Predictive and scheduled scaling
+
+  Cloud autoscalers can forecast daily patterns from history and scale ahead of them, which handles evening peaks well. A one-off event such as a final has no history at that time of day, so it still needs an explicit schedule from the people who know the fixture list.
+
+  ### Discovery during a partition
+
+  A registry that loses quorum (etcd, ZooKeeper) stops accepting changes. Clients that watch it should keep using their last known list rather than emptying it; an empty list turns a registry outage into a full outage of every service that depends on it.
+
+interview:
+  answer: |
+    I'd put an API gateway at the edge behind the CDN. It terminates TLS, verifies tokens locally, applies per-user rate limits with a token bucket and routes by path, passing the user id downstream; services still check object ownership. Inside, services find each other through a watched registry or a balancer in front of each service, not raw DNS, because the JVM caches lookups and pools resolve once. For scaling I keep servers stateless, with sessions in Valkey or signed tokens. The HPA handles everyday load, but for the toss I'd pre-scale to the estimated 250 pods 45 minutes ahead, and scale the database pooling with it.
+  followups:
+    - q: Why not let the autoscaler handle the toss?
+      a: |
+        Because the delays add up to minutes: metric lag, a 15-second decision loop, pod start-up, new nodes and JIT warm-up, while the rush doubles in two minutes. In my simulation reactive scaling had about half the needed pods at the toss and hurt over a quarter of the requests. A scheduled floor costs about ₹1,000 of pod-hours.
+    - q: Client-side or server-side discovery?
+      a: |
+        Server-side by default: callers use a stable name, and a balancer or mesh proxy watches the registry, so every language gets the same behaviour. Client-side discovery saves a hop and lets gRPC clients balance per request, which is worth it for a few high-traffic internal paths owned by one team.
+
+recall:
+  line: "Gateway at the edge for TLS, authentication, rate limits and routing; services authorise objects; discovery through a watched registry or a balancer, not raw DNS; HPA = ceil(current × metric ÷ target) with a 5-minute scale-down window; pre-scale known spikes; keep servers stateless."
+  cards:
+    - front: Reverse proxy, API gateway, service mesh in one line each?
+      back: A proxy that accepts connections for servers; a reverse proxy with API policy (auth, limits, routing) at the edge; a proxy beside every service for mTLS, retries and telemetry between services.
+    - front: The HPA formula and its two damping rules?
+      back: ceil(current × currentMetric ÷ target); no action within 10% of the target; scale down only to the highest recommendation of the last 5 minutes.
+    - front: Why does DNS make poor discovery for pods?
+      back: The JVM caches answers 30 s regardless of TTL, connection pools resolve once, and DNS carries no health or load data.
+    - front: Name four things to scale or check besides pods before the final.
+      back: Database connections (pooler), cache capacity, gateway rate limits and capacity, cloud quotas, and the load balancers.
+
+quick:
+  - id: q1
+    type: single
+    q: "Which component should decide whether Arjun may edit fantasy team tm_1842?"
+    options:
+      - text: "The fantasy service, which knows who owns the team"
+        correct: true
+        why: "Object-level authorisation needs the owner's data, which lives in the owning service."
+      - text: "The API gateway, because it verified Arjun's token"
+        why: "The gateway knows who Arjun is, not what he owns. Checking only there allows editing another user's team by changing the id."
+      - text: "The CDN edge"
+        why: "The edge sees requests, not ownership, and team saves are not cacheable anyway."
+      - text: "The service mesh sidecar"
+        why: "The mesh authenticates services to each other; it does not know which user owns which team."
+  - id: q2
+    type: text
+    q: "How long does the JVM cache a successful DNS lookup by default, in seconds, when networkaddress.cache.ttl is not set?"
+    accept: ["30", "30 seconds", "30s"]
+    why: |
+      30 seconds in OpenJDK (the comment in `conf/security/java.security`), whatever the record's TTL. Failed lookups are cached for 10 seconds (`networkaddress.cache.negative.ttl`).
+  - id: q3
+    type: multi
+    q: "Which of these add delay before an autoscaler's new capacity serves traffic?"
+    options:
+      - text: "Metrics averaged over the last 15 to 60 seconds"
+        correct: true
+        why: "The autoscaler reacts to a signal that is already old."
+      - text: "Pod start-up: scheduling, image pull, JVM start and readiness"
+        correct: true
+        why: "Typically tens of seconds to a minute for a Java service."
+      - text: "Provisioning new nodes when the cluster is full"
+        correct: true
+        why: "One to three minutes before pods can even start."
+      - text: "The scale-down stabilisation window"
+        why: "That delays removing pods, not adding them; scale-up has no stabilisation window by default."
+
+references:
+  - { title: "Horizontal Pod Autoscaling", url: "https://kubernetes.io/docs/concepts/workloads/autoscaling/horizontal-pod-autoscale/", publisher: "Kubernetes" }
+  - { title: "Gateway API", url: "https://gateway-api.sigs.k8s.io/", publisher: "Kubernetes SIG Network" }
+  - { title: "JEP 514: Ahead-of-Time Command-Line Ergonomics", url: "https://openjdk.org/jeps/514", publisher: "OpenJDK" }
+
+diagrams:
+  - id: m03-l2-edge
+    kind: arch
+    title: The edge and the mesh on final day
+    alt: >-
+      Phones reach a CDN edge that terminates TLS and caches public reads. Misses and writes go to the API gateway in
+      Mumbai, which verifies tokens, applies rate limits and routes match-centre reads and fantasy team saves to their
+      services. Inside a service mesh with mutual TLS, the fantasy service calls the points service.
+    caption: "North-south traffic passes the CDN and the gateway; east-west traffic between services passes the mesh proxies."
+    nodes:
+      - { id: phones, type: client, label: "Phones", at: [0, 1] }
+      - { id: cdn, type: cdn, label: "CDN edge", sub: "TLS, cache, WAF", at: [1, 1] }
+      - { id: gw, type: gateway, label: "API gateway", sub: "auth, limits, routes", at: [2, 1] }
+      - { id: match, type: service, label: "Match centre", at: [3, 0] }
+      - { id: fantasy, type: service, label: "Fantasy teams", at: [3, 2] }
+      - { id: points, type: service, label: "Points", at: [4, 2] }
+    edges:
+      - { from: phones, to: cdn, label: "HTTPS" }
+      - { from: cdn, to: gw, label: "misses, writes" }
+      - { from: gw, to: match, label: "GET" }
+      - { from: gw, to: fantasy, label: "POST + user id", tone: accent }
+      - { from: fantasy, to: points, label: "mTLS" }
+    groups:
+      - { label: "Mumbai region", nodes: [gw, match, fantasy, points] }
+      - { label: "service mesh", nodes: [match, fantasy, points], tone: accent }
+  - id: m03-l2-discovery
+    kind: seq
+    title: Client-side and server-side discovery
+    alt: >-
+      A fantasy pod registers with the registry and sends heartbeats every 5 seconds. In client-side discovery the
+      calling service watches the registry, receives the list of pod addresses and calls a pod it picked itself. In
+      server-side discovery a load balancer watches the registry, and the caller sends its request to the balancer's
+      stable name, which forwards it to a ready pod.
+    caption: "The caller is the match service; the registry can be the Kubernetes API, Consul or etcd."
+    actors:
+      - { id: pod, label: "Fantasy pod", type: service }
+      - { id: reg, label: "Registry", type: db }
+      - { id: lb, label: "Balancer", type: lb }
+      - { id: caller, label: "Caller", type: service }
+    steps:
+      - { from: pod, to: reg, label: "register, ready" }
+      - frame: loop
+        label: "every 5 s"
+        steps:
+          - { from: pod, to: reg, label: "heartbeat" }
+      - frame: alt
+        label: "client-side"
+        steps:
+          - { from: caller, to: reg, label: "watch" }
+          - { from: reg, to: caller, kind: return, label: "pod list" }
+          - { from: caller, to: pod, label: "call a pod it picked", tone: accent }
+        else:
+          label: "server-side"
+          steps:
+            - { from: lb, to: reg, label: "watch" }
+            - { from: caller, to: lb, label: "call a stable name" }
+            - { from: lb, to: pod, label: "forward", tone: accent }
+  - id: m03-l2-prescale
+    kind: bars
+    title: Ready pods around the toss, reactive and pre-scaled (simulated)
+    alt: >-
+      Pods needed at a 60% target rise from 63 ten minutes before the toss to 250 at the toss, then fall to 75. Reactive
+      scaling has 60, 70, 91, 121 and 134 pods at minus 10, 6, 4, 2 and 0 minutes, then overshoots to 269 four minutes
+      after the toss. Pre-scaled, 250 pods are ready throughout.
+    caption: "From Autoscale.java (simulated): minutes relative to the toss, 400 requests a second per pod at full CPU."
+    scale: linear
+    unit: pods
+    series: ["needed at 60%", "reactive", "pre-scaled"]
+    bars:
+      - { label: "10 min before", values: [63, 60, 250] }
+      - { label: "6 min before", values: [99, 70, 250] }
+      - { label: "4 min before", values: [117, 91, 250] }
+      - { label: "2 min before", values: [188, 121, 250] }
+      - { label: "at the toss", values: [250, 134, 250] }
+      - { label: "4 min after", values: [75, 269, 250] }

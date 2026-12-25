@@ -20,7 +20,7 @@ public class LinkEstimate {
                   double egressGbMonth, double cacheBytes, int servers, double cost) {}
 
     // Rough monthly prices (estimator preset prices-2026-12): server, GB stored, GB of egress, GB of cache.
-    static final double SERVER = 7_000, STORAGE_GB = 2.2, EGRESS_GB = 9.5, CACHE_GB = 1_000;
+    static final double SERVER = 7_500, STORAGE_GB = 2.3, EGRESS_GB = 10, CACHE_GB = 730;
 
     static Result estimate(Inputs in) {
         double writesPerDay = in.writesPerMonth() / 30;

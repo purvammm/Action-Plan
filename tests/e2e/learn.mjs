@@ -451,7 +451,7 @@ try {
 
     // Lab
     await go(page, '#/lab/m01-lab');
-    const lab = await page.evaluate(() => ({ parts: Array.from(document.querySelectorAll('.lab-main > .lesson-part')).map((s) => s.id), steps: document.querySelectorAll('.lab-step').length, fails: document.querySelectorAll('.lab-fail').length, mem: /200 MB/.test(document.querySelector('.lab-mem').textContent), clean: !!document.querySelector('#cleanup .callout-watch') }));
+    const lab = await page.evaluate(() => ({ parts: Array.from(document.querySelectorAll('.lab-main > .lesson-part')).map((s) => s.id), steps: document.querySelectorAll('.lab-step').length, fails: document.querySelectorAll('.lab-fail').length, mem: /200 MB/.test(document.querySelector('.lab-mem').textContent), clean: !document.querySelector('#cleanup .callout-watch') /* the fixture lab has no compose.yaml, so no container clean-up callout */ }));
     check('lab: goal, setup, steps, expected, verify, failures, clean-up and reflection (part ids setup, steps, cleanup)', ['goal', 'setup', 'steps', 'expected', 'verify', 'failures', 'cleanup', 'reflection'].every((id) => lab.parts.includes(id)) && lab.steps === 2 && lab.fails === 3 && lab.mem && lab.clean, JSON.stringify(lab));
     await page.check('#lab-step-1');
     await page.fill('#lab-verify-line', 'PASS');

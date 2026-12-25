@@ -1,0 +1,445 @@
+id: m03-l5
+num: "3.5"
+kind: concept
+title: "Cache failure modes"
+minutes: 60
+label: Core
+prereqs: [m03-l4]
+topics: [caching, reliability]
+notesPrompt: "For one cache you know, write what the database would see in the first minute after the cache is emptied. Which guard from this lesson would you add first, and what number would tell you it works?"
+
+simple: |
+  A cache hides most of the load from the database, so when it fails, the database feels everything at once. The common failures have names: many requests missing one key together (a stampede), one key too popular for one cache server (a hot key), requests for things that do not exist (penetration), many keys expiring together (an avalanche), an empty cache after a deploy (a cold start), and cache and database disagreeing for a while. Each has a small, well-known guard.
+
+analogy:
+  text: |
+    When the departure board at Mumbai Central goes blank, hundreds of passengers rush the one enquiry window at the same moment: that is a stampede. The Rajdhani's platform is asked a thousand times while other trains are barely asked: a hot key. A prankster asks about trains that do not exist, and the clerk checks the timetable every time: penetration. If every board in the station refreshes at 6:00 sharp, they all go blank together: an avalanche. Stations fix this the way caches do: one person announces the answer for the whole crowd, extra boards show the popular train, a list of real train numbers turns pranksters away, and boards refresh one after another.
+  limit: |
+    Passengers wait patiently at a window; requests that time out retry at once and add more load, so a cache failure grows much faster than a crowd.
+
+how: |
+  ### Why caches fail loudly
+
+  A cache that answers 95% of reads hides 19 of every 20 from the database. Anything that turns hits into misses multiplies the database's load: at SangamEats' innings-break peak of 20,800 menu reads a second (lesson 3.4), PostgreSQL normally builds 1,040 menus a second; with the cache empty it must build all 20,800, and requests that time out retry on top. Lesson 1.6 called this the cache being a single point of failure for the database. The failure modes differ in what turns hits into misses:
+
+  | Failure | What happens | First guard |
+  |---|---|---|
+  | Stampede | a popular key expires and every request in the rebuild window misses | one rebuild per key: coalescing, a lock, serving stale |
+  | Hot key | one key's traffic exceeds one cache node | a local copy, split copies, replicas |
+  | Penetration | requests for keys that do not exist always miss | negative caching, a Bloom filter |
+  | Avalanche | many keys expire or vanish at the same moment | TTL jitter, warm replicas |
+  | Cold start | new pods or a new key format start with nothing cached | rolling deploys, warm-up |
+  | Inconsistency | the cache keeps a value the database has replaced | bounded windows: TTLs, ordering, versions |
+
+  ### Stampedes
+
+  A **stampede** (also called a thundering herd or dog-piling) happens when a popular key expires or is evicted and every request that arrives before the rebuild finishes misses too. The count is the request rate times the rebuild time: at 2,000 requests a second and a 200 ms rebuild, about 400 identical queries arrive together. Each holds a database connection, so they queue behind the pool: in the worked example 1,000 simultaneous misses on a pool of 20 connections at 50 ms each mean the last request waits 1,000 ÷ 20 × 50 ms = 2.5 seconds, because by Little's law (lesson 1.3) 20 connections at 0.05 s each complete only 400 reads a second.
+
+  {{diagram:m03-l5-stampede}}
+
+  Four guards, often combined:
+
+  - **Request coalescing** (single-flight): inside each process, the first miss for a key starts the load and later misses wait for the same result. In Java that is a `ConcurrentHashMap<String, CompletableFuture<V>>`; Caffeine's `get(key, loader)` does it for you. The worked example goes from 1,000 database reads to one, and the p99 from 2.5 s to about 55 ms. With 40 pods, a key still costs up to 40 loads, one per pod.
+  - **A rebuild lock** makes one pod rebuild for all of them: `SET lock:menu:42 pod-a NX PX 3000`. The winner rebuilds and releases with `DELIFEQ lock:menu:42 pod-a` (Valkey 9.0+), which deletes the lock only if pod-a still owns it; elsewhere a short Lua script compares and deletes. Losers serve the stale value or wait 20 to 50 ms and read the cache again. The lease (`PX 3000`) must outlast a rebuild and frees the lock if the winner dies. A lock that fails costs a second rebuild, never wrong data, so it protects efficiency, not correctness; lesson 5.2 covers locks that must be correct.
+  - **Serve stale while one request refreshes.** Store a soft expiry inside the value and a longer real TTL. After the soft expiry, the first request starts one background refresh and everyone else keeps getting the old value. Readers never wait; data is late by at most one rebuild. HTTP caches do the same with `stale-while-revalidate` (lesson 3.3).
+  - **Refresh before expiry.** For keys you know are hot, refresh-ahead from lesson 3.4 rebuilds them on a schedule. For keys you cannot list, **probabilistic early refresh** (XFetch, from Vattani, Chierichetti and Lowenstein, VLDB 2015) lets every request decide alone: rebuild if now − Δ × β × ln(random()) ≥ expiry, where Δ is how long the last rebuild took (stored with the value), random() is uniform in (0, 1] and β ≥ 1 (default 1). Because ln(random()) is negative, the check fires more often as expiry approaches and almost always one request rebuilds a little early, with no lock and no coordination between servers.
+
+  The second program in the worked example simulates one hot key for 10.5 minutes at 500 requests a second with a 60-second TTL and a 200 ms rebuild (simulated, seeded):
+
+  {{diagram:m03-l5-rebuilds}}
+
+  Single-flight cuts rebuilds to one per expiry but still makes about 100 requests wait each time. Refresh-ahead and XFetch make almost nobody wait; XFetch pays with a few duplicate rebuilds (31 rather than 10), and a larger β refreshes earlier with fewer duplicates. Watch a stampede happen, then turn coalescing on:
+
+  {{widget:cache-sim preset=stampede}}
+
+  ### Hot keys
+
+  Hashing spreads keys across cache shards, but every request for one key goes to the one shard that owns it. In the minute before the toss, SangamOne Fantasy's API takes about 60,000 requests a second on 250 pods (lesson 3.2), and every team save first reads the contest's rules and lock time from `contest:final:meta`. That is 60,000 reads a second for one key, 60% of what one Valkey node serves for simple commands (about 100,000 a second, lesson 1.4), on top of everything else that shard holds; at ten times the traffic it is six nodes' worth. Adding nodes does not help, because the key still lives on one of them. It has to be copied:
+
+  - **A local copy** in each API pod, with a TTL of one to five seconds. With 250 pods and a 1-second TTL, Valkey sees about 250 reads a second for the key instead of 60,000; the price is up to a second of staleness and copies that differ between pods. Lesson 1.7 protected viral SangamLinks the same way.
+  - **Key splitting**: write N copies, `contest:final:meta#0` to `#7`, and let each reader pick one at random. The suffixes hash to different slots, so to different shards. Do not wrap the shared part in braces: `{contest:final:meta}#1` is a hash tag, and every tagged copy lands in the same slot. The price is N writes per update and copies that can disagree for a moment.
+  - **Read replicas**: each shard's replicas can serve reads, multiplying that shard's read capacity, at the cost of replication lag (replicas apply writes asynchronously).
+  - **Move it out of the cache**: public, identical data such as the live score belongs at the CDN with a one-second TTL, where 5 million requests a second cost the origin about one per edge (lesson 3.3).
+
+  {{diagram:m03-l5-hotkey}}
+
+  A local copy is fine for display, but the decision still belongs to the source: if rain delays the toss and the lock time moves, the save request checks the lock time in the database transaction that saves the team, so a copy one second old can show the wrong countdown but never accept a late team. Find hot keys before the final, not during it: `valkey-cli --hotkeys` samples LFU counters (so it needs an `allkeys-lfu` or `volatile-lfu` policy), and the application can count reads per key prefix. Write-hot keys need the same thinking: a counter incremented by millions can be split into N sub-counters that are summed on read (lesson 4.6 calls this write sharding). Big keys hurt in a similar way: one 5 MB value delays every other command on its node while it is copied, so split it or compress it.
+
+  ### Penetration
+
+  **Penetration** is a stream of requests for keys that do not exist: a bot walking through menu ids, a buggy client asking for deleted restaurants. Nothing is ever cached for them, so every request reaches the database. Three guards, cheapest first:
+
+  - **Validate at the edge.** Reject ids with the wrong format or checksum before any lookup, and rate-limit per client (lesson 5.5).
+  - **Negative caching**: cache "not found" with a short TTL (30 to 60 seconds), as SangamLink did for unknown codes. An entry costs about 48 bytes in Valkey 9.2 (measured in the worked example), but an attacker who invents a new id per request still creates one entry each: 20,000 made-up ids a second keep 1.2 million entries alive with a 60-second TTL. Delete the negative entry when the item is created, or new restaurants stay invisible until it expires.
+  - **A Bloom filter** of every real id answers "certainly not" without storing anything per bad id. A filter of n items with false-positive rate p needs m = −n ln p ÷ (ln 2)² bits and k = (m ÷ n) ln 2 hash functions: about 9.6 bits and 7 hashes per item for 1%, so 1.2 MB for a million menus. The worked example measured 1.01% false positives and no false negatives: a bot sending 20,000 made-up ids a second gets about 200 database reads through instead of 20,000. Add each new id to the filter when it is created; a plain Bloom filter cannot delete, so rebuild it periodically or use a counting or cuckoo filter. It can live in each pod or in Valkey through the `valkey-bloom` module (`BF.ADD`, `BF.EXISTS`).
+
+  ### Avalanches
+
+  An **avalanche** is many keys expiring or disappearing together. A warm-up job that caches 100,000 menus at 18:00 with a TTL of exactly 600 seconds makes all of them expire in the same second at 18:10, and if they are read often, that second brings 100,000 database reads. **TTL jitter** spreads them: with a TTL of 600 × (1 + 0.2 × u), u uniform in [0, 1), the expiries spread over 120 seconds and the busiest second has 913 reads in the worked example's run; with no jitter it has 100,000.
+
+  The bigger avalanche is the cache itself vanishing: a node restarts without its data, or a failover promotes nothing. Run Valkey with a replica in another zone so a node failure is a promotion, not an empty cache. Then limit the fallback path: cap concurrent database rebuilds with a semaphore (lesson 2.7's bulkhead), serve stale values from the local copy while you can, and shed what you cannot serve (lesson 6.7), because an unlimited fallback turns a cache outage into a database outage.
+
+  ### Cold starts after deploys
+
+  Each new pod starts with an empty in-process cache, a new Valkey cluster starts empty, and a deploy that changes the key format or the serialisation (`menu:42` becoming `menu:v2:42`) misses on every key at once: a flush in disguise. If 40 pods with 60% local hits restart together, Valkey's read rate jumps 2.5 times at once; with rolling deploys of four pods at a time, it rises by about 15% while each batch warms up (0.9 × 40% + 0.1 × 100% = 46% of reads, against 40%). For a new key format, read the new key, fall back to the old one on a miss and write the new key, until the old keys have aged out. For a new cluster, warm it before it takes traffic by replaying yesterday's most-read keys, and keep the readiness probe failing until the warm-up finishes. Before a known spike such as the final, warm and scale out ahead of time (lesson 3.2).
+
+  ### Inconsistency windows between the cache and the database
+
+  Delete after commit (lesson 3.4) still leaves a race in cache-aside:
+
+  {{diagram:m03-l5-race}}
+
+  Reader A misses and reads version 1; before A writes it back, writer B commits version 2 and deletes the key; then A's `SET` puts version 1 back, and it stays until the TTL. The window needs A's database read to start before B's commit and A's write to land after B's delete, so it is rare, but under load and garbage-collection pauses it happens. A lagging read replica widens it: if the miss path reads a replica that has not yet applied B's change, it re-caches the old row even with perfect ordering (lesson 4.5).
+
+  You cannot remove these windows cheaply, so bound and shrink them:
+
+  - **A TTL** caps every window. Choose it from how stale the data may be, not from memory.
+  - **Delete twice**: delete after the commit and again after about the replica lag plus a read, for example one second later.
+  - **Leases**: on a miss, take a short token (`SET lease:menu:42 <token> NX PX 2000`); the writer deletes the lease with the key, and the reader's fill succeeds only if its token is still there, checked atomically in a short script. A fill that raced a write is dropped.
+  - **Versions in the value**: store the row's version with the cached value and let a script refuse to overwrite a newer version with an older one.
+  - **Do not decide from the cache.** Show the cached price on the menu, but read it from the database inside the order's transaction. Money, stock and seats are checked at the source.
+
+  ### Caches across regions
+
+  SangamOne serves Indian users from Mumbai, keeps a disaster-recovery copy in Hyderabad, and keeps Lena's EU data in Frankfurt. Each region has its own Valkey, so a write in Mumbai must invalidate every region that caches that data. A delete sent from Mumbai to Frankfurt costs a round trip ({{fact:lat-mum-fra-rtt}}) and fails during a network partition, so cross-region invalidation goes through something that retries: a replicated log, or better, change data capture in each region.
+
+  {{diagram:m03-l5-regions}}
+
+  With a CDC consumer in each region reading that region's own database replica, the delete happens only after the change has arrived there, so the region cannot re-cache the old row from its lagging replica. Its staleness is the replication lag plus the consumer's delay, usually under a second, and the TTL still bounds it if the consumer stops. Two more rules: data that must stay in a region is cached only there (Lena's profile never enters the Mumbai cache, because EU personal data stays in Frankfurt), and a disaster-recovery region's cache must be kept warm, for example by having its CDC consumer fill hot keys as well as delete them, or the failover itself becomes an avalanche.
+
+example:
+  intro: |
+    Four runs. `Stampede.java` sends 1,000 simultaneous requests for an expired menu, one virtual thread each, to a database stand-in with 20 connections, and compares no protection, single-flight and serve-stale. `EarlyRefresh.java` simulates one hot key under five refresh strategies, then the expiry of 100,000 menus with and without TTL jitter; it runs in simulated time with fixed seeds. `BloomFilter.java` builds a filter of a million menu ids and measures its false positives. The Valkey script shows a rebuild lock, negative caching, hot-key detection and split copies on Valkey 9.2.
+  tabs:
+    - id: stampede
+      label: "Stampede and single-flight"
+      lang: java
+      source: examples/m03/l5/stampede/Stampede.java
+      run: { cmd: "java Stampede.java", compare: digits, timeout: 120 }
+    - id: early
+      label: "Early refresh and jitter"
+      lang: java
+      source: examples/m03/l5/early-refresh/EarlyRefresh.java
+      run: { cmd: "java EarlyRefresh.java", compare: digits, timeout: 120 }
+      note: |
+        Simulated: requests arrive in simulated time from a seeded generator, so the numbers repeat on every run and machine.
+    - id: bloom
+      label: "Bloom filter"
+      lang: java
+      source: examples/m03/l5/bloom/BloomFilter.java
+      run: { cmd: "java BloomFilter.java", compare: digits, timeout: 120 }
+    - id: guards
+      label: "Valkey 9.2 guards"
+      lang: bash
+      source: examples/m03/l5/valkey-guards/guards.sh
+      run: { cmd: "bash guards.sh", needs: [valkey], compare: digits, timeout: 120 }
+      note: |
+        With the course's Compose file running, use `VALKEY_CLI="docker compose exec -T valkey valkey-cli" bash guards.sh`. `DELIFEQ` needs Valkey 9.0 or later.
+  after: |
+    `Stampede.java` is Little's law under a stampede: 1,000 reads through 20 connections at 50 ms each take 2.5 seconds, so the median request waits about 1.3 seconds and the slowest 2.5, for data that one read would have fetched. Single-flight makes exactly one read and every caller waits about 50 ms for it; serving the stale value answers everyone at once and refreshes in the background, which is the right trade when a menu a few seconds old is acceptable.
+
+    `EarlyRefresh.java` puts numbers on the trade-offs in the chart above. Every-miss rebuilding does about 100 rebuilds per expiry, up to 115 at once. Single-flight rebuilds ten times in ten minutes, but about 1,050 requests wait in total. Refresh-ahead waits for nothing and rebuilds 13 times, because it refreshes at 80% of the TTL. XFetch needs no coordination at all and keeps duplicate rebuilds to about three per expiry. The jitter table is the avalanche: all 100,000 expiries in one second without jitter, fewer than 2,000 a second with 0 to 10%.
+
+    `BloomFilter.java` matches the formula: 9.6 bits and 7 hash functions per id give 1.01% false positives and never a false negative, in 1.2 MB. The Valkey script shows the lock's three properties (one winner, a lease that ends on its own, release only by the owner), a negative entry of 48 bytes, `contest:final:meta` standing out in `--hotkeys` with a much higher LFU counter than menus read three times, and the eight split copies landing in eight different slots while the hash-tagged copies share one.
+
+tryit:
+  - id: t1
+    type: number
+    q: "At the innings break, SangamEats' \"top restaurants in Pune\" list is read 3,000 times a second, and rebuilding it from the database takes 150 ms. With no guard at all, about how many requests rebuild it each time it expires?"
+    answer: 450
+    tolerance: { rel: 0.1 }
+    unit: "rebuilds"
+    why: |
+      Every request in the rebuild window misses: 3,000 a second × 0.15 s = 450 duplicate rebuilds per expiry, all asking the database the same question. Single-flight in each pod cuts that to one per pod; a lock or early refresh to about one in total.
+  - id: t2
+    type: match
+    q: "Match each symptom to the guard that addresses it first."
+    pairs:
+      - left: "Database queries spike for one menu each time its TTL ends"
+        right: "Coalesce the misses or refresh before expiry"
+        why: "A stampede: one rebuild should serve everyone waiting."
+      - left: "One Valkey shard runs at 100% CPU while the others idle during the final"
+        right: "A local copy in each pod, or split copies of the key"
+        why: "A hot key: more shards do not help, copies do."
+      - left: "A bot requests menu ids that never existed, and every request reaches PostgreSQL"
+        right: "A Bloom filter of real ids, plus short negative caching"
+        why: "Penetration: nothing can be cached for keys that do not exist, so reject them before the database."
+      - left: "At 18:10 sharp, thousands of menus miss in the same second"
+        right: "TTL jitter"
+        why: "An avalanche from keys cached together with one TTL."
+      - left: "A price change shows the old price for the whole TTL, now and then"
+        right: "A second delete after the replica lag, or leases"
+        why: "The cache-aside race or a lagging replica re-cached the old row."
+    why: |
+      Name the failure mode before the fix: interviewers listen for the mechanism (who misses, and why) as much as for the guard.
+  - id: t3
+    type: single
+    task: predict
+    q: "Before you run `Stampede.java`: with no protection, about how long does the slowest of the 1,000 requests take?"
+    options:
+      - text: "About 50 ms, one database read"
+        why: "That is the time of one read; the 1,000 reads share 20 connections."
+      - text: "About 0.5 seconds"
+        why: "That would need 100 connections."
+      - text: "About 2.5 seconds"
+        correct: true
+        why: "1,000 reads ÷ 20 connections × 50 ms = 2.5 s for the last one, and about 1.3 s for the median. The recorded run prints a maximum of about 2,500 ms."
+      - text: "About 50 seconds"
+        why: "That would mean one connection, reading one request at a time."
+  - id: t4
+    type: open
+    q: |
+      Plan for ten times the expected traffic: in the minute before the toss, 600,000 team saves a second reach SangamOne Fantasy's 250 API pods, and each save reads `contest:final:meta` (rules, prize table and the lock time). One Valkey shard serves about 100,000 simple reads a second. If rain delays the toss, the lock time moves, and every player must see the new countdown within 2 seconds. Design the read path so that no shard runs above 20% of its capacity, and say how a late team is still refused.
+    model: |
+      **Numbers first.** 600,000 reads a second on one key is six shards' worth on one shard; 20% of a shard is 20,000 reads a second.
+
+      **A local copy in every pod.** Each pod keeps `contest:final:meta` in-process with a 1-second TTL and single-flight on the refresh: 250 pods × 1 read a second = 250 Valkey reads a second, about 0.3% of a shard, however high the traffic goes. Better still, subscribe the pods to invalidations (`CLIENT TRACKING … BCAST PREFIX contest:`) so a change arrives in milliseconds and the TTL is only the fallback.
+
+      **Split copies only if needed.** If a rule forbade local copies, eight copies `contest:final:meta#0` … `#7` (no hash tag) would put 75,000 reads a second on each of eight shards: still too many, so the local copy is the guard that matters here, and splitting is the backup.
+
+      **A changed lock time.** The admin tool writes the new metadata to PostgreSQL, then to Valkey with a new version number. Pods pick it up within 1 second (or at once through tracking), and the app's countdown follows within the 2-second target. Nothing is deleted, so no stampede follows the change.
+
+      **Refusing a late team.** The countdown on the phone is display only. The save request checks the lock time inside the database transaction that writes the team (`WHERE now() < lock_at` on the contest row), so a stale copy can never accept a team after the lock.
+
+      **Failure.** If Valkey is unreachable, pods keep their last copy, mark it stale after 10 seconds, and retry once a second with jitter; the database sees at most one read per pod a second.
+    checklist:
+      - "Shows that one key at 600,000 reads a second exceeds one shard six times"
+      - "Uses a local copy per pod with a 1-second TTL (or tracking invalidation) and computes the remaining load, about 250 reads a second"
+      - "Explains why split copies alone would not meet the 20% limit, and avoids hash tags"
+      - "Keeps the lock decision in the database transaction, not in the cache"
+      - "Says how a change propagates without a stampede, and what happens if Valkey fails"
+
+mistakes:
+  - mistake: "Caching keys that are loaded together with one fixed TTL"
+    fix: |
+      A warm-up job, a bulk import or a deploy that fills many keys at once makes them expire together. Add jitter to every TTL: 600 × (1 + 0.2 × random) spreads 100,000 expiries from one second over two minutes.
+  - mistake: "A rebuild lock without a lease or an owner check"
+    fix: |
+      Without `PX`, a pod that dies while holding the lock blocks every rebuild of that key; with a plain `DEL`, a slow pod can delete a lock that has already passed to another. Use `SET lock:… <owner> NX PX <longer than a rebuild>` and release with `DELIFEQ` (Valkey 9.0+) or a compare-and-delete script.
+  - mistake: "Negative entries that outlive a create"
+    fix: |
+      If "not found" is cached for 60 seconds, a restaurant created in that minute stays invisible. Delete the negative entry on create, keep its TTL short, and never cache "not found" from a lagging replica: check the primary first, as SangamLink did for new links.
+  - mistake: "Splitting a hot key into copies with a hash tag"
+    fix: |
+      `{contest:final:meta}#1` and `{contest:final:meta}#2` hash only the part in braces, so every copy lands in the same slot and on the same shard. Put the suffix outside any braces: `contest:final:meta#1`.
+  - mistake: "Falling back to the database without limits when the cache fails"
+    fix: |
+      At 95% hits, a cache outage multiplies database load by 20, and retries add more. Cap concurrent rebuilds with a semaphore per pod, serve stale local copies, and shed load with 503 and `Retry-After` rather than letting the database fall over.
+  - mistake: "Deciding from the cached value when the decision moves money or stock"
+    fix: |
+      A cached price, seat or stock count can be a TTL old. Display it from the cache, but read and lock the row inside the transaction that charges, books or reserves.
+
+production: |
+  **Plan for an empty cache.** Every capacity plan should answer: if the cache is empty at the peak, what does the database see and what do we do? For SangamLink (lesson 1.7) two PostgreSQL replicas can absorb all 11,574 redirects a second at 58% of their planned capacity; SangamEats' menu builds at the innings break cannot, so the menu service caps rebuilds and serves stale copies. Write the answer into the runbook before the final.
+
+  **Practise it.** Run game days in staging under production-like load: flush Valkey, restart a primary, deploy a new key format, and watch database load, p99 and error rates. The course's scenario drill "the database melts after a cache flush" is this exercise on paper, and the M3 lab replays a stampede against Valkey and checks that coalescing leaves one database call.
+
+  **Dashboards and alerts.** Misses per second (not just the hit ratio, which hides volume), database reads caused by misses, rebuild durations, evictions, the hottest keys (`--hotkeys` samples, or application counters per key prefix), and the time since the last successful refresh of each key you refresh ahead. Alert on a sudden rise in misses after a deploy; that is how a key-format change shows itself.
+
+  **Security.** Penetration is often deliberate: someone enumerating ids to scrape data or to load your database. Rate limits per client and per IP, bot detection and id formats that cannot be guessed (lesson 1.7's codes) matter more than any cache trick. Negative caching can also reveal what exists: a fast "not found" next to a slow "found" tells an attacker which phone numbers have accounts, so keep such lookups behind authentication and rate limits.
+
+  **Cost.** Each guard costs something: local copies cost memory in every pod and up to a TTL of staleness, split copies multiply writes, replicas double cache spend, and early refresh adds rebuilds. Choose per key: the scorecard deserves all of them on final night; a long-tail restaurant's menu deserves only a TTL with jitter.
+
+deeper: |
+  ### Why XFetch uses an exponential gap
+
+  XFetch draws for each request a gap g = −Δ × β × ln(random()), an exponentially distributed number with mean βΔ, and rebuilds if now + g ≥ expiry. A request t seconds before expiry therefore rebuilds with probability e^(−t ÷ (βΔ)): almost never a minute early, more and more often in the last few rebuild times. The paper proves that this exponential choice is optimal for probabilistic early expiration and shows far smaller stampedes than drawing the gap uniformly, which some caching libraries did. Scaling by Δ makes the rule independent of time units and adapts it to each key's own rebuild cost. At λ requests a second, the first early rebuild comes roughly βΔ × ln(λβΔ) before expiry: with β = 1, Δ = 200 ms and 500 requests a second, about 0.9 seconds. Raising β moves it earlier and leaves fewer requests in the window before the new value lands, which is why β = 2 made fewer duplicate rebuilds in the worked example.
+
+  ### Leases in more detail
+
+  A lease turns cache filling into a conditional write. The reader that misses gets a token with a short life; a delete of the key also deletes the token; the fill is accepted only with a live token, so a fill that started before a write and finished after it is rejected. Leases also coalesce: a reader that finds someone else's token knows a fill is in progress and waits or serves stale. In Valkey the check-and-set runs as a short Lua script or with `WATCH` and `MULTI`, so nothing can change between the check and the write.
+
+  ### Cuckoo filters and counting Bloom filters
+
+  A counting Bloom filter replaces each bit with a small counter so items can be removed, at about four times the memory. A cuckoo filter stores short fingerprints in buckets, supports deletion, and at false-positive rates below about 3% uses less space than a Bloom filter. Redis 8 ships Bloom and cuckoo filters; Valkey's `valkey-bloom` module provides Bloom filters, including scaling ones that grow as items are added.
+
+  ### Finding hot keys in the application
+
+  `--hotkeys` samples counters on the server, which is slow on large keyspaces. Inside the application, a Count-Min sketch with a small top-K heap (the same sketch W-TinyLFU uses) finds the heaviest keys in one pass with fixed memory, and pods can report their top 10 every few seconds. Promote a key to local caching or splitting when its rate passes a threshold, and demote it when it cools: hot keys move with the match.
+
+  ### Client-side caching for hot keys
+
+  Valkey's `CLIENT TRACKING` (lesson 3.4) lets pods keep local copies without guessing a TTL: the server sends an invalidation when a tracked key changes. In broadcast mode the server sends one message per change to every subscriber of a prefix, which suits a few very hot keys. Keep a maximum TTL anyway and flush the local copies whenever the invalidation connection drops.
+
+interview:
+  answer: |
+    A stampede is when a hot key expires and every request in the rebuild window goes to the database: at 2,000 requests a second and a 200 millisecond rebuild, that's 400 identical queries. I guard in layers: single-flight in each pod so concurrent misses share one load, a short SET NX PX lock or serve-stale so only one pod rebuilds, and jittered TTLs or probabilistic early refresh so hot keys refresh before they expire. A single hot key is different: it overloads one shard however many I add, so I give each pod a local copy for a second or two, split the key into copies on different shards, or put it behind the CDN.
+  followups:
+    - q: "What is cache penetration, and how do you stop it?"
+      a: |
+        Requests for keys that don't exist, often from a bot walking ids, so nothing is ever cached and every request hits the database. I validate ids and rate-limit at the edge, cache "not found" for about a minute and delete that entry on create, and for a large keyspace keep a Bloom filter of real ids: about 9.6 bits per id for 1% false positives, so a million ids fit in 1.2 MB.
+    - q: "How stale can cache-aside be after a write, and how do you shrink that?"
+      a: |
+        Up to the TTL in the worst case: a reader can read the old row, the writer commits and deletes, then the reader writes the old value back. A lagging replica does the same. I keep TTLs short where it matters, delete again after the replica lag, or use leases so a racing fill is rejected. For money or stock I don't trust the cache at all: the transaction reads the row.
+
+recall:
+  line: "Stampede: coalesce, lock or serve stale, refresh early; hot key: local copy, split copies, replicas, CDN; penetration: validate, negative cache, Bloom filter; avalanche: jitter and warm replicas; inconsistency: bound it with TTLs, second deletes and leases."
+  cards:
+    - front: "How many duplicate rebuilds does an unguarded hot key cause when it expires?"
+      back: "Request rate × rebuild time: 2,000 a second × 0.2 s = 400."
+    - front: "The XFetch rule for probabilistic early refresh?"
+      back: "Rebuild if now − Δ × β × ln(random()) ≥ expiry; Δ is the last rebuild time, β ≥ 1 (default 1)."
+    - front: "Bloom filter size for a 1% false-positive rate?"
+      back: "About 9.6 bits and 7 hash functions per item: 1.2 MB for 1 million ids. No false negatives."
+    - front: "The cache-aside race that survives delete-after-commit?"
+      back: "A misses and reads v1; B commits v2 and deletes the key; A writes v1 back. It stays stale until the TTL."
+
+quick:
+  - id: q1
+    type: single
+    q: "A bot requests 20,000 made-up menu ids a second. Which guard keeps them from the database without storing an entry per made-up id?"
+    options:
+      - text: "A Bloom filter of the real menu ids, checked before the cache"
+        correct: true
+        why: "It answers 'certainly not' for about 99% of made-up ids in fixed memory: 1.2 MB for a million real ids at 1% false positives."
+      - text: "Negative caching with a 60-second TTL"
+        why: "It works, but stores one entry per made-up id: 1.2 million entries at this rate."
+      - text: "A longer TTL on the real menus"
+        why: "The made-up ids are never cached, so TTLs on real keys do not affect them."
+      - text: "Request coalescing"
+        why: "Coalescing merges identical concurrent misses; a bot that sends a new id each time has nothing to merge."
+  - id: q2
+    type: number
+    q: "100,000 keys are cached at the same moment with a TTL of 600 s × (1 + 0.2 × u), u uniform in [0, 1). Over how many seconds do their expiries spread?"
+    answer: 120
+    tolerance: { abs: 1 }
+    unit: "seconds"
+    why: |
+      The TTLs range from 600 s to 720 s, so the expiries spread over 120 seconds: about 833 a second on average instead of 100,000 in one second.
+  - id: q3
+    type: multi
+    q: "Which statements about a rebuild lock taken with `SET lock:menu:42 pod-a NX PX 3000` are true?"
+    options:
+      - text: "Only one pod gets OK; the others get a nil reply"
+        correct: true
+        why: "NX sets the key only if it does not exist."
+      - text: "If pod-a crashes, the lock disappears by itself after 3 seconds"
+        correct: true
+        why: "PX 3000 is the lease; it must be longer than a normal rebuild."
+      - text: "Releasing it with DELIFEQ lock:menu:42 pod-a cannot delete a lock that has passed to another pod"
+        correct: true
+        why: "DELIFEQ (Valkey 9.0+) deletes only if the value still matches the owner."
+      - text: "It guarantees the cache never holds a stale value"
+        why: "It only limits rebuilds; the cache-aside race and replica lag can still re-cache old data."
+
+references:
+  - { title: "Optimal Probabilistic Cache Stampede Prevention (XFetch)", url: "https://www.vldb.org/pvldb/vol8/p886-vattani.pdf", publisher: "Proceedings of the VLDB Endowment" }
+  - { title: "Valkey documentation: Bloom filters", url: "https://valkey.io/topics/bloomfilters/", publisher: "Valkey" }
+  - { title: "Valkey documentation: Client-side caching", url: "https://valkey.io/topics/client-side-caching/", publisher: "Valkey" }
+
+diagrams:
+  - id: m03-l5-stampede
+    kind: seq
+    title: A stampede, and single-flight
+    alt: >-
+      A thousand requests for menu:42 reach one pod just after the cache entry expired. Without coalescing, the pod
+      sends a thousand identical queries to PostgreSQL, twenty at a time, and the last request waits about 2.5
+      seconds. With single-flight, the first miss sends one query and the other 999 requests wait for its result.
+    caption: "The rebuild window × the request rate = the stampede. Single-flight turns it into one query per pod."
+    actors:
+      - { id: req, label: "1,000 requests", type: client }
+      - { id: pod, label: "Menu service pod", type: service }
+      - { id: db, label: "PostgreSQL", type: db }
+    steps:
+      - { from: req, to: pod, label: "GET menu:42 (expired)" }
+      - frame: alt
+        label: "no coalescing"
+        steps:
+          - { from: pod, to: db, label: "1,000 SELECTs, 20 at a time", tone: hot }
+          - { note: "The last request waits 2.5 s", over: [pod, db], tone: warn }
+        else:
+          label: "single-flight"
+          steps:
+            - { from: pod, to: db, label: "1 SELECT", tone: ok }
+            - { from: db, to: pod, kind: return, label: "menu" }
+            - { from: pod, to: req, kind: return, label: "the same menu to all 1,000" }
+  - id: m03-l5-rebuilds
+    kind: bars
+    title: "One hot key for 10.5 minutes: rebuilds and waiting requests (simulated)"
+    alt: >-
+      Grouped bars from the simulation of one key at 500 requests a second with a 60-second TTL and a 200 ms
+      rebuild. Rebuilding on every miss makes 993 rebuilds and 993 waiting requests. Single-flight makes 10 rebuilds
+      but 1,050 requests wait. Refresh-ahead at 80% of the TTL makes 13 rebuilds and no request waits. XFetch with
+      beta 1 makes 31 rebuilds and 31 waits, and with beta 2, 21 of each.
+    caption: "From EarlyRefresh.java (simulated, seeded). Waiting requests are the ones that saw a miss or did a rebuild themselves."
+    scale: linear
+    unit: ""
+    series: [rebuilds, requests that waited]
+    bars:
+      - { label: "Every miss rebuilds", values: [993, 993] }
+      - { label: "Single-flight", values: [10, 1050] }
+      - { label: "Refresh-ahead at 80%", values: [13, 0] }
+      - { label: "XFetch, β = 1", values: [31, 31] }
+      - { label: "XFetch, β = 2", values: [21, 21] }
+  - id: m03-l5-hotkey
+    kind: arch
+    title: A hot key behind local copies and split copies
+    alt: >-
+      In the minute before the toss, fantasy players send about 60,000 team saves a second to 250 API pods, and each
+      save reads contest:final:meta. Each pod keeps a one-second local copy, so only about 250 reads a second reach
+      the Valkey cluster, spread over three shards that each hold one copy of the key under a different suffix.
+    caption: "Without the local copies, one shard would serve 60,000 reads a second for this one key, 60% of what it can do."
+    nodes:
+      - { id: phones, type: client, label: "Fantasy players", sub: "before the toss", at: [0, 1] }
+      - { id: pods, type: service, label: "API pods ×250", sub: "1 s local copy", at: [1, 1] }
+      - { id: s0, type: cache, label: "Shard A", sub: "…meta#0", at: [2, 0] }
+      - { id: s1, type: cache, label: "Shard B", sub: "…meta#1", at: [2, 1] }
+      - { id: s2, type: cache, label: "Shard C", sub: "…meta#2", at: [2, 2] }
+    edges:
+      - { from: phones, to: pods, label: "60,000 saves/s", tone: hot }
+      - { from: pods, to: s0, label: "≈ 83/s" }
+      - { from: pods, to: s1, label: "≈ 83/s" }
+      - { from: pods, to: s2, label: "≈ 83/s" }
+    groups:
+      - { label: "Valkey cluster", nodes: [s0, s1, s2] }
+  - id: m03-l5-race
+    kind: seq
+    title: The race that delete-after-commit leaves
+    alt: >-
+      Reader pod A misses menu:42 and reads version 1 from PostgreSQL. Before A writes it back, writer pod B commits
+      version 2 and deletes menu:42. Then A sets menu:42 to version 1, which stays in the cache until its TTL ends.
+    caption: "Rare, because it needs this exact order, but real under load. A TTL bounds it; a second delete or a lease removes most of it."
+    actors:
+      - { id: a, label: "Reader pod A", type: service }
+      - { id: cache, label: "Valkey", type: cache }
+      - { id: db, label: "PostgreSQL", type: db }
+      - { id: b, label: "Writer pod B", type: service }
+    steps:
+      - { from: a, to: cache, label: "GET menu:42", num: true }
+      - { from: cache, to: a, kind: return, label: "(nil)" }
+      - { from: a, to: db, label: "SELECT", num: true }
+      - { from: db, to: a, kind: return, label: "version 1" }
+      - { note: "A pauses (GC, a slow network)", over: [a], tone: warn }
+      - { from: b, to: db, label: "UPDATE; COMMIT v2", num: true }
+      - { from: b, to: cache, label: "DEL menu:42", num: true }
+      - { from: a, to: cache, label: "SET menu:42 = v1", num: true, tone: hot }
+      - { note: "Stale until the TTL", over: [cache, db], tone: hot }
+  - id: m03-l5-regions
+    kind: arch
+    title: Invalidation in each region from its own replica
+    alt: >-
+      Menu writes commit to the PostgreSQL primary in Mumbai. A change-data-capture consumer in Mumbai reads the
+      primary's changes and deletes keys in the Mumbai Valkey. The Hyderabad replica receives the changes
+      asynchronously, and a second consumer there deletes keys in the Hyderabad Valkey only after the replica has
+      applied each change, so Hyderabad's menu reads, which go to the replica on a miss, cannot re-cache the old row.
+    caption: "A region deletes only after its own database has the new row, so it cannot re-cache the old one."
+    nodes:
+      - { id: api, type: service, label: "Menu writes", sub: "Restaurant API", at: [0, 0] }
+      - { id: pg1, type: db, label: "Primary", sub: "PostgreSQL", at: [1, 0] }
+      - { id: cdc1, type: worker, label: "CDC consumer", at: [2, 0] }
+      - { id: v1, type: cache, label: "Valkey", at: [3, 0] }
+      - { id: reads, type: service, label: "Menu reads", sub: "on a cache miss", at: [0, 1] }
+      - { id: pg2, type: db, label: "Replica", sub: "PostgreSQL", at: [1, 1] }
+      - { id: cdc2, type: worker, label: "CDC consumer", at: [2, 1] }
+      - { id: v2, type: cache, label: "Valkey", at: [3, 1] }
+    edges:
+      - { from: api, to: pg1, label: "COMMIT" }
+      - { from: pg1, to: cdc1, kind: event, label: "change" }
+      - { from: cdc1, to: v1, label: "DEL" }
+      - { from: pg1, to: pg2, kind: event, label: "async" }
+      - { from: pg2, to: cdc2, kind: event, label: "applied" }
+      - { from: cdc2, to: v2, label: "DEL" }
+      - { from: reads, to: pg2, label: "SELECT" }
+    groups:
+      - { label: "Mumbai", nodes: [api, pg1, cdc1, v1] }
+      - { label: "Hyderabad", nodes: [reads, pg2, cdc2, v2] }

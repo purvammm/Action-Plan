@@ -1,0 +1,695 @@
+id: m03-l7
+num: "3.7"
+kind: walkthrough
+title: "Design walkthrough: search autocomplete (SangamEats)"
+minutes: 60
+label: Core
+prereqs: [m03-l3, m03-l4]
+topics: [autocomplete, tries, caching, cdn, search]
+assist: worked
+notesPrompt: "Write where the 50 ms go, hop by hop, and which hop you would cut first. Then write the two ways your design handles \"biriyani\"."
+
+prompt: |
+  "SangamEats wants suggestions in the search box as people type: dishes, restaurants and cuisines in their city. About **12 million people** open the app on a typical day and SangamEats takes **3 million orders**. People type 'biriyani' as often as 'biryani', and some type in Hindi. Suggestions must keep up with what is trending tonight, must never show anything offensive, and have a **50 ms p99 budget**. Design it."
+
+simple: |
+  Autocomplete guesses what someone is typing and offers likely completions after every keystroke. The service keeps a ready-made answer for every prefix, built ahead of time from what millions of people searched for, so answering a keystroke is a lookup, not a search. The hard parts are speed (an answer per keystroke within a few tens of milliseconds), spelling (Indian dish names are spelt many ways and typed in two scripts), keeping up with sudden trends, and never suggesting anything harmful or private.
+
+analogy:
+  text: |
+    The tea-stall owner near Kavya's office starts pouring the moment a regular says "one cutting…". Years of mornings have taught him which few orders follow each opening word, so he keeps those in his head and never has to think through the whole menu while the customer is still talking.
+  limit: |
+    He serves a few dozen regulars and learns slowly, while autocomplete serves millions of strangers, must forget last week's trend by tonight, and must refuse to complete some phrases at all.
+
+design:
+  requirements: |
+    **In scope (v1).** Suggestions in SangamEats search for dishes, restaurants and cuisines in the user's city, up to **6 per keystroke**. Roman script with the spellings people really use ("biriyani", "panner") and Hindi typed in Devanagari ("पनीर"). A vegetarian-only list for users who set that preference. Phrases trending in a city appear within 15 minutes; a new restaurant within an hour of going live. Signed-in users see their own recent searches and favourite restaurants first. Offensive phrases, spam and personal data are never suggested.
+
+    **Non-goals (v1).** The search results page itself (an inverted index, {{lesson:m06-l1}}), "did you mean" correction of whole queries, voice search, sponsored suggestions, and other Indian scripts such as Kannada and Tamil (v2, the same mechanism with more tables).
+
+    **Journeys.** Kavya in Pune types "bir" at 8 pm and expects biryani before she reaches the "y". Arjun in Bengaluru switches to his Hindi keyboard and types "पनीर". Farhan in Hyderabad is vegetarian: "bir" should offer veg biryani, not mutton biryani. During the T20 final, half of Bengaluru types "p" and should see the pizza combo everyone is ordering.
+
+    **Reads and writes.** Each search sends about five suggestion requests as the user types, so reads are about five times the logged searches; writes are search events (what was typed, which suggestion was tapped), which feed tomorrow's index.
+
+    | Requirement | Target | Why |
+    |---|---|---|
+    | Latency | **p99 under 50 ms** at SangamOne's edge, from the request arriving to the last byte leaving | the phone's own network adds to it, and about 0.1 s is the limit for a reaction to feel instant ([Nielsen Norman Group](https://www.nngroup.com/articles/response-times-3-important-limits/)) |
+    | Availability | 99.9% | search still works without suggestions, so a failure costs convenience, not orders |
+    | Freshness | the base index rebuilt nightly; trending phrases within 15 minutes; new restaurants within 1 hour | tonight's demand is not in last night's index |
+    | Safety | a blocked phrase gone everywhere within 1 minute; nothing suggested that fewer than 20 different people searched for; never a phone number or e-mail address | suggestions are SangamEats speaking, not the user |
+    | Privacy | search events with user ids kept 90 days; the index holds no user data | DPDP Act: keep personal data only as long as the purpose needs |
+    | Quality | suggestion take-up (searches started from a tapped suggestion) tracked per city and per index version | the only proof that ranking works |
+
+  estimates:
+    preset: m03-l7-suggest
+    expect:
+      writesPerDay: 36000000
+      readsPerDay: 180000000
+      peakWriteQps: 1666.67
+      peakReadQps: 8333.33
+      peakQps: 10000
+      storageTotal: 985500000000
+      peakEgressBps: 5000000
+      egressGbMonth: 3240
+      cacheBytes: 11347500000
+      servers: 17
+      costMonthlyInr: 170450.32
+      "costBreakdown.servers": 127500
+      "costBreakdown.cache": 8283.68
+      "driver.factor": 1.951
+    discussion: |
+      The inputs: 12 million users a day (about four app visits per order), 3 logged searches each, and about 5 suggestion requests per search once the app waits for typing pauses, so 15 a user; 600-byte responses (6 suggestions, compressed); 300-byte search events kept 90 days in object storage as a single copy (the store keeps its own redundancy); the dinner peak at 4× the daily average, as for orders; and the index sized with the item rule: **5 million (city, suggestion) pairs** across SangamEats' cities at the **1,513 bytes each** that the worked example counts, with 1.5× heap headroom for the garbage collector.
+
+      | Output | Value | What it decides |
+      |---|---|---|
+      | Requests | 2,500/s on average, **10,000/s at the dinner peak** (8,333 suggestions and 1,667 search events) | a small fleet; the CDN takes about half the suggestions |
+      | Storage | 986 GB of raw search events for 90 days | object storage; the nightly build reads the last 30 days |
+      | Egress | 5 MB/s (40 Mbit/s) at the peak, 3,240 GB a month | trivial |
+      | Index memory | **11.3 GB** if every pod held every city in the worked example's layout | decides how the index is split (deep dive 3) |
+      | Servers | 17 at the course default | plenty of CPU: a lookup takes about half a microsecond |
+      | Cost | ₹1.70 lakh a month: servers ₹1.28 lakh, egress ₹32,400, the index priced as cache memory ₹8,284, storage ₹2,267 | servers dominate; doubling the users multiplies the cost by 1.95 |
+
+      **The number that drives this design is the 50 ms, not a rate.** 10,000 requests a second is little. What matters is that each one finishes inside 50 ms at the 99th percentile, while the worked example shows the index itself answering in **439 ns at p50 and 1,812 ns at p99**, normalising the prefix included: less than 0.01% of the budget. Everything else is network and tail latency: the edge, the trip to the origin, a profile read, a garbage-collection pause. So the design moves answers towards the user (short prefixes cached on the phone and at the CDN), keeps the index inside the pod that answers (no network hop to a store), and spends the rest of the budget deliberately.
+
+      Two refinements a strong candidate says out loud:
+
+      - **Half the suggestions never reach the origin.** With about five requests per search, the first two keystrokes are about 40% of requests, and a city has only about 700 one- and two-letter prefixes (26 + 26²), times two diet lists: the phone and the CDN cache all of them. Popular longer prefixes ("bir", "pan") hit as well, so the origin sees about 4,000 suggestion requests a second at dinner.
+      - **Memory, not CPU, sizes the fleet.** In the worked example's object layout, 11.3 GB is too much for every pod of 8 GB servers, so pods are grouped by city: Bengaluru, the largest at about 250,000 suggestions, needs 250,000 × 1,513 B × 1.5 ≈ 567 MB. A compact encoding (deep dive 1) should shrink that several times; it is the next lever, planned once it has been measured on real data.
+
+      {{widget:estimator preset=m03-l7-suggest}}
+
+  api: |
+    ```http
+    GET  /v1/suggest?city=blr&q=b&diet=all&limit=6       1–2 characters: shared; cached on the phone and at the CDN   200 | 400
+    GET  /v1/suggest?city=blr&q=biry&diet=veg&limit=6    3+ characters: personalised when the user is signed in        200 | 400
+    POST /v1/search-events                               searches and tapped suggestions, batched by the app            202
+    ```
+
+    A shared answer for a short prefix:
+
+    ```http
+    GET /v1/suggest?city=blr&q=b&diet=all&limit=6 HTTP/2
+    Host: api.sangam.example
+    Accept-Encoding: gzip
+
+    HTTP/2 200
+    content-type: application/json
+    content-encoding: gzip
+    vary: accept-encoding
+    cache-control: public, max-age=300, stale-while-revalidate=600
+    etag: "blr-2026-12-25T02"
+
+    {"q": "b", "city": "blr", "index": "blr-2026-12-25T02",
+     "suggestions": [{"text": "Biryani", "type": "dish", "id": "dish_biryani"},
+                     {"text": "Chicken Biryani", "type": "dish", "id": "dish_chicken_biryani"},
+                     {"text": "Paneer Butter Masala", "type": "dish", "id": "dish_paneer_butter_masala"}, …]}
+    ```
+
+    A personalised answer for Farhan, signed in and vegetarian:
+
+    ```http
+    GET /v1/suggest?city=hyd&q=biry&diet=veg&limit=6 HTTP/2
+    Host: api.sangam.example
+    Authorization: Bearer eyJhbGciOi...
+
+    HTTP/2 200
+    content-type: application/json
+    cache-control: private, max-age=60
+
+    {"q": "biry", "city": "hyd", "index": "hyd-2026-12-25T02",
+     "suggestions": [{"text": "Veg Biryani", "type": "dish", "id": "dish_veg_biryani", "why": "ordered before"}, …]}
+    ```
+
+    - **Cacheable on purpose.** A response is `public` only when it carries no personal ranking: always for one or two characters, and for longer prefixes when the user is signed out. The cache key is the path plus `city`, `q`, `diet` and `limit`; the app sends them lower-cased, trimmed and in a fixed order, so "Bi", "bi" and "bi " share one entry. `stale-while-revalidate` (RFC 5861) lets the CDN answer instantly from a stale entry while it fetches a fresh one.
+    - **The index version** is in the body and the `ETag`, so a phone or CDN revalidates a stale entry with `If-None-Match` and usually gets a 304 with no body.
+    - **The app helps.** It waits until typing pauses for 80 ms, cancels the request for the previous prefix (an HTTP/2 stream reset), and filters the list it already has while the next answer travels: after "bi", typing "r" shows the "bi" list's biryani entries at once. When the search box opens, it prefetches the 26 one-letter lists for its city (about 16 KB) and keeps them for 10 minutes.
+    - **Failure is silent.** If an answer takes longer than 300 ms or fails, the app shows no suggestions and the search box keeps working.
+    - **Errors**: 400 for an unknown city or an empty `q`, 429 with `Retry-After` beyond 20 requests a second per device.
+    - **Search events** (`{typed, tapped, position, indexVersion}` with the user id) are batched by the app and sent on submit or every 30 seconds. They are the only personal data this design keeps.
+
+  data: |
+    | # | Access pattern | Peak rate | Store and key |
+    |---|---|---|---|
+    | AP1 | suggestions for a prefix in a city | 8,333/s at the edge, about 4,000/s at the origin | the city's trie, in each pod's memory: node → top 10 (and the vegetarian top 10) |
+    | AP2 | a signed-in user's recent searches and favourite restaurants | about 2,000/s | Valkey hash `prof:{u_farhan}`, 30-day TTL |
+    | AP3 | phrases trending in a city | each pod, once a minute | Valkey sorted set `trend:blr` (score = boost), written by the trending job |
+    | AP4 | the blocklist and manual rules | each pod, once a minute | PostgreSQL `suggestion_rules`, published with a version number |
+    | AP5 | record searches and taps | 1,667/s | Kafka topic `search-events`, partitioned by city; archived hourly to object storage, 90 days |
+    | AP6 | the nightly build | 30 days of events per city | object storage, files by day and city |
+    | AP7 | ship an index | one file per city per night | object storage `suggest/blr/2026-12-25T02.idx`, with its SHA-256 |
+
+    A **suggestion** in the index is `{ id, text, type: dish | restaurant | cuisine | query, veg, weight, keys }`. `keys` are the normalised strings it can be found under: the phrase from every word start ("chicken biryani" also under "biryani") and the aliases mined from the logs ("chicken biriyani"). The **index file** for a city holds the suggestions with their keys and weights; a pod builds the new trie beside the current one and swaps a single reference, so a new index never serves half-loaded.
+
+    The rules that people, not logs, decide:
+
+    ```sql
+    CREATE TABLE suggestion_rules (
+      rule_id    bigint      GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+      city       text,                                  -- NULL: every city
+      phrase_key text        NOT NULL,                  -- normalised, e.g. 'panir tika'
+      action     text        NOT NULL CHECK (action IN ('block', 'pin', 'demote')),
+      reason     text        NOT NULL,                  -- for audit: abuse report, legal request, festival pin
+      created_by text        NOT NULL,
+      created_at timestamptz NOT NULL DEFAULT now(),
+      expires_at timestamptz                            -- NULL: until removed
+    );
+    ```
+
+    A few thousand rows, read whole every minute and published to the pods. Blocks also go into the next nightly build, so the rule and the index agree.
+
+    **Why the trie lives inside the pod.** A suggestion request must not wait on a network call it can avoid. Even a round trip inside one availability zone takes {{fact:lat-same-zone-rtt}}, hundreds of times longer than the lookup itself. A search engine's completion suggester or a Valkey sorted set per prefix would work, but each adds a hop, a cluster to run and its own tail latency. The index is read-only between builds, so it can be copied to as many pods and regions as needed with no consistency problem.
+
+  diagram: m03-l7-hld
+
+  flow: |
+    ### A keystroke, hop by hop
+
+    {{diagram:m03-l7-keystroke}}
+
+    1. **On the phone.** Farhan types "biry". The app waits for an 80 ms pause, lower-cases and trims the prefix, cancels the request for "bir", and shows the "bir" list filtered to entries that still match while it waits.
+    2. **CDN edge.** The edge in Hyderabad looks up the cache key. One- and two-letter prefixes are always there; this request carries Farhan's token and four letters, so it goes on to the origin.
+    3. **Load balancer.** The L7 load balancer routes by `city=hyd` to the pod group that holds the Hyderabad index.
+    4. **Suggestion pod.** The pod normalises "biry" (already Roman, so only lower-case and folding), walks four nodes and reads the vegetarian top 10, then merges any phrase from the city's trending list that starts with "biry". This takes about a microsecond.
+    5. **Personal touch.** The pod reads `prof:{u_farhan}` from Valkey in the same zone, with a 5 ms timeout. Veg biryani, which he ordered last week, moves to the top; restaurants he favourited rank above others.
+    6. **Filter and answer.** The live blocklist removes anything blocked since the nightly build, the pod keeps 6 and answers with `Cache-Control: private`. The phone shows the list well inside the budget below.
+
+    {{diagram:m03-l7-budget}}
+
+    ### The nightly build
+
+    At 02:00 a batch job reads the last 30 days of search events per city and does, in order:
+
+    1. **Clean at the door.** Events that look like phone numbers (6 or more digits) or e-mail addresses were already dropped at ingestion; nothing personal enters the counts.
+    2. **Count.** Normalise every typed string, and weight each search by recency (a 7-day half-life) and by whether it led to an order.
+    3. **Keep only what many people asked for.** A phrase needs searches from at least 20 different users, which removes typos and private one-offs such as a person's name.
+    4. **Block.** Drop phrases matching the blocklist (English, Hindi and Hinglish spellings, including disguised forms) or the rules table.
+    5. **Mine aliases.** A typed key becomes an alias of a suggestion when at least 80% of the people who typed it chose that suggestion: "chicken biriyani" leads to "Chicken Biryani".
+    6. **Add the catalogue.** Every live restaurant and menu dish in the city joins with a small starting weight, so a restaurant opened yesterday can be found before anyone has searched for it; an hourly job adds restaurants that went live during the day.
+    7. **Build and check.** Build the trie with the top 10 at every node, compare it with yesterday's (size within 20%, the top lists for the 1,000 busiest prefixes mostly unchanged), write the file with its checksum, and roll it out to one pod per group before all of them.
+
+    ### A trend, minute by minute
+
+    A streaming job reads `search-events` and counts phrases per city in one-minute buckets. Every minute it compares each phrase's share of the last 30 minutes with its share in the base index; a phrase that is at least 5 times more popular, with searches from at least 200 different users, gets a boost and goes into `trend:blr`. Pods read the list every minute and blend it at query time. In the worked example, "pizza combo" has 8,300 searches in the day's log but 3,915 of the last 20,000 during the T20 final, and moves from outside the top 5 for "p" to first. The boost fades as the 30-minute window moves on, so tomorrow's index decides whether the phrase stays.
+
+  deepdives:
+    - title: "The index: a trie with the top K at every node"
+      body: |
+        **The structure.** A trie (prefix tree) has one node per prefix: the root, then "b", "bi", "bir" and so on, each node holding its children by their next character. Finding the node for a typed prefix takes one step per character. Ranking all completions below a node at query time would mean visiting thousands of nodes for "b"; instead, the build stores at every node the **top K suggestion ids**, already ranked, so a lookup is a walk of a few steps and a read.
+
+        {{diagram:m03-l7-trie}}
+
+        **Building the top K bottom-up.** After inserting every key, one pass from the leaves upwards gives each node the best K among the suggestions that end there and its children's lists. Each node merges at most K entries per child, so the pass is linear in the size of the trie. Aliases can bring the same suggestion in twice ("biryani" and "biriyani" both live under "bi"), so the merge removes duplicates.
+
+        **Every word, not just the first.** People type "biryani" and expect "Chicken Biryani", and type "dosa" for "Masala Dosa". Each suggestion is inserted under the key starting at each of its words (except filler such as "near"). That adds a path for every word start, which is part of why the worked example needs 21,340 nodes for 1,689 suggestions.
+
+        **What it costs.** The worked example builds Bengaluru's seeded index: 1,689 suggestions and 342 aliases make **21,340 nodes** taking **2.56 MB** by the JVM's object layout (the heap grew by 2.7 MB, measured), about **119 bytes a node** and **1,513 bytes a suggestion**. It is almost all per-node overhead: 0.68 MB of node objects, 0.91 MB of small arrays for child characters and child references, 0.57 MB for the top-5 lists and 0.32 MB for the vegetarian top-5 lists; the suggestions' own end markers are 0.08 MB. One extra segment with its own list costs about an eighth more.
+
+        **Where the memory goes, and how to cut it.**
+
+        | Change | Effect |
+        |---|---|
+        | Path compression (a radix trie): merge chains of single-child nodes that end nothing | the worked example keeps **3,739 of 21,340 nodes**, about a sixth |
+        | Flat arrays instead of objects: child labels, offsets and list ids in a few large `int[]` and `char[]` | removes the object headers and references, several times smaller again (an estimate) |
+        | Share identical lists: a chain's nodes often have the same top K | stored once per chain |
+        | Top K only near the root (say to depth 12); deeper prefixes rank the few completions below them on the fly | bounded memory; long prefixes have small subtrees |
+
+        Version 1 builds the plain object trie in each pod, which keeps the code simple and the sizing measured (1,513 bytes a suggestion). Flat arrays are the first optimisation, because a pod would load them in one read and the garbage collector would never walk millions of node objects; they ship once a measurement on real data confirms the saving.
+
+        **K and segments.** SangamEats shows 6 suggestions, and the index keeps 10 per node, so that filtering (a phrase blocked an hour ago) and personal re-ranking still have 6 good ones left. Each extra list (vegetarian, Jain, a language) costs its own K ids per node; past two or three, filter a larger shared list at query time instead.
+
+        **Lookup time.** In the worked example a lookup, including normalising the prefix, takes 439 ns at p50 and 1,812 ns at p99. Pod CPU is not the constraint: memory per pod and the network are.
+    - title: "Spelling, scripts and freshness: Hinglish, transliteration and trends"
+      body: |
+        **Many spellings, one key.** Dish names come from Hindi, Kannada, Tamil and other languages and are typed in Roman letters however the user hears them: biryani, biriyani, briyani; paneer, panner, panir. The index and every typed prefix pass through the same normaliser, so they meet on one key:
+
+        1. lower-case and trim; keep letters, digits and single spaces;
+        2. read Devanagari as Roman letters: each consonant carries an "a" unless a vowel sign or a virama follows, and that "a" is dropped at the end of a word, and in the middle of one when the syllables on both sides have vowels (a simplified form of Hindi schwa deletion), so बिरयानी becomes "biryaanee";
+        3. fold long vowels and doubled letters: "ee" to "i", "oo" to "u", "aa" to "a", "kk" to "k", so "biryaanee", "biryani" and "biryaani" agree, and "paneer" and "पनीर" both become "panir".
+
+        Folding is deliberately mild: stronger rules (dropping vowels, merging "d" and "dh") would collapse "dal" into "doll" and fill short prefixes with nonsense. Folding also has a trap for prefixes: "pane" is on its way to "paneer", but "paneer" folds to "panir", which does not start with "pane". So when a typed key ends in half of a folded pair, the pod also looks up the other reading (a final "e" as "i", a final "o" as "u") and merges the two lists; the worked example's "pane" finds Paneer Butter Masala this way. What folding cannot catch, **aliases** catch.
+
+        **Aliases come from behaviour.** The search events record what people typed and which suggestion they then tapped. A typed key becomes an alias when at least 20 searches typed it and at least 80% of them chose the same suggestion. In the worked example this finds 342 aliases, including "chicken biriyani" for Chicken Biryani and "panner tikka" for Paneer Tikka, plus common typing slips. An alias is inserted as another key pointing to the same suggestion, so "biriy" reaches the whole biryani family.
+
+        **Devanagari in, Roman out.** A user typing "बिर" gets the same list as "bir", because the prefix is read as "bir" before the walk. The answer shows the Roman name, with the Hindi name beside it when the query was in Devanagari. Kannada, Tamil and Telugu need their own reading tables and their own aliases; they wait for v2 because each script brings its own spelling habits to mine.
+
+        **What is never suggested.**
+
+        - **Personal data.** Searches that look like phone numbers or e-mail addresses are dropped when the event arrives, not later; the worked example drops 65 of them.
+        - **Rare phrases.** Fewer than 20 different users means no suggestion. That removes most typos (the worked example drops 6,666 rare keys) and anything one person typed about themselves.
+        - **Blocked phrases.** A blocklist of abusive, sexual and hateful terms in English, Hindi and Hinglish, including spellings with digits and symbols, applies at build time and again at query time. The worked example uses "hack" and "scam" as printable stand-ins and blocks "free biryani hack" although 300 searches typed it.
+        - **Typed prefixes stay searchable.** Blocking a suggestion never blocks the search box: users can still search for what they type; SangamEats just does not finish the sentence for them.
+
+        **Freshness without rebuilding.** The nightly index is a day old by dinner. Trends are handled by a small second list per city, recomputed every minute from the event stream and blended at query time: final weight = base weight + 48 × searches in the last 30 minutes (a daily-rate equivalent). The worked example shows the effect during the T20 final: "pizza combo" goes from outside the top 5 for "p" to first. Seasonal phrases (modak around Ganesh Chaturthi, sarson ka saag in winter) arrive the same way. Trends pass the same 200-user threshold, blocklist and personal-data filters, and a moderator can block a trending phrase across every city in a minute.
+    - title: "Meeting 50 ms: caching short prefixes, splitting the index and personalising"
+      body: |
+        **The budget, hop by hop** (p99 allowances, not measurements):
+
+        | Hop | Allowance | Why it fits |
+        |---|---|---|
+        | CDN edge: connection reuse and cache lookup | 5 ms | most one- and two-letter prefixes end here |
+        | Edge to origin (only on a miss) | 15 ms | Hyderabad to Mumbai is {{fact:lat-mum-hyd-rtt}}; cities far from both regions lean on the CDN for most keystrokes |
+        | Load balancer and routing by city | 2 ms | L7 routing on a query parameter |
+        | Pod: normalise, walk, blend trends, filter | 2 ms | the lookup itself takes under 2 µs at p99 |
+        | Profile read from Valkey, same zone | 5 ms | a 5 ms timeout; without it, no personal touch |
+        | Serialise, compress, send | 2 ms | 6 suggestions, about 600 bytes |
+        | Headroom: queueing, garbage collection, a retry inside the edge | 19 ms | the tail is where budgets are lost |
+
+        **Cache what everyone types.** One- and two-letter prefixes are few (about 700 per city and diet list) and the busiest: the app keeps them for 10 minutes and the CDN for 5 (`max-age=300`) with `stale-while-revalidate=600`, so even an expired entry answers instantly while the edge refreshes it. Longer popular prefixes are cached the same way when they carry no personal ranking. A blocked phrase must not live on in those caches: the rules publisher also purges the affected prefixes at the CDN (by tag where the CDN supports it, otherwise URL by URL) and the app's 10-minute copy is short enough to accept.
+
+        **Split the index by what the query is scoped to.** A SangamEats search is always for one city, so the index splits by city. Three ways compared, for 5 million (city, suggestion) pairs:
+
+        | Option | Memory per pod | Routing | Verdict |
+        |---|---|---|---|
+        | Every pod holds every city | 11.3 GB in the worked example's layout | any pod answers anything | only with a compact encoding |
+        | **Pod groups by city**: the big metros alone, smaller cities packed together | up to about 567 MB (Bengaluru) | the load balancer routes on `city` | **chosen**: small heaps, independent rollouts per city |
+        | Split by prefix ranges ("a–f", "g–m", …) | evenly split, on paper | each keystroke may move to another group | rejected: "b" and "p" are hot in every city, and ranking is per city anyway |
+
+        SangamEats starts with 8 groups: Bengaluru, Mumbai, Delhi NCR, Hyderabad, Chennai, Pune and Kolkata alone, and every other city in the eighth. Each group runs at least three pods across zones, scaled on its own dinner peak. A compact encoding that fits everything in one pod would merge the groups again; that is a measurement away, not a redesign.
+
+        **Personalise without losing the cache.**
+
+        1. **Segments, not people, for shared answers.** A vegetarian list is a second cacheable answer per prefix (`diet=veg`), not a personal one; it keeps Farhan from seeing mutton biryani with no loss of caching.
+        2. **The phone knows the user best.** The app merges the user's own recent searches into any list it shows, on the device: no server cost, nothing extra stored.
+        3. **Server re-ranking for longer prefixes.** For signed-in users and three or more letters, the pod re-ranks its 10 candidates with the user's profile from Valkey (past orders, favourite restaurants, cuisines), and the answer becomes `private`. If Valkey does not answer within 5 ms, the pod serves the shared ranking.
+
+        **Regions.** The index is read-only, so the Hyderabad region (SangamOne's disaster-recovery site) runs suggestion pods all the time with the same files, and latency-based DNS sends southern and eastern users to whichever region is nearer. Losing a region costs a few milliseconds for some users, not the feature.
+
+  failures: |
+    | What fails | What users see | What the design does | How we know |
+    |---|---|---|---|
+    | One suggestion pod | nothing | health checks remove it; the other pods in its city group answer | 5xx per pod |
+    | A whole city group | no suggestions in that city for a minute or two | the load balancer sends the city to a spare group, which loads that city's file; meanwhile the app shows no list after 300 ms | errors by city |
+    | A bad nightly build (empty, truncated, wrong ranking) | wrong or missing suggestions | the build is checked against yesterday's, rolled out to one pod per group first, and the last three versions stay on disk: rollback is a reference swap | build checks, take-up per index version |
+    | The builder fails | yesterday's suggestions | the old index keeps serving; trends keep it current for a day or two | build age alert at 26 hours |
+    | Kafka or the trending job | no new trends | the base index serves; trends resume when the job catches up | consumer lag |
+    | Valkey | no personal touch, no trends | 5 ms timeout, then the shared answer | timeouts per pod |
+    | The CDN | slower short prefixes | the origin takes every request: about 8,333 a second at dinner, well within 17 pods | origin request rate |
+    | An offensive suggestion found live | it shows until removed | a block rule reaches every pod within a minute and purges the CDN; the next build drops it | reports, rule-to-pod delay |
+    | A long GC pause | a p99 spike in one pod | small heaps per city group and a concurrent collector; the edge retries once on another pod; flat arrays would remove most of the objects to scan | p99 per pod |
+    | The Mumbai region | a few milliseconds more for some users | Hyderabad serves with the same files | probes from five cities |
+
+    **Degrading on purpose.** Under overload, pods drop personal re-ranking first, then trend blending, and finally answer only from the shared lists. The search box itself never depends on this service.
+
+  tradeoffs: |
+    | Decision | Chosen | Rejected | Why | Cost accepted |
+    |---|---|---|---|---|
+    | Where the index lives | in each pod's memory, built offline | a search engine's suggester or a Valkey sorted set per prefix | no network hop; lookups in about half a microsecond | memory per pod; a build pipeline to run |
+    | Ranking | top 10 precomputed at every node | rank the subtree at query time | constant-time answers for short, hot prefixes | 1,513 bytes a suggestion in the object layout; nightly freshness |
+    | Spelling | mild folding plus aliases mined from taps | aggressive phonetic keys | short prefixes stay precise; aliases follow real behaviour | new spellings wait for the next build |
+    | Freshness | nightly base plus a trending list blended per query | rebuild the trie every few minutes | the big build stays simple; trends in 15 minutes | two sources to blend and filter |
+    | Caching | public answers for short and unpersonalised prefixes, private otherwise | personalise everything | about half the requests end at the CDN or on the phone | short prefixes are not personal |
+    | Splitting | pod groups by city | every pod holds everything; prefix ranges | at most about 567 MB per pod; queries are city-scoped | routing by city and eight groups to run |
+    | Safety | filters at ingestion, build and query time | filter only at build time | a block takes a minute, not a day | blocklist and rules to maintain in three spellings |
+
+  levels:
+    sde1: |
+      A working main flow with prompting: a trie keyed by prefix, a service that walks it and returns the most popular completions, and a nightly job that counts queries. May rank by searching the whole subtree on each request, misses "biriyani" until asked, and treats caching and offensive suggestions as afterthoughts. Rough numbers with help.
+    sde2: |
+      Drives the round. States the 50 ms p99 at the edge and the safety rules as requirements, estimates about 10,000 requests a second at dinner and says latency, not throughput, drives the design. Precomputes the top K at every node, builds the index offline from 30 days of logs with a privacy threshold, handles spellings with normalisation and mined aliases, caches short prefixes at the CDN with the right headers, blends a trending list at query time, and walks through a bad build and a Valkey outage.
+    senior: |
+      Everything at SDE-2, faster, with judgement on top: the 50 ms budget split hop by hop with the tail named; memory per suggestion measured and turned into the split by city (and why not by prefix); Devanagari reading and its limits; safety at three points with a one-minute block path including CDN purges; personalisation that keeps cacheable answers shared; read-only indexes served from both regions; and take-up per index version as the measure of ranking changes.
+
+  rubric:
+    requirements:
+      two: "Lists \"suggest as the user types\" with no latency target, no mention of spellings, trends or offensive terms"
+      four: "States the 50 ms p99 at the edge, freshness for trends and new restaurants, the safety and privacy rules, and the Hinglish and Devanagari cases"
+    estimation:
+      two: "Computes daily searches only, or never connects the numbers to a decision"
+      four: "Derives about 10,000 requests a second at dinner and the index memory per pod, and says the latency budget and memory, not QPS, drive the design"
+    api:
+      two: "One endpoint with no caching headers, no city and no diet parameter"
+      four: "A suggest endpoint with city, diet and limit, public caching for short prefixes with stale-while-revalidate, private answers when personalised, index version and search events"
+    hld:
+      two: "A database query with LIKE 'bir%' for every keystroke"
+      four: "Phone and CDN caches, city-routed pods with the index in memory, Valkey for profiles and trends, an event log feeding a nightly builder and a trending job"
+    deepdives:
+      two: "Says \"use a trie\" without how ranking works at a node or how big it is"
+      four: "Top K precomputed bottom-up with its memory measured and reduced, and spelling handled by folding plus mined aliases, with trends blended at query time"
+    tradeoffs:
+      two: "Picks a trie and never mentions what freshness or memory it costs"
+      four: "Defends in-pod indexes, nightly plus trending, splitting by city and caching shared answers, each against the rejected option with its cost"
+    reliability:
+      two: "Says pods are replicated"
+      four: "Covers a bad build with checks, canary and rollback, Valkey and Kafka failures degrading to the base index, and a one-minute block path"
+    communication:
+      two: "Spends the round on trie code and never reaches caching or safety"
+      four: "States a plan, checks in before the deep dives, absorbs the new-language interruption, and closes with a three-minute summary"
+
+example:
+  sde2: |
+    What a strong SDE-2 candidate says and draws in 45 minutes.
+
+    **Minutes 0–5: requirements.** "Before I design: is it per city? Dishes, restaurants and cuisines? How many suggestions? Do we personalise, and is there a vegetarian preference? How quickly must a trend show up? What must we never suggest?" The interviewer answers: per city, up to 6, personalise for signed-in users, a vegetarian list, trends within 15 minutes, nothing offensive or personal. The candidate writes the targets: 50 ms p99 at the edge, 99.9% availability because search works without it, a blocked phrase gone within a minute, nothing suggested that fewer than 20 people searched for.
+
+    **Minutes 5–10: estimates.** "12 million users, 3 searches each and about 5 requests per search: 180 million suggestion requests a day, about 2,100 a second on average and 8,300 at the dinner peak, plus about 1,700 search events. That is small. The numbers that matter are the 50 ms and the memory: a few million suggestions with their prefix nodes is several gigabytes in a plain object trie, so the index has to be split or packed."
+
+    **Minutes 10–18: API and data.** `GET /v1/suggest?city=blr&q=bir&diet=veg&limit=6`, public with `max-age` and `stale-while-revalidate` for one- and two-letter prefixes, private when personalised; the index version in the `ETag`; `POST /v1/search-events`. The data: the city's trie with the top 10 at each node, Valkey for profiles and trends, Kafka and object storage for events, a small rules table.
+
+    **Minutes 18–30: high-level design.** The phone, the CDN, the load balancer routing by city, pods holding their cities' tries, Valkey, then the event pipeline: Kafka into object storage, a nightly builder that writes versioned index files, and a trending job. Rates on the arrows: 8,300 a second into the CDN, about half of that to the origin. Then one keystroke traced, with the app's 80 ms pause and request cancelling.
+
+    **Minutes 30–42: two deep dives.** "I'd like to go deep on the index and on spellings and freshness. Is there something you would rather see?"
+
+    - *Index*: top K computed bottom-up at build time, so a lookup is a walk and a read; every word start indexed; memory per node and per suggestion, and path compression to cut it; why the trie lives inside the pod.
+    - *Spellings and freshness*: one normaliser for index and queries, Devanagari read as Roman, mild folding, aliases mined from what people typed and then tapped; trends from a one-minute stream job blended at query time; filters for personal data, rare phrases and blocked terms.
+
+    When the interviewer asks what happens if the nightly build produces garbage, the candidate answers: it is compared with yesterday's, rolled out to one pod per group first, and the previous version is one reference swap away.
+
+    **Minutes 42–45: wrap-up.** A three-minute summary in the order scope, numbers, keystroke path, index, spelling and trends, risks (the "Say this in the interview" answer below), ending with "Where would you like to go deeper?"
+
+    Why this scores as a hire at SDE-2: the candidate saw that latency and memory, not QPS, shape the design, precomputed the expensive part, and treated spelling and safety as requirements rather than polish.
+  senior: |
+    A senior candidate covers the SDE-2 answer in about 35 minutes and spends the rest on the hardest parts, with numbers.
+
+    - **The budget as a design tool.** They split the 50 ms hop by hop, name the tail (garbage collection, a cold connection, a slow profile read) as where budgets are lost, and give each dependency a timeout that fits: 5 ms for Valkey, then the shared answer.
+    - **Memory turned into a split.** "In a plain object trie a suggestion costs about 1.5 KB; 5 million suggestions with heap headroom is about 11 GB, so I split by city, at about 570 MB for Bengaluru. Prefix ranges would split hot letters across groups and break per-city ranking. A radix trie in flat arrays is the next step; if real data confirms the saving, every pod can hold everything again."
+    - **Safety at three points.** Personal data dropped at ingestion, a 20-user threshold and the blocklist at build time, live rules at query time, CDN purges for blocked short prefixes, and a moderator path that takes a minute.
+    - **Personalisation that keeps the cache.** Segments (vegetarian) as separate shared answers, the user's own history merged on the phone, and server re-ranking only for longer prefixes of signed-in users.
+    - **Regions and rollout.** Read-only index files served from Mumbai and Hyderabad at once; canary per city group; take-up per index version as the measure that a ranking change helped.
+    - **Cost.** About ₹1.70 lakh a month at the course's default prices, most of it servers sized by memory, not CPU; a compact encoding cuts the fleet before anything else does.
+
+    What this adds over SDE-2: the candidate quantifies the trade-offs, protects the tail, and designs the safety path as carefully as the fast path.
+  intro: |
+    The Java 25 program builds Bengaluru's suggestion index the way the nightly job does, on a seeded log of 2 million searches: it drops personal data at ingestion, aggregates, applies the 20-search threshold and the blocklist, mines aliases from typed-then-chosen pairs, builds a trie with the top 5 (and the vegetarian top 5) at every node, and measures memory and lookup time. It then answers a few prefixes, including an alias, Devanagari and a blocked phrase, and blends a trend from the T20 final. `SearchLog.java` (the seeded day of searches), `Trie.java` and `Hinglish.java` (the normaliser and the Devanagari reader) sit beside it in `examples/m03/l7/trie/`.
+  tabs:
+    - id: trie
+      label: "Java 25: build and query"
+      lang: java
+      source: examples/m03/l7/trie/Autocomplete.java
+      run: { cmd: "java Autocomplete.java", compare: digits, timeout: 300 }
+      note: |
+        Counts, suggestions and the memory computed from the object layout come from fixed seeds and do not change between runs; the measured heap growth and the lookup times move a little. The program needs about 1 GB of heap.
+  after: |
+    Read the first lines as the nightly job's report: 65 searches that looked like a phone number or an e-mail address never reached the counts, 6,666 rare keys (mostly typing slips) fell below the threshold, "free biryani hack" was blocked despite 300 searches, and 342 aliases were mined, such as "chicken biriyani" for Chicken Biryani.
+
+    Then the index: 21,340 nodes for 1,689 suggestions take 2.56 MB by the object layout (the measured heap growth agrees), about 119 bytes a node and 1,513 a suggestion, which is the figure the estimate uses; a radix trie would keep 3,739 of those nodes. A lookup costs about 0.4 µs at p50 and under 2 µs at p99, prefix normalisation included.
+
+    In the suggestions, "biriy" reaches the biryani family through an alias, "बिर" gives exactly the "bir" list, "panner t" finds Paneer Tikka, "dosa" finds Masala Dosa because every word start is indexed, and the phone number and the blocked phrase get nothing. The last lines show the trend: "pizza combo" is not in the daily top 5 for "p", but with 3,915 of the last 20,000 searches it comes first.
+
+tryit:
+  - id: t1
+    type: design
+    prompt: |
+      Close the design sections above. On the canvas, design SangamEats autocomplete from memory in **25 minutes**: the targets, the estimate, the API with its caching headers, the data, the high-level design and two deep dives.
+
+      At minute 20 the interviewer adds: **"Next month we launch in Chennai, where many users type in Tamil script."** Fit that into your design and finish with a one-minute summary.
+    minutes: 25
+    checklist:
+      - "Targets: 50 ms p99 at the edge, trends within 15 minutes, a block within 1 minute, the 20-user threshold"
+      - "The estimate: about 10,000 requests a second at dinner, and the index memory per pod"
+      - "The top K precomputed at every node, built bottom-up offline"
+      - "One normaliser for index and queries, plus aliases mined from typed-then-tapped pairs"
+      - "Public caching for short prefixes with stale-while-revalidate; private when personalised"
+      - "City-routed pods with the index in memory; Valkey for profiles and trends"
+      - "A nightly build with checks and a canary; a trending list blended at query time"
+      - "Filters for personal data, rare phrases and blocked terms"
+      - "Tamil: a reading table, a key per script, aliases, and a review of the blocklist in Tamil"
+      - "A one-minute summary"
+    model: |
+      **Base design.** As in this walkthrough: the 50 ms p99 at the edge, about 10,000 requests a second at dinner, the index memory that splits pods by city; tries with the top 10 at every node built nightly from 30 days of events; the normaliser and mined aliases; short prefixes cached on the phone and at the CDN; Valkey for profiles and trends; safety at ingestion, build and query time.
+
+      **The Tamil extension.**
+
+      - **Reading Tamil.** Add a Tamil reading table to the normaliser, as for Devanagari: Tamil script has its own vowel signs and a virama-like mark (the pulli), so the same consonant-plus-vowel approach applies, with Tamil's own rules, such as one letter standing for both "k" and "g" depending on where it falls in the word. Both "biriyani" typed in Roman and its Tamil spelling should reach the same key.
+      - **Index both directions.** Insert each suggestion under its Roman key and under its Tamil spelling (from the catalogue's Tamil names and from events), so that a user who types Tamil sees completions while still typing Tamil, and display the Tamil name beside the Roman one when the query was in Tamil.
+      - **Mine aliases per script.** The first weeks of Chennai events will show how people spell dishes there ("dosai", "parotta"); the alias miner works unchanged on them.
+      - **Safety in Tamil.** The blocklist needs Tamil terms and their Romanised spellings, reviewed by Tamil speakers before launch; until then, Tamil-script suggestions come only from the catalogue (restaurant and dish names), not from free-text queries.
+      - **Capacity.** Chennai gets its own pod group if its index is large; its CDN entries are separate because `city` is in the cache key.
+
+      **One-minute summary.** "Suggestions come from a per-city trie with the top 10 precomputed at every node, built nightly from 30 days of searches and served from pod memory, so a lookup takes about half a microsecond and the 50 ms go to the network. Short prefixes are cached on phones and at the CDN. One normaliser reads Hindi, and now Tamil, into the same keys, and aliases mined from what people tap catch the spellings rules cannot. Trends blend in every minute, and filters at three points keep personal data and blocked phrases out."
+  - id: t2
+    type: estimate
+    q: "Estimate the peak suggestion requests a second: 12 million SangamEats users a day, 15 suggestion requests each, and a dinner peak four times the daily average."
+    inputs: { dau: 12000000, readsPerUser: 15, readSize: 600, peakFactor: 4 }
+    ask: peakReadQps
+    why: |
+      12,000,000 × 15 = 180 million requests a day ÷ 86,400 s ≈ 2,083 a second; at four times the average, about **8,300 a second**. Small enough that the design is shaped by latency and memory, not by throughput.
+  - id: t3
+    type: number
+    task: predict
+    q: "A city has 250,000 suggestions. In the worked example's layout each takes 1,513 bytes, and the heap needs 1.5 times its live data. About how many MB of heap does the city's index need?"
+    answer: 567
+    tolerance: { rel: 0.1 }
+    unit: "MB"
+    why: |
+      250,000 × 1,513 B × 1.5 ≈ 567 MB. That fits a pod comfortably; all 5 million (city, suggestion) pairs would need about 11.3 GB, which is why the pods are grouped by city.
+  - id: t4
+    type: single
+    task: predict
+    q: "Arjun types \"पनीर\" on his Hindi keyboard. With the normaliser in this design, what does the pod look up?"
+    options:
+      - text: "The key \"panir\", the same key that \"paneer\" and \"Paneer\" become"
+        correct: true
+        why: "Devanagari is read as \"paneer\" (the final consonant's \"a\" is dropped), then \"ee\" folds to \"i\"; the index stores \"Paneer Tikka\" under the same key."
+      - text: "Nothing: Devanagari is not indexed, so he gets no suggestions"
+        why: "The normaliser reads Devanagari into Roman letters before the walk, so Hindi input reaches the same nodes."
+      - text: "The key \"paner\", found only through an alias"
+        why: "\"paner\" is what \"panner\" folds to; that spelling needs a mined alias, but the Devanagari reading gives \"panir\" directly."
+      - text: "A separate Devanagari trie with its own rankings"
+        why: "One key space keeps one ranking: Hindi and Roman searches for the same dish add up instead of competing."
+
+mistakes:
+  - mistake: "Running LIKE 'bir%' against the catalogue for every keystroke"
+    fix: |
+      Even with an index it scans every match and ranks them per request, on a shared database, for 8,300 requests a second. Precompute the top K at every prefix offline and serve from memory.
+  - mistake: "Ranking the whole subtree at query time"
+    fix: |
+      "b" has thousands of completions below it. Store the top K at each node at build time; the lookup becomes a walk of a few nodes and a read.
+  - mistake: "Indexing phrases only from their first word"
+    fix: |
+      People type "biryani" for Chicken Biryani and "dosa" for Masala Dosa. Insert every suggestion under each word start, and measure what it costs in memory.
+  - mistake: "Personalising every response"
+    fix: |
+      A personal answer cannot be shared, so short prefixes, the most frequent requests, would all reach the origin. Keep one- and two-letter answers shared, use segments such as vegetarian for shared variants, merge personal history on the phone, and re-rank on the server only for longer prefixes.
+  - mistake: "Suggesting anything that appears in the logs"
+    fix: |
+      Logs contain phone numbers, names, typos and abuse. Drop personal data at ingestion, require searches from at least 20 different users, apply the blocklist at build and query time, and purge blocked prefixes from the CDN.
+  - mistake: "Rebuilding the whole index every few minutes to catch trends"
+    fix: |
+      A full build means big file copies and constant churn in every pod. Keep the nightly index and blend a small trending list, recomputed every minute, at query time.
+
+production: |
+  - **Measure take-up, not just latency.** The share of searches that start from a tapped suggestion, and the position tapped, per city and per index version, tell whether a ranking change helped. Ship ranking changes to a share of users and compare.
+  - **What to watch**: p99 at the edge and at the origin, CDN hit ratio for short prefixes, pod heap and GC pauses, index age per city, build check results, trending lag, Valkey timeouts, block-rule delay to the last pod, and reports of bad suggestions.
+  - **Indexes are deployments.** Treat each nightly file like a release: versioned, checksummed, canaried per group, rolled back by a reference swap, and kept for three days for comparison.
+  - **Festivals and match nights move demand.** Diwali sweets, Ganesh Chaturthi modaks and the T20 final's pizza orders appear first in the trending list; pin known seasonal phrases a day early through the rules table rather than waiting for the trend detector.
+  - **Cost** at the course's December 2026 prices is about ₹1.70 lakh a month, mostly servers whose count is set by index memory. A compact index encoding is the biggest saving.
+  - **Privacy and law.** Search events hold user ids, so they are personal data under the DPDP Act: state the purpose (better suggestions and search), keep raw events 90 days, and keep only aggregates without user ids after that. The index itself contains no personal data, which is why it can be copied to every region.
+
+deeper: |
+  **Finite-state transducers.** Search engines store suggestion dictionaries as FSTs, which share suffixes as well as prefixes ("biryani" at the end of many phrases is stored once), so they are usually much smaller than a trie. The trade-off is a more complex build and weights that are harder to update in place; for a nightly, read-only index that is fine.
+
+  **Fuzzy matching at query time.** A user who types "biryni" misses both the key and the aliases. Walking the trie with an edit-distance budget (one substitution, insertion or deletion, never in the first letter) finds near misses at the cost of visiting more nodes; use it only when the exact walk returns fewer than 3 suggestions.
+
+  **Learning to rank.** Popularity with recency is a strong baseline. A ranking model can add features (time of day, the user's segment, distance to restaurants, open now) to re-score the 10 candidates per node; keep it inside the 2 ms pod allowance and fall back to the base ranking when it is slow.
+
+  **Open now and in range.** Suggesting a restaurant that is closed or does not deliver to Kavya is a bad answer. Keep a per-city bitmap of restaurants open and serving each delivery zone, refreshed every minute, and demote rather than remove, so the list never comes back empty.
+
+  **Why not one Valkey sorted set per prefix?** It works, and it puts ranking in a shared store that trending jobs can update directly. But every keystroke becomes a network round trip, the number of keys explodes (every prefix of every phrase per city), and the tail latency of a shared cluster joins the budget. In-pod tries keep the fast path free of the network.
+
+interview:
+  answer: |
+    Let me summarise. SangamEats autocomplete suggests up to six dishes, restaurants or cuisines in the user's city after every keystroke, in Roman script with Hinglish spellings and in Hindi, with a vegetarian list, trends within 15 minutes, and nothing offensive or personal. The target is a p99 under 50 milliseconds at our edge.
+
+    The traffic is modest: 12 million users and about five requests per search give roughly 8,300 suggestion requests a second at the dinner peak. What shapes the design is the latency budget and memory. The lookup itself takes about half a microsecond, so the 50 milliseconds go to the network and the tail.
+
+    The index is a trie per city with the top ten suggestions precomputed at every node, so a keystroke is a walk of a few nodes and a read. Each suggestion is indexed from every word, so "dosa" finds Masala Dosa. In a plain object layout that costs about 1.5 kilobytes a suggestion, so pods are grouped by city, about 570 megabytes for Bengaluru, and a compact encoding is the next saving. The index lives inside the pods, never behind a network call.
+
+    It is built every night from 30 days of search events. Personal data is dropped when events arrive, a phrase needs searches from at least 20 different users, and a blocklist removes abuse. One normaliser serves the index and the queries: it reads Devanagari as Roman letters and folds long vowels and doubled letters, and aliases mined from what people typed and then tapped catch spellings like "biriyani".
+
+    Freshness comes from a trending list per city, recomputed every minute from the event stream and blended at query time; during the T20 final, "pizza combo" jumps to the top for "p".
+
+    For speed, one- and two-letter prefixes are cached on the phone and at the CDN with stale-while-revalidate; the app waits for typing pauses and cancels stale requests. Personal ranking applies only to longer prefixes of signed-in users, from a profile in Valkey with a 5 millisecond timeout; vegetarian lists stay shared.
+
+    The main risks are a bad build, handled by checks, a canary and a one-step rollback; an offensive suggestion, removed everywhere within a minute including the CDN; and losing Valkey or Kafka, which only removes personal touches and trends. Where would you like to go deeper?
+  followups:
+    - q: "Bengaluru's index grows five times. What changes?"
+      a: |
+        At about 2.8 GB with heap headroom in the object layout, Bengaluru no longer fits a pod comfortably. First, ship the compact encoding: a radix trie in flat arrays keeps about a sixth of the nodes and drops the per-object overhead. If that is not enough, split Bengaluru by delivery zones, since restaurants only matter near the user, keep dishes and cuisines in a shared city-wide part, and merge the two lists in the pod.
+    - q: "A trending phrase turns out to be offensive. How fast can you remove it?"
+      a: |
+        A moderator adds a block rule; the rules publisher pushes it to every pod within a minute, pods filter it at query time, and the publisher purges the affected short prefixes at the CDN. The trending job also skips it from the next minute, and the nightly build drops it. Phones may hold a cached one-letter list for up to 10 minutes, which is why trends never enter the one-letter lists until they pass a human review.
+
+recall:
+  line: "Autocomplete is a per-city trie with the top K precomputed at every node, built nightly from filtered search logs, normalised for Hinglish and Devanagari, blended with a trending list, and served from pod memory behind phone and CDN caches."
+  cards:
+    - front: "Why store the top K at every trie node?"
+      back: "So a keystroke is a walk of a few nodes and a read; ranking a hot prefix's whole subtree per request would cost thousands of visits."
+    - front: "How does the design handle \"biriyani\" and \"बिरयानी\"?"
+      back: "One normaliser reads Devanagari as Roman and folds long vowels and doubles; aliases mined from typed-then-tapped pairs catch the rest."
+    - front: "Which suggestion responses can the CDN cache?"
+      back: "Those without personal ranking: one- and two-letter prefixes always, longer ones for signed-out users; personalised answers are private."
+    - front: "What keeps personal data and abuse out of suggestions?"
+      back: "Drop phone numbers and e-mails at ingestion, require 20 distinct users, and apply a blocklist at build and query time with CDN purges."
+
+quick:
+  - id: q1
+    type: single
+    q: "Where do most of autocomplete's 50 ms go in this design?"
+    options:
+      - text: "To the network and the tail: the edge, the trip to the origin, a profile read, garbage collection"
+        correct: true
+        why: "The trie lookup takes about half a microsecond; everything else is hops and tail latency."
+      - text: "To walking the trie"
+        why: "The worked example measures under 2 µs at p99 for the walk, normalisation included."
+      - text: "To ranking the completions below the prefix"
+        why: "Ranking is precomputed at build time; the request only reads a stored list."
+      - text: "To reading the index from object storage"
+        why: "Pods load the index once per night; requests never touch object storage."
+  - id: q2
+    type: number
+    q: "How many distinct one- and two-letter prefixes of the 26 Roman letters are there, the ones the phone and CDN cache?"
+    answer: 702
+    tolerance: { abs: 0 }
+    unit: "prefixes"
+    why: |
+      26 one-letter prefixes plus 26 × 26 = 676 two-letter ones: 702. Few enough to cache every one of them per city and diet list.
+  - id: q3
+    type: multi
+    q: "Which of these keep a suggestion out of the index?"
+    options:
+      - text: "It looks like a phone number or an e-mail address"
+        correct: true
+        why: "Dropped at ingestion, before any counting."
+      - text: "Fewer than 20 different users searched for it"
+        correct: true
+        why: "The threshold removes typos and private one-offs."
+      - text: "It matches the blocklist"
+        correct: true
+        why: "Applied at build time and again at query time."
+      - text: "It is typed in Devanagari"
+        why: "Devanagari is read into the same keys as Roman spellings; it is a feature, not a filter."
+
+references:
+  - { title: "RFC 9111: HTTP Caching", url: "https://www.rfc-editor.org/rfc/rfc9111.html", publisher: "IETF" }
+  - { title: "RFC 5861: HTTP Cache-Control Extensions for Stale Content", url: "https://www.rfc-editor.org/rfc/rfc5861.html", publisher: "IETF" }
+  - { title: "Unicode Standard Annex #15: Unicode Normalization Forms", url: "https://unicode.org/reports/tr15/", publisher: "Unicode Consortium" }
+
+presets:
+  - id: m03-l7-suggest
+    title: "SangamEats autocomplete: 12 million users a day, 15 suggestion requests each"
+    note: "3 logged searches per user a day (300-byte events kept 90 days in object storage as one copy) and about 5 suggestion requests per search after the app waits for typing pauses; 600-byte responses; the dinner peak at 4 times the daily average. The index holds 5 million (city, suggestion) pairs at 1,513 bytes each (a plain object trie, from the worked example) with 1.5 times heap headroom; it lives in the suggestion pods' memory, priced here as cache memory."
+    inputs: { dau: 12000000, writesPerUser: 3, readsPerUser: 15, writeSize: 300, readSize: 600, peakFactor: 4, indexOverhead: 0, replication: 1, retentionYears: 0.25, cacheRule: items, cacheItems: 5000000, cacheItemSize: 1513 }
+
+diagrams:
+  - id: m03-l7-hld
+    kind: arch
+    title: SangamEats autocomplete
+    alt: >-
+      Phones send about 8,300 suggestion requests a second at dinner to the CDN, which answers short prefixes itself
+      and passes about half to the L7 load balancer; the balancer routes by city to suggestion pods that hold their
+      cities' tries in memory and read profiles and trending lists from Valkey and the blocklist every minute. Phones
+      also send search events to a Kafka log; a trending job turns them into per-city trends every minute, and an
+      archive in object storage feeds the nightly builder, which writes versioned index files that the pods load.
+    nodes:
+      - { id: phones, type: client, label: "Phones", sub: "debounce, cache", at: [0, 0] }
+      - { id: cdn, type: cdn, label: "CDN", sub: "1–2 letter prefixes", at: [1, 0] }
+      - { id: lb, type: lb, label: "L7 load balancer", at: [2, 0] }
+      - { id: pods, type: service, label: "Suggestion pods", sub: "8 city groups", at: [3, 0] }
+      - { id: rules, type: db, label: "Blocklist, rules", sub: "PostgreSQL", at: [4, 0] }
+      - { id: events, type: log, label: "Search events", sub: "Kafka, by city", at: [0, 1] }
+      - { id: trend, type: worker, label: "Trending job", sub: "every minute", at: [1, 1] }
+      - { id: valkey, type: cache, label: "Valkey", sub: "profiles, trends", at: [2, 1] }
+      - { id: raw, type: objstore, label: "Event archive", sub: "90 days", at: [0, 2] }
+      - { id: builder, type: worker, label: "Nightly builder", sub: "count, filter, build", at: [1, 2] }
+      - { id: files, type: objstore, label: "Index files", sub: "per city, versioned", at: [3, 2] }
+    edges:
+      - { from: phones, to: cdn, label: "8.3K/s peak", tone: accent }
+      - { from: cdn, to: lb, label: "misses, ≈ half" }
+      - { from: lb, to: pods, label: "by city" }
+      - { from: pods, to: valkey, label: "profile, trends" }
+      - { from: rules, to: pods, label: "every minute" }
+      - { from: files, to: pods, label: "nightly swap" }
+      - { from: phones, to: events, kind: event, label: "searches, taps" }
+      - { from: events, to: trend, kind: event }
+      - { from: trend, to: valkey, label: "trend:blr" }
+      - { from: events, to: raw, label: "hourly" }
+      - { from: raw, to: builder, label: "30 days" }
+      - { from: builder, to: files, label: "check, publish" }
+    notes:
+      - { at: [4, 1], text: "Mumbai and Hyderabad both serve: the index is read-only" }
+  - id: m03-l7-keystroke
+    kind: seq
+    title: A keystroke from Farhan's phone
+    alt: >-
+      Farhan's app waits for an 80 ms typing pause and sends the prefix to the CDN edge. Short, shared prefixes are
+      answered from the edge cache in a few milliseconds. A personalised four-letter prefix goes to a suggestion pod,
+      which walks the trie, blends trends, reads Farhan's profile from Valkey with a 5 ms timeout, filters and answers
+      privately, inside the 50 ms budget.
+    actors:
+      - { id: phone, label: "Farhan's phone", type: client }
+      - { id: edge, label: "CDN edge", type: cdn }
+      - { id: pod, label: "Suggestion pod", type: service }
+      - { id: valkey, label: "Valkey", type: cache }
+    steps:
+      - { from: phone, to: phone, label: "80 ms pause; cancel \"bir\"" }
+      - frame: alt
+        label: "1–2 letters, or no personal ranking"
+        steps:
+          - { from: phone, to: edge, label: "GET …q=bi&diet=veg", time: "0 ms" }
+          - { from: edge, to: phone, kind: return, label: "200 from cache", time: "+3 ms" }
+        else:
+          label: "signed in, 3+ letters"
+          steps:
+            - { from: phone, to: edge, label: "GET …q=biry&diet=veg", time: "0 ms" }
+            - { from: edge, to: pod, label: "forward (city=hyd)" }
+            - { from: pod, to: pod, label: "walk, blend, filter: ≈1 µs" }
+            - { from: pod, to: valkey, label: "HGETALL prof:{u_farhan}" }
+            - { from: valkey, to: pod, kind: return, label: "profile (5 ms timeout)" }
+            - { from: pod, to: edge, kind: return, label: "200, private" }
+            - { from: edge, to: phone, kind: return, label: "6 suggestions", time: "+25 ms", tone: ok }
+  - id: m03-l7-budget
+    kind: timeline
+    title: The 50 ms p99 budget for a suggestion that reaches the origin
+    alt: >-
+      Allowances that add up to 50 ms at the 99th percentile: 5 ms at the CDN edge, 15 ms for the round trip to the
+      origin, 2 ms at the load balancer, 2 ms in the suggestion pod, 5 ms for the profile read from Valkey, 2 ms to
+      serialise and send, and 19 ms of headroom for queueing, garbage collection and a retry. The trie lookup itself
+      takes about half a microsecond.
+    caption: "Allowances, not measurements. The lookup is too small to draw; the network and the tail are the budget."
+    unit: ms
+    rows:
+      - { label: "CDN edge", start: 0, end: 5 }
+      - { label: "Edge ↔ origin", start: 5, end: 20, tone: accent }
+      - { label: "Load balancer", start: 20, end: 22 }
+      - { label: "Pod: walk, blend, filter", start: 22, end: 24 }
+      - { label: "Profile read", start: 24, end: 29 }
+      - { label: "Serialise, send", start: 29, end: 31 }
+      - { label: "Headroom", start: 31, end: 50, tone: muted }
+    marks:
+      - { at: 50, label: "p99 budget 50 ms" }
+  - id: m03-l7-trie
+    kind: tree
+    title: Part of Bengaluru's trie, with the first 3 entries of each node's list
+    alt: >-
+      Keys are normalised, so paneer is stored as "panir". From the root, "b" stores biryani, chicken biryani and
+      paneer butter masala, and "bu" stores paneer butter masala, butter chicken and chicken burger, because every
+      word start is indexed. Under "bir", the canonical branch "biry" and the alias branch "biri" (from "biriyani")
+      lead to the same biryani suggestions. Under "pan", "pani" holds the keys for paneer and pani puri, and "pane"
+      exists only because of the alias "paner", mined from people typing "panner". A lookup is a walk to one node and
+      a read of its list.
+    root:
+      label: "(root)"
+      children:
+        - label: "b"
+          sub: "biryani · chicken biryani · paneer butter masala"
+          children:
+            - label: "bi"
+              sub: "biryani · chicken biryani · mutton biryani"
+              children:
+                - label: "bir"
+                  children:
+                    - { label: "biry", sub: "biryani · chicken biryani · mutton biryani" }
+                    - { label: "biri", sub: "alias biriyani: the same three", tone: accent }
+            - label: "bu"
+              sub: "paneer butter masala · butter chicken · chicken burger"
+        - label: "p"
+          sub: "paneer butter masala · paneer tikka · pav bhaji"
+          children:
+            - label: "pa"
+              children:
+                - label: "pan"
+                  sub: "paneer butter masala · paneer tikka · pani puri"
+                  children:
+                    - { label: "pani", sub: "panir … and pani puri" }
+                    - { label: "pane", sub: "alias paner (typed panner)", tone: accent }
+                - { label: "pav", sub: "pav bhaji · pav bhaji near …" }
