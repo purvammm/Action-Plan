@@ -291,7 +291,13 @@ export function loadContent({ dev = false, root = ROOT } = {}) {
         levels: dz.levels ? { sde1: B(dz.levels.sde1), sde2: B(dz.levels.sde2), senior: B(dz.levels.senior) } : dz.levels,
         rubric: dz.rubric ? Object.fromEntries(Object.entries(dz.rubric).map(([k, v]) => [k, { two: I(v && v.two), four: I(v && v.four) }])) : dz.rubric,
       };
-      if (o.example) o.example = { ...o.example, sde2: B(o.example.sde2), senior: B(o.example.senior) };
+      if (o.example) o.example = {
+        ...o.example, sde2: B(o.example.sde2), senior: B(o.example.senior),
+        // Optional runnable demonstrations (AUTHORING §4): shown after the model answers.
+        intro: o.example.intro != null ? B(o.example.intro) : undefined,
+        after: o.example.after != null ? B(o.example.after) : undefined,
+        tabs: Array.isArray(o.example.tabs) ? exampleTabs(o.id, o.example.tabs, file) : undefined,
+      };
     } else if (o.kind === 'mc') {
       const h = o.how || {};
       o.how = { ...h, requirements: B(h.requirements), entities: B(h.entities), patterns: B(h.patterns), concurrency: h.concurrency != null ? B(h.concurrency) : undefined };

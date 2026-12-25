@@ -121,7 +121,7 @@ export function createMarkdown(ctx = {}) {
     const f = ctx.facts && ctx.facts.get(id);
     refs.facts.add(id);
     if (!f) return `<span class="sd-fact sd-missing" data-fact="${esc(id)}">[missing fact ${esc(id)}]</span>`;
-    const val = `${f.value}${f.unit ? ' ' + f.unit : ''}`;
+    const val = factValue(f);
     const src = [f.source, f.checked ? `checked ${f.checked}` : ''].filter(Boolean).join(', ');
     return `<span class="sd-fact" data-fact="${esc(id)}"><strong>${esc(val)}</strong>${f.period ? ' (' + esc(f.period) + ')' : ''} <span class="sd-fact-src">(${esc(src)})</span></span>`;
   }
@@ -200,6 +200,19 @@ export function createMarkdown(ctx = {}) {
     },
     resetIds() { usedIds.clear(); },
   };
+}
+
+/** "value unit" without repeating a unit the value already carries ("1.4 ns" + "ns", "≈ ₹728" + "₹ per GiB-month"). */
+export function factValue(f) {
+  const v = String(f.value ?? '').trim();
+  let unit = String(f.unit ?? '').trim();
+  if (unit && (v.endsWith(unit) || v.endsWith(unit.replace(/s$/, '')))) unit = '';
+  else if (unit.startsWith('₹') && v.includes('₹')) unit = unit.replace(/^₹\s*/, '');
+  else if (unit) {
+    const first = unit.split(/\s+/)[0];
+    if (first && new RegExp(`(^|\\s)${first.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`).test(v)) unit = unit.slice(first.length).trim();
+  }
+  return unit ? `${v} ${unit}` : v;
 }
 
 /** Plain text from HTML (for search snippets). */

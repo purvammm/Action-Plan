@@ -17,6 +17,15 @@ Read `docs/tasks/_common.md`; then **all of** `docs/AUTHORING.md`, `docs/DIAGRAM
 - SQL examples run on PostgreSQL 19 and Valkey commands on Valkey 9 through the service wrapper (`needs: [postgres]` or `[valkey]`, docs/ENV.md, `tools/sandbox/with-services.sh`). If the wrapper or the runner (`tools/run-examples.mjs`) does not exist yet when you finish, still run your code by hand to prove it works (`java File.java`, or the services wrapper) and list the tabs that still need recording in your final message.
 - Run every example you write. Never paste output you did not produce: the page shows the recorded output from the runner. Anything that cannot run here (a cloud console, Docker Compose, Windows-only commands) is `status: illustrative` with a `note` saying why.
 
+## Tools that exist now
+
+- `node tools/validate.mjs --dev --only <id>`: the validator (fix every error for your files; warnings about pages nobody has written yet are expected).
+- `node tools/diagram-gallery.mjs --page <id>`: renders your page's diagrams with the real renderer into PNGs under `/projects/sandbox/.work/diagrams/<id>/` (light and dark, 1280 px and 360 px). Open and look at them. Keep `arch` diagrams to about 5 columns and 4 rows so they stay readable on phones; long labels make wide diagrams.
+- `node tools/run-examples.mjs --only <id>`: runs and records your page's examples (`generated/examples/<id>.json`); `--check` re-runs and compares.
+- `tools/sandbox/with-services.sh postgres,valkey,kafka -- <cmd>`: local PostgreSQL 19.0, Valkey 9.2.2 and Kafka 4.4.0 for one command (docs/ENV.md); `haproxy`, `openssl`, `dig`, `curl-h3` (HTTP/3), `k6`, `toxiproxy-server`, `pwsh` are on the PATH after sourcing env.sh.
+- Estimator: `src/shared/estimator.js` (inputs and outputs in docs/MODELS.md §2 and §11, including `writesPerMonth`, `readsPerWrite`, `cacheItemSize`); presets in `src/content/presets.yaml` (`sangamlink`, `sangampaste`, `upi-2026-11`, `tatkal-10am`, `live-final-stream`, `chat-messages`, `photo-uploads`, `ride-locations`, `food-orders`, `ad-clicks`, `notifications`, `sprint-01`…`sprint-10`). Compute expected values with it: `node -e "await import('./src/shared/estimator.js'); console.log(SDEstimator.compute({...}))"` (run from the repository with `--input-type=module`, or write a small script under `/projects/sandbox/.work/`).
+- Widget embed keys: docs/MODELS.md §11 "Widget embed keys".
+
 ## Workflow
 
 1. Plan your pages against the syllabus lines and BRIEF A4 outcomes; note how each page connects to the previous and next lesson.

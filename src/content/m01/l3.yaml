@@ -1,0 +1,381 @@
+id: m01-l3
+num: "1.3"
+kind: concept
+title: "Estimation I: latency numbers and traffic"
+minutes: 60
+label: Core
+prereqs: [m01-l2]
+topics: [estimation, latency]
+notesPrompt: "Write the eight latency numbers from memory, then check them against the table. Which one were you furthest from?"
+
+simple: |
+  Estimation means putting rough numbers on a design before you build it: how long each step takes, and how many requests arrive each second. A handful of remembered numbers (a memory read takes about 100 nanoseconds, a round trip to Europe more than 100 milliseconds) and one formula (requests a day ÷ 86,400 × a peak factor) are enough to tell whether a design can work. You are after the right order of magnitude in two minutes, not three decimal places.
+
+analogy:
+  text: |
+    Planning a day trip from Pune to a 10:30 meeting in Mumbai, you do not need the railway timetable. You know an express takes about three hours, the local train from the terminus about twenty minutes, and the walk out of the station about ten, so you catch the 7 am train. Engineers estimate the same way: knowing that a memory read takes about a hundred nanoseconds and a Mumbai to Frankfurt round trip about 130 ms is enough to see that a redirect which calls Frankfurt even once cannot answer in 100 ms.
+  limit: |
+    Train times are fixed by the timetable, but computer latencies vary with load: the remembered numbers are typical values, and the slow tail under contention can be ten times higher.
+
+how: |
+  ### Why estimate
+
+  Lesson 1.2 left SangamLink with a scale line ("100 million new links a month, about 100 redirects per link") and targets ("redirect p99 under 100 ms"). Estimation turns those into numbers that choose components: requests a second say how many servers and whether a cache is needed; latencies say how many network hops the p99 can afford. In the round you get about five minutes. The aim, as the course outcomes put it, is to land within a factor of two of a careful answer and to say which number drives the design. This lesson covers time (the latency table) and traffic (requests a second, peaks and concurrency); lesson 1.4 covers storage, bandwidth, memory, servers and cost.
+
+  ### The latency table
+
+  These are the numbers worth carrying in your head, from one CPU instruction's neighbourhood to the other side of the world. The middle column is the sourced, dated figure; the right column is what to remember.
+
+  | Operation | Typical time (source and date) | Remember |
+  |---|---|---|
+  | L1 cache reference (the small cache inside each CPU core) | {{fact:lat-l1}} | 1 ns |
+  | L2 cache reference | {{fact:lat-l2}} | 4 ns |
+  | Main memory (DRAM) reference | {{fact:lat-dram}} | 100–200 ns |
+  | Random 4 KB read from an NVMe SSD (flash storage on the PCIe bus) | {{fact:lat-nvme-4k}} | 50 µs |
+  | Durable small write: `fsync` on an NVMe drive with power-loss protection | {{fact:lat-fsync-nvme}} | 0.1 ms |
+  | Round trip inside one zone of a cloud region | {{fact:lat-same-zone-rtt}} | 0.3 ms |
+  | Round trip between zones of one region | {{fact:lat-cross-zone-rtt}} | 1.5 ms |
+  | Round trip Mumbai ↔ Hyderabad | {{fact:lat-mum-hyd-rtt}} | 14 ms |
+  | Round trip Mumbai ↔ Frankfurt | {{fact:lat-mum-fra-rtt}} | 130 ms |
+  | Round trip Mumbai ↔ Amsterdam | {{fact:lat-mum-ams-rtt}} | 140 ms |
+
+  {{diagram:m01-l3-ladder}}
+
+  The worked example measures the first rungs on whatever machine runs it. On the machine that recorded the output below, a dependent load cost about 1.5 ns from the L1 cache, 6 ns from L2, 35 ns from L3 and 155 ns from main memory, and a TCP round trip through the loopback interface (no network at all) took about 35 µs. Older tables give 100 ns for main memory; on a 2026 cloud server a random load measures nearer 130 to 180 ns, because each miss also has to translate the address through page tables. Either number is the right order of magnitude.
+
+  Four consequences that come up in almost every design:
+
+  - **The network dominates the cache hit.** A Valkey `GET` takes microseconds inside the server, but the round trip to reach it costs about a third of a millisecond. Two cache calls per request cost more than the work itself, which is why services batch lookups and why some keep a small in-process cache.
+  - **A local SSD read can beat another machine's memory.** A random NVMe read takes about 50 microseconds; asking a server in the same zone takes about 300. That is why databases keep their working set on local NVMe and why "just add a remote cache" is not free.
+  - **Distance sets a floor that money cannot remove.** Light in optical fibre travels about 200,000 km a second, so every 1,000 km of cable costs 10 ms of round trip. Mumbai to Frankfurt is about 6,560 km as the crow flies, a floor of about 66 ms; real cables run further and routers add delay, so the measured round trip is close to twice that.
+  - **One far call breaks a tight budget.** A redirect with a 100 ms p99 target cannot make even one synchronous call from Mumbai to Frankfurt. When Lena in Amsterdam opens a link served from Mumbai, each round trip of a new connection costs about 140 ms: one for the TCP handshake that opens it, one for the TLS handshake that sets up encryption, and one for the request itself. That is why designs end connections close to the user (lessons 2.3 and 3.3).
+
+  Try it: switch the region and connection reuse and watch which hop dominates.
+
+  {{widget:latency region=mumbai-frankfurt}}
+
+  ### Powers of two, and of ten
+
+  Sizes come in powers of two and estimates in powers of ten. They line up well enough to swap one for the other:
+
+  | Power of two | Exact | Treat it as | Where you meet it |
+  |---|---|---|---|
+  | 2¹⁰ | 1,024 | 10³ (kilo) | KB, a thousand items |
+  | 2²⁰ | 1,048,576 | 10⁶ (mega) | MB, a million |
+  | 2³⁰ | 1,073,741,824 | 10⁹ (giga) | GB, a billion |
+  | 2³² | 4,294,967,296 | 4.3 × 10⁹ | IPv4 addresses; a signed Java `int` id runs out at about 2.1 billion |
+  | 2⁴⁰ | about 1.1 × 10¹² | 10¹² (tera) | TB |
+  | 2⁵⁰ | about 1.1 × 10¹⁵ | 10¹⁵ (peta) | PB |
+  | 2⁶³ | about 9.2 × 10¹⁸ | | a Java `long`: at a million new ids a second it lasts about 292,000 years |
+  | 62⁷ | about 3.5 × 10¹² | | seven-character base-62 short codes (lesson 1.7): about 2,900 years of SangamLink at 1.2 billion links a year |
+
+  Estimates use decimal units (1 KB = 1,000 bytes), as the course's calculator does; the 2.4% difference from 1,024 does not matter at this precision. Two more conversions matter more. Networks are quoted in **bits** a second and storage in **bytes**, so 1 Gbit/s carries 125 MB/s. And time: a day has 86,400 seconds (call it 10⁵), a 30-day month about 2.6 million and a year about 31.5 million (π × 10⁷).
+
+  ### From daily users to requests a second
+
+  Traffic estimates start from **daily active users** (DAU, the number of distinct people who use the product on a typical day) and the actions each one takes:
+
+  ```text
+  average QPS = DAU × actions per user per day ÷ 86,400
+  peak QPS    = average QPS × peak factor
+  ```
+
+  QPS means queries (requests) per second. Do reads and writes separately, because they take different paths and are scaled differently. For the SangamOne Social feed, assume 80 million daily users who each open the feed 12 times and post 0.5 times a day:
+
+  | | Per day | Average | Peak (× 3) |
+  |---|---|---|---|
+  | Feed reads | 80 M × 12 = 960 million | 960 M ÷ 86,400 ≈ 11,100 a second | about 33,300 a second |
+  | Posts | 80 M × 0.5 = 40 million | 40 M ÷ 86,400 ≈ 460 a second | about 1,390 a second |
+
+  When the prompt gives totals rather than users, start from the total. SangamLink's scale line from lesson 1.2, 100 million new links a month and about 100 redirects per link, gives the rates the next lessons use:
+
+  ```text
+  100 million ÷ 30 days ≈ 3.33 million new links a day   ≈ 39 a second
+  × 100 redirects each  ≈ 333 million redirects a day    ≈ 3,858 a second
+  × peak factor 3       ≈ 11,574 redirects a second, about 11,700 requests a second with the writes
+  ```
+
+  Two significant figures are plenty. Say "about 33,000 reads a second at peak" or "about 12,000 requests a second" and move on; writing 33,333.3 suggests a precision your assumptions do not have.
+
+  ### Peak factors
+
+  The **peak factor** is the busiest period's rate divided by the day's average. Systems fail at the peak, not on average, so you size for the peak. You can derive a factor from the share of the day's traffic that arrives in the busiest window:
+
+  ```text
+  peak factor = share of the day's traffic in the window × number of such windows in a day
+  ```
+
+  If 12.5% of a day's requests arrive in the busiest hour, the factor is 0.125 × 24 = 3. If half of them arrive in that hour, it is 12. For sharper spikes, use the busiest minute: 1% of the day in one minute is a factor of 0.01 × 1,440 = 14.4.
+
+  {{diagram:m01-l3-peaks}}
+
+  Typical factors, as starting assumptions to replace with your product's own measurements:
+
+  - **Evening peak (2–3×).** Many consumer apps in India peak in the evening, roughly 7 pm to 11 pm IST, when people are home and on their phones; check the product's own dashboards for the real shape.
+  - **Festival sale (5–10× in the first hour).** A Diwali sale that opens at midnight concentrates days of buying intent into minutes, and users refresh the moment it starts.
+  - **Match start (10× or more).** At the toss of a T20 final, millions of viewers join within a few minutes; sign-ins and video manifests spike long before the video bytes do.
+  - **Scheduled windows (100× and more).** SangamRail sells tickets for the fictional Bharat Rail in a Tatkal-style window that opens at 10:00. The course's preset assumes 15 lakh bookings a day but calibrates the 10:00 peak to India's public rail booking capacity of {{fact:rail-bookings-per-min}}, which is 2,500 a second, or 144 times that day's average.
+
+  Peaks you can predict (the 10:00 window, a sale's start, a match schedule) let you scale out before they arrive; autoscaling that reacts to load takes minutes, which is too slow for a spike that peaks in seconds. Module 8 designs for these windows.
+
+  ### Little's law: from rate to concurrency
+
+  Requests a second do not tell you how many requests are in progress at once, and that number sizes thread pools, connection pools and memory. **Little's law** connects them:
+
+  ```text
+  L = λ × W
+  L = average number of items inside the system
+  λ = average arrival rate (items a second)
+  W = average time each item spends inside (seconds, waiting included)
+  ```
+
+  It holds for any stable system, whatever the distribution of arrivals or service times, and for any boundary you draw: a server, a queue, a connection pool, a whole data centre. A service receiving 2,000 requests a second that each take 50 ms holds 2,000 × 0.05 = 100 requests in flight. If a dependency slows down so each request takes 2 seconds, the same traffic holds 4,000 in flight: a pool of 200 threads is exhausted, new requests queue, W grows further, and the service falls over even though the arrival rate never changed. Lesson 2.7 builds on this.
+
+  ### Worked example: UPI volumes at national scale
+
+  UPI, India's Unified Payments Interface, is a good calibration point because NPCI, the body that runs it, publishes monthly volumes. NPCI reported {{fact:upi-monthly-volume}}. November has 30 days:
+
+  ```text
+  24,715 million ÷ 30 days       ≈ 824 million transactions a day
+  824 million ÷ 86,400 s         ≈ 9,500 transactions a second on average
+  × peak factor 3 (assumption)   ≈ 28,600 a second at the daily peak
+  ```
+
+  NPCI's monthly statistics do not give an intraday peak, so the factor of 3 is the course's assumption; the program below prints the results for factors of 2, 3 and 5. Daily volumes are much flatter than hours: UPI's busiest day of 2026 so far, the day before Diwali, carried {{fact:upi-peak-day}}, only 18% above November's daily average. The sharp peaks come inside the day, which is why the factor is applied to the busiest hour, not the busiest day. Head maths gets close enough: 24.7 billion ÷ 30 ≈ 0.82 billion a day, ÷ 10⁵ ≈ 8,200 a second, 14% low and well inside a factor of two.
+
+  SangamPay, the course's fictional payments app, plans for a 10% share of the network: about 82 million payments a day, 950 a second on average and about 2,900 a second at peak. Little's law then sizes the service. If a payment takes 3 seconds from request to final status, mostly waiting for the fictional switch BharatSwitch and the payer's bank, about 2,900 × 3 ≈ 8,600 payments are in progress at once. If one slow bank holds 5% of payments for 30 seconds, that rises to about 12,400, 45% more, without a single extra payment arriving.
+
+  {{diagram:m01-l3-littles-law}}
+
+  These numbers change the design. Thousands of payments waiting on remote banks point to virtual threads or asynchronous I/O rather than one platform thread per payment, and to a time-out on every bank call. Each payment also writes several rows (the payment, two ledger entries, status changes), so the database sees several times 2,900 writes a second at peak, which is where module 4's partitioning starts. Explore the UPI-scale preset in the calculator:
+
+  {{widget:estimator preset=upi-2026-11}}
+
+  Lesson 1.4 continues with the storage, bandwidth, cache memory, servers and cost behind these rates.
+
+example:
+  intro: |
+    Two programs. The first reproduces the UPI example: from NPCI's monthly volume to an average and peak rate, SangamPay's 10% share and Little's law with and without a slow bank. The second measures the bottom of the latency ladder on the machine it runs on: dependent memory loads over working sets from 32 KB to 512 MB, and TCP round trips over the loopback interface. Its numbers vary between machines and runs, so the page compares only the shape of its output.
+  tabs:
+    - id: upi
+      label: UpiTraffic.java
+      lang: java
+      source: examples/m01/l3/upi-traffic/UpiTraffic.java
+      run: { cmd: "java UpiTraffic.java", compare: exact }
+    - id: ladder
+      label: LatencyLadder.java
+      lang: java
+      source: examples/m01/l3/latency-ladder/LatencyLadder.java
+      run: { cmd: "java LatencyLadder.java", compare: digits, timeout: 180 }
+      note: |
+        Needs about 600 MB of heap; on a laptop with less memory, run `java -Xmx1g LatencyLadder.java`. Close other programs first. The L3 cache is shared by every core, so on a busy machine other programs evict the 4 MB working set and that rung drifts towards main-memory latency.
+  after: |
+    The UPI program shows how little arithmetic an estimate needs: one division by 30, one by 86,400 and one multiplication, each of which you can say out loud. The last line is the one to remember: a slow dependency raises the concurrency a service must hold (by 45% here) without any change in traffic.
+
+    The ladder program makes the table real. Each load in the chase depends on the previous one, so the CPU cannot overlap them, and the time per load is the latency of wherever the data lives. The step from 4 MB to 512 MB is the step from cache to main memory, and main memory comes out roughly a hundred times slower than L1. Even the loopback round trip, which never leaves the machine, costs tens of microseconds, hundreds of times a memory read, because it passes through the kernel's network stack twice.
+
+tryit:
+  - id: t1
+    type: order
+    q: "Put these operations in order, fastest first."
+    items:
+      - "L1 cache reference"
+      - "Main memory (DRAM) reference"
+      - "Random 4 KB read from an NVMe SSD"
+      - "Round trip inside one cloud zone"
+      - "Round trip Mumbai to Hyderabad"
+      - "Round trip Mumbai to Frankfurt"
+    why: |
+      About 1 ns, 130 ns, 55 µs, 0.3 ms, 14 ms and 130 ms. The steps are uneven, from about 5 times to a few hundred times, and the whole list spans eight orders of magnitude, which is why designs keep the hot path near the top of the list and make as few trips down it per request as they can.
+  - id: t2
+    type: estimate
+    q: "SangamShows opens bookings for a blockbuster's first-day shows at noon. That day 4 million fans each make about 25 requests (seat maps, holds and payment pages), and half of the day's requests arrive in the hour after noon. Estimate the peak read QPS."
+    inputs: { dau: 4000000, readsPerUser: 25, peakFactor: 12 }
+    ask: peakReadQps
+    unit: requests a second
+    why: |
+      Requests a day: 4 million × 25 = 100 million. Average: 100 million ÷ 86,400 ≈ 1,160 a second. Half the day's traffic in one hour gives a peak factor of 0.5 × 24 = 12, so the peak is about 1,160 × 12 ≈ 13,900 a second. The default evening factor of 3 would have planned for a quarter of the real load.
+  - id: t3
+    type: number
+    q: "In the minute after the toss of the T20 final, 1.8 million viewers open SangamPlay. The join flow (session check, subscription check, video manifest) takes 4 seconds. How many join flows are in progress at once?"
+    answer: 120000
+    tolerance: { rel: 0.1 }
+    unit: join flows
+    why: |
+      Little's law: λ = 1.8 million ÷ 60 s = 30,000 joins a second, W = 4 s, so L = 30,000 × 4 = 120,000 join flows in progress. That is the concurrency the session and subscription services must hold at the toss, even though the video has not started.
+  - id: t4
+    type: single
+    task: predict
+    q: "Before you run LatencyLadder.java: about how many times slower is a dependent load from a 512 MB working set than from a 32 KB one?"
+    options:
+      - text: "About 2 times"
+        why: "That would mean main memory is almost as fast as the L1 cache. The gap is far larger."
+      - text: "About 10 times"
+        why: "Closer, but still an order of magnitude short of the measured gap."
+      - text: "About 100 times"
+        correct: true
+        why: "About 1.5 ns against about 155 ns. The recorded run prints a ratio of about 100; on most machines it lies between 50 and 150."
+      - text: "About 10,000 times"
+        why: "That is the gap between memory and a same-zone network round trip, not between two levels of memory."
+
+mistakes:
+  - mistake: Sizing for the average and forgetting the peak factor
+    fix: |
+      Systems fail at the peak. Say the factor out loud with its reason (an evening peak of 3, a sale's first hour of 8, a 10:00 window of more than 100) and size servers, pools and databases for the peak rate.
+  - mistake: Dividing by the wrong number of seconds
+    fix: |
+      A day is 86,400 seconds, an hour 3,600 and a month about 2.6 million. Write the unit next to every number ("million a day", "a second"), and check the result against a known anchor: 1 million a day is about 12 a second.
+  - mistake: One peak factor for every product
+    fix: |
+      A chat app's evening peak and a ticket window at 10:00 differ by a factor of 50. Derive the factor from the share of traffic in the busiest window, or ask the interviewer whether there is a scheduled event.
+  - mistake: Leaving network round trips out of a latency budget
+    fix: |
+      Count every hop on the request path: each call to a cache or database in the same zone costs a round trip of about a third of a millisecond, and each cross-region call costs tens of milliseconds to more than a hundred. A design that looks fast in boxes can be slow in round trips.
+  - mistake: Using only the service time as W in Little's law
+    fix: |
+      W is the whole time inside the boundary, waiting included. Under load, queueing time can exceed service time several times over, and that is exactly when pools run out.
+
+production: |
+  Real estimates are checked against measurements. Teams keep dashboards of requests a second at one-minute resolution, so the actual peak factor is known by day of week and by event, and capacity plans for a festival start from last year's peak multiplied by growth. Before a known event (a sale, a final, a launch) they run a load test at the planned peak and scale out in advance, because reactive autoscaling needs minutes to add capacity while the spike peaks in seconds.
+
+  Little's law is how pools get sized in practice. A service that makes 1,500 database queries a second at 4 ms each holds about 6 connections busy on average, so a pool of 20 per instance leaves headroom; if the queries slow to 40 ms, the same load needs 60, and the pool becomes the bottleneck before the database does. Watching in-flight requests and pool waits, not just CPU, catches that early.
+
+  Latency numbers drift with hardware and networks, so teams re-measure them: inter-region round trips from the cloud provider's dashboards or their own probes, storage latency from the database's metrics. Cross-region traffic also has a price: every byte sent between Mumbai and Frankfurt is billed, so a chatty cross-region design is slow and expensive at the same time.
+
+deeper: |
+  ### Why the peak needs more headroom than the average suggests
+
+  Within the busiest hour, arrivals are random. For random (Poisson) arrivals the count in a second varies by about the square root of the mean: at 30,000 requests a second that is ±173 (0.6%), but at 10 a second it is ±3 (32%). Small services therefore need more relative headroom than big ones, and per-second bursts matter more than the hourly average suggests.
+
+  ### Little's law and utilisation
+
+  Little's law says nothing about how W behaves as load rises. Queueing theory does: in the simplest single-server queue (M/M/1), the time in system is W = 1 ÷ (μ − λ), where μ is the rate the server can handle. At 50% utilisation W is twice the bare service time; at 90% it is ten times; at 99% a hundred times. That is why lesson 1.4 plans servers to run at about 60% of their capacity at peak, and why a small rise in traffic near saturation produces a large rise in latency.
+
+  ### Where the latency figures come from
+
+  CPU and memory latencies come from processor documentation and benchmarks such as the pointer chase in the worked example; storage latencies from drive datasheets (look for 4 KB random read latency at queue depth 1); network round trips from cloud providers' inter-region dashboards and public measurements. They change slowly for memory, faster for storage, and not at all for the speed of light. When an interviewer quotes a different number, use theirs: the method matters more than the exact figure.
+
+  ### Concurrency in streaming
+
+  For live video, Little's law gives concurrent viewers: viewers = arrival rate × average watch time. A match that adds 20,000 viewers a second for an hour with an average watch of two hours does not peak at 20,000 but at tens of millions, which is why streaming designs are sized on concurrency and bandwidth rather than on requests a second (lesson 7.4).
+
+interview:
+  answer: |
+    I start from daily active users and the actions each makes. Say 100 million users and 20 reads each: 2 billion reads a day. A day is 86,400 seconds, roughly 10⁵, so that's about 23,000 reads a second on average. Then I apply a peak factor: about 3 for an evening peak in India, more for a sale or a match start, so I'd plan for about 70,000 reads a second. I estimate writes separately, because they hit a different path. Finally I use Little's law to get concurrency: at 50 milliseconds a request, 70,000 a second means about 3,500 requests in flight.
+  followups:
+    - q: How did you choose the peak factor?
+      a: |
+        From the share of the day's traffic in the busiest window: factor = share × windows per day. If 12.5% arrives in the busiest hour, that's 3. Then I ask whether there's a scheduled event, a sale or a 10:00 booking window, because those can be 10 to 150 times the average and change the design, not just the server count.
+    - q: Which latency numbers do you keep in your head?
+      a: |
+        About 1 ns for L1, 100 to 200 ns for main memory, about 50 microseconds for a random NVMe read, a third of a millisecond for a round trip inside a zone, about 14 ms from Mumbai to Hyderabad and about 130 ms from Mumbai to Frankfurt. The last one tells me a request with a 100 ms budget can't make a synchronous cross-region call.
+
+recall:
+  line: "Requests a day ÷ 86,400 × peak factor gives peak QPS; L = λ × W gives concurrency; memory is 100–200 ns, a zone round trip 0.3 ms, Mumbai to Frankfurt about 130 ms."
+  cards:
+    - front: Average and peak QPS from daily volume?
+      back: Requests a day ÷ 86,400 (about 10⁵) gives the average; multiply by the peak factor for the peak.
+    - front: Little's law?
+      back: L = λ × W. Items in the system = arrival rate × average time each spends inside, waiting included.
+    - front: How do you derive a peak factor?
+      back: Share of the day's traffic in the busiest window × windows in a day. 12.5% in one hour × 24 = 3.
+    - front: Rough round trips inside a zone, Mumbai to Hyderabad, Mumbai to Frankfurt?
+      back: About 0.3 ms, 14 ms and 130 ms.
+
+quick:
+  - id: q1
+    type: single
+    q: For estimates, roughly how many seconds are there in a day?
+    options:
+      - text: "10⁴"
+        why: That is under three hours. An hour alone is 3,600 seconds.
+      - text: "10⁵"
+        correct: true
+        why: A day is 86,400 seconds. Rounding to 10⁵ is 14% off, fine for an estimate.
+      - text: "10⁶"
+        why: That is about 11.6 days.
+      - text: "3.6 × 10³"
+        why: That is one hour.
+  - id: q2
+    type: number
+    q: A service receives 3,000 requests a second and each spends 40 ms inside it. How many requests are in flight on average?
+    answer: 120
+    tolerance: { rel: 0.05 }
+    unit: requests
+    why: |
+      Little's law: L = λ × W = 3,000 × 0.04 = 120 requests in flight.
+  - id: q3
+    type: multi
+    q: Which of these are the right order of magnitude?
+    options:
+      - text: A main memory reference takes about 100 ns
+        correct: true
+        why: Roughly 100 times an L1 cache reference; 2026 servers measure 130 to 180 ns, the same order of magnitude.
+      - text: A round trip inside one cloud zone takes well under a millisecond
+        correct: true
+        why: About 300 microseconds, thousands of memory references.
+      - text: A Mumbai to Frankfurt round trip takes about 1 ms
+        why: It is about 130 ms. Light in fibre alone needs about 66 ms for that distance and back.
+      - text: An L1 cache reference takes about 1 ns
+        correct: true
+        why: A few CPU cycles.
+
+references:
+  - { title: "UPI product statistics", url: "https://www.npci.org.in/product/upi/product-statistics", publisher: "National Payments Corporation of India" }
+  - { title: "A proof for the queuing formula L = λW", url: "https://pubsonline.informs.org/doi/10.1287/opre.9.3.383", publisher: "Operations Research (INFORMS)" }
+  - { title: "Improving performance and reducing cost using Availability Zone affinity", url: "https://aws.amazon.com/blogs/architecture/improving-performance-and-reducing-cost-using-availability-zone-affinity/", publisher: "Amazon Web Services" }
+
+diagrams:
+  - id: m01-l3-ladder
+    kind: bars
+    title: The latency ladder (order of magnitude)
+    alt: >-
+      A logarithmic bar chart from fastest to slowest: an L1 cache reference about 1 ns, L2 about 4 ns, a main
+      memory reference about 130 ns, a random 4 KB NVMe read about 55 microseconds, an fsync on an NVMe drive with
+      power-loss protection about 0.1 ms, a round trip inside one cloud zone about 0.3 ms, a round trip between
+      zones about 1.5 ms, Mumbai to Hyderabad about 14 ms and Mumbai to Frankfurt about 130 ms.
+    caption: "Rounded values; the table above gives each sourced figure with its date. From an L1 hit to a Frankfurt round trip is eight orders of magnitude."
+    scale: log
+    unit: ns
+    bars:
+      - { label: "L1 cache reference", value: 1.35, display: "1 ns" }
+      - { label: "L2 cache reference", value: 4.3, display: "4 ns" }
+      - { label: "Main memory reference", value: 129, display: "≈ 130 ns" }
+      - { label: "NVMe random 4 KB read", value: 55000, display: "55 µs" }
+      - { label: "fsync, NVMe with PLP", value: 140000, display: "≈ 0.1 ms" }
+      - { label: "Round trip, one zone", value: 300000, display: "0.3 ms" }
+      - { label: "Round trip, two zones", value: 1500000, display: "1.5 ms" }
+      - { label: "Mumbai ↔ Hyderabad", value: 13500000, display: "14 ms" }
+      - { label: "Mumbai ↔ Frankfurt", value: 127700000, display: "128 ms", tone: hot }
+  - id: m01-l3-peaks
+    kind: bars
+    title: Peak factors by kind of event
+    alt: >-
+      A logarithmic bar chart of peak rate divided by the day's average: an evening peak about 3 times, a festival
+      sale's first hour about 8 times, the minutes after a T20 final's toss about 20 times, and a 10:00 Tatkal-style
+      booking window 144 times.
+    caption: "Course assumptions, except the 10:00 window, which is calibrated to public rail booking capacity (SangamRail preset)."
+    scale: log
+    unit: "×"
+    bars:
+      - { label: "Evening peak", value: 3, display: "3×" }
+      - { label: "Festival sale, first hour", value: 8, display: "8×" }
+      - { label: "T20 final, after the toss", value: 20, display: "20×" }
+      - { label: "Tatkal-style 10:00 window", value: 144, display: "144×", tone: hot }
+  - id: m01-l3-littles-law
+    kind: arch
+    title: Little's law at SangamPay's peak
+    alt: >-
+      Payers send about 2,900 payments a second to the SangamPay API, which waits for BharatSwitch and the banks.
+      Each payment spends about 3 seconds inside, so about 8,600 payments are in progress at once; if 5% wait
+      30 seconds for a slow bank, about 12,400 are.
+    caption: "L = λ × W. The arrival rate did not change; a slow bank alone raised the concurrency by 45%."
+    nodes:
+      - { id: payers, type: user, label: "Payers", sub: "λ ≈ 2,900 a second", at: [0, 0] }
+      - { id: api, type: service, label: "SangamPay API", sub: "W ≈ 3 s per payment", at: [1, 0] }
+      - { id: switch, type: external, label: "BharatSwitch", sub: "and the banks", at: [2, 0] }
+      - { id: inflight, type: note, label: "L ≈ 8,600 in flight", sub: "12,400 with a slow bank", at: [1, 1] }
+    edges:
+      - { from: payers, to: api, label: "2,900/s" }
+      - { from: api, to: switch, label: "wait for the debit" }
+      - { from: api, to: inflight, kind: data, tone: accent }

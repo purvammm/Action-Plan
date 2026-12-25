@@ -1,0 +1,402 @@
+id: m01-l4
+num: "1.4"
+kind: concept
+title: "Estimation II: storage, bandwidth, memory, servers and cost"
+minutes: 60
+label: Core
+prereqs: [m01-l3]
+topics: [estimation, cost]
+notesPrompt: "For a service you know, which input of its estimate are you least sure of, and which output would that input move most?"
+
+simple: |
+  Once you know the requests a second, a few multiplications give the rest: how many bytes you store over five years, how many bytes leave your servers each month, how much memory a cache needs, how many servers carry the peak, and roughly what it all costs in rupees. Each answer is only good to about a factor of two, so the skill is to give a range and then name the one number that decides the design.
+
+analogy:
+  text: |
+    Planning a family's Diwali gathering works the same way. From the guest count you work out the sweets, the rooms, the cooking gas and the budget. You round boldly ("about 40 people, so 10 kg of sweets"), you know which input could be badly wrong (how many cousins actually come), and you notice the one number that changes the plan: how many people stay overnight decides whether you book a hall.
+  limit: |
+    A family can buy more sweets on the day for the price of a trip to the shop, but a database that is too small or a cache that does not fit in memory can take weeks to fix, so a system's error bars deserve more care.
+
+how: |
+  ### From requests to resources
+
+  Lesson 1.3 turned SangamLink's scale line into rates: about 39 new links and 3,858 redirects a second on average, and 11,690 requests a second at the evening peak. This lesson turns rates and sizes into the five numbers that size a design: storage, bandwidth, cache memory, servers and cost. The arithmetic is the same as in the course's estimation calculator, so you can check every step in the widget at the end.
+
+  | Output | Formula |
+  |---|---|
+  | Stored bytes per write | payload × (1 + index overhead) × copies |
+  | Storage after year y | writes a day × 365 × stored bytes per write, added up year by year (with growth if any) |
+  | Egress (bytes a second) | read QPS × response size |
+  | Egress a month | egress × 86,400 × 30 |
+  | Cache | hot items × item size × overhead (or the quick rule below) |
+  | Servers | peak QPS ÷ (QPS per server × target utilisation), at least 2 |
+  | Monthly cost | servers + stored GB + egress GB + cache GB, each at a rough rupee price |
+
+  ### Object sizes
+
+  Every estimate rests on a size per object. Build it from the fields, then round up.
+
+  | Object | Size the course uses | Where the bytes go |
+  |---|---|---|
+  | SangamLink row | 500 B | a 7-character code, a URL of about 100 characters, owner, timestamps, row overhead |
+  | Chat message with metadata | 300 B | about 100 B of text, ids, timestamps, delivery state |
+  | JSON API response (one page of results) | 1–5 KB | before compression |
+  | UPI-style payment with ledger entries and status history | 2 KB | the payment, two ledger legs, several status rows |
+  | Food order with items and status history | 5 KB | |
+  | Photo | 2.5 MB stored, 200 KB per feed view | the original plus resized copies |
+  | 4-second video segment at 3 Mbit/s | 1.5 MB | 3 million bits × 4 s ÷ 8 |
+
+  A database row carries overhead of its own. PostgreSQL stores each row with a header of about 23 bytes, padded to 24, plus a 4-byte pointer in its page, and works in 8 KB pages ([PostgreSQL documentation](https://www.postgresql.org/docs/current/storage-page-layout.html)). The SQL tab of the worked example measures a real SangamLink table: with 105-byte URLs, a row takes 167 bytes and its two indexes another 67. The course's 500 bytes is generous on purpose, about twice the measured 234, which leaves room for long URLs and columns added later.
+
+  ### Replication and index overhead
+
+  The bytes you store are larger than the payload, for two reasons:
+
+  - **Indexes.** Each index keeps its key and a pointer for every row. The course's default adds 30%; the measured SangamLink table, with a primary key and one composite index, came to 40%, because an index whose keys arrive in random order splits its pages and leaves them partly empty. Tables with many indexes can double in size.
+  - **Copies.** A database usually keeps three copies (a primary and two replicas, often in three zones). Object stores use **erasure coding** instead: data is cut into pieces plus parity pieces, so it survives lost disks while storing about 1.2 to 1.5 times the data rather than 3 times.
+
+  {{diagram:m01-l4-bytes}}
+
+  For SangamLink, 500 B × 1.3 × 3 = 1,950 B per link. Backups are extra: a full copy plus daily changes, usually in a separate account, which the calculator leaves out.
+
+  ### Five-year storage
+
+  Storage accumulates: each year adds a year of writes. SangamLink stores 3.33 million links a day:
+
+  ```text
+  3.33 million a day × 365 × 1,950 B ≈ 2.37 TB a year
+  after five years                    ≈ 11.9 TB (all three copies)
+  with 20% more links each year       ≈ 17.7 TB, because year 5 alone adds 1.2⁴ ≈ 2.1 times year 1
+  ```
+
+  What 11.9 TB means for the design: about 4 TB per copy fits on one large server's NVMe drives, so a single primary with replicas works for the first years. The limits arrive in other places: restoring 4 TB from a backup at 500 MB/s takes over two hours, and the indexes stop fitting in memory. That is when lesson 1.7 considers splitting the table or moving old links to cheaper storage.
+
+  Look at every store, not just the main one. SangamLink's click log (lesson 1.2 keeps raw clicks for 90 days) receives 333 million events a day; at 100 bytes each, 90 days with indexes and three copies come to about 11.7 TB, as much as five years of links.
+
+  ### Bandwidth: ingress and egress
+
+  **Ingress** is data arriving (write QPS × request size); **egress** is data leaving (read QPS × response size). Networks are rated in bits, so multiply bytes by 8.
+
+  ```text
+  SangamLink egress = 3,858 reads a second × 500 B ≈ 1.93 MB/s ≈ 15.4 Mbit/s on average
+  at the peak (× 3)                                 ≈ 5.8 MB/s ≈ 46 Mbit/s
+  a month: 1.93 MB/s × 86,400 × 30 ≈ 5,000 GB
+  ```
+
+  For SangamLink, bandwidth is small: one ordinary server's network card carries it. Video is the opposite. The course's live-final preset is calibrated to {{fact:stream-peak-concurrency}}: at 3 Mbit/s each, that many viewers pull about 217 Tbit/s at the peak, and the whole design becomes a question of delivering bytes through CDNs. Egress also costs money: clouds bill data leaving to the internet per GB.
+
+  ### Cache working sets
+
+  A cache holds the hot part of the data. Two ways to size it:
+
+  - **The quick rule** (the calculator's default): keep 20% of a day's read bytes, with 1.5 times for keys and data structures. For SangamLink: 333 million reads × 500 B × 20% × 1.5 = **50 GB**.
+  - **The item rule**: count the distinct hot items. The quick rule counts a popular link once for every time it is read, so it overestimates when reads repeat. Assume 40 million distinct links are opened on a busy day and popularity follows a **Zipf** law, where the k-th most popular link gets a share proportional to 1 ÷ kˢ. With s = 1, the top 20% of links (8 million) receive 91% of the reads, so 8 million × 500 B × 1.5 = **6 GB**.
+
+  The skew s matters more than anything else in this estimate. In the worked example, caching the top 1% of links serves 38% of reads when s = 0.8, 75% when s = 1.0 and 96% when s = 1.2. In production you measure it: a cache's hit ratio against its size is one of the first graphs a team looks at. The hit ratio also sets the database's load: at 91% hits, about 1,030 of the 11,574 peak reads a second still reach PostgreSQL.
+
+  {{widget:estimator preset=m01-l4-link-items}}
+
+  ### Servers from per-server throughput
+
+  ```text
+  servers = max(2, ceil(peak QPS ÷ (QPS per server × target utilisation)))
+  SangamLink: 11,690 ÷ (1,000 × 0.6) = 19.5, so 20 servers
+  ```
+
+  **QPS per server** is an assumption until you measure it (module 3's lab does). Planning numbers to start from, all rough orders of magnitude:
+
+  | Component | Rough sustainable rate per node |
+  |---|---|
+  | Stateless API server (2 vCPU, JSON, one cache call) | about 1,000 requests a second (the calculator's default) |
+  | Valkey or Redis node, simple `GET` and `SET` | about 100,000 operations a second (more with pipelining and I/O threads) |
+  | PostgreSQL primary on NVMe, indexed reads from memory | about 10,000 to 50,000 queries a second |
+  | PostgreSQL primary, durable single-row writes | a few thousand to tens of thousands a second, depending on batching and group commit |
+
+  **Target utilisation** of 60% leaves room for bursts inside the peak hour, for deploys and for failures; near full utilisation, queueing delay climbs steeply (lesson 1.3). Ask what must survive a failure, too: 20 servers spread over three zones lose about 7 when a zone fails, and the remaining 13 would run at 90% of capacity. If a zone failure must not hurt latency, plan about 30.
+
+  ### A rough monthly cost in rupees
+
+  ```text
+  cost = servers × ₹ per server-month + stored GB × ₹ per GB-month
+       + egress GB × ₹ per GB + cache GB × ₹ per GB-month
+  ```
+
+  The calculator uses round December 2026 prices for one region (Mumbai, on-demand, meaning paid by the hour with no commitment, before discounts): about ₹7,000 a month for a 2 vCPU, 8 GB server, ₹2.2 per GB-month of object storage, ₹9.5 per GB of internet egress and ₹1,000 per GB-month of managed in-memory cache. The dated list prices checked in December 2026 are {{fact:price-server-month}} for a server, {{fact:price-storage-gb-month}} for storage, {{fact:price-egress-gb}} for egress and {{fact:price-cache-gb-month}} for cache. The round figures are within about 10% of them, except the cache, which the calculator prices about a third higher. Use them for orders of magnitude, not quotes.
+
+  {{diagram:m01-l4-cost}}
+
+  For SangamLink: 20 servers ₹1.4 lakh, storage (the first year's 2.37 TB) about ₹5,200, egress ₹47,500 and a 50 GB cache ₹50,000, about **₹2.43 lakh a month**. Sizing the cache by the item rule (6 GB) brings it to about ₹1.99 lakh. Two more ways to read the result: compute dominates the bill, and SangamLink serves about 10 billion redirects a month, so a redirect costs about ₹24 per million. Cost per request is how teams compare designs and track efficiency as traffic grows.
+
+  ### Rounding and error bars
+
+  Round every step to one or two significant figures and keep the powers of ten straight; precision you do not have only slows you down. Then put a range on the inputs you are least sure of. The worked example reruns SangamLink with rows of 300 to 800 bytes, 50 to 200 reads per write and a peak factor of 2 to 5:
+
+  | Output | Low | Estimate | High |
+  |---|---|---|---|
+  | Peak QPS | 3,900 | 11,700 | 38,800 |
+  | Storage after five years | 7.1 TB | 11.9 TB | 19 TB |
+  | Monthly cost | ₹0.81 lakh | ₹2.43 lakh | ₹7.75 lakh |
+
+  Say it that way: "about 12,000 requests a second at peak, somewhere between 4,000 and 40,000". The range does not weaken the estimate; it tells you the design must work across it, which a cache in front of a horizontally scalable redirect tier does. The course checks estimates against a **factor of two**: an answer between half and double the model value counts, both in the try-it tasks and in the M1 lab.
+
+  ### Naming the number that drives the design
+
+  End every estimate by saying which number decides the architecture. One way to find it is to double each input in turn and see what moves. For SangamLink's monthly cost: doubling the new links a month multiplies it by 1.97, the reads per write by 1.95, the peak factor by 1.55 and the row size by 1.42; doubling the copies barely moves it (1.02). The calculator reports the strongest of these as its "driver".
+
+  The cost driver and the design driver are related but not the same. For SangamLink, the design is driven by the **peak read rate at 100 reads per write over a small hot set**, so the read path, served from a cache, gets the deep dive; storage, bandwidth and writes fit on a handful of machines. Other products have other drivers:
+
+  | Product | The number that drives the design | What it decides |
+  |---|---|---|
+  | SangamLink | about 11,600 reads a second at peak, 100 per write | a cache-first read path |
+  | SangamPlay live final | about 217 Tbit/s of video egress at peak | CDN capacity and adaptive bitrate |
+  | SangamRide driver locations | 500,000 small writes a second | an in-memory store of the latest positions |
+  | SangamDrive | storage that grows by petabytes a year | object storage with erasure coding |
+
+  On the board, write each estimate next to the box it sizes. The interviewer then sees at a glance which component the numbers stress, and your deep dives have their reasons written beside them:
+
+  {{diagram:m01-l4-sized}}
+
+  {{widget:estimator preset=sangamlink}}
+
+  Lesson 1.5 takes the next eight minutes of the round: the API and the data model.
+
+example:
+  intro: |
+    Three tabs. `LinkEstimate.java` repeats the calculator's arithmetic for SangamLink, then doubles each input in turn and reruns the low and high ends of the uncertain inputs. `WorkingSet.java` sizes the cache from a Zipf popularity curve instead of the quick rule. `link_sizes.sql` creates the SangamLink table in PostgreSQL 19, fills it with 200,000 links and measures how many bytes the rows and indexes really take.
+  tabs:
+    - id: estimate
+      label: LinkEstimate.java
+      lang: java
+      source: examples/m01/l4/link-estimate/LinkEstimate.java
+      run: { cmd: "java LinkEstimate.java", compare: exact }
+    - id: working-set
+      label: WorkingSet.java
+      lang: java
+      source: examples/m01/l4/working-set/WorkingSet.java
+      run: { cmd: "java WorkingSet.java", compare: exact }
+    - id: row-size
+      label: link_sizes.sql
+      lang: sql
+      source: examples/m01/l4/row-size/link_sizes.sql
+      run: { cmd: "psql -X -q -f link_sizes.sql", needs: [postgres], compare: digits }
+      note: |
+        With the course's Docker Compose file running, use `docker compose exec -T postgres psql -U sangam -X -q < link_sizes.sql`. Sizes can differ by a few per cent between runs and versions.
+  after: |
+    The first program prints the same numbers as the calculator: 11,690 requests a second at peak, 11.9 TB after five years, 5,000 GB of egress a month, a 50 GB cache, 20 servers and about ₹2.43 lakh a month. Its doubling table shows that volume (links a month and reads per write) moves everything, while extra copies hardly change the bill. The error bars span about three times either way, which is normal for a two-minute estimate.
+
+    The second program shows why the quick cache rule is only a ceiling: 8 million hot links (6 GB) serve 91% of reads when s = 1, and the database then sees about 1,030 reads a second at peak. At s = 0.8 the same cache serves only 72%, so the skew is worth measuring before the cache is sized.
+
+    The SQL run grounds the size assumptions: 167 bytes of table and 67 of index per link, so 30% index overhead is slightly optimistic for this table and 500 bytes per row is safely generous.
+
+tryit:
+  - id: t1
+    type: estimate
+    q: "SangamAsk, SangamOne's assistant, answers 10 million questions a day. Each question with its answer, cited sources and feedback is stored as about 8 KB. With 30% index overhead, three copies and five years of retention, estimate the storage after five years."
+    inputs: { writesPerDay: 10000000, readsPerWrite: 2, writeSize: 8000 }
+    ask: storageTotal
+    unit: bytes
+    why: |
+      Stored bytes per answer: 8 KB × 1.3 × 3 = 31.2 KB. A day adds 10 million × 31.2 KB = 312 GB; a year about 114 TB; five years about **570 TB**. Storage is SangamAsk's largest line in the calculator: the first year's 114 TB alone costs about ₹2.5 lakh a month at ₹2.2 per GB-month, while two servers carry its 1,000 requests a second.
+  - id: t2
+    type: estimate
+    q: "The SangamPlay live final peaks at the public concurrency figure in the lesson, and every viewer streams 3 Mbit/s as 4-second segments of about 1.5 MB. Estimate the peak egress in bytes a second."
+    preset: live-final-stream
+    ask: peakEgressBps
+    unit: bytes a second
+    why: |
+      Each viewer pulls one 1.5 MB segment every 4 seconds, 375 KB a second. At the calibration peak of {{fact:stream-peak-concurrency}}, 72.5 million × 375 KB ≈ **27 TB a second**, about 217 Tbit/s. The calculator models it as 3,600 segment requests per viewer in a day with a peak factor of 6 and gets the same answer. At list egress prices a single match would cost hundreds of crores of rupees, which is why services at this scale buy bandwidth on negotiated CDN contracts and cache inside internet providers' networks.
+  - id: t3
+    type: match
+    q: "Match each product to the number that drives its design."
+    pairs:
+      - left: "SangamLink"
+        right: "Peak reads: about 11,600 a second at 100 reads per write"
+        why: "The read path decides everything; a cache serves most of it."
+      - left: "SangamPlay live final"
+        right: "Peak egress: about 217 Tbit/s"
+        why: "Delivering bytes through CDNs is the design."
+      - left: "SangamRide driver locations"
+        right: "Peak writes: 500,000 small updates a second"
+        why: "Only the latest position matters for matching, so it lives in memory."
+      - left: "SangamDrive"
+        right: "Storage growth: petabytes a year"
+        why: "Object storage with erasure coding keeps the copies affordable."
+    why: |
+      Different products are dominated by different resources, which is why the estimate comes before the design. Saying the driver out loud also tells the interviewer where your deep dives will go.
+  - id: t4
+    type: open
+    q: "Give the 30-second estimate summary for SangamAsk (10 million questions a day, 8 KB stored per answer) as you would say it in a round: the key numbers with a range, then the number that drives the design."
+    model: |
+      "Ten million questions a day is about 116 a second, call it 350 at the evening peak, so request handling is small: a few servers. Storage is the biggest line in the calculator: 8 KB per answer, with indexes and three copies, is about 31 KB, so 312 GB a day and roughly 570 TB over five years. If answers average 4 to 16 KB, that's 300 TB to 1.1 PB, so I'd keep recent answers in the database and move older ones to object storage. But the number that really drives this design isn't in that list: generating each answer runs a language model for a second or more, so the peak of about 350 questions a second sets how much model-serving capacity we need. I'd size that from tokens a second per GPU, measured, and treat it as the main cost."
+    checklist:
+      - "Gives the average and peak rate in one breath, rounded"
+      - "Gives five-year storage with a range for the least certain input"
+      - "Says what the storage number changes (tiering, object storage)"
+      - "Names a driver and says why it decides the design, even when the calculator does not model it"
+      - "Stays under about 30 seconds when spoken"
+
+mistakes:
+  - mistake: Storing the payload and forgetting indexes and copies
+    fix: |
+      500 bytes of row becomes 1,950 bytes on disk with 30% for indexes and three copies, almost four times as much. Write the multiplication out: payload × (1 + index overhead) × copies.
+  - mistake: Mixing up bits and bytes
+    fix: |
+      Network links and CDN contracts are quoted in bits a second, storage and responses in bytes. 1 Gbit/s is 125 MB/s. Write the unit on every bandwidth number and multiply by 8 when you switch.
+  - mistake: Sizing the cache from read volume when you know the distinct items
+    fix: |
+      20% of a day's read bytes counts a popular item once per read, so it can overestimate by five to ten times. When you know or can assume the number of distinct hot items, size from those, and say which skew you assumed.
+  - mistake: Planning servers to run at 100% at peak
+    fix: |
+      Leave headroom: plan for about 60% at the peak, and check what happens when a zone fails. A fleet that is exactly big enough at the peak has no room for a burst, a deploy or a failure.
+  - mistake: Giving one precise number instead of a range
+    fix: |
+      "11,690 QPS" sounds exact and is not. Say "about 12,000 at peak, between 4,000 and 40,000 depending on reads per write", then show that the design works across the range.
+  - mistake: Finishing without naming the driver
+    fix: |
+      Estimates exist to make decisions. End with one sentence: "The number that drives this design is X, so the deep dive goes to Y." Otherwise the interviewer hears arithmetic, not design.
+
+production: |
+  Estimates become **capacity plans**: a table of expected peak load, servers, storage growth and cost per month for the next quarters, reviewed against what the dashboards actually show. After launch, teams compare the plan with real numbers (the measured peak factor, the real row size, the real hit ratio) and update the inputs, not just the outputs.
+
+  Real bills differ from list prices. Committed-use and reserved pricing lower the server line; traffic between zones and regions is billed too; managed databases cost more per GB than raw storage; and backups, disaster-recovery copies and test environments can add as much as production. Observability is a common surprise: logging every SangamLink redirect at 200 bytes a line writes about 67 GB a day, more data than the links themselves, so teams sample access logs and keep raw logs for days, not years.
+
+  Cost per request (about ₹24 per million redirects for SangamLink) is how efficiency is tracked as traffic grows. If it rises, something is wasting resources: a cache hit ratio that fell, an index nobody uses, a chatty service calling another region. The DPDP and GDPR retention rules from lesson 1.2 also cut storage: deleting raw click data after 90 days is a legal duty and a saving at the same time.
+
+deeper: |
+  ### Growth compounds
+
+  With yearly growth g, five years of storage is year 1 × (1 + (1 + g) + (1 + g)² + (1 + g)³ + (1 + g)⁴). At 20% that multiplier is 7.44 instead of 5; at 50% it is 13.2. For a growing product, the last year dominates, so the question "how long do we keep data?" matters more each year.
+
+  ### Erasure coding in numbers
+
+  A scheme written as k + m cuts data into k pieces and adds m parity pieces; any k of the k + m pieces rebuild the data. Ten data pieces plus four parity pieces store 1.4 times the data and survive any four lost pieces, while three full copies store 3 times the data and survive two. The price is repair traffic and slower reads when pieces are missing, which is why hot, small objects often keep plain copies and large, cold objects use erasure coding.
+
+  ### Memory overhead inside a cache
+
+  The 1.5 multiplier covers keys and data structures. In Valkey or Redis each key carries tens of bytes of bookkeeping (the key string, an entry in the main hash table, the value's object header and an optional expiry), so caches of very small values can need two times their payload. In a Java process, each cached object adds a header of 12 to 16 bytes plus references, which is why large in-process caches store compact byte arrays instead of object graphs.
+
+  ### Bandwidth across distance
+
+  To keep a connection to Frankfurt busy, the sender must have a full round trip of data in flight: bandwidth × round trip. At 1 Gbit/s and 130 ms that is about 16 MB, far more than the default TCP window, which is one reason long-distance transfers are slower than the link speed suggests (lesson 2.2).
+
+interview:
+  answer: |
+    From the traffic numbers: 100 million links a month is about 3.3 million a day. Each row is about 500 bytes; with 30% for indexes and three copies, that's about 2 KB stored per link, so roughly 2.4 TB a year and 12 TB after five years. Redirects send about 2 MB a second, 5,000 GB a month, which is small. The cache holds the hot links: the top 8 million at about 750 bytes each is 6 GB. At peak, 11,700 requests a second need about 20 servers running at 60%. That's roughly ₹2 to 2.5 lakh a month. The number that drives the design is the read rate, so the cache matters most.
+  followups:
+    - q: How confident are you in those numbers?
+      a: |
+        Within about three times either way. The uncertain inputs are the reads per write and the row size; with 50 to 200 reads per write and rows of 300 to 800 bytes, the peak is 4,000 to 40,000 requests a second. A cache in front of a stateless redirect tier handles that whole range, so the design doesn't change, only the server count.
+    - q: What changes at ten times the links?
+      a: |
+        Storage grows to about 120 TB after five years, so the links table needs partitioning or old links move to cheaper storage. The peak reaches about 117,000 requests a second, about 200 servers, and a cache sized by hot items grows to about 60 GB, still a small cluster. The bill rises to about ₹20 to 24 lakh a month, mostly servers, so per-server efficiency becomes worth an engineer's time.
+
+recall:
+  line: "Stored = payload × (1 + index) × copies × writes; egress = read QPS × response size; cache = hot items × size × 1.5; servers = peak ÷ (QPS per server × 0.6); then give a range and name the driver."
+  cards:
+    - front: Stored bytes per SangamLink row (500 B, 30% indexes, 3 copies)?
+      back: 500 × 1.3 × 3 = 1,950 bytes.
+    - front: Turn an average of bytes a second into GB a month?
+      back: Multiply by 2.592 million seconds and divide by 10⁹. 1 MB/s is about 2,600 GB a month.
+    - front: Servers for a peak load?
+      back: ceil(peak QPS ÷ (QPS per server × 0.6)), at least 2. SangamLink, 11,690 ÷ 600, needs 20.
+    - front: Why can "cache 20% of a day's read bytes" overestimate?
+      back: It counts a popular item once per read. Sizing from distinct hot items (8 million links, 6 GB) is closer when reads repeat.
+
+quick:
+  - id: q1
+    type: number
+    q: How many bytes are stored per 500-byte row with 30% index overhead and three copies?
+    answer: 1950
+    tolerance: { rel: 0.02 }
+    unit: bytes
+    why: |
+      500 × 1.3 = 650 bytes per copy, × 3 copies = 1,950 bytes.
+  - id: q2
+    type: single
+    q: A service sends 1 MB a second on average. About how much data leaves it in a 30-day month?
+    options:
+      - text: About 26 GB
+        why: Off by a factor of 100. A month has about 2.6 million seconds.
+      - text: About 260 GB
+        why: Off by a factor of 10.
+      - text: About 2,600 GB
+        correct: true
+        why: 1 MB × 2,592,000 seconds ≈ 2,592 GB, about 2.6 TB.
+      - text: About 26,000 GB
+        why: Ten times too much; check the powers of ten.
+  - id: q3
+    type: single
+    q: You know that about 40 million distinct links are opened on a busy day and that popularity is strongly skewed. Which cache estimate is the better starting point?
+    options:
+      - text: 20% of a day's read bytes × 1.5, about 50 GB
+        why: A safe ceiling, but it counts each popular link once per read, so it overestimates when reads repeat.
+      - text: The top 20% of distinct links × item size × 1.5, about 6 GB
+        correct: true
+        why: It sizes the cache from the items that actually need to be in it; with Zipf skew s = 1 they serve about 91% of reads.
+      - text: Every link ever created
+        why: Five years of links is 6 billion rows; most are never opened again.
+      - text: 1 GB on each application server
+        why: A size with no reasoning behind it. Start from the hot set and the hit ratio you need.
+
+references:
+  - { title: "Database page layout", url: "https://www.postgresql.org/docs/current/storage-page-layout.html", publisher: "PostgreSQL Global Development Group" }
+  - { title: "Amazon EC2 On-Demand pricing", url: "https://aws.amazon.com/ec2/pricing/on-demand/", publisher: "Amazon Web Services" }
+  - { title: "Amazon S3 pricing", url: "https://aws.amazon.com/s3/pricing/", publisher: "Amazon Web Services" }
+
+presets:
+  - id: m01-l4-link-items
+    title: "SangamLink with the cache sized from distinct hot links"
+    note: "As the sangamlink preset, but the cache holds the 8 million most popular of the 40 million links opened on a busy day (the top 20%), at 500 bytes each with 1.5 times overhead."
+    inputs: { writesPerMonth: 100000000, readsPerWrite: 100, writeSize: 500, cacheRule: items, cacheItems: 8000000 }
+
+diagrams:
+  - id: m01-l4-sized
+    kind: arch
+    title: SangamLink with its estimates on the boxes
+    alt: >-
+      Phones send about 11,700 requests a second at peak through a load balancer (LB) to 20 redirect servers
+      running at 60%. The servers read Valkey, a 6 GB cache that answers about 91% of reads; about 1,030 reads a
+      second miss and go to PostgreSQL, which holds 11.9 TB after five years. Each redirect also sends a click
+      event to a log that receives 333 million events a day.
+    caption: "Peak rates and five-year storage. The read path carries the load; the database sees under a tenth of it once the cache is warm."
+    nodes:
+      - { id: phones, type: client, label: "Phones", at: [0, 0] }
+      - { id: lb, type: lb, label: "LB", at: [1, 0] }
+      - { id: svc, type: service, label: "Redirects", sub: "20 servers", at: [2, 0] }
+      - { id: cache, type: cache, label: "Valkey", sub: "6 GB", at: [3, 0] }
+      - { id: db, type: db, label: "PostgreSQL", sub: "11.9 TB", at: [3, 1] }
+      - { id: clicks, type: log, label: "Click log", sub: "333 M a day", at: [2, 1] }
+    edges:
+      - { from: phones, to: lb, label: "11,700/s" }
+      - { from: lb, to: svc }
+      - { from: svc, to: cache, label: "91% hits", tone: accent }
+      - { from: svc, to: db, label: "1,030/s" }
+      - { from: svc, to: clicks, kind: event, label: "clicks" }
+  - id: m01-l4-bytes
+    kind: bars
+    title: Bytes stored per SangamLink link
+    alt: >-
+      Three bars for one link: the 500-byte payload, 650 bytes with 30% for indexes, and 1,950 bytes once three
+      copies are kept. Stored size is almost four times the payload.
+    caption: "Payload × (1 + index overhead) × copies. The worked example measures 167 bytes of row and 67 of index on PostgreSQL 19."
+    scale: linear
+    unit: B
+    bars:
+      - { label: "Payload", value: 500, display: "500 B" }
+      - { label: "+ 30% for indexes", value: 650, display: "650 B" }
+      - { label: "× 3 copies", value: 1950, display: "1,950 B", tone: accent }
+  - id: m01-l4-cost
+    kind: bars
+    title: SangamLink's rough monthly cost
+    alt: >-
+      SangamLink's estimated monthly cost by line: 20 servers about 1.4 lakh rupees, a 50 GB cache 50,000 rupees,
+      5,000 GB of egress 47,500 rupees and the first year's storage about 5,200 rupees, about 2.43 lakh rupees in
+      total. Servers are more than half of the bill.
+    caption: "Round December 2026 prices for the Mumbai region, on-demand. With a 6 GB cache sized from hot links, the cache line falls to ₹6,000."
+    scale: linear
+    unit: "₹"
+    bars:
+      - { label: "Servers (20)", value: 140000, display: "₹1.4 lakh", tone: accent }
+      - { label: "Cache (50 GB)", value: 50000, display: "₹50,000" }
+      - { label: "Egress (5,000 GB)", value: 47500, display: "₹47,500" }
+      - { label: "Storage (2.37 TB)", value: 5220, display: "₹5,220" }

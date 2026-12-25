@@ -147,7 +147,7 @@ export const KNOWN = {
   mcHow: ['requirements', 'entities', 'diagrams', 'patterns', 'concurrency'],
   mcMeta: ['problem', 'dir', 'timebox'],
   conceptExample: ['intro', 'tabs', 'after'],
-  walkExample: ['sde2', 'senior'],
+  walkExample: ['sde2', 'senior', 'intro', 'tabs', 'after'],
   mcExample: ['intro', 'files', 'run', 'after'],
   tab: ['id', 'label', 'lang', 'source', 'code', 'run', 'commands', 'highlight', 'note', 'status', 'usedBy'],
   run: ['cmd', 'cwd', 'needs', 'compare', 'timeout', 'expectExit', 'file'],
@@ -714,6 +714,8 @@ function checkWalkthrough(ctx, id, file, d, tryit) {
   else {
     unknownFields(ctx, d.example, KNOWN.walkExample, { file, id, base: 'example', section: 'AUTHORING §4' });
     for (const k of ['sde2', 'senior']) if (!str(d.example[k])) E(`example.${k}`, `missing: the ${k === 'sde2' ? 'SDE-2 model answer' : 'senior additions'} (md)`);
+    // Optional runnable demonstrations: the same tab rules as a concept lesson's worked example (AUTHORING §4, §8).
+    if (d.example.tabs != null) checkExample(ctx, id, file, { intro: str(d.example.intro) ? d.example.intro : '-', after: str(d.example.after) ? d.example.after : '-', tabs: d.example.tabs });
   }
   if (Array.isArray(tryit) && tryit.length && !(isObj(tryit[0]) && tryit[0].type === 'design')) E('tryit[0]', 'the first Try it task of a walkthrough is type: design (the timed canvas round, AUTHORING §4)');
   if (d.continues != null) {

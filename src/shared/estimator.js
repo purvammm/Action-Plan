@@ -14,7 +14,7 @@
   const PRICE_PRESET = 'prices-2026-12';
   // Rough monthly prices in rupees (provisional, Mumbai region, on-demand). Keep equal to the prices-2026-12
   // preset in src/content/presets.yaml; tests/unit/estimator.test.mjs fails when they differ.
-  const BUILTIN_PRICES = Object.freeze({ serverMonth: 7000, storageGbMonth: 2.2, egressGb: 9.5, cacheGbMonth: 1000 });
+  const BUILTIN_PRICES = Object.freeze({ serverMonth: 7500, storageGbMonth: 2.3, egressGb: 10, cacheGbMonth: 730 });
   const PRICE_KEYS = ['serverMonth', 'storageGbMonth', 'egressGb', 'cacheGbMonth'];
 
   // Inputs (MODELS.md §2). `default: null` means "derived" (see the formulas) or "not used unless given".

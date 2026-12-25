@@ -1,0 +1,401 @@
+id: m01-l2
+num: "1.2"
+kind: concept
+title: Requirements and non-functional targets
+minutes: 60
+label: Core
+prereqs: [m01-l1]
+topics: [requirements, nfr, compliance]
+notesPrompt: "Write the requirements box for a system you work on today: features, non-goals and one number for each target."
+
+simple: |
+  Before you design anything, agree on two lists: what the system must do (its features), and how well it must do it (how often it may fail, how fast it must answer, what it may never lose, how up to date each screen must be, and where the data may be kept). The second list is written as numbers, and the numbers choose the design. A link shortener that may lose a click count is a different system from a wallet that may never lose a rupee.
+
+analogy:
+  text: |
+    Ordering a wedding cake from a Bengaluru bakery starts with the obvious brief: three tiers, eggless, chocolate. The details that decide how the bakery works come next: 300 guests, delivery to a hall in Whitefield by 6 pm on a Sunday, a 40-minute drive in traffic without the icing melting, and no nuts because a cousin is allergic. The flavour is the feature; the guest count, the deadline, the drive and the allergy are the targets, and they decide the oven schedule, the van and the box.
+  limit: |
+    A cake is one delivery that either arrives or does not, while a system's targets are percentages over millions of requests, such as "99.9% of redirects in under 100 ms", so some failures are part of the plan.
+
+how: |
+  ### Two kinds of requirement
+
+  **Functional requirements** say what the system does, written as actions on things: "create a short link", "redirect a short link", "show click counts". **Non-functional requirements** (NFRs) say how well it does them: availability, latency, durability, consistency, scale, security and compliance, and cost. In the first five minutes of a round you want three to five functional requirements, a short list of non-goals, and a number for every NFR that matters to this product. The rest of the round is judged against those numbers.
+
+  ### Scope and explicit non-goals
+
+  For SangamLink, the shortener SangamOne launches this week:
+
+  - **In scope:** create a short link for a long URL, with an optional custom alias and expiry date; redirect a short link to its URL; show the creator how many times each link was opened.
+  - **Out of scope (non-goals):** user accounts beyond an API key, editing a link's destination after creation, link-in-bio pages, real-time dashboards, QR codes.
+
+  Non-goals are not filler. Each one removes work and often a whole component. "No editing" makes every link immutable, so cached redirects never need invalidating and the cache can keep them for hours. Say the non-goals out loud, so the interviewer can object now rather than at minute 35.
+
+  ### Users and journeys
+
+  Name the people who use the system and walk through what each one does. A **journey** is one user's path through a feature, from their action to the result they see.
+
+  | User | Journey | What matters on this journey |
+  |---|---|---|
+  | Kavya in Pune, sharing a SangamEats offer | pastes a URL, gets `s.sangam.example/aZ3k9` in under a second, shares it in a chat | the link is never lost and works the moment she shares it |
+  | Arjun in Bengaluru, on 4G | taps the link and lands on the offer | the redirect is fast and almost never fails |
+  | The campaign team | checks clicks the next morning | counts are complete, but they may arrive a minute late |
+  | A spammer | creates thousands of links to phishing pages | the system notices and blocks them |
+
+  The last row is a user you design against. Each row gets its own targets: the redirect journey is the hot path, creation must be durable, and analytics may lag. Journeys also reveal the next number.
+
+  ### Read-to-write ratio
+
+  The **read-to-write ratio** is how many reads the system serves for each write. It tells you where the load is, and therefore which half of the design deserves the effort.
+
+  | Product | Reads per write | What it pushes you towards |
+  |---|---|---|
+  | SangamLink | about 100 (each link is opened about 100 times) | caching, read replicas (read-only copies of the database), a CDN (servers close to users that answer for you) in front of redirects |
+  | SangamChat messages | about 1.5 (60 reads and 40 sends per user a day) | a partitioned message store; delivery to each recipient's inbox |
+  | SangamRide driver locations | about 0.07 (17 billion updates and 1.2 billion nearby-driver queries a day) | an in-memory store of the latest location; history written in batches |
+  | SangamPay payments | about 3 (status checks and history) | durable, strongly consistent writes; correctness matters more than the ratio |
+
+  Read-heavy systems get caches and copies. Write-heavy systems get partitioning, append-only logs and batching. Lesson 1.3 turns these ratios into requests a second.
+
+  ### Availability in nines
+
+  **Availability** is the share of time, or of requests, in which the service works correctly. It is quoted in "nines": 99.9% is three nines. The number only means something once you turn it into downtime:
+
+  {{diagram:m01-l2-nines}}
+
+  | Target | Downtime allowed in a 30-day month | In a year |
+  |---|---|---|
+  | 99% | 7 h 12 min | 3 days 15 h 36 min |
+  | 99.9% | 43 min 12 s | 8 h 45 min 36 s |
+  | 99.95% | 21 min 36 s | 4 h 22 min 48 s |
+  | 99.99% | 4 min 19 s | 52 min 34 s |
+  | 99.999% | 26 s | 5 min 15 s |
+
+  The allowed failure, 1 minus the target, is the **error budget**. Teams usually measure it in requests rather than minutes: at 99.9%, one request in a thousand may fail over the month. Every extra nine changes how you build and run the system. At 99.9% an engineer can be paged, log in and fail a database over by hand within the budget. At 99.99% the whole month allows 4 minutes 19 seconds, less than the time it takes to answer a page, so failover must be automatic, deploys must roll out gradually and every tier must survive losing a zone (one of the separate data centres that make up a cloud region).
+
+  Two rules from probability shape these numbers. Components that a request needs **in series** multiply their availabilities, so a chain is weaker than its weakest link: 99.99% × 99.95% × 99.9% is about 99.84%. Components **in parallel**, where either one can serve the request, add nines, but only when their failures are independent: two copies that share a power supply or a bad deploy fail together. The worked example computes both for SangamLink.
+
+  Set availability per journey, not per system. For SangamLink: redirects at 99.99%, because a broken link breaks every campaign and every printed QR code that points at it; creation at 99.9%; the analytics page at 99.5%.
+
+  ### Latency targets: p50 and p99
+
+  Latency is the time from request to response. Quote it as **percentiles**: the p50 (the median) is the time half of the requests beat; the p99 is the time 99 requests in 100 beat. Averages hide the slow requests. In the worked example below, 200,000 simulated calls have a mean of 17.7 ms and a p50 of 12.2 ms, yet one call in a hundred takes more than 262 ms.
+
+  The **tail** (the slowest few per cent) matters more than it seems, because one screen makes many calls. If a page waits for 10 backend calls in parallel, and each is slower than its p99 one time in a hundred, then 1 − 0.99¹⁰, about 9.6%, of page loads include at least one slow call. With 50 calls, the page's median is slower than one backend's p99.
+
+  A useful latency target names the percentile, the load and where it is measured: "redirect p50 under 20 ms and p99 under 100 ms at 11,700 requests a second, measured at the load balancer" (the component that spreads requests across servers). The user on a phone also pays the network: a round trip from Bengaluru to a Mumbai data centre adds tens of milliseconds, and from Amsterdam it adds more than 100 (lesson 1.3).
+
+  ### Durability
+
+  **Durability** is the promise that data, once you have acknowledged it, is not lost. It is not availability: a service can be down without losing anything, or up while silently dropping writes. State durability per kind of data:
+
+  - SangamLink **links**: never lost after the API answers `201 Created`, so the write is committed to disk and copied to a second zone before the answer goes back.
+  - SangamLink **click events**: losing a few seconds of clicks in a crash is acceptable, so they can be buffered and written in the background.
+  - SangamPay **ledger entries**: never lost, not even the last second before a crash.
+
+  Object stores state durability as nines over a year. Amazon S3 Standard, for example, is designed for 99.999999999% (eleven nines) annual durability of objects, by storing them across at least three zones (AWS S3 user guide, checked 25 December 2026). With ten million objects, eleven nines means expecting to lose one object every 10,000 years on average. Copies do not protect against mistakes: a bad script that deletes rows deletes them on every replica, which is why backups and point-in-time recovery stay in the design.
+
+  ### Consistency per feature
+
+  **Consistency**, in this lesson's informal sense, is what a reader can see after a write. Module 5 defines the models precisely; for requirements, three are enough:
+
+  - **Strong:** every read sees the latest write.
+  - **Read-your-writes:** the person who wrote sees their own change at once; others may see it a little later.
+  - **Eventual:** readers may see old values for a while, and all copies converge once writes stop.
+
+  | Feature | What a user must see | Model | What it costs in the design |
+  |---|---|---|---|
+  | Arjun's SangamPay wallet balance before a debit | never money that is not there | strong | one owner of each balance, transactions, idempotency keys |
+  | Kavya opening the link she just created | her link works at once | read-your-writes | her first reads go to the primary database or a cache filled on write |
+  | The like count on a SangamOne Social post | roughly right | eventual | counters in memory, written to the database every few seconds |
+  | SangamLink click counts | complete by the next morning | eventual, within a minute | click events through a log, counted in batches |
+
+  The question that sorts features into rows is: "What is the worst thing that happens if a user sees an old value for five seconds?" For a like count, nothing. For a wallet, a double spend.
+
+  ### Compliance: where data may live
+
+  Laws decide which regions may hold which data, how long you keep it and how fast you report a breach. They change the architecture, so ask about them in the first five minutes. Three matter for SangamOne (a design summary as of December 2026, not legal advice):
+
+  - **India's Digital Personal Data Protection (DPDP) Act, 2023** and the **DPDP Rules, 2025**, notified on 13 November 2025 with an 18-month phased timeline ([PIB, 14 November 2025](https://www.pib.gov.in/PressReleasePage.aspx?PRID=2190014)). Most duties for companies apply from {{fact:rule-dpdp-obligations-start}}. The duties that reach the design: a clear notice and consent for each purpose; security safeguards such as encryption and access control, with personal data, traffic data and processing logs kept for at least a year; telling affected users and the Data Protection Board about a breach without delay, followed by a detailed report to the Board within {{fact:rule-dpdp-breach-report}}; erasing data when its purpose is served (large e-commerce, social-media and gaming platforms must erase an inactive user's data after three years, with 48 hours' warning); and resolving access, correction and erasure requests within 90 days. Large platforms designated Significant Data Fiduciaries carry extra duties, including yearly audits and keeping in India any personal data the government specifies.
+  - **RBI's directive on storage of payment system data** (6 April 2018). The entire payment data, meaning the full end-to-end transaction details, must be stored only in systems in India ([RBI notification](https://www.rbi.org.in/scripts/notificationUser.aspx?Id=11244)). RBI's 2019 FAQs allow processing abroad if the data is deleted there and brought back within one business day or 24 hours, whichever is earlier.
+  - **The EU's General Data Protection Regulation (GDPR)**, which covers the personal data of people in the EU, such as Lena in Amsterdam ([EUR-Lex](https://eur-lex.europa.eu/eli/reg/2016/679/oj)). It requires data minimisation, a right to erasure, breach notification to the regulator within 72 hours where feasible, and safeguards for transfers outside the European Economic Area. India has no EU adequacy decision ([European Commission](https://commission.europa.eu/law/law-topic/data-protection/international-dimension-data-protection/adequacy-decisions_en)), so even a support engineer in Bengaluru viewing Lena's profile counts as a transfer that needs standard contractual clauses.
+
+  {{diagram:m01-l2-residency}}
+
+  For SangamOne this gives three design rules: SangamPay's primary region (Mumbai) and disaster-recovery region (Hyderabad) are both in India, and no copy of payment data, including logs and analytics extracts, goes to Frankfurt; EU users' personal data lives in Frankfurt; and every personal-data field has a deletion path that reaches caches, search indexes and backups. Even SangamLink is in scope: its click logs hold IP addresses, which are personal data, so raw clicks are kept for 90 days and only aggregates after that.
+
+  ### The questions that change a design
+
+  Ask questions whose answers change what you will build, and state an assumption when the interviewer leaves something open. "What colour is the button?" changes nothing; these do:
+
+  | Question | If the answer is… | …the design changes like this |
+  |---|---|---|
+  | How many users, and is there a known spike (a sale, a match start, a 10:00 booking window)? | a sharp, scheduled spike | pre-scale before it, queue requests or add a waiting room |
+  | How many reads per write? | 100 or more | cache and replicate the read path |
+  | May a user see stale data, and for how long? | never, for this feature | one owner per record, synchronous writes |
+  | What may we lose in a crash? | nothing | synchronous replication to a second zone before acknowledging |
+  | How fast, at which percentile, measured where? | p99 under 100 ms at the server | an in-memory read path, no cross-region calls |
+  | Where are the users? | India and the EU | an EU region for EU personal data |
+  | Is it personal data or payment data? | payment data | Indian regions only, for every copy |
+  | Do clients retry? | yes, as every phone app does | idempotency keys on every write, so the server recognises a retry and does not repeat the work |
+  | How long do we keep data? | five years | storage grows each year; deletion and archive jobs |
+
+  ### Writing it down
+
+  On the board, the result of these five minutes fits in a box like this one:
+
+  ```text
+  SangamLink requirements
+  Functional   create (alias, expiry) · redirect · click counts for the creator
+  Out of scope accounts beyond API keys, editing links, real-time dashboards, QR codes
+  Scale        100 million new links a month, about 100 redirects per link (100:1)
+  Availability redirect 99.99% (4 min 19 s a month) · create 99.9% · analytics 99.5%
+  Latency      redirect p50 < 20 ms, p99 < 100 ms at the load balancer · create p99 < 300 ms
+  Durability   a link is never lost after 201 Created · clicks may lose seconds
+  Consistency  the creator's link works at once (read-your-writes) · counts lag up to 1 min
+  Compliance   click logs hold IP addresses: raw clicks 90 days, then aggregates only
+  ```
+
+  Every line will be used: the scale line becomes requests a second in {{lesson:m01-l3}}, the durability line chooses how the database commits, and the latency line limits how many network hops a redirect may take.
+
+example:
+  intro: |
+    Two small programs make the targets concrete. The first turns nines into downtime and shows what chaining components does to SangamLink's redirect path. The second simulates 200,000 backend calls with a slow tail (seeded, so it prints the same numbers every run), then shows what happens to that tail when one page waits for several calls in parallel.
+  tabs:
+    - id: nines
+      label: Nines.java
+      lang: java
+      source: examples/m01/l2/nines/Nines.java
+      run: { cmd: "java Nines.java", compare: exact }
+    - id: tail
+      label: Tail.java
+      lang: java
+      source: examples/m01/l2/tail/Tail.java
+      run: { cmd: "java Tail.java", compare: exact }
+  after: |
+    In the first program, three good components in series give 99.84%, more than an hour of downtime a month and far from the 99.99% redirect target. A fallback to PostgreSQL when Valkey fails brings the path to 99.94%, but only if the two never fail for the same reason. To promise 99.99% end to end with two tiers in series, each needs 99.995%, about 2 minutes of downtime a month. A single 10-minute outage uses 231% of the 99.99% monthly budget.
+
+    In the second, the mean (17.7 ms) sits between the p50 (12.2 ms) and the p99 (262.6 ms) and describes no real request. The fan-out table is the reason p99 targets exist: with 10 parallel calls, 9.9% of pages wait for at least one call slower than the backend's p99 (theory says 9.6%), and with 50 calls the page's median, 217 ms, is already in the tail.
+
+tryit:
+  - id: t1
+    type: number
+    q: "SangamPay sets a 99.95% monthly availability target for its payment API. How many minutes of downtime does that allow in a 30-day month?"
+    answer: 21.6
+    tolerance: { rel: 0.05 }
+    unit: minutes
+    why: |
+      A 30-day month has 30 × 24 × 60 = 43,200 minutes. The error budget is 1 − 0.9995 = 0.0005, and 0.0005 × 43,200 = 21.6 minutes, which is 21 minutes 36 seconds.
+  - id: t2
+    type: match
+    q: "Match each requirement to the design decision it forces."
+    pairs:
+      - left: "Redirects at 99.99%"
+        right: "Automatic failover across zones, with no human in the loop"
+        why: "4 minutes 19 seconds a month is less time than answering a page."
+      - left: "About 100 reads per write"
+        right: "A cache in front of the database"
+        why: "Most requests are reads of a small set of hot keys."
+      - left: "Payment data must stay in India"
+        right: "Primary and disaster-recovery regions both in India"
+        why: "Every copy counts, including backups, logs and analytics extracts."
+      - left: "Click counts may lag by a minute"
+        right: "Click events written asynchronously to a log"
+        why: "The redirect does not wait for analytics, so it stays fast."
+      - left: "Phone clients retry when a request times out"
+        right: "An idempotency key on every create request"
+        why: "A retried create must not make a second link or a second payment."
+    why: |
+      This is the link interviewers listen for: a requirement with a number, followed straight away by the mechanism it forces. A requirement that changes nothing in the design is not worth the time it takes to say.
+  - id: t3
+    type: single
+    task: predict
+    q: "Before you run Tail.java: a page waits for 10 backend calls in parallel, and each call is slower than its p99 one time in a hundred. About what share of page loads includes at least one such slow call?"
+    options:
+      - text: "About 1%"
+        why: "That is the share for one call. With 10 calls there are 10 chances to hit the tail."
+      - text: "About 10%"
+        correct: true
+        why: "1 − 0.99¹⁰ ≈ 9.6%; the simulation prints 9.9%. Fan-out turns a 1-in-100 tail into a 1-in-10 experience."
+      - text: "About 50%"
+        why: "That needs about 69 parallel calls (0.99⁶⁹ ≈ 0.5). With 50 calls the program prints 40.7%."
+      - text: "About 99%"
+        why: "Far too high. Each call is fast 99% of the time; only the chance that one of ten is slow adds up."
+  - id: t4
+    type: open
+    q: "Write the requirements box for SangamPay's \"send money to a contact\" feature (Arjun pays Farhan ₹1,249.50). Use the same lines as the SangamLink box: functional, out of scope, scale, availability, latency, durability, consistency and compliance."
+    model: |
+      ```text
+      SangamPay: send money to a contact
+      Functional   pay a contact or UPI ID · see the payment's status · history · request money
+      Out of scope merchant QR payments, credit lines, international transfers
+      Scale        10% of UPI volume: about 82 million payments a day (lesson 1.3), festival peaks
+      Availability pay API 99.95% (21 min 36 s a month) · history 99.9%
+      Latency      final status p99 under 5 s end to end (banks included) · API p99 under 300 ms
+      Durability   no acknowledged payment or ledger entry is ever lost (RPO 0): synchronous copy to a second zone
+      Consistency  balance strong, never negative · status read-your-writes · history may lag seconds
+      Compliance   RBI: every copy of payment data in India (Mumbai + Hyderabad) · DPDP: phone numbers and contacts are personal data, with consent, deletion paths and access logs
+      Questions    do clients retry? (yes: idempotency keys) · what if a bank never answers? (pending status, then status checks)
+      ```
+      The two lines that change the design most are durability (synchronous replication before the app shows "Paid") and compliance (no Frankfurt copy, even for Lena's EU team).
+    checklist:
+      - "Features and at least two explicit non-goals"
+      - "A scale line with a number, not just \"large\""
+      - "Availability as nines and as minutes a month"
+      - "Latency as percentiles, with where it is measured"
+      - "Durability that rules out losing an acknowledged payment"
+      - "Consistency per feature: balance, status and history differ"
+      - "RBI payment-data localisation and DPDP duties named"
+
+mistakes:
+  - mistake: Writing "highly available, low latency and scalable" instead of numbers
+    fix: |
+      Adjectives cannot be checked and every system claims them. Write "redirects at 99.99% (4 minutes a month), p99 under 100 ms at 11,700 requests a second". A number tells the interviewer you know what the design must survive.
+  - mistake: One availability target for the whole system
+    fix: |
+      Journeys differ. SangamLink's redirect needs 99.99%; its analytics page can live with 99.5%. One number for everything either overbuilds the cheap parts or underbuilds the critical one.
+  - mistake: Quoting average latency
+    fix: |
+      The mean hides the tail that users feel, and fan-out multiplies it. Give the p50 and the p99 (the p99.9 for pages with many calls), the load they hold at, and where they are measured.
+  - mistake: Treating durability and availability as the same thing
+    fix: |
+      Availability is whether the service answers; durability is whether acknowledged data survives. A cache can be highly available and not durable at all. Say both, per kind of data.
+  - mistake: Leaving compliance to the end
+    fix: |
+      Data location changes regions, replication and even which team may debug production. Ask in the first five minutes whether the data is personal or payment data and where the users are.
+  - mistake: Asking questions whose answers change nothing
+    fix: |
+      Every question should move a decision: the spike, the ratio, the staleness allowed, what may be lost, the users' locations, the kind of data. For the rest, state an assumption and move on.
+
+production: |
+  At work, targets become **service-level objectives** (SLOs) with an owner, a measurement and a window: "99.99% of redirect requests in the last 28 days returned a 3xx in under 100 ms, measured at the load balancer". The **error budget** (here 0.01% of requests) is spent on deploys, experiments and incidents. A common policy is that when the budget for the window is used up, risky releases stop until reliability work brings the service back inside its objective. External promises with penalties, **service-level agreements** (SLAs), are set looser than the internal SLO, so the team notices trouble before customers can claim credits.
+
+  Percentiles are measured with histograms, not averages of averages. You cannot average the p99s of 20 servers to get the fleet's p99; you merge their histograms and read the percentile from the merged one. Latency targets are enforced with time-outs and load shedding, so a slow dependency cannot drag the p99 of everything above it.
+
+  Compliance work shows up as engineering tasks: an inventory of every field that holds personal data, a consent record per purpose, deletion jobs that also reach caches, search indexes and analytics copies, access logs kept for a year, and a breach runbook that can produce the facts within 72 hours. With most DPDP duties applying from about May 2027, Indian teams are building these now. Payment teams also check every new tool (log shipping, error tracking, analytics) for where it stores data, because a convenient service hosted abroad can break the RBI directive.
+
+deeper: |
+  ### Time-based and request-based availability
+
+  "99.99% of minutes" and "99.99% of requests" differ. A 3 am outage costs many minutes but few requests; a 30-second outage at the 8 pm peak costs few minutes but many requests. Request-based SLOs track user pain better, which is why most teams use them. Partial failures count too: a redirect that returns the wrong page is a failure even with a 200 status, so an SLO definition says what "good" means, not just "did it answer".
+
+  ### Durability arithmetic and correlated failures
+
+  If a disk fails independently with probability p over the time it takes to replace it, three copies lose data only if all three fail in that window, roughly p³. Real failures are correlated: disks from one batch, one rack's power supply, one bad deploy, one operator's command. That is why copies go to separate zones, why deploys roll out gradually, and why backups live in a separate account with their own deletion protection. Eleven nines of hardware durability does nothing against `DELETE FROM links;`.
+
+  ### Tail latency at scale
+
+  Fan-out turns rare events into common ones, so large services treat the tail as a design input. Techniques you will meet later: setting the time-outs of calls from latency budgets, sending a second copy of a slow request after the p95 (a "hedged" request), keeping garbage-collection pauses short, and never letting a background job share a thread pool with the request path (modules 2 and 6).
+
+  ### GDPR transfers and DPDP cross-border rules
+
+  Under GDPR, personal data may leave the EEA under an adequacy decision, appropriate safeguards (most often the Commission's standard contractual clauses, plus an assessment of the destination's laws), or narrow exceptions. Under the DPDP Act, transfers abroad are allowed except to countries the government restricts, while sector rules such as RBI's directive can be stricter. In an interview, one sentence is enough: "EU personal data stays in Frankfurt; anything that leaves is pseudonymised and covered by standard contractual clauses; payment data never leaves India."
+
+interview:
+  answer: |
+    I split requirements into what the system does and how well it must do it. For what it does, I list three to five features and say what's out of scope. For how well, I put a number on each user journey: availability in nines, which I turn into minutes of downtime a month; p50 and p99 latency at a stated load; what we may lose in a crash; and how stale each screen may be. A wallet balance must be strongly consistent, while a like count can lag. I also ask where the users are and whether it's personal or payment data, because DPDP, RBI localisation and GDPR decide which regions may hold it.
+  followups:
+    - q: Why do you give p99 rather than the average?
+      a: |
+        Because the average describes no real request and hides the slow tail users feel. Fan-out makes the tail common: a page that waits for 10 parallel calls hits at least one backend p99 on about 9.6% of loads. So I set a p99, at a stated load, measured at a stated point.
+    - q: What does 99.99% availability force you to build?
+      a: |
+        Four minutes and nineteen seconds of downtime a month, which is less than the time to answer a page. So failover must be automatic, every tier must survive losing a zone, deploys roll out gradually with automatic rollback, and serial dependencies each need better than 99.99%, because availabilities in series multiply.
+
+recall:
+  line: "Features and non-goals first, then a number per journey: nines as minutes a month, p50 and p99 at a load, what may be lost, how stale, and where the data may live."
+  cards:
+    - front: Downtime a month at 99.9%, 99.99% and 99.999%?
+      back: About 43 minutes, 4 minutes 19 seconds and 26 seconds (30-day month).
+    - front: Availability of two components in series at 99.9% and 99.95%?
+      back: Multiply them, about 99.85%. A chain is weaker than its weakest link.
+    - front: What does RBI's 2018 directive require of payment data?
+      back: The entire end-to-end payment data is stored only in India; data processed abroad is deleted there and brought back within one business day or 24 hours.
+    - front: Share of page loads that hit a backend p99 when each page makes 10 parallel calls?
+      back: 1 − 0.99¹⁰, about 9.6%.
+
+quick:
+  - id: q1
+    type: single
+    q: About how much downtime does 99.99% availability allow in a 30-day month?
+    options:
+      - text: About 43 minutes
+        why: That is 99.9%.
+      - text: About 4 minutes
+        correct: true
+        why: 0.0001 × 43,200 minutes = 4.32 minutes, which is 4 minutes 19 seconds.
+      - text: About 26 seconds
+        why: That is 99.999%.
+      - text: About 7 hours
+        why: That is 99%.
+  - id: q2
+    type: multi
+    q: Which design rules follow from RBI's directive on storing payment system data, for SangamPay?
+    options:
+      - text: Store the full end-to-end transaction data only in systems in India
+        correct: true
+        why: That is the directive's core requirement (6 April 2018).
+      - text: If anything is processed abroad, delete it there and bring it back within one business day or 24 hours, whichever is earlier
+        correct: true
+        why: RBI's 2019 FAQs allow processing abroad on this condition.
+      - text: Keep the disaster-recovery copy in Frankfurt, next to Lena's EU data
+        why: A disaster-recovery copy is still stored payment data, so it must be in India; SangamOne uses Hyderabad.
+      - text: Treat logs and analytics extracts that contain transaction details as payment data
+        correct: true
+        why: The directive covers the full transaction details wherever they are copied, so the safe design keeps every copy in India.
+  - id: q3
+    type: text
+    q: Which percentile is the time that half of all requests beat?
+    accept: ["p50", "median", "the median", "50th percentile", "the 50th percentile", "p 50"]
+    why: |
+      The p50, or median. Half of the requests are faster and half slower. It describes the typical request; the p99 describes the slow ones.
+
+references:
+  - { title: "Site Reliability Engineering: Service Level Objectives", url: "https://sre.google/sre-book/service-level-objectives/", publisher: "Google" }
+  - { title: "Storage of Payment System Data (RBI/2017-18/153)", url: "https://www.rbi.org.in/scripts/notificationUser.aspx?Id=11244", publisher: "Reserve Bank of India" }
+  - { title: "Government notifies DPDP Rules to empower citizens and protect privacy", url: "https://www.pib.gov.in/PressReleasePage.aspx?PRID=2190014", publisher: "Press Information Bureau, Government of India" }
+
+diagrams:
+  - id: m01-l2-nines
+    kind: bars
+    title: Downtime allowed in a 30-day month
+    alt: >-
+      A logarithmic bar chart of the downtime each availability target allows in a 30-day month: 99% allows
+      7 hours 12 minutes, 99.9% allows 43 minutes, 99.95% about 22 minutes, 99.99% about 4 minutes and 99.999%
+      26 seconds. Each extra nine divides the budget by ten.
+    caption: "Each extra nine divides the budget by ten. SangamLink's redirect target, 99.99%, leaves less than the time it takes to answer a page."
+    scale: log
+    unit: min
+    bars:
+      - { label: "99%", value: 432, display: "7 h 12 min" }
+      - { label: "99.9%", value: 43.2, display: "43 min 12 s" }
+      - { label: "99.95%", value: 21.6, display: "21 min 36 s" }
+      - { label: "99.99%", value: 4.32, display: "4 min 19 s", tone: accent }
+      - { label: "99.999%", value: 0.432, display: "26 s" }
+  - id: m01-l2-residency
+    kind: arch
+    title: Where SangamOne keeps which data
+    alt: >-
+      Arjun's phone in India calls the SangamPay API in the Mumbai region, which writes to the payments
+      database there; the database is copied to a disaster-recovery copy in Hyderabad, so every copy of payment
+      data stays in India. Lena's phone in Amsterdam calls a profile service in the Frankfurt region, which keeps
+      EU personal data in Frankfurt.
+    caption: "RBI: every copy of payment data stays in India. GDPR: EU personal data stays in Frankfurt; what leaves is pseudonymised and covered by standard contractual clauses."
+    nodes:
+      - { id: arjun, type: client, label: "Arjun's phone", sub: "Bengaluru", at: [0, 0] }
+      - { id: payapi, type: service, label: "SangamPay API", at: [1, 0] }
+      - { id: paydb, type: db, label: "Payments DB", sub: "primary", at: [2, 0] }
+      - { id: paydr, type: db, label: "Payments DB", sub: "disaster recovery", at: [3, 0] }
+      - { id: lena, type: client, label: "Lena's phone", sub: "Amsterdam", at: [0, 1] }
+      - { id: euapi, type: service, label: "Profile service", at: [1, 1] }
+      - { id: eudb, type: db, label: "EU personal\ndata", at: [2, 1] }
+    edges:
+      - { from: arjun, to: payapi, label: "pay" }
+      - { from: payapi, to: paydb }
+      - { from: paydb, to: paydr, kind: event, label: "replication" }
+      - { from: lena, to: euapi, label: "profile" }
+      - { from: euapi, to: eudb }
+    groups:
+      - { label: "Mumbai (primary)", nodes: [payapi, paydb] }
+      - { label: "Hyderabad (DR)", nodes: [paydr] }
+      - { label: "Frankfurt (EU)", nodes: [euapi, eudb] }

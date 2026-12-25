@@ -1,0 +1,503 @@
+id: m01-l5
+num: "1.5"
+kind: concept
+title: "APIs, core entities and data models"
+minutes: 60
+label: Core
+prereqs: [m01-l2, m01-l4]
+topics: [api-design, idempotency, pagination, data-modelling]
+notesPrompt: "Pick an app you use every day. Write its three busiest access patterns with a rough rate each, then the key or index that serves each one."
+
+simple: |
+  An API is the contract between a service and the programs that call it: which things exist, what callers may do to them and what comes back. The data model is how the service stores those things so that the questions it is asked most often are cheap to answer. In a design round you write both down in about eight minutes, before you draw boxes, because the cache, the database and the partition key all follow from them.
+
+analogy:
+  text: |
+    Think of a courier counter in Pune. The booking form has fixed fields (the request shape), and you leave with a docket number (the id of the thing you created). If the queue jostles you and you hand the same form in twice, the clerk sees the form's serial number and books one parcel, not two: that serial number is an idempotency key. The godown stacks parcels by destination PIN code, because the vans ask for "everything going to 411004", never "everything booked on Tuesday". The question asked most often decides the layout.
+  limit: |
+    A clerk can see your face and guess that a second form is a mistake; a server knows only what the request carries, so the client must send the key, the server must store it durably with the result, and stored keys must expire on a published schedule.
+
+how: |
+  ### Where this step sits in the round
+
+  In the 45-minute format from {{lesson:m01-l1}}, the API and the data model get about eight minutes, after requirements and estimates and before the high-level design. You are not writing a full specification. You are showing the interviewer that every box you draw next has a reason: the redirect endpoint explains the cache, the list endpoint explains an index, the create endpoint explains idempotency. This lesson uses SangamLink, SangamOne's link shortener, as the running example; lesson 1.7 designs it end to end. Its numbers come from the estimator in lesson 1.4: 100 million new links a month and 100 opens per link give about **116 creates and 11,574 redirects a second at the evening peak**.
+
+  ### Resources and verbs
+
+  A resource-oriented (REST-style) API names the *things* (resources, as plural nouns) and lets the HTTP method say *what happens* to them. Collections hold items; things that belong to one item are sub-resources.
+
+  ```http
+  POST   /v1/links                         create a short link           -> 201 Created + Location
+  GET    /v1/links?limit=20                my links, newest first        -> 200
+  GET    /v1/links/{code}                  one link                      -> 200 | 404
+  PATCH  /v1/links/{code}                  disable it or change expiry   -> 200
+  DELETE /v1/links/{code}                  delete it                     -> 204
+  GET    /v1/links/{code}/stats            clicks by day                 -> 200
+  GET    https://s.sangam.example/{code}   the public redirect           -> 302 Found + Location
+  ```
+
+  Actions that are not create, read, update or delete become state changes (`PATCH` with `{"status": "disabled"}`) or, if they are genuinely verbs, a custom method such as `POST /v1/links/{code}:disable`. The redirect itself lives on the short domain with no version in the path: a code printed on a Diwali poster must keep working for years, whatever happens to `/v1`.
+
+  RFC 9110 (HTTP Semantics, §9.2) gives every method two properties that decide how clients, proxies and crawlers treat it:
+
+  - **Safe**: the client asks for no change of state. GET, HEAD, OPTIONS and TRACE are safe. Logging is still allowed; the RFC says so explicitly, which is why counting a click on a redirect GET is fine. What a safe method must never do is an action the caller did not ask for.
+  - **Idempotent**: sending the same request N times has the same *intended effect* on the server as sending it once. PUT, DELETE and the safe methods are idempotent. The response may differ (a second DELETE can answer 404); the state does not.
+
+  | Method | Safe | Idempotent | In SangamLink | Watch for |
+  |---|---|---|---|---|
+  | GET | yes | yes | read a link, list, redirect | must not delete, confirm or pay |
+  | HEAD | yes | yes | link checkers | same headers as GET, no body |
+  | PUT | no | yes | replace a whole resource | the client sends the complete new state |
+  | DELETE | no | yes | delete a link | the second call finds nothing; same end state |
+  | POST | no | no | create a link | retries create duplicates without a key |
+  | PATCH | no | not in general | partial update | `{"extendDays": 7}` adds a week per call |
+
+  Why the table matters: idempotent requests can be retried automatically after a connection failure, and RFC 9110 §9.2.2 says "a proxy MUST NOT automatically retry non-idempotent requests". Crawlers, link-preview bots in chat apps and browser prefetchers send GETs freely, so a GET that disables a link or confirms an order will be triggered by a bot sooner or later.
+
+  ### Request and response shapes
+
+  Write the main write call in full; the interviewer learns more from one exact exchange than from ten endpoint names.
+
+  ```http
+  POST /v1/links HTTP/1.1
+  Host: api.sangam.example
+  Authorization: Bearer eyJhbGciOi...
+  Content-Type: application/json
+  Idempotency-Key: "4f8b3c1e-6a2d-4c11-9a0e-2b7d5e9f1a33"
+
+  {"url": "https://blog.sangam.example/pune-misal-trail", "expiresAt": "2027-03-31T18:30:00Z"}
+
+  HTTP/1.1 201 Created
+  Location: /v1/links/aZ3k9Qx
+  Content-Type: application/json
+
+  {"code": "aZ3k9Qx", "shortUrl": "https://s.sangam.example/aZ3k9Qx",
+   "url": "https://blog.sangam.example/pune-misal-trail", "status": "active",
+   "createdAt": "2026-12-25T09:41:07Z", "expiresAt": "2027-03-31T18:30:00Z"}
+  ```
+
+  The habits interviewers notice:
+
+  - **Ids are strings.** JavaScript numbers are exact only up to 2^53 − 1 (9,007,199,254,740,991), so a 64-bit id sent as a JSON number can arrive changed in a browser.
+  - **Times are UTC in RFC 3339** (`2026-12-25T09:41:07Z`); money is integer paise with the unit in the name (`amountPaise: 124950` for ₹1,249.50), never a float.
+  - **Enums are strings** (`"active"`, `"disabled"`), and clients are told to tolerate values they do not know.
+  - **Return what the caller needs** (the short URL), not internal columns.
+  - **One error shape**: RFC 9457 problem details (`application/problem+json` with `type`, `title`, `status`, `detail`), and the right status: 400 invalid input, 401 not signed in, 403 not allowed, 404 unknown, 409 conflict (an alias already taken), 410 Gone (an expired link), 422 well-formed but unacceptable, 429 too many requests with `Retry-After`.
+  - **Every input has a bound**: URLs up to 2,048 characters, only `http` and `https`, `limit` at most 100.
+
+  ### Idempotency keys
+
+  Arjun's merchant tool creates 50,000 campaign links before the Diwali sale. One `POST` times out after 3 seconds. Was the link created? The tool cannot know: the request may have died on the way in, or the link exists and the reply died on the way out. Retrying blindly creates a duplicate link, which is untidy; the same mistake on a payment API charges a customer twice.
+
+  The fix is an **idempotency key**, specified in the IETF draft *The Idempotency-Key HTTP Header Field* (draft-ietf-httpapi-idempotency-key-header-09, November 2026; still an Internet-Draft, and the pattern payment APIs already use):
+
+  1. The client generates a unique key per intended operation, usually a UUID (RFC 9562), and sends it as `Idempotency-Key: "…"` (a string in the structured-field syntax of RFC 9651, so it is quoted). Every retry of that operation reuses the same key.
+  2. The server stores the key with a **fingerprint** of the request (a SHA-256 of the body) and, when the work finishes, the status and body it returned.
+  3. A repeat with the same key and fingerprint gets the **stored response replayed**. If the first request is still running, the answer is **409 Conflict**; the same key with a different body gets **422**; a missing key on an operation that requires one gets **400**.
+  4. Keys **expire** on a documented schedule (24 hours is common); after that a retry is a new request.
+
+  {{diagram:m01-l5-idempotency}}
+
+  The detail that separates a working design from a buggy one is *where* the key lives. Store it in the same database transaction as the effect, so they commit or vanish together:
+
+  ```sql
+  BEGIN;
+  INSERT INTO idempotency_keys (client_id, idem_key, request_hash)
+  VALUES ($1, $2, $3)
+  ON CONFLICT (client_id, idem_key) DO NOTHING;   -- 0 rows inserted: this key was seen before
+  INSERT INTO links (code, long_url, owner_id) VALUES ($4, $5, $1);
+  UPDATE idempotency_keys SET status = 201, response = $6
+  WHERE client_id = $1 AND idem_key = $2;
+  COMMIT;
+  ```
+
+  If the key sat in a cache while the link went to the database, a crash between the two writes would leave a key with no link (every retry gets 409 until the key expires) or a link with no key (the retry creates a second link). Scope keys per client, `(client_id, idem_key)`, so two merchants cannot collide, and clean them up by expiry: partitioning the table by day and dropping old partitions is cheaper than a big `DELETE`.
+
+  > [!WATCH]
+  > A key protects one hop. If creating the link calls a URL scanner or, in SangamPay, a bank, that call needs its own deduplication. Lesson 5.4 builds idempotency end to end.
+
+  ### Pagination: offset or cursor
+
+  **Offset pagination** (`?limit=20&offset=100000`) maps to `LIMIT 20 OFFSET 100000`. It has two problems:
+
+  1. **Cost grows with depth.** The PostgreSQL manual puts it plainly: "The rows skipped by an OFFSET clause still have to be computed inside the server". To show page 5,001 the database reads 100,020 rows and throws 100,000 away. In the worked example below, PostgreSQL 19 touched 1,920 buffer pages and spent about 10 ms on that page, against 4 pages and well under a millisecond with a cursor.
+  2. **Pages shift.** A link created while Kavya scrolls pushes every row down one place, so her next page repeats the last link she saw; a deletion makes one disappear unseen.
+
+  **Cursor pagination** (also called keyset pagination or the seek method) returns `nextCursor`, an opaque token holding the sort key of the last row on the page. The next request sends it back, and the query seeks past it:
+
+  ```sql
+  SELECT code, long_url, created_at
+  FROM links
+  WHERE owner_id = $1 AND (created_at, code) < ($2, $3)   -- the cursor: the last row already shown
+  ORDER BY created_at DESC, code DESC
+  LIMIT 21;                                               -- 21 rows: the extra one says "there is a next page"
+  ```
+
+  With an index on `(owner_id, created_at, code)`, PostgreSQL turns the row comparison into an index condition and reads about 21 entries whatever the depth. Rows inserted above the cursor do not move it. Three rules keep cursors correct: the sort key must be unique (add the primary key as a tie-breaker), the cursor must be opaque (base64url of the key, signed with an HMAC, a keyed hash that only the server can compute, so clients cannot forge one), and a cursor belongs to one sort order.
+
+  {{diagram:m01-l5-pagination}}
+
+  | | Offset | Cursor (keyset) |
+  |---|---|---|
+  | Cost of page N | grows with N | constant |
+  | New rows while scrolling | repeats or skips rows | stable |
+  | Jump to page 37 | yes | no: next (and previous) only |
+  | Total count | usually shown, and `count(*)` is costly | usually not shown |
+  | Good for | small admin tables, reports with page numbers | feeds, timelines, "my links", public APIs |
+
+  ### Versioning
+
+  A change is **breaking** when an existing client stops working: removing or renaming a field, changing a type or a meaning, making an optional field required, answering an old situation with a new error code. Adding an optional field, an endpoint or (if clients were told to ignore unknown values) an enum value is not. Publish that "tolerant reader" rule on day one; it is what makes additive changes safe.
+
+  | Where the version goes | Example | For | Against |
+  |---|---|---|---|
+  | Path | `/v1/links` | visible, easy to route at the gateway and to cache | a new major version means new URLs |
+  | Header or media type | `Accept: application/vnd.sangam.link+json; version=2` | URLs stay stable | harder to try in a browser; caches need `Vary` |
+  | Date-based header | `Sangam-Version: 2026-12-01` | many small changes, each client pinned to a date | needs a translation layer per version |
+
+  SangamOne's rule: the major version in the path, additive changes inside v1, a v2 only for breaking changes, both served side by side during a migration window. Retirement is announced in responses with the `Deprecation` header (RFC 9745) and the `Sunset` header (RFC 8594), and the gateway counts calls per version so nobody switches v1 off while traffic remains.
+
+  ### Core entities and relationships
+
+  List the nouns in the requirements and keep the ones with an identity and a lifecycle. For each entity, say its key, its owner, its states, its size and how fast it grows; those five facts decide where it lives.
+
+  {{diagram:m01-l5-entities}}
+
+  A **Link** has the key `code`, belongs to one **User**, moves from active to disabled, expired or deleted, is about 500 bytes and arrives 100 million a month. Clicks are not an entity you store one row per event in the links database: 10 billion a month would dwarf the links themselves. The click pipeline aggregates them into **ClickDaily** rows, one per link per day. **IdempotencyKey** rows live for a day.
+
+  ### Access patterns choose the schema
+
+  Before writing a table, write the questions the service must answer, with a rate and a latency target for each. The rates for creates and redirects come from the estimate; the others are stated assumptions.
+
+  | # | Access pattern | Peak rate | Target | Served by |
+  |---|---|---|---|---|
+  | AP1 | resolve a code to its URL | 11,574/s | p99 under 100 ms at the load balancer | primary key `code`, cached in Valkey |
+  | AP2 | create a link | 116/s | p99 under 200 ms | insert; the primary key rejects duplicates |
+  | AP3 | my links, newest first | about 50/s | p99 under 300 ms | index `(owner_id, created_at, code)` |
+  | AP4 | clicks per link per day | about 20/s | seconds | primary key `(code, day)` in a stats table |
+  | AP5 | replay a retried create | about 1/s | as AP2 | primary key `(client_id, idem_key)` |
+
+  A first relational schema follows almost mechanically:
+
+  ```sql
+  CREATE TABLE links (
+    code       text        PRIMARY KEY,                       -- AP1, AP2
+    long_url   text        NOT NULL CHECK (length(long_url) <= 2048),
+    owner_id   bigint      NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    expires_at timestamptz,
+    status     text        NOT NULL DEFAULT 'active'
+  );
+  CREATE INDEX links_owner_recent ON links (owner_id, created_at, code);   -- AP3
+
+  CREATE TABLE link_clicks_daily (                              -- AP4, written by the click pipeline
+    code   text   NOT NULL,
+    day    date   NOT NULL,
+    clicks bigint NOT NULL,
+    PRIMARY KEY (code, day)
+  );
+
+  CREATE TABLE idempotency_keys (                               -- AP5
+    client_id    bigint      NOT NULL,
+    idem_key     text        NOT NULL,
+    request_hash bytea       NOT NULL,
+    status       smallint,                                      -- null while the first request runs
+    response     jsonb,
+    created_at   timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (client_id, idem_key)
+  );
+  ```
+
+  The **key-value alternative** stores `link:{code}` → `{url, owner, expiresAt, status}`. It serves AP1 and AP2 with one lookup and spreads keys over many nodes by hashing them. But AP3 then needs a second structure kept up to date on every write (a per-owner list sorted by time, or a secondary index the store maintains for you), and AP4 a third. That is the general rule: in a key-value store every access pattern needs its own key design; in a relational store, usually an index. At SangamLink's first-year size (about 790 GB per copy and 116 writes a second) PostgreSQL wins on simplicity, and the Valkey cache in front of it is already a key-value layer for AP1. Lesson 4.1 returns to this choice when the numbers grow.
+
+  > [!INTERVIEW]
+  > Eight minutes is enough for: four to six endpoints with methods and status codes, the full request and response of the main write, idempotency on that write, cursor pagination on lists, one entity sketch, the access-pattern table and the schema for the hottest pattern. Then ask: "Shall I move on to the high-level design?"
+
+diagrams:
+  - id: m01-l5-idempotency
+    kind: seq
+    title: A retried create with an Idempotency-Key
+    alt: >-
+      Arjun's merchant tool sends POST /v1/links with an Idempotency-Key. The Link API stores the key, the link and
+      the response in one PostgreSQL transaction, but the 201 reply is lost to a time-out. The tool retries with the
+      same key and body; the API finds the stored response and replays the same 201, so only one link exists. A
+      different body with the same key gets 422, and a retry while the first request is still running gets 409.
+    actors:
+      - { id: app, label: "Merchant tool", type: client }
+      - { id: api, label: "Link API", type: service }
+      - { id: db, label: "PostgreSQL", type: db }
+    steps:
+      - { from: app, to: api, label: "POST /v1/links, Idempotency-Key k-7f3a" }
+      - { from: api, to: db, label: "one transaction: key row, link row, stored 201" }
+      - { from: db, to: api, kind: return, label: "COMMIT ok" }
+      - { from: api, to: app, kind: lost, label: "201 Created (lost: 3 s time-out)", tone: hot }
+      - { note: "No reply: retry with the same key and body", over: [app], tone: warn }
+      - { from: app, to: api, label: "POST /v1/links, same key, same body" }
+      - { from: api, to: db, label: "SELECT stored response for k-7f3a" }
+      - { from: db, to: api, kind: return, label: "201 + body" }
+      - { from: api, to: app, kind: return, label: "201 Created: the same code, replayed", tone: ok }
+      - frame: alt
+        label: "same key, different body"
+        steps:
+          - { from: api, to: app, kind: return, label: "422 Unprocessable Content" }
+        else:
+          label: "first request still running"
+          steps:
+            - { from: api, to: app, kind: return, label: "409 Conflict: retry later" }
+  - id: m01-l5-pagination
+    kind: bars
+    title: Rows PostgreSQL reads to serve one 20-row page
+    alt: >-
+      Grouped bars on a logarithmic scale compare offset and cursor pagination for 20-row pages. Offset reads 20 rows
+      for page 1, 1,020 for page 51, 10,020 for page 501 and 100,020 for page 5,001. A cursor reads 20 rows for every
+      page, so deep pages cost the same as the first one.
+    caption: "Page 5,001 was measured on PostgreSQL 19 in the worked example (100,020 rows against 20); the other offset rows are OFFSET + LIMIT."
+    scale: log
+    unit: rows
+    series: [OFFSET, Cursor]
+    bars:
+      - { label: "Page 1", values: [20, 20] }
+      - { label: "Page 51 (offset 1,000)", values: [1020, 20] }
+      - { label: "Page 501 (offset 10,000)", values: [10020, 20] }
+      - { label: "Page 5,001 (offset 100,000)", values: [100020, 20], tone: hot }
+  - id: m01-l5-entities
+    kind: class
+    title: SangamLink core entities
+    alt: >-
+      A User owns any number of Links and ApiKeys. Each ApiKey (a merchant tool or an app installation) scopes its
+      IdempotencyKey rows, which keep the request fingerprint and the response of a create call for 24 hours. Each
+      Link, keyed by its short code, has one ClickDaily row per day with that day's click count.
+    classes:
+      - id: user
+        name: "User"
+        fields: ["id: bigint «PK»", "email: text", "plan: text"]
+        at: [0, 0]
+      - id: apikey
+        name: "ApiKey (client)"
+        fields: ["id: bigint «PK»", "userId «FK»", "secretHash", "perMinute: int"]
+        at: [1, 0]
+      - id: link
+        name: "Link"
+        fields: ["code: text «PK»", "longUrl: text", "ownerId «FK»", "createdAt", "expiresAt", "status"]
+        at: [0, 1]
+      - id: idem
+        name: "IdempotencyKey"
+        fields: ["clientId «PK, FK»", "idemKey «PK»", "requestHash", "response", "createdAt"]
+        at: [1, 1]
+      - id: clicks
+        name: "ClickDaily"
+        fields: ["code «PK, FK»", "day: date «PK»", "clicks: bigint"]
+        at: [0, 2]
+    relations:
+      - { from: user, to: apikey, kind: composition, fromMult: "1", toMult: "0..*", label: "has" }
+      - { from: user, to: link, kind: association, fromMult: "1", toMult: "0..*", label: "owns" }
+      - { from: apikey, to: idem, kind: composition, fromMult: "1", toMult: "0..*", label: "scopes" }
+      - { from: link, to: clicks, kind: composition, fromMult: "1", toMult: "0..*", label: "per day" }
+
+example:
+  intro: |
+    Two runnable programs. The Java one starts the JDK's built-in `HttpServer` with a tiny in-memory version of the SangamLink API and drives it with the JDK's `HttpClient`: a create without a key, a lost reply and its retry, a key reused with a different body, two concurrent requests with one key, and then the same list read with offsets and with a cursor while new links arrive. The SQL file loads 250,000 links into PostgreSQL 19 and asks for page 5,001 both ways with `EXPLAIN (ANALYZE)`.
+  tabs:
+    - id: api
+      label: "Java 25: idempotency and pagination"
+      lang: java
+      source: examples/m01/l5/link-api/LinkApi.java
+      highlight: [36, 37, 38, 39, 40, 41]
+      run: { cmd: "java LinkApi.java", compare: exact, timeout: 60 }
+    - id: keyset
+      label: "PostgreSQL 19: OFFSET vs keyset"
+      lang: sql
+      source: examples/m01/l5/keyset/keyset.sql
+      run: { cmd: "psql -X -q -f keyset.sql", needs: [postgres], compare: digits, timeout: 120 }
+      note: |
+        Timings change from run to run; the row counts and the plan shapes do not. `Buffers` appears without asking because PostgreSQL 18 and later include it whenever `ANALYZE` is used.
+  after: |
+    In the Java run, the retry gets `L1` back instead of a second link, and `links stored: 2` proves it: one link from the lost-reply case and one from the concurrent case, where the second request got 409 while the first was still inside its slow URL check. The offset reader shows `L7` twice because `L10` arrived between pages; the cursor reader continues after `L8` and never repeats.
+
+    In the SQL run, read the `actual rows` of the index scan: 100,020 for the OFFSET plan and 20 for the cursor plan, with about 1,920 buffer pages against 4. The `Index Cond` line shows the row comparison `ROW(created_at, code) < ROW(…)` used as an index condition, which is why the cursor can seek instead of skipping. The last query confirms both methods return the same 20 rows.
+
+tryit:
+  - id: t1
+    type: single
+    task: predict
+    q: |
+      Arjun's tool sends `POST /v1/links` with `Idempotency-Key: "k-77"`. The server is still waiting for its URL check when the tool's 3-second timer fires and it sends the identical request with the same key. What should the second request receive?
+    options:
+      - text: "409 Conflict: a request with this key is still in progress"
+        correct: true
+        why: "The first request owns the key and has no result yet. The draft recommends 409; the tool retries a little later and then gets the stored 201 replayed."
+      - text: "201 Created with a new short code"
+        why: "That is the duplicate the key exists to prevent: two links for one intended operation."
+      - text: "201 Created with the same code, immediately"
+        why: "The server has no result to replay yet. It could block until the first request finishes, but that ties up a connection and still risks a time-out; the draft's answer is 409."
+      - text: "422 Unprocessable Content"
+        why: "422 is for the same key with a different body. Here the body is identical."
+  - id: t2
+    type: multi
+    q: "A connection drops before any response arrives. Which of these requests may an HTTP client or proxy retry automatically, by RFC 9110's rules?"
+    options:
+      - text: "`GET /v1/links/aZ3k9Qx`"
+        correct: true
+        why: "GET is safe, so it is also idempotent."
+      - text: "`DELETE /v1/links/aZ3k9Qx`"
+        correct: true
+        why: "DELETE is idempotent: a second delete leaves the same state, even if it answers 404."
+      - text: "`PUT /v1/aliases/diwali-sale` with the complete new alias record"
+        correct: true
+        why: "PUT replaces the whole resource with the same state each time, so it is idempotent."
+      - text: "`POST /v1/links` without an Idempotency-Key"
+        why: "POST is not idempotent. A blind retry may create a second link; RFC 9110 forbids proxies from retrying it."
+      - text: "`PATCH /v1/links/aZ3k9Qx` with `{\"extendDays\": 7}`"
+        why: "Each call adds another week, so the effect depends on how many times it arrives. PATCH is not idempotent in general."
+  - id: t3
+    type: open
+    q: |
+      Design the "my links" list in Kavya's SangamLink app, 20 links a page, newest first. Write the endpoint and its query parameters, the response shape with the cursor, the SQL for the second page and the index it needs. Then say what Kavya sees if she creates a new link between page 1 and page 2.
+    model: |
+      **Endpoint:** `GET /v1/links?limit=20` for the first page and `GET /v1/links?limit=20&cursor=<token>` for the next; `limit` defaults to 20 and is capped at 100. The owner comes from the access token, never from a query parameter.
+
+      **Response:**
+
+      ```json
+      {"items": [{"code": "aZ3k9Qx", "shortUrl": "https://s.sangam.example/aZ3k9Qx",
+                  "url": "https://blog.sangam.example/pune-misal-trail", "createdAt": "2026-12-25T09:41:07Z"}],
+       "nextCursor": "eyJ0IjoiMjAyNi0xMi0yNVQwOTo0MTowN1oiLCJjIjoiYVozazlReCJ9.hmac"}
+      ```
+
+      The cursor is base64url of the last row's `(createdAt, code)`, signed with an HMAC; `nextCursor` is `null` on the last page.
+
+      **Page 2 SQL:**
+
+      ```sql
+      SELECT code, long_url, created_at FROM links
+      WHERE owner_id = $1 AND (created_at, code) < ($2, $3)
+      ORDER BY created_at DESC, code DESC
+      LIMIT 21;
+      ```
+
+      **Index:** `CREATE INDEX links_owner_recent ON links (owner_id, created_at, code);` (equality column first, then the sort order, then the unique tie-breaker).
+
+      **New link while scrolling:** it sorts before the cursor, so page 2 continues where page 1 ended with no repeat and no gap; the new link appears at the top when she refreshes.
+    checklist:
+      - "The owner comes from the token, not from a parameter the client can change"
+      - "The cursor holds a unique sort key: created_at plus code"
+      - "The cursor is opaque and signed, and null on the last page"
+      - "The SQL uses a row comparison, not OFFSET, and fetches one extra row"
+      - "The index starts with owner_id, then created_at, then code"
+      - "You explained why a new link causes no repeat"
+  - id: t4
+    type: order
+    q: "Put the server's steps for `POST /v1/links` with an Idempotency-Key in order."
+    items:
+      - "Read the key and compute a SHA-256 fingerprint of the body"
+      - "Insert the key row; if it already exists, answer 422, 409 or the stored response"
+      - "Validate the long URL and check the destination"
+      - "Insert the link row"
+      - "Save the status and response on the key row and commit the transaction"
+      - "Return 201 Created with the Location header"
+    why: |
+      The key is claimed first, so a concurrent duplicate is detected before any work is done. The link and the stored response commit in one transaction with the key row, so a crash leaves either everything or nothing. The reply goes out only after the commit; if it is lost, the retry finds a finished key and gets the same 201.
+
+mistakes:
+  - mistake: "Offset pagination for an endless list"
+    fix: |
+      `OFFSET` reads and discards every skipped row and repeats or skips items when rows arrive while the user scrolls. Use a cursor on a unique sort key with an index that matches it, and keep offsets for small admin tables that need page numbers.
+  - mistake: "Keeping idempotency keys in a cache while the effect goes to the database"
+    fix: |
+      Two stores mean two writes that can be split by a crash: a key without a link, or a link without a key. Store the key, the fingerprint and the response in the same transaction as the effect, scoped per client, with a published expiry.
+  - mistake: "A GET that changes state, such as `GET /v1/links/{code}/disable` behind an e-mail button"
+    fix: |
+      Link-preview bots, crawlers and prefetchers will call it. Make state changes `POST`, `PATCH` or `DELETE`; if a link in an e-mail must trigger an action, let the GET show a confirmation page whose button sends a POST.
+  - mistake: "Drawing tables before writing the access patterns"
+    fix: |
+      Nouns give you entities, not indexes. Write each query with its rate and latency target first (the AP table above); every pattern must map to a key or an index, and the hottest pattern decides the cache.
+  - mistake: "Sending 64-bit ids as JSON numbers"
+    fix: |
+      Browsers parse JSON numbers as doubles, exact only up to 2^53 − 1, so large ids change silently. Send ids as strings.
+  - mistake: "Renaming a field inside v1 because the new name is clearer"
+    fix: |
+      Every deployed client that reads the old name breaks. Add the new field, keep filling the old one, mark it deprecated in the docs and in `Deprecation` headers, and remove it only in the next major version.
+
+production: |
+  - **Idempotency storage is cheap at this scale.** 100 million creates a month is about 3.3 million key rows a day; with a 24-hour expiry, about 3.3 million rows (well under 1 GB with their responses) are live at once. Partition the table by day and drop old partitions.
+  - **The gateway enforces the boring parts**: authentication, per-API-key rate limits (Arjun's tool gets a higher limit than an anonymous user), request size limits and the routing of `/v1` and `/v2`. API keys are stored as hashes, like passwords.
+  - **Authorise every object.** Broken object-level authorisation is API1 in the OWASP API Security Top 10 (2023 edition): `GET /v1/links/{code}` must check that the caller owns the link, not just that the caller is signed in. Codes are short and guessable by design, so they are not secrets.
+  - **Server-side request forgery** (API7 in the same list) appears as soon as the service fetches user-supplied URLs, for a malware scan or a preview: block private address ranges and the service's own domains.
+  - **Counting is expensive.** "Page 1 of 5,213" needs `count(*)` over the owner's rows on every request. Return `nextCursor` and, if the product insists, an approximate count.
+  - **Observe per route template** (`GET /v1/links/{code}`), not per raw URL, or the metrics store fills with millions of label values. Track rate, errors and duration per route and per API version, so you know when v1 traffic is low enough to switch it off.
+
+deeper: |
+  **PUT versus PATCH.** PUT sends the complete new representation; PATCH sends a change document, either JSON Merge Patch (RFC 7396: send only the fields to change, `null` deletes) or JSON Patch (RFC 6902: a list of operations). Merge Patch is enough for most APIs; it cannot express "append to this array".
+
+  **Lost updates and conditional requests.** Two editors change the same link's expiry at once and the last write wins silently. Return an `ETag` with each representation and require `If-Match` on PATCH; the server answers 412 Precondition Failed if the resource changed since the client read it (RFC 9110 §13). This is optimistic concurrency control over HTTP; lesson 4.4 covers it in the database.
+
+  **Long-running work.** If creating something takes minutes (a bulk import of 50,000 links), answer `202 Accepted` with a status resource (`/v1/imports/{id}`) that the client polls or that calls a webhook when done.
+
+  **Bulk endpoints.** A batch of up to 1,000 links per request, with one result per item (some may fail validation) and one idempotency key per batch, cuts Arjun's 50,000 calls to 50.
+
+  **Cursors under deletes and updates.** A keyset cursor survives deletes. If the sort key itself changes (sorting by "last clicked"), rows can move across the cursor; sort by an immutable column, or accept that a moved row can appear twice.
+
+  **Paging in headers.** Some APIs return `Link: <…?cursor=…>; rel="next"` (RFC 8288) instead of a body field. Both work; the body field is easier for mobile clients.
+
+  **Key choice and B-trees.** Random keys (UUIDv4) scatter inserts across a B-tree index; time-ordered keys (UUIDv7, RFC 9562) append near the right edge and keep the index compact. Lesson 6.3 measures this; lesson 2.6 compares REST with gRPC and GraphQL.
+
+interview:
+  answer: |
+    I'd model the API around resources: POST /v1/links to create, GET with a cursor to list a user's links, and the public redirect as a GET on the short domain. Creates carry an Idempotency-Key, stored in the same transaction as the link, so a retry after a time-out replays the first response instead of creating a duplicate. Lists use keyset cursors because offsets get slower with depth and repeat rows when new ones arrive. Then I'd write the access patterns with their rates. The redirect at about 11,600 a second is a primary-key lookup with a cache in front; the owner's list needs a composite index on owner, time and code.
+  followups:
+    - q: "How long do you keep idempotency keys, and what happens to a retry after that?"
+      a: |
+        Long enough to cover every realistic retry: 24 hours handles client back-off and a batch job rerun the same day. After expiry the key is unknown, so a retry is treated as new and can create a second link; the API documentation says so. Where duplicates cost money, I also keep a business-level unique constraint, such as one payment per order id, that outlives the key.
+    - q: "When would you still use offset pagination?"
+      a: |
+        When the set is small or users need page numbers: an admin table of a merchant's 300 API keys, or a report where people jump to page 12. I would cap the offset (say at 10,000 rows) and switch deep access to filters or a cursor.
+
+recall:
+  line: "Safe and idempotent methods from RFC 9110, an Idempotency-Key stored with the effect, cursors for lists, and a schema chosen by the access-pattern table."
+  cards:
+    - front: "Which HTTP methods are idempotent under RFC 9110?"
+      back: "GET, HEAD, OPTIONS and TRACE (the safe ones) plus PUT and DELETE. POST and PATCH are not."
+    - front: "Idempotency-Key reused with a different body; reused while the first request still runs; missing where required. Which status codes?"
+      back: "422, 409 and 400 (draft-ietf-httpapi-idempotency-key-header)."
+    - front: "Why does `LIMIT 20 OFFSET 100000` get slow, and what replaces it?"
+      back: "The server still reads the 100,000 skipped rows. A keyset cursor seeks past the last row seen with an index, reading about 20 rows at any depth."
+
+quick:
+  - id: q1
+    type: single
+    q: "A chat app's link-preview bot fetches every URL posted in a group. Which SangamLink endpoint design is dangerous?"
+    options:
+      - text: "`GET /v1/links/{code}/disable` that disables the link"
+        correct: true
+        why: "A GET must be safe. The bot's fetch would disable the link; make it a PATCH or POST."
+      - text: "`GET /v1/links/{code}` that returns the link's details"
+        why: "Reading is safe; the bot changes nothing (authorisation still decides what it may read)."
+      - text: "`DELETE /v1/links/{code}` that deletes the link"
+        why: "Bots do not send DELETE, and DELETE is the right verb for removal."
+      - text: "`GET https://s.sangam.example/{code}` that redirects and counts a click"
+        why: "Counting is a side effect the caller did not request, which RFC 9110 allows for safe methods. You may filter bot clicks out of the analytics."
+  - id: q2
+    type: text
+    q: "What is the pagination technique called that pages with `WHERE (created_at, code) < (…)` instead of `OFFSET`?"
+    accept: ["keyset pagination", "keyset", "seek method", "cursor pagination", "cursor-based pagination"]
+    why: |
+      Keyset (cursor) pagination seeks past the sort key of the last row shown, so an index can jump straight there.
+  - id: q3
+    type: multi
+    q: "Which changes to SangamLink's v1 API are backward compatible for clients that ignore fields they do not know?"
+    options:
+      - text: "Adding an optional `title` field to the link response"
+        correct: true
+        why: "Old clients ignore it."
+      - text: "Adding a new endpoint `GET /v1/links/{code}/qr`"
+        correct: true
+        why: "Nothing existing changes."
+      - text: "Renaming `url` to `longUrl`"
+        why: "Clients reading `url` get nothing. Add `longUrl` beside `url` and remove `url` only in v2."
+      - text: "Changing `createdAt` from an RFC 3339 string to epoch milliseconds"
+        why: "Same name, new type: every client that parses the string breaks."
+
+references:
+  - { title: "RFC 9110: HTTP Semantics, section 9.2 Common Method Properties", url: "https://www.rfc-editor.org/rfc/rfc9110.html#section-9.2", publisher: "IETF" }
+  - { title: "The Idempotency-Key HTTP Header Field (Internet-Draft)", url: "https://datatracker.ietf.org/doc/draft-ietf-httpapi-idempotency-key-header/", publisher: "IETF HTTPAPI working group" }
+  - { title: "PostgreSQL 19 documentation: LIMIT and OFFSET", url: "https://www.postgresql.org/docs/19/queries-limit.html", publisher: "PostgreSQL Global Development Group" }

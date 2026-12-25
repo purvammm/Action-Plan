@@ -1,0 +1,659 @@
+id: m01-l7
+num: "1.7"
+kind: walkthrough
+title: "Design walkthrough: a URL shortener (SangamLink)"
+minutes: 60
+label: Core
+prereqs: [m01-l5, m01-l6]
+topics: [url-shortener, ids, caching, redirects, analytics]
+assist: worked
+notesPrompt: "Write SangamLink's three biggest numbers and the decision each one forced. Then write the one decision you would defend hardest and its cost."
+
+prompt: |
+  "SangamOne is launching **SangamLink**, a URL shortener on `s.sangam.example`. People and merchants paste a long URL and get a short link; anyone who opens the short link is redirected. Plan for **100 million new links a month**, and each link is opened about **100 times**. Marketing wants click counts per link. Design it."
+
+simple: |
+  A URL shortener stores a long web address under a short code and sends anyone who opens the code on to the long address. The hard parts are making codes that never clash and are hard to guess, answering thousands of opens a second within a few milliseconds, counting clicks without slowing the redirect down, and stopping links that lead to scams.
+
+analogy:
+  text: |
+    An Indian PIN code is a short link for an address. Kavya's six digits, 411004, stand for her whole neighbourhood in Pune: a sorting office reads the code and sends the letter the right way without reading the full address. The code is short, every office understands it, and it is assigned centrally so that two areas never share one.
+  limit: |
+    A PIN code covers an area and is shared by millions of letters, while a short code points to exactly one URL, is opened millions of times by machines, can be guessed by strangers, and must keep working long after it has been printed on a poster.
+
+design:
+  requirements: |
+    **In scope (v1).** Create a short link for a long URL, from the SangamOne app (users such as Kavya, signed in with their SangamOne account, so SangamLink keeps no accounts of its own) or the API (merchants such as Arjun's team, with API keys, who create 50,000 campaign links before the Diwali sale). Optional custom alias (`s.sangam.example/diwali-sale`) and optional expiry. Redirect anyone who opens the link. Owners list, disable and delete their links and see clicks per link per day. Malicious destinations are refused at creation and switched off when discovered later.
+
+    **Non-goals (v1).** Changing a link's destination after creation, real-time dashboards and full marketing analytics (funnels, cohorts), merchants' own domains, link-in-bio pages. QR codes are drawn on the phone from the short URL, so the service stores nothing for them.
+
+    **Journeys and ratio.** Kavya shortens a food-blog link and shares it in a family WhatsApp group; most of its opens arrive in the first two days. Arjun's tool creates links in bulk through the API. Lena opens a SangamLink from Amsterdam. Reads outnumber writes **100 to 1**.
+
+    | Requirement | Target | Why |
+    |---|---|---|
+    | Redirect availability | 99.99% (about 4.3 minutes of downtime a month) | printed links and QR codes fail in public |
+    | Create availability | 99.9% (about 43 minutes a month) | a failed create can be retried |
+    | Redirect latency | p50 under 20 ms, p99 under 100 ms at the load balancer, at 11,700 requests a second | the redirect delays the page the user wants; the portfolio project P1 aims tighter, at a 20 ms p99 |
+    | Create latency | p99 under 300 ms | includes the destination check |
+    | Analytics availability | 99.5% | a stats page can wait; a redirect cannot |
+    | Durability | no acknowledged link is ever lost; codes are never reused | a printed code must never point somewhere new |
+    | Consistency | a new link works the moment its creator opens it (read-your-writes); counts lag at most a minute | testing a fresh link is the first thing users do |
+    | Takedown | a blocked link stops redirecting within 1 minute | phishing response |
+    | Privacy | raw clicks, which hold IP addresses, kept 90 days, then aggregates only | IP addresses are personal data under India's DPDP Act and, for visitors such as Lena, the GDPR |
+
+  estimates:
+    inputs: { writesPerMonth: 100000000, readsPerWrite: 100, writeSize: 500, peakFactor: 3, indexOverhead: 0.3, replication: 3, retentionYears: 5 }
+    expect:
+      writeQps: 38.58
+      peakWriteQps: 115.74
+      readQps: 3858.02
+      peakReadQps: 11574.07
+      storageYear1: 2372500000000
+      storageTotal: 11862500000000
+      egressBps: 1929012.35
+      peakEgressBps: 5787037.04
+      egressGbMonth: 5000
+      cacheBytes: 50000000000
+      servers: 20
+      costMonthlyInr: 242719.5
+      "driver.factor": 1.97
+    discussion: |
+      The inputs are the prompt's numbers plus four stated assumptions: a 500-byte row (code, long URL, owner, timestamps and row overhead; a redirect response is about the same size), a 3× evening peak, 30% for indexes and three copies, kept five years.
+
+      | Output | Value | What it decides |
+      |---|---|---|
+      | Creates | 38.6/s average, **116/s at the peak** | trivial for one PostgreSQL primary |
+      | Redirects | 3,858/s average, **11,574/s at the peak** | the read path: stateless pods and a cache |
+      | Storage | 2.37 TB in year one, **11.9 TB after five years** (3.95 TB per copy) | one primary for years; partitioning is a later decision |
+      | Egress | 1.93 MB/s average, 5.79 MB/s (46.3 Mbit/s) at the peak, 5,000 GB a month | bandwidth needs no CDN |
+      | Cache | 50 GB by the 20% rule | an upper bound; see below |
+      | Servers | 20, at the course default of 1,000 requests a second each and 60% busy | to be replaced by a measured number |
+      | Cost | about **₹2.43 lakh a month** | servers ₹1.4 lakh, cache ₹50,000, egress ₹47,500, storage ₹5,220 |
+
+      **The number that drives the design is the peak redirect rate.** 11,574 requests a second, each inside a 100 ms p99 with no room for a cross-region hop, means redirects are answered from memory, and the cache hit ratio decides what reaches PostgreSQL: at 90% hits, 1,157 reads a second. Storage is big but slow: 3.95 TB per copy after five years still fits one PostgreSQL primary.
+
+      Two refinements a strong candidate says out loud:
+
+      - **The real hot set is much smaller than 50 GB.** The 20% rule takes a fifth of a day's read *bytes*, but reads repeat. Lesson 1.4's item rule counts distinct links instead: if 40 million links are opened on a busy day and popularity follows a Zipf law with s = 1, the top 8 million take 91% of the opens, and 8 million × 500 B × 1.5 ≈ **6 GB**. One 16 GB Valkey primary with a replica covers that with room to grow.
+      - **Twenty servers is conservative.** A redirect is one cache read and a small response. If a load test shows 5,000 redirects a second per pod at 60% busy, the fleet is 4 pods, 6 with spares across three zones. The estimator's sensitivity check says the cost moves most with the link volume itself: doubling it multiplies the monthly cost by 1.97.
+
+      {{widget:estimator preset=sangamlink}}
+
+  api: |
+    ```http
+    POST   /v1/links                          create; Idempotency-Key required       201 | 400 | 409 | 422 | 429
+    GET    /v1/links?limit=20&cursor=…        my links, newest first                  200
+    GET    /v1/links/{code}                   one link                                200 | 404
+    PATCH  /v1/links/{code}                   {"status": "disabled"} or a new expiry  200
+    DELETE /v1/links/{code}                   soft delete; the code is never reused   204
+    GET    /v1/links/{code}/stats?from=&to=   clicks per day, with asOf               200
+    POST   /v1/reports                        report an abusive link                  202
+    GET    https://s.sangam.example/{code}    the redirect                            302 | 404 | 410 | 403
+    ```
+
+    The create call in full (lesson 1.5 explains the idempotency rules):
+
+    ```http
+    POST /v1/links HTTP/1.1
+    Host: api.sangam.example
+    Authorization: Bearer eyJhbGciOi...
+    Idempotency-Key: "6f1c2a9e-0b7d-4e55-8f3a-1d2c3b4a5e6f"
+    Content-Type: application/json
+
+    {"url": "https://shop.sangam.example/diwali/sarees?utm_source=whatsapp", "alias": "diwali-sale", "expiresAt": "2026-11-15T18:29:59Z"}
+
+    HTTP/1.1 201 Created
+    Location: /v1/links/diwali-sale
+    Content-Type: application/json
+
+    {"code": "diwali-sale", "shortUrl": "https://s.sangam.example/diwali-sale",
+     "url": "https://shop.sangam.example/diwali/sarees?utm_source=whatsapp",
+     "status": "active", "createdAt": "2026-10-20T04:12:09Z", "expiresAt": "2026-11-15T18:29:59Z"}
+    ```
+
+    And the redirect:
+
+    ```http
+    GET /aZ3k9Qx HTTP/2
+    Host: s.sangam.example
+
+    HTTP/2 302
+    location: https://blog.sangam.example/pune-misal-trail
+    cache-control: no-store
+    ```
+
+    - **Errors** use RFC 9457 problem details: 400 for an invalid URL (only `http` and `https`, at most 2,048 characters, never a link back to `s.sangam.example`), 409 for an alias already taken, 422 for a blocked destination (problem type `blocked-destination`) or an Idempotency-Key reused with a different body, 429 with `Retry-After` when a rate limit is hit.
+    - **Redirect statuses**: 302 for an active link, 404 for an unknown code, 410 Gone with a short page for a disabled, expired or deleted link, 403 with a warning page for a blocked one.
+    - **Rate limits**: 100 creates a minute per signed-in user, 3,000 a minute per merchant API key (Arjun's 50,000 links take 17 minutes), and a lower limit on custom aliases, which squatters would otherwise register in bulk.
+    - **The redirect is public**; every `/v1` call checks that the caller owns the link (object-level authorisation, lesson 1.5).
+
+  data: |
+    | # | Access pattern | Peak rate | Store and key |
+    |---|---|---|---|
+    | AP1 | resolve a code | 11,574/s | Valkey `link:{code}`, then PostgreSQL primary key `code` |
+    | AP2 | create a link | 116/s | insert into `links`; the primary key rejects a duplicate alias |
+    | AP3 | my links, newest first | about 50/s | index `(owner_id, created_at, code)` |
+    | AP4 | every link to one host (takedowns) | rare, bursty | index `(url_host)` |
+    | AP5 | clicks per link per day | about 20/s | `link_clicks_daily` primary key `(code, day)` |
+    | AP6 | retried create | about 1/s | `idempotency_keys` primary key `(client_id, idem_key)` |
+
+    ```sql
+    CREATE TABLE links (
+      code       text        PRIMARY KEY,           -- 7 base62 characters, or a custom alias
+      long_url   text        NOT NULL CHECK (length(long_url) <= 2048),
+      url_host   text        NOT NULL,              -- lower-cased host, for takedowns (AP4)
+      owner_id   bigint      NOT NULL,
+      created_at timestamptz NOT NULL DEFAULT now(),
+      expires_at timestamptz,
+      status     text        NOT NULL DEFAULT 'active'   -- active | disabled | expired | blocked | deleted
+    );
+    CREATE INDEX links_owner_recent ON links (owner_id, created_at, code);       -- AP3
+    CREATE INDEX links_host ON links (url_host);                                 -- AP4
+    CREATE INDEX links_expiring ON links (expires_at)
+      WHERE expires_at IS NOT NULL AND status = 'active';                        -- nightly expiry sweep
+
+    CREATE TABLE code_ranges (name text PRIMARY KEY, next_value bigint NOT NULL);   -- the code allocator
+
+    CREATE TABLE link_clicks_daily (                                             -- AP5
+      code text NOT NULL, day date NOT NULL, clicks bigint NOT NULL,
+      PRIMARY KEY (code, day)
+    );
+    CREATE TABLE click_offsets (                                                 -- the counter's Kafka offsets
+      topic text NOT NULL, part int NOT NULL, next_offset bigint NOT NULL,
+      PRIMARY KEY (topic, part)
+    );
+    -- idempotency_keys (client_id, idem_key, request_hash, status, response, created_at) as in lesson 1.5
+    ```
+
+    **Outside PostgreSQL.** Valkey holds `link:{code}` → the long URL with its expiry and status (TTL 24 hours with jitter), and short-lived negative entries for unknown codes. Kafka holds the topic `link-clicks`, partitioned by code, with 7 days of raw events (about 200 bytes each: 66.7 GB a day); object storage keeps them for 90 days in total.
+
+    **Why PostgreSQL and not a key-value store.** AP1 and AP2 are key-value lookups, and a key-value store would serve them well. But AP3 to AP5 need secondary indexes, and the data fits one primary for years (2.37 TB in year one across three copies, 790 GB per copy). Valkey already gives AP1 its key-value speed. When storage per copy passes a few terabytes, hash-partition `links` by `code`, which keeps every redirect on one partition (lesson 4.6).
+
+    A link's status changes only along these transitions, and each state answers the redirect in its own way:
+
+    {{diagram:m01-l7-states}}
+
+  diagram: m01-l7-hld
+
+  flow: |
+    ### A redirect, hop by hop
+
+    1. **DNS.** The phone resolves `s.sangam.example` (records with a 300-second TTL, served by two DNS providers). Usually it is already cached.
+    2. **Load balancer.** TLS terminates at the L7 load balancer in the Mumbai region. Phones in a chat session reuse their connection, so most opens cost one round trip from the phone.
+    3. **Redirect pod.** The pod reads the path. Exactly seven base62 characters is a generated code; anything else is an alias and is lower-cased first.
+    4. **In-pod cache.** A 10,000-entry cache with a 5-second TTL answers the hottest links without leaving the pod.
+    5. **Valkey.** `GET link:aZ3k9Qx` returns the URL, expiry and status about 90% of the time, in well under a millisecond.
+    6. **Miss.** The pod reads a PostgreSQL replica by primary key (about 2.5 ms). If the replica has no row, it asks the primary before giving up, because the link may be seconds old; only a code the primary also lacks is cached as "not found" for 60 seconds. A found row goes back into Valkey with a TTL of 24 hours plus up to 10% jitter, capped at the link's expiry.
+    7. **Answer.** Active: `302` with `Location` and `Cache-Control: no-store`. Disabled, expired or deleted: `410`. Blocked: `403` with a warning page. About 1 ms inside the service on a hit, under 5 ms on a miss, far inside the 100 ms p99 target.
+    8. **Click event.** The pod hands an event to an asynchronous Kafka producer and returns without waiting.
+
+    ### A create, hop by hop
+
+    {{diagram:m01-l7-create}}
+
+    The Link API validates the URL, checks it against a local copy of a threat list (well under a millisecond), takes the next number from its own block of 10,000, permutes and encodes it, and writes the link and the idempotency record in one transaction. It does not write the cache: the first open fills it, and the primary fallback in step 6 above makes a brand-new link work at once.
+
+    ### A click, hop by hop
+
+    Kafka keeps the events for 7 days, and an archiver copies them to object storage, where raw clicks live for 90 days in total. The click counter reads them, drops bots, sums per code, and every 30 seconds upserts `link_clicks_daily` together with its Kafka offsets in one transaction. The stats endpoint reads that table and reports `asOf`, which trails real time by under a minute.
+
+  deepdives:
+    - title: "Short codes: counter, hash or pre-allocated ranges"
+      body: |
+        A code must be unique forever, short enough to read aloud or fit in an SMS, safe in a URL, and hard to guess.
+
+        **How many characters.** Base62 uses `0–9`, `A–Z` and `a–z`, so *n* characters give 62^n codes: 56.8 billion for six, 3.52 trillion for seven. SangamLink creates 1.2 billion links a year, so six characters would last 47 years. Capacity is not the constraint; **guessing** is. After five years 6 billion codes are in use: a random six-character string is a real link 1 time in 9.5, a random seven-character string 1 time in 587. Seven characters, plus a limit on 404s per client, make walking the code space unattractive. Links that must stay private need sign-in, not obscurity.
+
+        **Option A: one counter, base62-encoded.** A sequence (or Valkey `INCR`) gives the next number and base62 turns it into a code. It is unique by construction and simple. But every create goes through one counter, and consecutive codes (`00000G8`, `00000G9`, `00000GA`) reveal how many links exist and let anyone walk to their neighbours.
+
+        **Option B: hash the long URL.** Take SHA-256 of the URL plus the owner's id (otherwise two users shortening the same URL share one link and its click counts) and keep enough of it for seven characters. No coordination is needed, but codes collide. By the birthday bound, *n* codes in a space of *M* collide about n² ÷ 2M times. At SangamLink's five-year volume that is about 5.1 million colliding inserts, and each new insert collides with probability 0.17%. So every insert needs a uniqueness check and a retry: `INSERT … ON CONFLICT (code) DO NOTHING`, and if no row was inserted, rehash with a counter appended.
+
+        **Option C: pre-allocated ranges (chosen).** One row holds the next free number. Each Link API pod claims a block of 10,000 numbers in one statement and hands them out from memory:
+
+        ```sql
+        UPDATE code_ranges SET next_value = next_value + 10000
+        WHERE name = 'links'
+        RETURNING next_value - 10000 AS block_start;
+        ```
+
+        At the peak, four pods create about 29 links a second each, so a block lasts about six minutes and the allocator sees one update every 90 seconds. A pod that restarts loses the rest of its block. The gap is harmless: codes must be unique, not dense. To hide the order, each number passes through a **keyed permutation** before encoding: a four-round Feistel network on 42 bits with HMAC-SHA256 as the round function, repeated until the result is below 62^7. A permutation never maps two numbers to one code, so uniqueness survives; without the key, neighbouring numbers give unrelated codes.
+
+        Both ideas are measured by two small programs in `examples/m01/l7/`, which you can run with `java CodeRanges.java` and `java HashCollisions.java`. This is their output on JDK 25, recorded by hand on 25 December 2026:
+
+        ```console
+        $ java CodeRanges.java
+        Base62 capacity: 6 characters = 56,800,235,584 codes, 7 characters = 3,521,614,606,208 codes
+        At 1.2 billion links a year: 6 characters last 47 years, 7 characters 2,935 years
+        After five years (6,000,000,000 links) a random code is a real link: 1 in 9.5 (6 chars), 1 in 587 (7 chars)
+
+        4 pods made 1,000,000 codes: 1,001 blocks drawn, 1,000,000 distinct codes, 0 duplicates
+        Values handed out: 1,001,000; never used: 1,000 (600 lost in pod D's restart, 400 left in its open block)
+
+        Plain counter codes give the order away: 00000G8 00000G9 00000GA
+        The same values, permuted:               CugLyrx GsQDZNa ah5lcYE
+        Decoded and un-permuted again:           1000 1001 1002
+        Permutation check on 200,000 values: 200,000 distinct codes, 200,000 round trips
+        $ java HashCollisions.java
+        2,000,000 URLs hashed into 916,132,832 codes (5 characters)
+        measured collisions: 2,194   birthday estimate: 2,182   (about N^2 / 2M)
+        so 1 insert in 912 needs a retry, and every insert needs a uniqueness check
+
+        SangamLink after five years (6,000,000,000 links):
+          7 characters: 5,111,292 colliding inserts expected; the next insert collides with p = 0.17%
+          6 characters: the next insert collides with p = 10.6%, so retries become routine
+
+        The same URL from two users hashes to the same code: true (add the owner id to the input to separate them)
+        ```
+
+        **Why C.** Against B: no collision path, no retries and no lookup before the insert. Against A: no coordination per create, because the allocator is touched once every 90 seconds and a pod holds six minutes of codes, so a short allocator outage is invisible, and the permutation removes the enumeration problem.
+
+        **Custom aliases.** `diwali-sale` lives in the same `code` column. Generated codes are exactly seven base62 characters with no hyphen. Aliases are 4 to 30 characters of lower-case letters, digits and hyphens, and a seven-character alias must contain a hyphen. The two sets can never overlap, so the generator never collides with an alias. The primary key settles two users racing for the same alias: one gets 201, the other 409. Reserved words (`api`, `admin`, `login`, `help`, `www`) and a list of brand names and offensive words are refused, and aliases need a verified account, because squatters register popular words in bulk.
+    - title: "The redirect path: 302, caching hot links and expiry"
+      body: |
+        **301 or 302.** RFC 9110 makes 301 (Moved Permanently) *heuristically cacheable*: a browser may store it and go straight to the destination next time, possibly for a long time, without asking SangamLink. 302 (Found) is not heuristically cacheable, so every open reaches the service unless the response allows caching, and `Cache-Control: no-store` rules that out.
+
+        | | 301 | 302 with `no-store` |
+        |---|---|---|
+        | Click counts | repeat opens from a browser are invisible | every open is counted |
+        | Blocking a phishing link | browsers that cached it keep going there | effective within seconds |
+        | Expiry | not enforced for cached browsers | enforced on every open |
+        | Load on SangamLink | lower: repeat opens cost nothing | every open is a request (11,574/s at the peak) |
+
+        SangamLink uses 302 (307 Temporary Redirect would work equally well for GET; the two differ only for other methods). The load is what the cache is for.
+
+        **Cache-aside in Valkey.** The key is `link:{code}`, the value the long URL with its expiry and status. On a miss, the pod reads a replica, then writes the value back with `SET link:{code} … EX 86400`, adding up to 10% random jitter so links created in one burst do not expire in one burst, and capping the TTL at the link's own expiry. The eviction policy is `allkeys-lru`, which Valkey's documentation recommends when popularity follows a power law. At 90% hits PostgreSQL sees 1,157 reads a second at the peak.
+
+        **Sizing.** The estimator's 20% rule gives 50 GB; lesson 1.4's item rule, which counts the 8 million links that take 91% of the opens, gives about 6 GB. Start with a 16 GB primary and a replica in another zone, then watch the hit ratio and the eviction count. If the ratio drops below 90%, add memory before you add database replicas.
+
+        **Read-your-writes for new links.** Kavya creates a link and opens it within a second. The create committed on the primary, but a replica can be milliseconds behind, so the miss path may find nothing. Answering 404, and caching that 404, would break her new link for a minute. So on a replica miss the pod asks the primary before answering 404, and only a code the primary also lacks gets the 60-second negative entry. That costs at most one primary read per new link: 116 a second at the peak.
+
+        **Hot links.** A cricketer shares a SangamLink and it gets 50,000 opens a second. All of them want one Valkey key on one shard, which leaves that shard no headroom. Each redirect pod therefore keeps an in-process cache of 10,000 entries with a 5-second TTL, and concurrent misses for one key inside a pod share one fetch. With 20 pods the viral link costs Valkey 4 reads a second instead of 50,000, and the expiry of a hot key cannot start a stampede.
+
+        **Expiry and takedowns.** The expiry travels with the cached value, so the pod checks it on every open and answers 410 after it passes. A nightly job uses the partial index `links_expiring` to mark expired rows, so lists and stats show them correctly. Blocking or disabling a link updates the row, then deletes `link:{code}` from Valkey after the commit; in-pod copies age out within 5 seconds, comfortably inside the 1-minute takedown target. Codes are never reused, because a code printed on a poster must never send people somewhere new.
+    - title: "Malware checks and click analytics, off the hot path"
+      body: |
+        **Malware and phishing.** A shortener hides the destination, which makes it attractive for phishing, so the checks have three layers.
+
+        1. **At creation**, the Link API checks the URL against a *local copy* of a commercial threat list. Google's Web Risk, for example, offers an Update API that downloads hashed URL prefixes for local checks and calls the provider only on a prefix match; its free Safe Browsing API is for non-commercial use only. A local check takes well under a millisecond, fits the 300 ms create target, and avoids an external quota that would become the bottleneck at ten times the traffic (lesson 1.6). Simple signals add to it: IP-address hosts, newly registered domains, long redirect chains. A flagged URL gets 422 with the problem type `blocked-destination`.
+        2. **After creation**, because a destination can turn bad later: a domain expires and is bought, or a site is hacked. When the threat list updates, a rescan worker checks the hosts of links opened in the last day; the `links_host` index turns "every link to this host" into one query. Matches are blocked and their cache keys deleted.
+        3. **Reports.** `POST /v1/reports` feeds a review queue; a confirmed report blocks that link and every other link to the same host.
+
+        Creation is rate-limited per user, per API key and per IP address, because abuse arrives in bulk.
+
+        **Click analytics.** Counting must never slow a redirect. The pod sends a click event of about 200 bytes (event id, code, time, country from a GeoIP lookup, device class, referrer domain) to the Kafka topic `link-clicks`, partitioned by code, through an asynchronous producer with a bounded buffer. If Kafka is unreachable, events wait in memory; when the buffer is full they are dropped and counted in a metric, and redirects carry on. At the peak that is 11,574 events a second, about 2.3 MB/s; over a day, 66.7 GB. Kafka keeps 7 days (about 470 GB, 1.4 TB with three replicas) for replays, and an archiver copies events to object storage for the 90 days of raw clicks that lesson 1.2 allows, about 6 TB before compression.
+
+        The click counter reads the topic, drops bots (link-preview fetchers in chat apps, crawlers, HEAD requests), sums clicks per code in memory, and every 30 seconds writes them, which keeps counts within the one-minute lag the requirements allow:
+
+        ```sql
+        BEGIN;
+        INSERT INTO link_clicks_daily (code, day, clicks) VALUES ($1, $2, $3)
+        ON CONFLICT (code, day) DO UPDATE SET clicks = link_clicks_daily.clicks + EXCLUDED.clicks;
+        -- …one row per code seen in these 30 seconds, then the position reached in each partition:
+        UPDATE click_offsets SET next_offset = $4 WHERE topic = 'link-clicks' AND part = $5;
+        COMMIT;
+        ```
+
+        If the counter committed its Kafka offsets separately and crashed in between, a restart would count those 30 seconds twice. Storing the offsets in the same transaction as the counts, and seeking to them on start-up, makes the counts effectively exactly once. Unique visitors per link per day use a HyperLogLog in Valkey (`PFADD`, `PFCOUNT`): at most 12 KB per key, with a standard error of 0.81%.
+
+        **Privacy.** IP addresses and device details can identify a person, so SangamLink treats them as personal data under India's DPDP Act and, for Lena's clicks from Amsterdam, the GDPR. Raw events, which carry the IP for abuse investigations, are deleted after 90 days; the aggregates the owner sees never contain an IP, and the privacy notice states both purposes.
+
+  failures: |
+    | What fails | What users see | What the design does | How we know |
+    |---|---|---|---|
+    | One redirect pod | nothing; a few requests fail and browsers retry them | health checks remove the pod within seconds; GET is idempotent | 5xx rate per pod |
+    | The Valkey primary | a few seconds of slower redirects | the replica is promoted automatically; meanwhile every open goes to PostgreSQL: 11,574 reads a second across two replicas (58% of their planning capacity), and in-pod caches absorb the hottest links | hit ratio, replica CPU |
+    | One PostgreSQL replica | nothing | the other replica takes all misses | replication lag, connection errors |
+    | The PostgreSQL primary | creates fail for about 30 seconds; redirects continue from the cache and replicas | a synchronous standby in another zone is promoted, so no acknowledged link is lost; clients retry creates with the same Idempotency-Key | create error rate |
+    | Replica lag | a brand-new link could 404 | the miss path asks the primary before any 404 | 404s for codes younger than a minute |
+    | Kafka | nothing; counts pause | events buffer in each pod, then drop with a metric; redirects never wait | producer buffer, dropped events |
+    | The click counter | counts lag | restarts from the offsets stored with the counts, so nothing is counted twice | consumer lag |
+    | The threat-list feed | nothing at first | the local copy keeps working; an alert fires when it is two hours old | list age |
+    | The code allocator (a row on the primary) | nothing | each pod holds about six minutes of codes | failed block claims |
+    | The Mumbai region | everything stops | DNS moves traffic to the warm standby in Hyderabad, fed by asynchronous replication: an RPO (the data that may be lost) of a few seconds and an RTO (the time to recover) of about 15 minutes; on promotion the allocator jumps 100 million numbers ahead so no in-flight block is issued twice | probes from three cities |
+
+    **Degrading on purpose.** If PostgreSQL is overloaded while the cache is cold, the redirect path sheds work in this order: click events first, then cache misses for codes older than a year (rarely opened), which get `503` with `Retry-After`, while everything already in a cache keeps being served. A redirect that works without a click count is better than a correct count of failed redirects.
+
+  tradeoffs: |
+    | Decision | Chosen | Rejected | Why | Cost accepted |
+    |---|---|---|---|---|
+    | Code generation | pre-allocated ranges, keyed permutation, base62 | hashing with collision checks; one central counter | no collisions or retries, no coordination per create, codes reveal nothing | an allocator row, gaps after restarts, a key to protect |
+    | Code length | 7 characters | 6 | a random guess hits 1 in 587 instead of 1 in 9.5 after five years | one more character on every link |
+    | Redirect status | 302 with `no-store` | 301 | accurate counts, takedowns and expiry on every open | every open reaches our servers |
+    | Store | PostgreSQL, one primary and two replicas | a sharded key-value store | 790 GB per copy in year one; indexes for lists, takedowns and stats | partitioning work in a few years |
+    | Cache | Valkey cache-aside plus a 5-second in-pod cache | no cache; caching redirects at a CDN | redirects answered from memory, far inside the p99 target; viral links stay off one shard | a blocked link can redirect for up to 5 seconds |
+    | Click counting | Kafka events aggregated every 30 seconds | a counter update per redirect | the redirect stays one cache read; no hot rows on the primary | counts lag up to a minute; events can drop during a long Kafka outage |
+    | Regions | Mumbai across three zones, warm standby in Hyderabad | active-active in two regions | 99.99% is reachable with three zones; much simpler | a region loss costs about 15 minutes |
+
+  levels:
+    sde1: |
+      A working main flow with some prompting: `POST` to create, `GET` to redirect, one table keyed by the code, base62 of an auto-increment counter, and a cache once the interviewer points at the read load. Rough numbers with help ("millions of opens a day"). Knows that 301 and 302 differ, even if the analytics consequence needs a hint. Usually misses idempotent creates, collision handling and keeping analytics off the redirect path.
+    sde2: |
+      Drives the round. States numeric targets (99.99%, p99 under 100 ms at the load balancer, read-your-writes for the creator), derives 116 and 11,574 requests a second and 11.9 TB in a few minutes, and says the read rate drives the design. Writes an idempotent create, a cursor-paged list and a table with the right keys. Draws stateless pods, Valkey before PostgreSQL and asynchronous click events, with rates on the arrows. Picks two deep dives unprompted, code generation (with the collision or range arithmetic) and the read path (302, TTLs, the primary fallback for new links, hot links), and walks through the failure of the cache, a replica and the click log.
+    senior: |
+      Everything at SDE-2, faster, with judgement on top: code length chosen by guessability rather than capacity, a keyed permutation, abuse and takedown treated as part of the core design, effectively-once counting by storing offsets with the counts, and the cache bought for the 6 GB hot set instead of the 50 GB rule of thumb, with the saving stated. Adds privacy of click data under the DPDP Act and the GDPR, a Hyderabad standby with RPO and RTO and the allocator jump on promotion, the hot Kafka partition a viral link creates, the cost per month and how a measured pod rate cuts it, and a rollout with the dashboards that prove the SLO.
+
+  rubric:
+    requirements:
+      two: "Lists create and redirect but sets no numeric targets and never asks about analytics, expiry or abuse"
+      four: "Asks about aliases, expiry, analytics and abuse, then states 99.99% and a p99 under 100 ms for redirects and read-your-writes for new links"
+    estimation:
+      two: "Says there will be \"lots of reads\" or computes only average QPS, so no decision follows from the numbers"
+      four: "Derives 116 and 11,574 per second at the peak and 11.9 TB in five years within five minutes, and says the read rate drives the design"
+    api:
+      two: "Two endpoints without status codes, idempotency or pagination, and a table with no index for the owner's list"
+      four: "Idempotent POST /v1/links, a 302 redirect with no-store, a cursor-paged list, problem-details errors, and keys and indexes tied to the access patterns"
+    hld:
+      two: "An API box and a database box, with no cache and no separate read and write paths"
+      four: "Stateless redirect pods, Valkey before PostgreSQL, a separate create path and asynchronous click events, with rates on the arrows and nothing unjustified"
+    deepdives:
+      two: "Says \"use base62\" without showing how many characters are needed or what happens on a collision"
+      four: "Compares counter, hash and ranges with the collision and guessing arithmetic, and quantifies the read path: hit ratio, hot set, hot links and read-your-writes"
+    tradeoffs:
+      two: "Picks 301 because it is faster and never mentions what that costs"
+      four: "Defends 302, ranges, PostgreSQL and asynchronous counting, each against the rejected option, with the cost accepted"
+    reliability:
+      two: "Mentions replicas and stops there"
+      four: "Walks through losing the cache (ten times the database reads), replica lag, a Kafka outage and primary failover, with what users see and the metric that detects each"
+    communication:
+      two: "Waits for questions, misses the time and never summarises"
+      four: "States a plan, checks in before the deep dives, absorbs a 10x interruption, and closes with a three-minute summary that invites the next question"
+
+example:
+  sde2: |
+    What a strong SDE-2 candidate says and draws in 45 minutes.
+
+    **Minutes 0–5: requirements.** "Before I design, let me check the scope. People create short links and anyone can open them. Do we need custom aliases, expiry and click counts? Can a destination change after it is shared?" The interviewer answers: aliases, expiry and daily click counts yes; editing destinations no. The candidate writes the targets on the board: redirects 99.99% with a p50 under 20 ms and a p99 under 100 ms at the load balancer, creates 99.9%, a new link works the moment its creator opens it, clicks visible within a minute, a reported phishing link stops within a minute.
+
+    **Minutes 5–10: estimates.** "100 million links a month is 3.3 million a day: about 39 creates a second, 116 at a 3× peak. A hundred opens each is 333 million redirects a day: about 3,900 a second, 11,600 at the peak. With 500-byte rows, 30% for indexes and three copies, that is 2.4 TB a year and about 12 TB in five years, 4 TB per copy. Egress is only 46 Mbit/s at the peak. So the read path drives the design, and storage fits one database for years."
+
+    **Minutes 10–18: API and data.** The candidate writes `POST /v1/links` with an Idempotency-Key and the 201 response, `GET s.sangam.example/{code}` answering 302 with `no-store`, the cursor-paged list, `PATCH` to disable, `DELETE`, and `GET …/stats`. Then the `links` table keyed by `code` with the `(owner_id, created_at, code)` index, the daily clicks table and the idempotency table. "The redirect is a key-value lookup, so the cache gives it key-value speed; I still want PostgreSQL underneath for the owner's list and the stats."
+
+    **Minutes 18–30: high-level design.** They draw the phone, DNS, the L7 load balancer, stateless redirect pods, Valkey, PostgreSQL with two replicas, a separate Link API for creates with a threat-list check, and a dashed arrow from the redirect pods to a click log and a counter. Rates go on the arrows: 11.6K/s into Valkey, about 1.2K/s of misses into PostgreSQL, 116/s into the Link API. Then they trace one redirect out loud: cache hit in about a millisecond; on a miss, a replica read, a primary read if the replica has nothing, a cache fill with a TTL, and a 302.
+
+    **Minutes 30–42: two deep dives.** "I'd like to go deep on code generation and on the read path; is there something you would rather see?"
+
+    - *Codes*: seven base62 characters, because six would last 47 years but leave a random guess a 1-in-9.5 chance after five years, against 1 in 587 for seven. Hashing would collide about 5 million times over five years and needs a check and retry on every insert. A single counter is a bottleneck and makes codes guessable. Pre-allocated blocks of 10,000 per pod plus a keyed permutation avoid all three. Aliases share the column but can never look like a generated code.
+    - *Read path*: 302 rather than 301, so every open is counted and a blocked link stops at once. Cache-aside with a 24-hour TTL and jitter, `allkeys-lru`, a hot set of about 6 GB. The new-link case: never cache a 404 until the primary confirms it. A viral link: a 5-second in-pod cache, so Valkey sees a few reads a second.
+
+    When the interviewer asks what happens if Valkey dies, the candidate answers with numbers: all 11,574 reads a second go to PostgreSQL, which two replicas absorb at about 58% of their planned capacity, while the replica is promoted.
+
+    **Minutes 42–45: wrap-up.** A three-minute summary in the order scope, numbers, request path, decisions, risks, next steps (the "Say this in the interview" answer below), ending with "Where would you like to go deeper?"
+
+    Why this scores as a hire at SDE-2: every decision is tied to a number or a requirement, both deep dives have mechanisms and arithmetic, and failures are answered with what users see.
+  senior: |
+    A senior candidate covers the SDE-2 answer in about 35 minutes and uses the rest on the hardest problems, quantified.
+
+    - **Guessability as a requirement.** "Some links people share are private by intent. Seven characters give 1 in 587 after five years. I'd also limit 404s to, say, 60 a minute per client, so walking the space finds a real link only about every ten minutes from one address, and I'd offer sign-in-only links for anything sensitive, because obscurity is not access control."
+    - **Abuse as part of the core design.** Local threat-list checks so the provider's quota never sits on the create path, rescans when lists update, reports with a takedown target, alias squatting limits, and short expiry for links from new accounts. They size it: the takedown target of one minute is met by the cache delete plus the 5-second in-pod TTL.
+    - **Counting correctly.** Bots and link-preview fetchers are filtered before counting, offsets are stored with the counts for effectively-once results, and unique visitors use HyperLogLog at 12 KB per link per day. They also spot the **hot partition**: one viral link at 200,000 opens a second puts 40 MB/s into the single partition that owns its code, so pods pre-aggregate clicks per code per second before sending.
+    - **Cost.** "At the course's December 2026 prices this is about ₹2.43 lakh a month, and the biggest line is servers at ₹1.4 lakh. If a load test shows 5,000 redirects a second per pod, six servers cost ₹42,000. A 16 GB Valkey node for the 6 GB hot set costs ₹16,000 instead of ₹50,000. That is roughly ₹1.11 lakh a month."
+    - **Regions.** Three zones in Mumbai meet 99.99%. A warm standby in Hyderabad gives an RPO of seconds and an RTO of about 15 minutes, with the allocator jumping ahead on promotion. Every open from Lena in Amsterdam pays a round trip to Mumbai ({{fact:lat-mum-ams-rtt}}) before her page starts loading; if EU traffic grows, a read-only replica with a cache in Frankfurt serves EU redirects without moving where links are created.
+    - **Rollout and proof.** Canary releases at 1%, 10%, then 100%, with dashboards for redirect p99 per hop, cache hit ratio, 404s by code age, dropped click events and consumer lag, and an alert on the error-budget burn rate of the 99.99% redirect SLO.
+
+    What this adds over SDE-2: the candidate leads with risk and cost, right-sizes (no sharding and no active-active at launch, each with a reason), and quantifies the alternatives they rejected.
+
+tryit:
+  - id: t1
+    type: design
+    prompt: |
+      Close the design sections above. On the canvas, design SangamLink from memory in **25 minutes**: requirements with targets, the estimate, the API, the `links` table, the high-level design and two deep dives.
+
+      At minute 20 the interviewer adds: **"Paid users may now change a link's destination after sharing it."** Fit that change into your design and finish with a one-minute summary.
+    minutes: 25
+    checklist:
+      - "Targets with numbers: 99.99% and a p99 under 100 ms for redirects, read-your-writes for new links"
+      - "The estimate: about 116 creates and 11,600 redirects a second at the peak, about 12 TB in five years"
+      - "An idempotent create, a 302 redirect, a cursor-paged list"
+      - "A links table keyed by code, with an owner index"
+      - "Stateless redirect pods, a cache before the database, asynchronous click events"
+      - "Code generation with the collision or range argument and the code length"
+      - "The new-link case: no cached 404 before the primary confirms"
+      - "The edit: a re-check of the new destination, cache invalidation and a history of versions"
+      - "Two failure cases with what users see"
+      - "A one-minute summary"
+    model: |
+      **Base design.** As in this walkthrough: targets, the 116/s and 11,574/s peaks and 11.9 TB, `POST /v1/links` with an Idempotency-Key, a 302 redirect with `no-store`, PostgreSQL keyed by `code` with Valkey in front, pre-allocated ranges with a keyed permutation for seven-character codes, a primary fallback before any 404, and click events through Kafka to counts written every 30 seconds.
+
+      **The edit extension.**
+
+      - **API**: `PATCH /v1/links/{code}` with `{"url": "…"}` for paid plans, with `If-Match` carrying the link's ETag (its version number), so two editors cannot silently overwrite each other (412 Precondition Failed on a stale version).
+      - **Safety**: run the threat check on every edit. A clean destination at creation followed by a malicious edit is the classic bait-and-switch, so edits are also rate-limited and recorded.
+      - **Data**: a `link_versions (code, version, long_url, changed_at, changed_by)` table for audit and support, and a `version` column on `links`.
+      - **Caching**: update the row, then delete `link:{code}` after the commit; in-pod caches expire within 5 seconds, so everyone sees the new destination within 5 seconds.
+      - **Why the earlier choice matters**: 302 makes this possible at all. With 301, browsers that cached the old destination would keep going there, and no server change could reach them.
+      - **Analytics**: clicks stay on the same code; the stats can be split by version if marketing asks.
+
+      **One-minute summary.** "SangamLink serves about 11,600 redirects a second at the peak from Valkey in front of PostgreSQL, with 302s so every open is counted and links can be blocked or, now, edited. Codes come from pre-allocated ranges with a keyed permutation, so they never collide or reveal their neighbours. Edits are versioned, re-checked for malware and visible everywhere within 5 seconds."
+  - id: t2
+    type: estimate
+    q: "Estimate SangamLink's storage after five years: 100 million links a month, 500 bytes a row, 30% extra for indexes, three copies."
+    preset: sangamlink
+    ask: storageTotal
+    why: |
+      3.33 million links a day × 365 days × 500 B × 1.3 × 3 copies = **2.37 TB a year**, so **11.9 TB after five years**, about 3.95 TB per copy. Large, but slow-growing: it does not drive the design.
+  - id: t3
+    type: number
+    task: predict
+    q: "SangamLink will hold 6 billion links after five years. What is the smallest number of base62 characters for which a randomly chosen code is a real link less often than 1 time in 500?"
+    answer: 7
+    tolerance: { abs: 0 }
+    unit: "characters"
+    why: |
+      Six characters give 62^6 = 56.8 billion codes, so 6 billion in use is 1 in 9.5. Seven give 62^7 = 3.52 trillion: 1 in 587, which passes. Capacity alone would allow six characters for 47 years; the guessing risk is what sets the length.
+  - id: t4
+    type: single
+    task: predict
+    q: "A phishing link is blocked at 10:00:00 with the design above. Until roughly when can a phone that opens it still be redirected to the phishing page?"
+    options:
+      - text: "About 10:00:05: the Valkey key is deleted after the commit and in-pod caches expire within 5 seconds"
+        correct: true
+        why: "The only stale copies left are in the pods' 5-second caches, well inside the 1-minute takedown target."
+      - text: "Until the link's 24-hour Valkey TTL runs out"
+        why: "The block deletes the Valkey key straight after the database commit. The TTL only limits how long an unchanged entry lives."
+      - text: "It stops at once, because every open reads PostgreSQL"
+        why: "Opens read the in-pod cache and Valkey first; PostgreSQL sees only misses."
+      - text: "Indefinitely, for browsers that opened it before"
+        why: "That is what would happen with a 301. A 302 with no-store is not kept by browsers, so every open asks SangamLink again."
+
+mistakes:
+  - mistake: "Hashing the long URL, keeping seven characters and never checking for collisions"
+    fix: |
+      At 6 billion links a new insert collides 0.17% of the time and about 5 million inserts collide in total. Either check on insert (`ON CONFLICT DO NOTHING`, then retry with a salt) or use ranges, which cannot collide.
+  - mistake: "Choosing 301 because it is faster"
+    fix: |
+      Browsers may cache a 301 and stop asking, so clicks go uncounted, expiry is not enforced and a phishing link cannot be switched off. Use 302 and let the cache make it fast.
+  - mistake: "Counting clicks with `UPDATE links SET clicks = clicks + 1` on every redirect"
+    fix: |
+      That turns 11,574 reads a second into 11,574 writes a second on the primary, all on a few hot rows when a link goes viral. Send an event, aggregate per minute and write the counts in batches.
+  - mistake: "Sequential codes for links people treat as private"
+    fix: |
+      `00000G8`, `00000G9` invite anyone to walk the neighbours. Permute the counter with a key (or generate random codes with a uniqueness check), use seven characters, limit 404s per client, and require sign-in for genuinely private links.
+  - mistake: "Caching a 404 for a code that was created a moment ago"
+    fix: |
+      A lagging replica does not have the new row yet. On a replica miss, ask the primary; cache a negative entry only for codes the primary also lacks.
+  - mistake: "Checking destinations only when the link is created"
+    fix: |
+      Domains expire and are bought, sites get hacked. Rescan the hosts of active links when threat lists update, accept reports, and make blocking effective within a minute.
+
+production: |
+  - **Abuse is the biggest running cost of a public shortener.** Budget for rate limits per user, key and IP; verified accounts for aliases and bulk creation; short expiry for links from new accounts; and a takedown desk with a response target.
+  - **Bots inflate clicks.** Chat apps fetch every posted link to build a preview, and crawlers follow links. Filter known preview and crawler user agents and HEAD requests, and report human clicks separately.
+  - **What to watch**: redirect p50 and p99 per hop, cache hit ratio and evictions, 404s split by the age of the code (a spike for young codes means the primary fallback broke), 403 and 410 rates, dropped click events, consumer lag, allocator claims and the age of the threat list.
+  - **A cold cache is the dangerous deploy.** Pods restart with empty in-process caches, which is fine because Valkey is warm. A Valkey restart without its data sends ten times the usual reads to PostgreSQL, so fail over to the replica instead, and never flush a production cache to "fix" stale data.
+  - **Cost** at the course's December 2026 prices is about ₹2.43 lakh a month: servers ₹1.4 lakh, cache ₹50,000, egress ₹47,500, storage ₹5,220. A measured redirect rate per pod is the cheapest saving.
+  - **The short domain is a dependency too.** Use two DNS providers, automated TLS certificate renewal and HSTS (a header that tells browsers to use only HTTPS for the domain), and lock and auto-renew the domain registration: an expired domain takes every printed link with it.
+
+deeper: |
+  **Edge caching instead of 302 to origin.** A CDN could cache redirects for 60 seconds while browsers still may not: `Cache-Control: no-store` for browsers plus `CDN-Cache-Control: max-age=60` (RFC 9213) for the CDN. Lena's redirect would then come from a European edge instead of crossing to Mumbai, and the edge would absorb floods. The costs: clicks must be counted from CDN logs, minutes late, and a takedown needs a CDN purge on top of the cache delete.
+
+  **Why not Snowflake ids or UUIDs as codes?** A 64-bit Snowflake id needs 11 base62 characters, because 62^10 is below 2^63; a 128-bit UUID needs 22. Both are too long for a short link, which is why shorteners allocate small numbers and encode them.
+
+  **A Bloom filter against code scanners?** A filter of every code at a 1% false-positive rate needs about 9.6 bits per code: 7.2 GB for 6 billion codes, too much for each pod. The 60-second negative cache in Valkey plus a 404 limit per client handle scanners more cheaply; lesson 3.5 covers Bloom filters where they do fit.
+
+  **Partitioning later.** When `links` passes a few terabytes per copy, hash-partition it by `code` so every redirect touches one partition. The owner's list then becomes a scatter-gather query, so keep a separate table keyed by `(owner_id, created_at, code)` that is partitioned by owner (lesson 4.6).
+
+  **Active-active regions.** Give each region its own range of numbers, for example by reserving the top bit of the counter, so both regions create codes without coordinating. Links replicate asynchronously, and a redirect in one region that misses a link created elsewhere a second ago can ask the other region before answering 404.
+
+  **Previews.** `s.sangam.example/aZ3k9Qx+` can show the destination, the creation date and the click count instead of redirecting, which lets careful users check a link before opening it.
+
+interview:
+  answer: |
+    Let me summarise. SangamLink creates short links on s.sangam.example and redirects anyone who opens them, with click counts for the owner, custom aliases, expiry and takedowns of malicious links. The targets for redirects are 99.99% availability and a p99 under 100 milliseconds at the load balancer, and a new link must work the moment its creator opens it.
+
+    The numbers set the shape. A hundred million links a month is about 116 creates a second at the peak, and a hundred opens per link is about 11,600 redirects a second. Storage is about 12 terabytes over five years with three copies, so roughly 4 terabytes per copy: one PostgreSQL primary with two replicas holds it for years. The read rate is the number that matters.
+
+    A redirect goes from the phone through the load balancer to a stateless redirect pod, which looks the code up in Valkey; nine times in ten that is the answer, in about a millisecond. On a miss it reads a replica, falls back to the primary for brand-new links, and refills the cache with a 24-hour TTL. The answer is a 302 with no-store, because I want every open counted and I want to be able to switch a phishing link off; a 301 would let browsers skip us. Each open also sends a small event to Kafka without waiting, and a consumer adds clicks up per minute into a daily table, storing its offsets in the same transaction so nothing is counted twice.
+
+    For codes I chose pre-allocated ranges. Each Link API pod claims ten thousand numbers at a time, so creates never coordinate or collide, and a keyed permutation plus base62 turns each number into a seven-character code that reveals nothing about its neighbours. Seven characters because after five years a random guess hits a real link only about once in 587 tries. Aliases share the column but can never look like a generated code.
+
+    The main risks are losing Valkey, which sends ten times the usual reads to the database and which the replicas survive at today's peak; a viral link, which the per-pod cache absorbs; and malicious destinations, checked at creation against a local threat list and afterwards by rescans and reports.
+
+    At ten times the traffic the pods and the click pipeline scale out, but I would shard Valkey, run several active load-balancer nodes and partition the links table by code. With more time I'd detail the Hyderabad standby: an RPO of seconds and an RTO of about fifteen minutes. Where would you like to go deeper?
+  followups:
+    - q: "How would you add a second region?"
+      a: |
+        First as a warm standby in Hyderabad: asynchronous replication of PostgreSQL, Valkey warmed from the replica, DNS failover, an RPO of seconds and an RTO of about 15 minutes, with the code allocator jumping ahead on promotion so no number is issued twice. If both regions must create links, give each its own range of numbers so they never coordinate, and let a redirect that misses a just-created link ask the other region before answering 404.
+    - q: "One link gets 200,000 opens a second. What breaks?"
+      a: |
+        Not the pods: they scale out, and the 5-second in-pod cache keeps Valkey at a few reads a second for that key. What breaks is the click pipeline: events are partitioned by code, so one partition receives about 40 MB/s and its consumer falls behind. I'd pre-aggregate in each pod, sending one event per code per second with a count, which cuts that partition's load by orders of magnitude.
+
+recall:
+  line: "SangamLink: seven-character codes from pre-allocated ranges with a keyed permutation, 302 with no-store, Valkey before PostgreSQL with a primary fallback for new links, and clicks counted asynchronously."
+  cards:
+    - front: "Why seven base62 characters when six would last 47 years at 1.2 billion links a year?"
+      back: "Guessing: after five years a random six-character code is a real link 1 time in 9.5; with seven characters, 1 time in 587."
+    - front: "Why does a URL shortener answer 302 rather than 301?"
+      back: "A 301 is heuristically cacheable, so browsers can skip the service: lost clicks, no expiry and no takedown. A 302 with no-store reaches the service on every open."
+    - front: "How do you stop a brand-new link from returning 404 when the replica lags?"
+      back: "On a replica miss, read the primary before answering 404; cache a negative entry only when the primary also has no row."
+    - front: "How does the click counter avoid counting a minute twice after a crash?"
+      back: "It writes the per-minute counts and its Kafka offsets in one database transaction and resumes from the stored offsets."
+
+quick:
+  - id: q1
+    type: single
+    q: "Marketing asks for 301 redirects because they are faster. What is the strongest reason to keep 302?"
+    options:
+      - text: "Browsers may cache a 301 and skip SangamLink, so clicks go uncounted and a phishing link cannot be switched off"
+        correct: true
+        why: "RFC 9110 makes 301 heuristically cacheable; 302 is not, and no-store makes sure nothing keeps it."
+      - text: "RFC 9110 requires 302 for short links"
+        why: "RFC 9110 defines the codes but says nothing about short links; the choice is a design decision."
+      - text: "A 301 cannot carry a Location header"
+        why: "Both carry Location; the difference is caching and permanence."
+      - text: "CDNs cache 302 but not 301"
+        why: "It is closer to the opposite: 301 is heuristically cacheable and 302 is not."
+  - id: q2
+    type: number
+    q: "How many codes do seven base62 characters give, in trillions?"
+    answer: 3.52
+    tolerance: { rel: 0.03 }
+    unit: "trillion codes"
+    why: |
+      62^7 = 3,521,614,606,208, about 3.52 trillion. Six characters give 56.8 billion.
+  - id: q3
+    type: multi
+    q: "Which choices keep SangamLink's redirect path to a cache read and a response?"
+    options:
+      - text: "Sending click events to Kafka without waiting"
+        correct: true
+        why: "Counting happens later, in the click counter."
+      - text: "A 5-second in-pod cache for the hottest links"
+        correct: true
+        why: "Viral links are answered from the pod's memory without even a Valkey round trip."
+      - text: "`UPDATE links SET clicks = clicks + 1` on every redirect"
+        why: "A database write per open: 11,574 a second on the primary at the peak."
+      - text: "Calling the threat-list provider on every redirect"
+        why: "Destinations are checked at creation and by rescans, never per open."
+
+references:
+  - { title: "RFC 9110: HTTP Semantics, section 15.4 Redirection 3xx", url: "https://www.rfc-editor.org/rfc/rfc9110.html#section-15.4", publisher: "IETF" }
+  - { title: "Valkey documentation: key eviction", url: "https://valkey.io/topics/lru-cache/", publisher: "Valkey" }
+  - { title: "Web Risk overview (Lookup and Update APIs)", url: "https://docs.cloud.google.com/web-risk/docs/overview", publisher: "Google Cloud" }
+
+diagrams:
+  - id: m01-l7-hld
+    kind: arch
+    title: SangamLink high-level design
+    alt: >-
+      Phones resolve s.sangam.example through DNS and send redirects to an L7 load balancer, which forwards 11.6K
+      requests a second at the peak to stateless redirect pods. The pods read Valkey first (90% hits) and PostgreSQL on
+      a miss, and send click events to a Kafka log that a click counter aggregates into a stats table. Creates (116 a
+      second) go to the Link API, which checks a local threat list and writes to PostgreSQL; a rescan worker blocks
+      links whose destinations turn bad.
+    nodes:
+      - { id: dns, type: dns, label: "DNS", sub: "2 providers", at: [0, 0] }
+      - { id: threats, type: external, label: "Threat lists", sub: "hashed, hourly", at: [1, 0] }
+      - { id: api, type: service, label: "Link API", sub: "creates, lists", at: [2, 0] }
+      - { id: pg, type: db, label: "PostgreSQL", sub: "primary + 2 replicas", at: [3, 0] }
+      - { id: rescan, type: worker, label: "Rescan worker", at: [4, 0] }
+      - { id: phone, type: client, label: "Phones", at: [0, 1] }
+      - { id: lb, type: lb, label: "L7 load balancer", at: [1, 1] }
+      - { id: redirect, type: service, label: "Redirect pods", sub: "stateless", at: [2, 1] }
+      - { id: cache, type: cache, label: "Valkey", sub: "hot links, 16 GB", at: [3, 1] }
+      - { id: log, type: log, label: "Click log", sub: "Kafka, 7 days", at: [2, 2] }
+      - { id: counter, type: worker, label: "Click counter", at: [3, 2] }
+      - { id: stats, type: db, label: "Daily counts", at: [4, 2] }
+    edges:
+      - { from: phone, to: dns, label: "resolve", step: 1 }
+      - { from: phone, to: lb, label: "GET /aZ3k9Qx", step: 2 }
+      - { from: lb, to: redirect, label: "11.6K/s", step: 3 }
+      - { from: redirect, to: cache, label: "90% hits", step: 4, tone: accent }
+      - { from: redirect, to: pg, label: "misses 1.2K/s", step: 5 }
+      - { from: redirect, to: log, kind: event, label: "clicks" }
+      - { from: log, to: counter, kind: event }
+      - { from: counter, to: stats, label: "per minute" }
+      - { from: lb, to: api, label: "116/s" }
+      - { from: api, to: threats, label: "sync lists" }
+      - { from: api, to: pg, label: "insert" }
+      - { from: rescan, to: pg, label: "block" }
+      - { from: rescan, to: cache, label: "delete key" }
+    notes:
+      - { at: [0, 2], text: "Mumbai region, 3 zones; warm standby in Hyderabad" }
+  - id: m01-l7-create
+    kind: seq
+    title: Creating a link
+    alt: >-
+      Arjun's tool posts a create request with an Idempotency-Key. The Link API validates the URL and checks it against
+      its local threat list, takes the next number from its own block (claiming a new block of 10,000 from PostgreSQL
+      only when the block is empty), permutes and base62-encodes it, and writes the link and the idempotency record in
+      one transaction before answering 201 with the short URL.
+    actors:
+      - { id: app, label: "Merchant tool", type: client }
+      - { id: api, label: "Link API pod", type: service }
+      - { id: pg, label: "PostgreSQL primary", type: db }
+    steps:
+      - { from: app, to: api, label: "POST /v1/links + Idempotency-Key" }
+      - { from: api, to: api, label: "validate; local threat check (under 1 ms)" }
+      - frame: opt
+        label: "block used up (every ~6 min)"
+        steps:
+          - { from: api, to: pg, label: "UPDATE code_ranges … RETURNING" }
+          - { from: pg, to: api, kind: return, label: "next 10,000 numbers" }
+      - { from: api, to: api, label: "number → permute → base62: aZ3k9Qx" }
+      - { from: api, to: pg, label: "one transaction: key row, link row, response" }
+      - { from: pg, to: api, kind: return, label: "COMMIT" }
+      - { from: api, to: app, kind: return, label: "201 Created, shortUrl", tone: ok }
+      - { note: "No cache write: the first open fills Valkey", over: [api, pg], tone: muted }
+  - id: m01-l7-states
+    kind: state
+    title: A link's lifecycle and what the redirect answers
+    alt: >-
+      A new link starts active and redirects with 302. The owner can disable it, which answers 410, and enable it
+      again. A link past its expiry answers 410. A blocked link (a threat-list match or a confirmed report) answers
+      403 with a warning page. The owner can delete an active, disabled or expired link; a deleted link answers 410
+      for ever and its code is never reused.
+    states:
+      - { id: active, label: "active", sub: "302", at: [0, 1], initial: true, tone: ok }
+      - { id: disabled, label: "disabled", sub: "410", at: [1, 0] }
+      - { id: expired, label: "expired", sub: "410", at: [1, 2] }
+      - { id: blocked, label: "blocked", sub: "403 warning", at: [0, 2], tone: hot }
+      - { id: deleted, label: "deleted", sub: "410, code kept", at: [2, 1], final: true }
+    transitions:
+      - { from: active, to: disabled, label: "owner disables" }
+      - { from: disabled, to: active, label: "owner enables" }
+      - { from: active, to: expired, label: "expiresAt passes" }
+      - { from: active, to: blocked, label: "threat match" }
+      - { from: active, to: deleted, label: "delete" }
+      - { from: disabled, to: deleted, label: "delete" }
+      - { from: expired, to: deleted, label: "delete" }

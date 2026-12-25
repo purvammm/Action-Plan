@@ -175,6 +175,7 @@ The lesson anatomy with the walkthrough page type (BRIEF A11): "How it works" ho
 | `design.rubric` | object | A10: for each dimension `requirements, estimation, api, hld, deepdives, tradeoffs, reliability, communication` an object `{ two: inline, four: inline }`: what a 2 and a 4 sound like on this prompt |
 | `example.sde2` | md | the SDE-2 model answer: what a strong candidate says and draws in 45 minutes |
 | `example.senior` | md | what a senior candidate adds (failure modes, multi-region, cost, the hardest deep dive quantified) |
+| `example.tabs` (optional) | list | runnable demonstrations exactly as in §8 (with optional `example.intro` and `example.after`), shown after the model answers; for example code that generates short codes or measures collisions |
 | `tryit` | list | first item `type: design` (§6) with `minutes`, `checklist` and `model`; may add other tasks |
 | `interview.answer` | md | the 3-minute spoken summary (about 350–450 words) |
 

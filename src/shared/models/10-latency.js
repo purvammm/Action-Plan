@@ -7,13 +7,13 @@
   'use strict';
 
   // Latency table (milliseconds, p50) with tail multipliers (p99 ÷ p50). The network figures mirror the
-  // lat-* entries of src/content/facts-tech.yaml (provisional until that file is checked: lat-same-zone-rtt,
+  // lat-* entries of src/content/facts-tech.yaml (checked against that file on 25 December 2026: lat-same-zone-rtt,
   // lat-mum-hyd-rtt, lat-mum-fra-rtt); server-side times are the model's documented assumptions.
   const TABLE = {
-    sameZoneRtt: { p50: 0.5, tail: 3, fact: 'lat-same-zone-rtt', label: 'round trip inside one zone' },
+    sameZoneRtt: { p50: 0.3, tail: 3, fact: 'lat-same-zone-rtt', label: 'round trip inside one zone' },
     metroRtt: { p50: 2, tail: 1.5, fact: null, label: 'round trip across one city (metro fibre)' },
-    mumHydRtt: { p50: 20, tail: 1.5, fact: 'lat-mum-hyd-rtt', label: 'Mumbai ↔ Hyderabad round trip' },
-    mumFraRtt: { p50: 120, tail: 1.3, fact: 'lat-mum-fra-rtt', label: 'Mumbai ↔ Frankfurt round trip' },
+    mumHydRtt: { p50: 13.5, tail: 1.5, fact: 'lat-mum-hyd-rtt', label: 'Mumbai ↔ Hyderabad round trip' },
+    mumFraRtt: { p50: 128, tail: 1.3, fact: 'lat-mum-fra-rtt', label: 'Mumbai ↔ Frankfurt round trip' },
     resolver: { p50: 20, tail: 4, fact: null, label: 'recursive DNS lookup at the resolver (answer not in its cache)' },
     lb: { p50: 0.3, tail: 3, fact: null, label: 'L7 load balancer processing' },
     service: { p50: 5, tail: 6, fact: null, label: 'service work (parsing, logic, serialisation)' },
@@ -229,7 +229,7 @@
       marks: [{ at: Math.round(sumP50 * 10) / 10, label: `p50 path ${ms(sumP50)}` }],
     };
     const assumptions = [
-      `Round trips: ${Object.values(TABLE).filter((x) => /round trip/.test(x.label)).map((x) => `${x.label} ${ms(x.p50)}`).join('; ')}; access network ${ms(cfg.lastMileMs)} on top of every client round trip (all provisional, mirroring facts-tech.yaml lat-* entries).`,
+      `Round trips: ${Object.values(TABLE).filter((x) => /round trip/.test(x.label)).map((x) => `${x.label} ${ms(x.p50)}`).join('; ')}; access network ${ms(cfg.lastMileMs)} on top of every client round trip (from facts-tech.yaml lat-* entries, checked 25 December 2026).`,
       `Server side (model assumptions): load balancer ${ms(TABLE.lb.p50)}, service ${ms(TABLE.service.p50)}, Valkey GET ${ms(TABLE.cacheOp.p50)}, PostgreSQL primary-key read ${ms(TABLE.dbRead.p50)}, plus ${ms(TABLE.sameZoneRtt.p50)} for each hop inside the zone.`,
       'Tails: each hop is log-normal with p99 = p50 × its tail multiplier (network 1.3–1.5, DNS 4, load balancer 3, service 6, cache 4, database 8); the totals are percentiles of the sum over the simulated requests.',
       'Bandwidth, packet loss, TCP slow start and server queueing under load are left out (simplified).',

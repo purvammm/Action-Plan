@@ -1,0 +1,441 @@
+id: m01-l6
+num: "1.6"
+kind: concept
+title: "From boxes to deep dives"
+minutes: 60
+label: Core
+prereqs: [m01-l5]
+topics: [hld-method, bottlenecks, scaling, communication]
+notesPrompt: "Draw the last system you worked on in seven boxes with one number on every arrow. Which box turns red first at ten times the traffic?"
+
+simple: |
+  After the API and the data model, you draw the system: a handful of boxes that a request passes through, each with a job and a number. You prove the drawing works by walking one request through it, then pick the two parts most likely to break and explain them in depth. You finish by saying what breaks at ten times the traffic, what you traded away and why, in about three minutes.
+
+analogy:
+  text: |
+    Pune's traffic police plan the Ganesh immersion procession in the same order. First a map: the route, the junctions, the diversions. Then one walk along the route to check that every junction has someone assigned, which is how they find the lane nobody covered. Then extra attention on the two junctions that jam every year, and a plan for "what if twice the crowd comes". The map alone is a picture; the walk and the stress test make it a plan.
+  limit: |
+    A procession follows one route at a time, while a service handles thousands of independent requests at once, so the single walk-through must be backed by numbers (requests a second, queue depth, utilisation) at every box.
+
+how: |
+  ### What this part of the round is for
+
+  In the 45-minute format, the high-level design gets about 12 minutes (minutes 18 to 30) and the deep dives another 12 (30 to 42), with a 3-minute wrap-up at the end. Two lines of the rubric from {{lesson:m01-l1}} are scored here: **high-level design**, where an SDE-2 hire shows "clear components; sync and async on purpose", and **deep dives**, where the SDE-2 bar is "two areas unprompted, with mechanisms". A senior candidate adds "right-sized; no needless complexity" and "the hardest area, alternatives quantified". This lesson turns those phrases into steps you can practise, on SangamLink, the link shortener whose API and tables you wrote in {{lesson:m01-l5}}.
+
+  ### Drawing a readable high-level design
+
+  A readable design is one the interviewer can follow without asking what a box does. Eight rules get you there:
+
+  1. **The request path runs left to right**: client, edge (DNS, CDN), load balancer, stateless services, then caches and stores. Asynchronous work (queues, workers, analytics) goes below or to the right.
+  2. **Five to nine boxes.** Each box earns its place by doing one job you can name: "Redirect service: code to URL, answers 302". A box called "Backend" or "Microservices" says nothing.
+  3. **Solid arrows for calls, dashed arrows for events.** That one convention shows the interviewer you chose synchronous and asynchronous work on purpose.
+  4. **Numbers on the arrows**: peak requests a second, hit ratios, payload sizes. They come straight from your estimate, and they are what you will reason with in the deep dives.
+  5. **Separate the read path from the write path** when their rates differ. SangamLink reads 100 times more than it writes; the two paths get different services and different scaling.
+  6. **Show where state lives.** Cylinders hold data; everything else should be stateless, which is what lets you add copies freely.
+  7. **Draw the boundary that matters for availability** (zones, a region) only when you are about to use it.
+  8. **Leave out what you cannot justify.** A message broker "because systems at scale have one", a service per noun, the Kubernetes control plane: each one costs you a minute and invites a question you did not want.
+
+  {{diagram:m01-l6-draft}}
+
+  The draft above is about seven minutes of drawing. Notice what it does not have yet: no CDN, no second region, no sharding. At 116 writes and 11,574 reads a second none of them is needed, and saying so ("I am not sharding: four terabytes per copy after five years fits one PostgreSQL primary") scores better than drawing them.
+
+  ### Tracing one request end to end
+
+  Walk one redirect through the drawing, out loud, with a time and a failure at every hop. This is where missing pieces show up: a cache miss with nowhere to go, a write path that never updates the cache, a box with no health check.
+
+  {{diagram:m01-l6-trace}}
+
+  1. **DNS.** Kavya's phone resolves `s.sangam.example`. A cached answer costs nothing; a cold lookup costs a round trip to the resolver, often 20 ms or more. Failure: the DNS provider is down, so give the zone two providers or long TTLs on stable records.
+  2. **Connection.** TCP and TLS 1.3 to the load balancer take one round trip each on a new connection (lesson 2.3 shows how HTTP/3 merges them). On a 4G phone the access network alone adds tens of milliseconds, which is outside your control, so state the server-side budget separately.
+  3. **Load balancer.** An L7 balancer adds about 0.3 ms and picks a healthy redirect pod. Failure: a pod dies, health checks remove it within seconds, and the GET can be retried because it is idempotent.
+  4. **Redirect service and cache.** The pod asks Valkey for `link:aZ3k9Qx`: a same-zone round trip ({{fact:lat-same-zone-rtt}}) plus a fraction of a millisecond of work. Nine requests in ten stop here.
+  5. **Cache miss.** One request in ten reads PostgreSQL by primary key, about 2.5 ms, and writes the answer back to Valkey with a TTL. Failure: a replica lags behind the primary, so a link created a moment ago is not there yet; the service then asks the primary before answering 404.
+  6. **Click event.** The pod hands a small event to the click log and does not wait for it. Failure: the log is down, so events wait in a bounded buffer, and when it is full they are dropped and counted; the redirect still succeeds.
+  7. **Answer.** `302 Found` with a `Location` header: about 1 ms inside the service on a hit, under 5 ms on a miss, far inside the p99 target of 100 ms at the load balancer.
+
+  You can replay this path with different choices (HTTP version, cache hit or miss, a phone in Frankfurt instead of Pune) in the latency waterfall below; predict the p99 before you run it.
+
+  {{widget:latency http=2 dnsCached=true cacheHit=true}}
+
+  ### Choosing two deep dives
+
+  You will not have time to go deep on everything, and the interviewer does not want you to. Choose two areas by asking four questions:
+
+  - **Where is the strictest requirement?** For SangamLink, 99.99% availability and a p99 under 100 ms at the load balancer on the redirect path (lesson 1.2).
+  - **Where are the biggest numbers?** 11,574 reads a second against 116 writes: the read path.
+  - **Where can correctness break?** Two links must never share a code; a malicious link must stop working when it is reported.
+  - **What has the interviewer hinted at?** If they asked twice about analytics, that is a deep dive whatever your list says.
+
+  For SangamLink that gives **short-code generation** (correctness) and **the redirect path with its cache** (latency and load). Announce them and invite a change: "I'd like to go deep on how codes are generated and on the read path. Is there an area you would rather I cover?"
+
+  A deep dive has a shape. **The problem** in one sentence, **two or three options** with a mechanism each, **a choice** against stated criteria, **the numbers** that support it, and **what fails** and how you would notice (a metric or an alert). Lesson 1.7 runs both SangamLink deep dives in this shape.
+
+  ### Naming bottlenecks and single points of failure
+
+  A **bottleneck** is the first resource to run out as load grows: CPU on a tier, connections to a database, disk operations, a lock or a hot row, a single-threaded process, or a third party's quota. Find it by computing **utilisation** (load ÷ capacity) for every box, not by intuition.
+
+  Plan for about 60–70% at the peak, not 95%. Queueing makes latency climb steeply as a resource fills up: on one server with random arrivals the average wait grows like ρ ÷ (1 − ρ), where ρ is the utilisation. In the worked example below, the same 2 ms of work has a p99 of 18.5 ms at 50% busy and 90.6 ms at 90% busy.
+
+  {{diagram:m01-l6-knee}}
+
+  A **single point of failure** (SPOF) is a component whose loss stops a function. The obvious ones are one load balancer, one database primary without failover and one region. The ones interviewers like are less obvious:
+
+  - **The cache as a SPOF for the database.** With a 90% hit ratio, losing Valkey sends ten times the usual read load to PostgreSQL.
+  - **A third party with one contract**: one SMS provider for OTPs, one malware-check API.
+  - **Shared plumbing**: a configuration service every pod reads at start-up, a certificate that expires, the deploy pipeline itself.
+
+  Not every SPOF must go. Removing one costs money and complexity, so tie the decision to the target: a PostgreSQL primary with a synchronous standby and automatic failover is still a single writer, but if failover takes about 30 seconds and creates may fail for that long, a 99.9% target for creates absorbs it. Say that sentence; it is the reliability rubric line in action.
+
+  ### Scaling the design ten times
+
+  "What if traffic grows ten times?" is the most common follow-up in a design round. Answer it with the same arithmetic, not with "add more servers":
+
+  1. **Multiply the inputs**: 115,740 redirects and 1,157 creates a second at the peak, 119 TB after five years.
+  2. **Recompute utilisation per box** and sort by it. Everything over about 70% needs action.
+  3. **Sort the fixes into two kinds.** Stateless tiers (pods, workers, brokers) scale out by adding copies; that is a configuration change. A box with one active copy (a load balancer node, a cache primary, a database writer) or an external quota needs a **design change**, and those are the real answers to the question.
+  4. **Check what is not a rate**: storage, memory, connections. At 10× SangamLink stores 39.5 TB per copy, which moves the database decision from "one primary" to "partition by code".
+  5. **Say what does not change**: the API, the stateless redirect code, the click pipeline's design.
+
+  {{diagram:m01-l6-ten-x}}
+
+  The worked example computes this table; the estimator below lets you multiply SangamLink's link volume and watch the outputs move.
+
+  {{widget:estimator preset=sangamlink writesPerMonth=1000000000}}
+
+  ### The trade-off summary
+
+  End the design with three to five decisions in one table: what you chose, what you rejected, the criterion that decided it and the cost you accepted. A trade-off without a stated cost sounds like a preference.
+
+  | Decision | Chosen | Rejected | Because | Cost accepted |
+  |---|---|---|---|---|
+  | Redirect status | 302 | 301 | every click reaches us, so counts are accurate and bad links can be switched off | 100% of opens hit our servers |
+  | Click counting | async events, counted in batches | a counter update per redirect | the redirect path stays one cache read | counts lag by up to a minute |
+  | Database | one PostgreSQL primary, two replicas | a sharded key-value store | 790 GB per copy in year one; SQL for "my links" | partitioning work in year three or four |
+
+  ### The three-minute wrap-up
+
+  Interviewers often decide between "hire" and "strong hire" in the last three minutes, because the wrap-up shows whether you can lead the conversation (the communication line of the rubric). Use six beats, about 400 words in total:
+
+  1. **Scope and targets** in one sentence: "a link shortener with click counts, 99.99% for redirects, p99 under 100 ms".
+  2. **The numbers that drove it**: "11,600 redirects a second at peak, 100 to 1 reads to writes, 12 TB in five years".
+  3. **The path of a request** through the boxes, in two sentences.
+  4. **The deep-dive decisions** with their reasons.
+  5. **Risks and mitigations**: the top bottleneck at 10× and the SPOF you kept on purpose.
+  6. **What you would do next** with more time: observability, a second region, cost. Then stop and ask whether the interviewer wants to go deeper anywhere.
+
+  > [!INTERVIEW]
+  > Watch the clock from minute 38. If a deep dive is still open at minute 42, close it in one sentence ("I'd pick option B; the cost is C") and move to the wrap-up. An unfinished summary costs more than an unfinished deep dive.
+
+diagrams:
+  - id: m01-l6-draft
+    kind: arch
+    title: SangamLink first draft, with today's peak numbers
+    alt: >-
+      Kavya's phone resolves the short domain through DNS and sends redirects through an L7 load balancer to stateless
+      redirect pods, which read Valkey first (11.6K reads a second, 90% hits) and PostgreSQL on a miss, and send click
+      events to a log read by a click counter. Creates (116 a second) go from the load balancer to the Link API, which
+      checks the URL with an external scanner and writes to PostgreSQL.
+    nodes:
+      - { id: dns, type: dns, label: "DNS", at: [0, 0] }
+      - { id: scan, type: external, label: "URL scanner", at: [1, 0] }
+      - { id: api, type: service, label: "Link API", sub: "creates", at: [2, 0] }
+      - { id: pg, type: db, label: "PostgreSQL", sub: "primary + 2 replicas", at: [3, 0] }
+      - { id: phone, type: client, label: "Kavya's phone", at: [0, 1] }
+      - { id: lb, type: lb, label: "L7 load balancer", at: [1, 1] }
+      - { id: redirect, type: service, label: "Redirect service", sub: "20 pods, stateless", at: [2, 1] }
+      - { id: cache, type: cache, label: "Valkey", sub: "hot links", at: [3, 1] }
+      - { id: log, type: log, label: "Click log", at: [2, 2] }
+      - { id: counter, type: worker, label: "Click counter", at: [3, 2] }
+    edges:
+      - { from: phone, to: dns, label: "resolve", step: 1 }
+      - { from: phone, to: lb, label: "GET /aZ3k9Qx", step: 2 }
+      - { from: lb, to: redirect, label: "11.6K/s" }
+      - { from: redirect, to: cache, label: "11.6K/s, 90% hits", tone: accent }
+      - { from: redirect, to: pg, label: "misses 1.2K/s" }
+      - { from: redirect, to: log, kind: event, label: "click event" }
+      - { from: log, to: counter, kind: event }
+      - { from: lb, to: api, label: "116/s" }
+      - { from: api, to: scan, label: "check" }
+      - { from: api, to: pg, label: "insert" }
+  - id: m01-l6-trace
+    kind: seq
+    title: One redirect, traced hop by hop
+    alt: >-
+      Kavya's phone sends GET /aZ3k9Qx over an existing TLS connection to the load balancer, which forwards it to a
+      redirect pod in about 0.3 ms. The pod reads the code from Valkey; on a hit it answers 302 Found about 1 ms after
+      the request arrived. On a miss (one request in ten) it reads PostgreSQL by primary key in about 2.5 ms and
+      refills the cache. Either way it publishes a click event without waiting for it.
+    actors:
+      - { id: phone, label: "Phone", type: client }
+      - { id: lb, label: "Load balancer", type: lb }
+      - { id: svc, label: "Redirect pod", type: service }
+      - { id: cache, label: "Valkey", type: cache }
+      - { id: db, label: "PostgreSQL", type: db }
+    steps:
+      - { note: "DNS answer cached; TLS connection already open", over: [phone], tone: muted }
+      - { from: phone, to: lb, label: "GET /aZ3k9Qx", time: "0 ms", delay: true }
+      - { from: lb, to: svc, label: "healthy pod", time: "+0.3 ms" }
+      - { from: svc, to: cache, label: "GET link:aZ3k9Qx" }
+      - { from: cache, to: svc, kind: return, label: "hit (9 in 10)", time: "+0.8 ms", tone: ok }
+      - frame: opt
+        label: "miss (1 in 10)"
+        steps:
+          - { from: svc, to: db, label: "SELECT by code", time: "+2.5 ms" }
+          - { from: db, to: svc, kind: return, label: "long URL" }
+          - { from: svc, to: cache, label: "SET with TTL" }
+      - { from: svc, to: svc, kind: event, label: "click event to the log, no wait" }
+      - { from: svc, to: phone, kind: return, label: "302 Found + Location", time: "≈ 1 ms on a hit", delay: true }
+  - id: m01-l6-knee
+    kind: bars
+    title: p99 latency of one server as it gets busier (2 ms of work per request)
+    alt: >-
+      Bars show the measured p99 response time of a single server with random arrivals and 2 ms of work per request:
+      18.5 ms at 50% utilisation, 23.0 at 60%, 30.4 at 70%, 45.7 at 80%, 90.6 at 90% and 180.7 at 95%. The work per
+      request never changes; the waiting does, which is why designs plan for about 60% at the peak.
+    caption: "Measured by the worked example's queue simulation (400,000 requests per row); M/M/1 theory gives 18.4 to 184.2 ms."
+    scale: linear
+    unit: ms
+    bars:
+      - { label: "50% busy", value: 18.5, display: "18.5 ms" }
+      - { label: "60% busy (planning target)", value: 23.0, display: "23.0 ms", tone: ok }
+      - { label: "70% busy", value: 30.4, display: "30.4 ms" }
+      - { label: "80% busy", value: 45.7, display: "45.7 ms", tone: warn }
+      - { label: "90% busy", value: 90.6, display: "90.6 ms", tone: hot }
+      - { label: "95% busy", value: 180.7, display: "180.7 ms", tone: hot }
+  - id: m01-l6-ten-x
+    kind: arch
+    title: The same draft at ten times the traffic
+    alt: >-
+      At ten times the traffic (115,740 redirects and 1,157 creates a second) the boxes with one active copy turn red:
+      the load balancer at 234% of one node, the Valkey primary at 127% and the URL scanner's quota at 232%; these
+      need design changes. The redirect pods (579%) and the click counter (289%) only need more copies. PostgreSQL
+      handles the rate but must hold 39.5 TB per copy after five years, so it needs partitioning.
+    nodes:
+      - { id: dns, type: dns, label: "DNS", at: [0, 0] }
+      - { id: scan, type: external, label: "URL scanner", sub: "quota: 232%", tone: hot, at: [1, 0] }
+      - { id: api, type: service, label: "Link API", sub: "58%: fine", tone: ok, at: [2, 0] }
+      - { id: pg, type: db, label: "PostgreSQL", sub: "39.5 TB a copy", tone: warn, at: [3, 0] }
+      - { id: phone, type: client, label: "Phones", at: [0, 1] }
+      - { id: lb, type: lb, label: "L7 load balancer", sub: "one node: 234%", tone: hot, at: [1, 1] }
+      - { id: redirect, type: service, label: "Redirect service", sub: "579%: add pods", tone: warn, at: [2, 1] }
+      - { id: cache, type: cache, label: "Valkey primary", sub: "127%: shard it", tone: hot, at: [3, 1] }
+      - { id: log, type: log, label: "Click log", sub: "77%: add brokers", tone: warn, at: [2, 2] }
+      - { id: counter, type: worker, label: "Click counter", sub: "289%: add workers", tone: warn, at: [3, 2] }
+    edges:
+      - { from: phone, to: dns, label: "resolve" }
+      - { from: phone, to: lb, label: "116K/s" }
+      - { from: lb, to: redirect, label: "116K/s" }
+      - { from: redirect, to: cache, label: "116K/s", tone: hot }
+      - { from: redirect, to: pg, label: "misses 11.6K/s" }
+      - { from: redirect, to: log, kind: event }
+      - { from: log, to: counter, kind: event }
+      - { from: lb, to: api, label: "1,157/s" }
+      - { from: api, to: scan, label: "1,157/s", tone: hot }
+      - { from: api, to: pg }
+    legend:
+      - { tone: hot, label: "one active copy or a quota: needs a design change" }
+      - { tone: warn, label: "over 70%: add copies, or a non-rate limit (storage)" }
+      - { tone: ok, label: "under 70%" }
+  - id: m01-l6-otp
+    kind: arch
+    title: "Try it: an OTP login design"
+    alt: >-
+      A phone calls one load balancer node, which forwards to two Auth service pods. The pods store one-time passwords
+      in a single Valkey node with no replica, read users from a PostgreSQL primary with a standby, and send every SMS
+      through one external SMS provider.
+    nodes:
+      - { id: phone, type: client, label: "Phone", at: [0, 1] }
+      - { id: lb, type: lb, label: "Load balancer", sub: "1 node", at: [1, 1] }
+      - { id: auth, type: service, label: "Auth service", sub: "2 pods", at: [2, 1] }
+      - { id: otp, type: cache, label: "Valkey", sub: "OTPs, 1 node", at: [3, 0] }
+      - { id: db, type: db, label: "PostgreSQL", sub: "primary + standby", at: [3, 1] }
+      - { id: sms, type: external, label: "SMS provider", sub: "1 contract", at: [3, 2] }
+    edges:
+      - { from: phone, to: lb, label: "POST /v1/otp" }
+      - { from: lb, to: auth }
+      - { from: auth, to: otp, label: "SET otp EX 300" }
+      - { from: auth, to: db, label: "user lookup" }
+      - { from: auth, to: sms, label: "send SMS" }
+
+example:
+  intro: |
+    Two small programs make this lesson's arithmetic concrete. `ScaleCheck` lists every box in the SangamLink draft with its number of serving copies and a planning capacity, computes the load each box receives at today's peak and at ten times, sorts the boxes by how busy they get, and says whether adding copies is enough. `Knee` simulates one server with random arrivals and shows how the tail latency grows as utilisation rises. The capacities in `ScaleCheck` are planning numbers for the exercise, not benchmarks; replace them with your own load-test results.
+  tabs:
+    - id: scale
+      label: "Java 25: utilisation at 1x and 10x"
+      lang: java
+      source: examples/m01/l6/scale-check/ScaleCheck.java
+      highlight: [24, 25, 26, 27, 28, 29, 30, 31, 32]
+      run: { cmd: "java ScaleCheck.java", compare: exact, timeout: 60 }
+    - id: knee
+      label: "Java 25: the queueing knee"
+      lang: java
+      source: examples/m01/l6/knee/Knee.java
+      run: { cmd: "java Knee.java", compare: exact, timeout: 60 }
+  after: |
+    Read `ScaleCheck` from the right-hand column. Today the busiest box is the redirect tier at 58%, which is the estimator's 60% planning target doing its job. At ten times, three boxes cannot be fixed by adding copies: the single active load balancer node (234%), the external scanner's quota (232%) and the single Valkey primary (127%). Those, plus the 39.5 TB per copy, are your answer to "what changes at 10×". The line about losing Valkey shows the hidden single point of failure: at 10× the replicas would face 579% of their capacity.
+
+    In `Knee`, the measured p99 follows the formula ln(100) ÷ (μ − λ) closely, where μ is the service rate and λ the arrival rate. Doubling utilisation from 45% to 90% does not double latency; at 95% the p99 is ten times what it was at 50%.
+
+tryit:
+  - id: t1
+    type: multi
+    task: choose
+    q: |
+      SangamOne's OTP login: phones call one load balancer node, which forwards to two Auth service pods. The pods keep one-time passwords in a single Valkey node with no replica, read users from a PostgreSQL primary with a standby, and send every SMS through one SMS provider.
+
+      {{diagram:m01-l6-otp}}
+
+      Which components are single points of failure for logging in?
+    options:
+      - text: "The load balancer (one node)"
+        correct: true
+        why: "If it stops, no request reaches the pods. Run two nodes, or use a managed balancer spread across zones."
+      - text: "The Valkey node that holds the OTPs"
+        correct: true
+        why: "No replica: if it dies, every OTP in flight is lost and no new login can be verified. Add a replica with automatic failover; OTPs are short-lived, so a lost OTP only means a resend."
+      - text: "The SMS provider (one contract)"
+        correct: true
+        why: "An outage or a rate limit at the provider stops every login. A second provider with automatic failover is the usual fix, and lesson 5.6 designs it."
+      - text: "The Auth service"
+        why: "Two stateless pods behind a load balancer: one can fail and the other keeps serving."
+      - text: "PostgreSQL"
+        why: "A primary with a standby fails over, typically in tens of seconds. Logins only read users, so a short failover is a blip, not a loss of the function."
+  - id: t2
+    type: estimate
+    q: "SangamLink grows ten times: 1 billion new links a month, still 100 opens per link and 500-byte rows. Estimate the peak redirect (read) rate per second, with the usual peak factor of 3."
+    inputs: { writesPerMonth: 1000000000, readsPerWrite: 100, writeSize: 500 }
+    ask: peakReadQps
+    why: |
+      1 billion links ÷ 30 days = 33.3 million a day, × 100 opens = 3.33 billion reads a day, ÷ 86,400 s = 38,580 a second on average, × 3 = about **115,700 a second** at the peak. That is ten times today's 11,574, as it must be: every rate scales with the input.
+  - id: t3
+    type: open
+    q: |
+      For the OTP login above, at 2 million logins a day with a burst of ten times the average at 9 am on the SangamPay launch day: name the two deep dives you would choose and why, write a two-row trade-off table for them, and write the first two sentences of your wrap-up.
+    model: |
+      **Deep dives.** (1) **OTP storage and verification**, because correctness can break: an OTP must be single-use, expire (5 minutes), and resist guessing; the design is `SET otp:{phone} {hash} EX 300 NX`, a counter of failed attempts (lock out after 5), and a replica with failover because the store is a single point of failure. (2) **SMS delivery**, because the strictest dependency is external: one provider is a single point of failure and has a rate limit; send through a queue with per-provider limits, fail over to a second provider after time-outs, and deduplicate resends.
+
+      **Trade-offs.**
+
+      | Decision | Chosen | Rejected | Because | Cost accepted |
+      |---|---|---|---|---|
+      | OTP store | Valkey with a replica, 5-minute TTL | PostgreSQL rows | TTL expiry and atomic counters are built in | an OTP written in the last instant before a failover can be lost (the user taps "resend") |
+      | SMS | two providers behind a queue | one provider, direct calls | survives a provider outage and absorbs the 9 am burst | a second contract and failover logic |
+
+      **Wrap-up opening.** "This is an OTP login for 2 million logins a day, about 23 a second on average and 230 at the 9 am peak, with a target of an SMS within 5 seconds for 99% of requests. The two risks were the OTP store and the SMS provider, so the design makes both redundant and keeps OTPs single-use with a 5-minute expiry."
+    checklist:
+      - "Each deep dive is justified by a requirement, a number or a correctness risk"
+      - "OTPs are single-use, expire and limit failed attempts"
+      - "The SMS provider and the OTP store are no longer single points of failure"
+      - "Every trade-off row states the cost accepted"
+      - "The wrap-up opens with scope, a number and a target"
+  - id: t4
+    type: single
+    task: predict
+    q: "In the `ScaleCheck` output, which box at ten times the traffic can you not fix by adding more copies of the same thing?"
+    options:
+      - text: "The URL scanner's quota"
+        correct: true
+        why: "It is a contract with an external provider: 500 lookups a second whatever you deploy. The fix is a design change, such as checking URLs against a locally downloaded threat list and calling the provider only on a match."
+      - text: "The redirect pods"
+        why: "They are stateless. 579% means about 116 pods at the same capacity each, or fewer after a load test shows each pod handles more."
+      - text: "The click counter workers"
+        why: "Workers that read a partitioned log scale out by adding workers, up to the number of partitions."
+      - text: "The Click log brokers"
+        why: "Adding brokers (and partitions) raises the log's capacity; 77% only needs a little more."
+
+mistakes:
+  - mistake: "Drawing a box for every noun: User service, Link service, Click service, Analytics service, Notification service…"
+    fix: |
+      Each box should map to a job with its own rate or scaling need. SangamLink needs a redirect path, a create path and a click pipeline; splitting further adds network hops and failure modes without a requirement asking for them.
+  - mistake: "A diagram without numbers"
+    fix: |
+      Write the peak rate on every arrow and the size on every store. Without numbers, you cannot name a bottleneck or answer "10 times", and the interviewer cannot tell a sketch from a design.
+  - mistake: "Skipping the request trace"
+    fix: |
+      Walking one request finds the missing parts: where a cache miss goes, how a new link reaches the cache, what happens when the replica lags. Do it out loud with a time and a failure per hop.
+  - mistake: "Choosing deep dives by comfort"
+    fix: |
+      Ten minutes on Kubernetes autoscaling for a link shortener shows the wrong judgement. Pick the strictest requirement, the biggest number and the correctness risk, then ask the interviewer if they prefer another area.
+  - mistake: "Answering '10 times the traffic' with 'add more servers'"
+    fix: |
+      Stateless tiers scale out; that is the easy part. Name the boxes with one active copy, the external quotas and the limits that are not rates (storage, memory, connections), and say how each one changes.
+  - mistake: "Running out of time before the wrap-up"
+    fix: |
+      Start the summary at minute 42 at the latest. Six beats, about three minutes: scope and targets, numbers, path, decisions, risks, next steps.
+
+production: |
+  - **Design reviews follow the same arc.** A design document at a product company usually has context, goals and non-goals, the proposed design with a diagram, alternatives considered, risks and a rollout plan. The interview's 45 minutes are a spoken version of that document.
+  - **Capacity reviews before known peaks.** Before a Diwali sale or a T20 final, teams load-test at two to three times the forecast peak, compute utilisation per tier exactly as `ScaleCheck` does, and pre-scale the tiers that cannot autoscale fast enough (databases, caches, quotas negotiated with providers).
+  - **Single points of failure are tested, not just listed.** Teams run game days: stop the cache primary, fail over the database, cut a provider off, and measure what users see. A failover that was never rehearsed usually takes longer than the runbook says.
+  - **Removing a SPOF has a price.** A second SMS provider means a second contract and failover code; a standby database roughly doubles its cost; a second region doubles much more. Tie each one to the availability target and the cost of downtime.
+  - **One dashboard per hop.** Requests, errors and latency for every box in the diagram, plus saturation (CPU, connections, queue depth) for the stateful ones, so the bottleneck you predicted is the one you watch.
+
+deeper: |
+  **Little's law for capacity.** The number of requests in flight equals the arrival rate times the time each spends in the system (L = λW). At 11,574 redirects a second and about 5 ms each, about 58 are in flight across the fleet at any instant; a pod with 200 worker threads is nowhere near its limit, but a database pool of 20 connections serving 1,157 misses a second at 2.5 ms each needs about 3 busy connections, rising to 29 at 10×. Lesson 2.7 sizes pools this way.
+
+  **Why adding copies stops helping.** When every request touches one shared resource (a lock, a counter row, a primary), Amdahl's law caps the speed-up: if 5% of the work is serialised, no number of pods gives more than 20 times. Look for the serial part before promising linear scaling.
+
+  **Tail latency and fan-out.** If a request calls 10 back ends in parallel and each is slow 1% of the time, 1 − 0.99^10 ≈ 9.6% of requests are slow. Dean and Barroso describe this effect and its remedies (hedged requests, tied requests) in "The Tail at Scale", Communications of the ACM, February 2013. Keep the redirect path short for this reason.
+
+  **Cascading failure.** An overloaded tier gets slower, clients retry, and the extra load spreads to the next tier. The Google SRE book's chapter on cascading failures shows a smaller cache causing more misses and overloading the back end; load shedding, retry budgets and timeouts (lesson 6.7) break the loop.
+
+  **Diagram levels.** The C4 model separates context (the system and its users), containers (deployable units and stores, the level of an interview diagram) and components (inside one service). Stay at the container level unless the interviewer asks to zoom in.
+
+interview:
+  answer: |
+    After the API and data model, I draw the request path left to right, five to nine boxes, solid arrows for calls and dashed ones for events, with the peak rate on every arrow. Then I trace one request out loud, hop by hop, with a latency and a failure at each, which usually exposes a missing piece. I pick two deep dives: the strictest requirement and the biggest correctness risk, and I check that choice with the interviewer. For ten times the traffic I recompute utilisation per box and separate what scales by adding copies from what needs a design change. I close with a trade-off table and a three-minute summary.
+  followups:
+    - q: "How do you decide which component deserves a deep dive?"
+      a: |
+        I look for the strictest requirement, the biggest number and the place where correctness can break, and I listen for the interviewer's hints. For a link shortener that is short-code generation, where two links must never share a code, and the read path, which carries 11,600 requests a second under a 100 ms p99. If the interviewer prefers another area, I switch.
+    - q: "Halfway through, the interviewer says traffic is now ten times higher. What do you do?"
+      a: |
+        I multiply the inputs, recompute utilisation per box and sort it. Stateless tiers just need more copies. The boxes with one active copy, like a single load balancer node, a cache primary or an external quota, need a design change, so I name those and fix them in order, then check storage, which does not show up as requests a second.
+
+recall:
+  line: "Draw the path left to right with numbers, trace one request, pick two deep dives by risk, compute utilisation for 10x, and close with trade-offs in three minutes."
+  cards:
+    - front: "Why plan for about 60-70% utilisation at the peak?"
+      back: "Queueing delay grows like ρ ÷ (1 − ρ): on one server, p99 is about five times higher at 90% busy than at 50%."
+    - front: "At 10x traffic, which boxes need a design change rather than more copies?"
+      back: "Boxes with one active copy (a load balancer node, a cache primary, a database writer), external quotas, and non-rate limits such as storage."
+    - front: "What are the six beats of the three-minute wrap-up?"
+      back: "Scope and targets, the numbers that drove the design, the request path, the deep-dive decisions, risks and mitigations, what you would do next."
+
+quick:
+  - id: q1
+    type: single
+    q: "With a 90% cache hit ratio, the cache cluster fails. By how much does the database's read load jump?"
+    options:
+      - text: "About ten times"
+        correct: true
+        why: "It served 10% of reads; now it serves 100%. That is why the cache is a hidden single point of failure for the database."
+      - text: "About 90%"
+        why: "The database's load grows from 10% of reads to all of them: ten times, not 1.9 times."
+      - text: "It does not change; the cache only saves latency"
+        why: "Every miss is a database read, so losing the cache turns every request into a miss."
+      - text: "About twice"
+        why: "Twice would mean the database already served half the reads, a 50% hit ratio."
+  - id: q2
+    type: order
+    q: "Put the steps for answering \"what happens at ten times the traffic?\" in order."
+    items:
+      - "Multiply the inputs: rates and storage"
+      - "Recompute utilisation for every box"
+      - "Sort the boxes by utilisation"
+      - "Separate scale-out fixes from design changes"
+      - "Check limits that are not rates: storage, memory, connections"
+      - "Say what does not change"
+    why: |
+      The arithmetic comes first, then the ranking, then the fixes by kind. Storage and memory get their own check because they never show up as requests a second.
+  - id: q3
+    type: text
+    q: "What do you call a component whose failure stops a function of the system, such as a single SMS provider for OTP logins?"
+    accept: ["single point of failure", "SPOF", "a single point of failure"]
+    why: |
+      A single point of failure. Name it, then decide with the availability target whether removing it is worth its cost.
+
+references:
+  - { title: "The C4 model for visualising software architecture", url: "https://c4model.com/", publisher: "Simon Brown" }
+  - { title: "Site Reliability Engineering, chapter 22: Addressing Cascading Failures", url: "https://sre.google/sre-book/addressing-cascading-failures/", publisher: "Google" }
