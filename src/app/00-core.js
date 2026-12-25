@@ -21,7 +21,9 @@
 
   // ------------------------------------------------------------------ data
   try {
-    GA.data = JSON.parse(document.getElementById('ga-data').textContent);
+    // The start-up script in template.html unpacks the gzip+base64 data into window.__GA_DATA_TEXT__.
+    GA.data = JSON.parse(window.__GA_DATA_TEXT__ || document.getElementById('ga-data').textContent);
+    try { delete window.__GA_DATA_TEXT__; } catch (e) { window.__GA_DATA_TEXT__ = undefined; }
   } catch (e) {
     GA.data = { course: { title: 'Course', storage_key: 'genai-course:v1' }, modules: [], plan: [], matrix: { models: [] }, facts: {} };
     console.error('Could not parse course data', e);

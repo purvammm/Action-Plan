@@ -826,16 +826,23 @@ def main():
             css.append(f"/* ---- {p.relative_to(SRC)} ---- */\n" + p.read_text(encoding="utf-8"))
     template = (SRC / "template.html").read_text(encoding="utf-8")
     data_json = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).replace("</", "<\\/")
+    raw_bytes = data_json.encode("utf-8")
+    # Compressed embedding (gzip, then base64): unpacked at start-up by DecompressionStream (template.html).
+    # mtime=0 keeps the output byte-identical between builds of the same content.
+    import gzip
+    data_b64 = base64.b64encode(gzip.compress(raw_bytes, compresslevel=9, mtime=0)).decode("ascii")
     js_text = "\n".join(js).replace("</script", "<\\/script")
     out = (template.replace("/*__CSS__*/", "\n".join(css))
-           .replace("__DATA__", data_json)
+           .replace("__STORAGE_KEY__", str((data.get("course") or {}).get("storage_key", "genai-course:v1")))
+           .replace("__DATA_ENC__", "gzip+base64")
+           .replace("__DATA__", data_b64)
            .replace("/*__JS__*/", js_text))
     Path(args.out).write_text(out, encoding="utf-8")
     size = Path(args.out).stat().st_size
-    parts = {"data": len(data_json.encode()), "js": len(js_text.encode()), "css": len("\n".join(css).encode())}
-    print(f"wrote {Path(args.out).name}: {size / 1e6:.2f} MB (data {parts['data'] / 1e6:.2f} MB incl. lab files "
-          f"{lab_bytes / 1e6:.2f} MB, js {parts['js'] / 1e3:.0f} KB, css {parts['css'] / 1e3:.0f} KB); "
-          f"{len(modules)} modules, {len(plan)} sessions")
+    parts = {"data": len(data_b64), "raw": len(raw_bytes), "js": len(js_text.encode()), "css": len("\n".join(css).encode())}
+    print(f"wrote {Path(args.out).name}: {size / 1e6:.2f} MB (data {parts['data'] / 1e6:.2f} MB gzip+base64 of "
+          f"{parts['raw'] / 1e6:.2f} MB JSON incl. lab files {lab_bytes / 1e6:.2f} MB; js {parts['js'] / 1e3:.0f} KB, "
+          f"css {parts['css'] / 1e3:.0f} KB); {len(modules)} modules, {len(plan)} sessions")
     if size > 8_000_000:
         print("ERROR: file exceeds 8 MB")
         sys.exit(1)
