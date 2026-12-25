@@ -1,0 +1,405 @@
+Verification log for m03-lab (Lab: balance and cache)
+Folder: labs/m03-balance-and-cache, copied to /projects/sandbox/.work/m03-lab/evidence/copy for the runs (build output stays out of the repository)
+Date: 2026-12-25, runs between 14:42 and 14:49 UTC (each section gives its start time)
+Machine: Linux 6.1.192-240.417.amzn2023.x86_64 x86_64, 8 cores, 30 GB RAM, the course's build sandbox (no Docker, no WSL)
+JDK: openjdk version "25.0.5.1" 2026-11-17 LTS; OpenJDK Runtime Environment Corretto-25.0.5.1.2 (build 25.0.5.1+2-LTS); the sandbox's default, the same OpenJDK update as Temurin 25.0.5.1+2 (docs/ENV.md)
+Maven: 3.9.16 through the script-only wrapper 3.4.0; libraries PostgreSQL JDBC 42.7.15, Jedis 8.1.0, SLF4J 2.0.20, JUnit 6.1.3, AssertJ 3.27.7, maven-dependency-plugin 3.11.0
+Services: PostgreSQL 19.0 and Valkey 9.2.2 from tools/sandbox/with-services.sh (free ports, fresh data per run); HAProxy 3.4.11-d76dac1 (2026/12/23), started by verify.sh / verify.ps1 with -dR on the ports with-services.sh reserved; the three instances as java processes on free ports
+Tools: PowerShell 7.7.1; k6 v2.4.0; Docker Compose v5.8.1 (the standalone binary, sha256 checked, used for "config" only)
+Containers: none can run here (no Docker). compose.yaml was parsed by Docker Compose for both lab sides (section 6), and the scripts'
+docker compose route was exercised with a stand-in "docker" that runs the compose commands verify.sh uses as local processes
+(section 3). The stand-in uses free ports, because this sandbox's network namespace is shared and 127.0.0.1:8080 and :5432 were
+held by other developers' processes; the recorder was given the same addresses through LB_URL, STATS_URL and APP_URLS.
+
+Sections
+  1. Starter: bash verify.sh (fails, with the lab step for each reason)
+  2. Solution: pwsh verify.ps1 -Solution
+  3. Solution through the docker compose route (stand-in): bash verify.sh --solution
+  4. Intermediate stages quoted in lab steps 4 and 7 (recorder only, on modified copies)
+  5. The optional k6 script
+  6. compose.yaml parsed by Docker Compose
+  7. Solution: bash verify.sh --solution (the main run, the source of expected-output.txt; it ends with PASS)
+
+================================================================
+1. Starter, started 2026-12-25 14:44:00 UTC
+$ tools/sandbox/with-services.sh postgres,valkey,haproxy -- bash labs/m03-balance-and-cache/verify.sh
+----------------------------------------------------------------
+with-services: postgres 19.0 on localhost:56695 (705 ms)
+with-services: valkey 9.2.2 on localhost:42555 (173 ms)
+with-services: haproxy 3.4.11-d76dac1: HAPROXY_PORT=50717 HAPROXY_STATS_PORT=38673 (start it with your config)
+Java: openjdk version "25.0.5.1" 2026-11-17 LTS (specification 25)
+
+Build and tests: starter/catalogue (sh mvnw -q -B clean verify)
+  Tests run: 23, Failures: 5, Errors: 0, Skipped: 0
+  failing: MenuCacheTest.missLoadsOnceAndCaches, MenuCacheTest.failedLoadIsSharedButNotKept, MenuCacheTest.hitSkipsTheDatabase, MenuCacheTest.ttlWithJitter, MenuCacheTest.concurrentMissesShareOneLoad
+
+Services: PostgreSQL localhost:56695, Valkey localhost:42555 (given); three instances and HAProxy started here
+
+Recording: java -jar catalogue/target/catalogue.jar record all (in starter/, about 2 minutes)
+  M3 lab recorder: balance and cache
+    balancer   http://127.0.0.1:50717 (HAProxy stats http://127.0.0.1:38673/stats;csv)
+    instances  app1 http://127.0.0.1:48101, app2 http://127.0.0.1:38191, app3 http://127.0.0.1:33993
+    load       200 requests a second, 10 s per measured period, open loop, Java 25.0.5.1+2-LTS
+  
+  Waiting for the three instances and HAProxy ... ready in 1.2 s
+    be_rr         roundrobin  app1 no check, app2 no check, app3 no check
+    be_catalogue  roundrobin  app1 no check, app2 no check, app3 no check
+    note: be_catalogue balances with roundrobin; lab step 3 switches it to leastconn
+    note: be_catalogue has no health checks; lab step 4 adds them
+  
+  [lb] app3 in slow mode: every menu request waits 500 ms first; the cache is bypassed (?cache=off)
+    lb-roundrobin  be_rr         roundrobin  2,000 requests, 0 errors, p50 22.9 ms, p95 523.3 ms, p99 523.9 ms; app3 answered 33.4%
+    lb-leastconn   be_catalogue  roundrobin  2,000 requests, 0 errors, p50 22.5 ms, p95 522.9 ms, p99 523.4 ms; app3 answered 33.4%
+  [cache] the same reads through be_catalogue, first bypassing the cache, then through it
+    nocache   2,000 requests, 0 errors, p50 21.8 ms, p95 23.1 ms, p99 23.5 ms, 2,000 database calls
+    cached    2,000 requests, 0 errors, p50 22.0 ms, p95 23.0 ms, p99 23.5 ms, 2,000 database calls (hit ratio 0.0%)
+    p95 without the cache ÷ p95 with it = 23.1 ÷ 23.0 = 1.0
+  [stampede] 1,000 open connections to app1; menu:42 changes price; all 1,000 read it at the same moment
+    dish 1 of menu:42 now costs ₹110.00 (menu version 2)
+    1,000 requests, 0 errors, p50 1054.2 ms, p95 1995.4 ms, p99 2079.1 ms, max 2099.9 ms; 1000 database calls, 0 stale menus
+  [stampede-lb] the same replay through HAProxy, which spreads the 1,000 reads over the three instances
+    dish 1 of menu:42 now costs ₹111.00 (menu version 3)
+    1,000 requests, 0 errors, p50 365.4 ms, p95 674.6 ms, p99 704.4 ms, max 715.3 ms; 1000 database calls, 0 stale menus
+  [kill] be_catalogue (roundrobin) for 20 s; app2 is killed (POST /admin/crash) 5 s in
+    4,000 requests, 995 errors, p50 22.4 ms, p95 1504.8 ms, p99 1532.1 ms
+    app2 killed at 5.0 s; HAProxy never reported it DOWN (no health checks?)
+    errors: 0 before the kill, 995 of the 2,999 requests after the kill
+    app2 is down now: start it again with `docker compose up -d app2` before you record anything else
+  
+  Recorded in results/results.csv and results/results.md
+    not yet   Round robin and least connections compared with one slow instance. be_rr used roundrobin (p95 523.3 ms) and be_catalogue used roundrobin (p95 522.9 ms). Switch be_catalogue to `balance leastconn` (lab step 3).
+    not yet   No request fails after the health-check interval. HAProxy never marked app2 DOWN, so 995 requests failed after the kill; add the health checks (lab step 4).
+    not yet   Cached p95 is at least 5 times lower. p95 23.1 ms without the cache, 23.0 ms with it: 1.0 times lower.
+    not yet   A replayed stampede makes one database call. 1000 simultaneous requests for menu:42 made 1000 database calls; 0 errors, 0 stale menus.
+
+Done when, from starter/results/results.csv
+  todo  be_catalogue still balances with roundrobin, not leastconn (lab step 3)
+  todo  HAProxy never marked the killed app2 DOWN, and 995 requests failed after the kill (add the health checks, lab step 4)
+  todo  cached p95 23.0 ms against 23.1 ms without the cache is only 1.0 times lower (5 needed; hit ratio 0.0%, lab step 6)
+  todo  the replayed stampede made 1000 database calls, not 1 (request coalescing, lab step 7)
+
+FAIL: 5 of 23 tests fail (the test names above say which lab step is missing); be_catalogue still balances with roundrobin, not leastconn (lab step 3); HAProxy never marked the killed app2 DOWN, and 995 requests failed after the kill (add the health checks, lab step 4); cached p95 23.0 ms against 23.1 ms without the cache is only 1.0 times lower (5 needed; hit ratio 0.0%, lab step 6); the replayed stampede made 1000 database calls, not 1 (request coalescing, lab step 7)
+(exit code 1)
+
+================================================================
+2. Solution with PowerShell, started 2026-12-25 14:45:34 UTC
+$ tools/sandbox/with-services.sh postgres,valkey,haproxy -- pwsh -NoProfile -File labs/m03-balance-and-cache/verify.ps1 -Solution
+----------------------------------------------------------------
+with-services: postgres 19.0 on localhost:44477 (667 ms)
+with-services: valkey 9.2.2 on localhost:56523 (171 ms)
+with-services: haproxy 3.4.11-d76dac1: HAPROXY_PORT=60127 HAPROXY_STATS_PORT=60401 (start it with your config)
+Java: openjdk version "25.0.5.1" 2026-11-17 LTS (specification 25)
+
+Build and tests: solution/catalogue (sh mvnw -q -B clean verify)
+  Tests run: 23, Failures: 0, Errors: 0, Skipped: 0
+
+Services: PostgreSQL localhost:44477, Valkey localhost:56523 (given); three instances and HAProxy started here
+
+Recording: java -jar catalogue/target/catalogue.jar record all (in solution/, about 2 minutes)
+  M3 lab recorder: balance and cache
+    balancer   http://127.0.0.1:60127 (HAProxy stats http://127.0.0.1:60401/stats;csv)
+    instances  app1 http://127.0.0.1:37429, app2 http://127.0.0.1:36289, app3 http://127.0.0.1:44627
+    load       200 requests a second, 10 s per measured period, open loop, Java 25.0.5.1+2-LTS
+  
+  Waiting for the three instances and HAProxy ... ready in 2.7 s
+    be_rr         roundrobin  app1 no check, app2 no check, app3 no check
+    be_catalogue  leastconn   app1 UP (L7OK), app2 UP (L7OK), app3 UP (L7OK)
+  
+  [lb] app3 in slow mode: every menu request waits 500 ms first; the cache is bypassed (?cache=off)
+    lb-roundrobin  be_rr         roundrobin  2,000 requests, 0 errors, p50 23.0 ms, p95 523.4 ms, p99 524.0 ms; app3 answered 33.4%
+    lb-leastconn   be_catalogue  leastconn   2,000 requests, 0 errors, p50 22.3 ms, p95 23.5 ms, p99 522.8 ms; app3 answered 2.9%
+  [cache] the same reads through be_catalogue, first bypassing the cache, then through it
+    nocache   2,000 requests, 0 errors, p50 21.9 ms, p95 23.2 ms, p99 23.8 ms, 2,000 database calls
+    cached    2,000 requests, 0 errors, p50 1.4 ms, p95 2.4 ms, p99 2.7 ms, 0 database calls (hit ratio 100.0%)
+    p95 without the cache ÷ p95 with it = 23.2 ÷ 2.4 = 9.7
+  [stampede] 1,000 open connections to app1; menu:42 changes price; all 1,000 read it at the same moment
+    dish 1 of menu:42 now costs ₹110.00 (menu version 2)
+    1,000 requests, 0 errors, p50 83.6 ms, p95 111.8 ms, p99 113.1 ms, max 113.5 ms; 1 database call, 0 stale menus
+  [stampede-lb] the same replay through HAProxy, which spreads the 1,000 reads over the three instances
+    dish 1 of menu:42 now costs ₹111.00 (menu version 3)
+    1,000 requests, 0 errors, p50 49.0 ms, p95 120.3 ms, p99 121.0 ms, max 121.2 ms; 3 database calls, 0 stale menus
+  [kill] be_catalogue (leastconn) for 20 s; app2 is killed (POST /admin/crash) 5 s in
+    4,000 requests, 0 errors, p50 1.5 ms, p95 2.4 ms, p99 2.7 ms
+    app2 killed at 5.0 s; HAProxy reported it DOWN at 6.6 s (1.6 s later)
+    errors: 0 before the kill, 0 between the kill and DOWN, 0 of 2,672 requests after DOWN
+    app2 is down now: start it again with `docker compose up -d app2` before you record anything else
+  
+  Recorded in results/results.csv and results/results.md
+    met       Round robin and least connections compared with one slow instance. be_rr used roundrobin (p95 523.4 ms) and be_catalogue used leastconn (p95 23.5 ms).
+    met       No request fails after the health-check interval. app2 was killed at 5.0 s and marked DOWN at 6.6 s; 0 of the 2672 requests sent after that failed.
+    met       Cached p95 is at least 5 times lower. p95 23.2 ms without the cache, 2.4 ms with it: 9.7 times lower.
+    met       A replayed stampede makes one database call. 1000 simultaneous requests for menu:42 made 1 database call; 0 errors, 0 stale menus.
+
+Done when, from solution/results/results.csv
+  ok    round robin p95 523.4 ms against least connections p95 23.5 ms with app3 slow
+  ok    no request failed after app2 went DOWN: killed at 5.0 s, DOWN at 6.6 s, 0 errors in the 2672 requests after (0 in between)
+  ok    cached p95 2.4 ms against 23.2 ms without the cache: 9.7 times lower
+  ok    the replayed stampede made 1 database call for 1000 requests (through HAProxy: 3, one per instance)
+
+PASS
+(exit code 0)
+
+================================================================
+3. Solution through the docker compose route (stand-in), started 2026-12-25 14:47:00 UTC
+$ tools/sandbox/with-services.sh postgres,valkey,haproxy -- standin/run.sh <lab> bash labs/m03-balance-and-cache/verify.sh --solution
+  (standin/run.sh sets SD_EXTERNAL_SERVICES=false, puts the stand-in docker first on PATH and passes free ports)
+----------------------------------------------------------------
+with-services: postgres 19.0 on localhost:57435 (626 ms)
+with-services: valkey 9.2.2 on localhost:49929 (164 ms)
+with-services: haproxy 3.4.11-d76dac1: HAPROXY_PORT=57369 HAPROXY_STATS_PORT=35997 (start it with your config)
+Java: openjdk version "25.0.5.1" 2026-11-17 LTS (specification 25)
+
+Build and tests: solution/catalogue (sh mvnw -q -B clean verify)
+  Tests run: 23, Failures: 0, Errors: 0, Skipped: 0
+
+Services: docker compose with LAB_SIDE=solution (PostgreSQL, Valkey, app1 to app3, HAProxy)
+
+Recording: java -jar catalogue/target/catalogue.jar record all (in solution/, about 2 minutes)
+  M3 lab recorder: balance and cache
+    balancer   http://127.0.0.1:57369 (HAProxy stats http://127.0.0.1:35997/stats;csv)
+    instances  app1 http://127.0.0.1:44689, app2 http://127.0.0.1:38033, app3 http://127.0.0.1:46759
+    load       200 requests a second, 10 s per measured period, open loop, Java 25.0.5.1+2-LTS
+  
+  Waiting for the three instances and HAProxy ... ready in 2.7 s
+    be_rr         roundrobin  app1 no check, app2 no check, app3 no check
+    be_catalogue  leastconn   app1 UP (L7OK), app2 UP (L7OK), app3 UP (L7OK)
+  
+  [lb] app3 in slow mode: every menu request waits 500 ms first; the cache is bypassed (?cache=off)
+    lb-roundrobin  be_rr         roundrobin  2,000 requests, 0 errors, p50 23.0 ms, p95 523.3 ms, p99 523.9 ms; app3 answered 33.4%
+    lb-leastconn   be_catalogue  leastconn   2,000 requests, 0 errors, p50 21.9 ms, p95 23.5 ms, p99 522.6 ms; app3 answered 2.9%
+  [cache] the same reads through be_catalogue, first bypassing the cache, then through it
+    nocache   2,000 requests, 0 errors, p50 22.2 ms, p95 23.2 ms, p99 23.6 ms, 2,000 database calls
+    cached    2,000 requests, 0 errors, p50 1.4 ms, p95 2.4 ms, p99 2.8 ms, 0 database calls (hit ratio 100.0%)
+    p95 without the cache ÷ p95 with it = 23.2 ÷ 2.4 = 9.7
+  [stampede] 1,000 open connections to app1; menu:42 changes price; all 1,000 read it at the same moment
+    dish 1 of menu:42 now costs ₹110.00 (menu version 2)
+    1,000 requests, 0 errors, p50 130.0 ms, p95 154.1 ms, p99 155.4 ms, max 155.6 ms; 1 database call, 0 stale menus
+  [stampede-lb] the same replay through HAProxy, which spreads the 1,000 reads over the three instances
+    dish 1 of menu:42 now costs ₹111.00 (menu version 3)
+    1,000 requests, 0 errors, p50 59.0 ms, p95 135.5 ms, p99 136.9 ms, max 137.2 ms; 3 database calls, 0 stale menus
+  [kill] be_catalogue (leastconn) for 20 s; app2 is killed (POST /admin/crash) 5 s in
+    4,000 requests, 0 errors, p50 1.4 ms, p95 2.4 ms, p99 2.8 ms
+    app2 killed at 5.0 s; HAProxy reported it DOWN at 6.5 s (1.5 s later)
+    errors: 0 before the kill, 0 between the kill and DOWN, 0 of 2,692 requests after DOWN
+    app2 is down now: start it again with `docker compose up -d app2` before you record anything else
+  
+  Recorded in results/results.csv and results/results.md
+    met       Round robin and least connections compared with one slow instance. be_rr used roundrobin (p95 523.3 ms) and be_catalogue used leastconn (p95 23.5 ms).
+    met       No request fails after the health-check interval. app2 was killed at 5.0 s and marked DOWN at 6.5 s; 0 of the 2692 requests sent after that failed.
+    met       Cached p95 is at least 5 times lower. p95 23.2 ms without the cache, 2.4 ms with it: 9.7 times lower.
+    met       A replayed stampede makes one database call. 1000 simultaneous requests for menu:42 made 1 database call; 0 errors, 0 stale menus.
+
+Done when, from solution/results/results.csv
+  ok    round robin p95 523.3 ms against least connections p95 23.5 ms with app3 slow
+  ok    no request failed after app2 went DOWN: killed at 5.0 s, DOWN at 6.5 s, 0 errors in the 2692 requests after (0 in between)
+  ok    cached p95 2.4 ms against 23.2 ms without the cache: 9.7 times lower
+  ok    the replayed stampede made 1 database call for 1000 requests (through HAProxy: 3, one per instance)
+
+Clean-up: docker compose down -v
+PASS
+(exit code 0)
+----------------------------------------------------------------
+docker commands the script ran, as the stand-in logged them:
+  docker compose version
+  docker compose ps --status running --quiet
+  docker compose run --rm --no-deps haproxy haproxy -c -f /usr/local/etc/haproxy/haproxy.cfg
+  docker compose up -d postgres valkey
+  docker compose up -d --force-recreate --no-deps app1 app2 app3 haproxy
+  docker compose down -v
+
+================================================================
+4. Intermediate stages (recorder only; java -jar catalogue.jar record <scenarios> with the same services)
+4a. Health checks without retries on other servers (solution haproxy.cfg minus 'retries 2' and 'option redispatch 1'),
+    and cache-aside without request coalescing (MenuCache.get reads the cache, loads and SETs, no single-flight); started 2026-12-25 14:49:31 UTC
+$ java -jar catalogue/target/catalogue.jar record stampede kill
+----------------------------------------------------------------
+M3 lab recorder: balance and cache
+  balancer   http://127.0.0.1:48805 (HAProxy stats http://127.0.0.1:56393/stats;csv)
+  instances  app1 http://127.0.0.1:58581, app2 http://127.0.0.1:53999, app3 http://127.0.0.1:38031
+  load       200 requests a second, 10 s per measured period, open loop, Java 25.0.5.1+2-LTS
+
+Waiting for the three instances and HAProxy ... ready in 2.7 s
+  be_rr         roundrobin  app1 no check, app2 no check, app3 no check
+  be_catalogue  leastconn   app1 UP (L7OK), app2 UP (L7OK), app3 UP (L7OK)
+
+[stampede] 1,000 open connections to app1; menu:42 changes price; all 1,000 read it at the same moment
+  dish 1 of menu:42 now costs ₹110.00 (menu version 2)
+  1,000 requests, 0 errors, p50 219.2 ms, p95 310.5 ms, p99 393.8 ms, max 414.7 ms; 139 database calls, 0 stale menus
+[stampede-lb] the same replay through HAProxy, which spreads the 1,000 reads over the three instances
+  dish 1 of menu:42 now costs ₹111.00 (menu version 3)
+  1,000 requests, 0 errors, p50 164.4 ms, p95 262.7 ms, p99 266.6 ms, max 268.6 ms; 106 database calls, 0 stale menus
+[kill] be_catalogue (leastconn) for 20 s; app2 is killed (POST /admin/crash) 5 s in
+  4,000 requests, 3 errors, p50 1.9 ms, p95 23.9 ms, p99 24.9 ms
+  app2 killed at 5.0 s; HAProxy reported it DOWN at 7.0 s (2.0 s later)
+  errors: 0 before the kill, 3 between the kill and DOWN, 0 of 2,591 requests after DOWN
+  app2 is down now: start it again with `docker compose up -d app2` before you record anything else
+
+Recorded in results/results.csv and results/results.md
+
+4b. Least connections without health checks (starter haproxy.cfg with both balance lines set to leastconn); started 2026-12-25 14:49:58 UTC
+$ java -jar catalogue/target/catalogue.jar record kill
+----------------------------------------------------------------
+M3 lab recorder: balance and cache
+  balancer   http://127.0.0.1:39723 (HAProxy stats http://127.0.0.1:45145/stats;csv)
+  instances  app1 http://127.0.0.1:56053, app2 http://127.0.0.1:34969, app3 http://127.0.0.1:34209
+  load       200 requests a second, 10 s per measured period, open loop, Java 25.0.5.1+2-LTS
+
+Waiting for the three instances and HAProxy ... ready in 1.2 s
+  be_rr         leastconn   app1 no check, app2 no check, app3 no check
+  be_catalogue  leastconn   app1 no check, app2 no check, app3 no check
+  note: be_catalogue has no health checks; lab step 4 adds them
+
+[kill] be_catalogue (leastconn) for 20 s; app2 is killed (POST /admin/crash) 5 s in
+  4,000 requests, 20 errors, p50 2.0 ms, p95 24.7 ms, p99 26.3 ms
+  app2 killed at 5.0 s; HAProxy never reported it DOWN (no health checks?)
+  errors: 0 before the kill, 20 of the 2,999 requests after the kill
+  app2 is down now: start it again with `docker compose up -d app2` before you record anything else
+
+Recorded in results/results.csv and results/results.md
+
+================================================================
+5. The optional k6 script against the solution, started 2026-12-25 14:48:38 UTC
+$ LB=http://127.0.0.1:<HAPROXY_PORT> APP3=http://127.0.0.1:<app3 port> k6 run --no-color --quiet labs/m03-balance-and-cache/starter/k6/lb.js
+----------------------------------------------------------------
+
+
+  █ THRESHOLDS 
+
+    http_req_duration{scenario:leastconn}
+    ✓ 'p(95)>=0' p(95)=22.8ms
+
+    http_req_duration{scenario:roundrobin}
+    ✓ 'p(95)>=0' p(95)=522.84ms
+
+    http_req_failed{scenario:leastconn}
+    ✓ 'rate>=0' rate=0.00%
+
+    http_req_failed{scenario:roundrobin}
+    ✓ 'rate>=0' rate=0.00%
+
+
+  █ TOTAL RESULTS 
+
+    HTTP
+    http_req_duration..............: med=21.94ms p(95)=522.45ms p(99)=523.3ms  max=531.75ms
+      { expected_response:true }...: med=21.94ms p(95)=522.45ms p(99)=523.3ms  max=531.75ms
+      { scenario:leastconn }.......: med=21.69ms p(95)=22.8ms   p(99)=522.29ms max=523.8ms 
+      { scenario:roundrobin }......: med=22.39ms p(95)=522.84ms p(99)=523.73ms max=531.75ms
+    http_req_failed................: 0.00%  0 out of 4004
+      { scenario:leastconn }.......: 0.00%  0 out of 2001
+      { scenario:roundrobin }......: 0.00%  0 out of 2001
+    http_reqs......................: 4004   179.158711/s
+
+    EXECUTION
+    iteration_duration.............: med=22.03ms p(95)=522.54ms p(99)=523.45ms max=532.14ms
+    iterations.....................: 4002   179.069221/s
+    vus............................: 8      min=0         max=39 
+    vus_max........................: 100    min=100       max=100
+
+    NETWORK
+    data_received..................: 3.3 MB 148 kB/s
+    data_sent......................: 368 kB 17 kB/s
+
+
+
+k6 exit: 0
+
+================================================================
+6. compose.yaml parsed by Docker Compose v5.8.1 (no daemon needed for config)
+----------------------------------------------------------------
+$ docker-compose version
+Docker Compose version v5.8.1
+$ LAB_SIDE=starter docker-compose -f compose.yaml config --quiet && echo valid
+valid
+$ LAB_SIDE=solution docker-compose -f compose.yaml config --quiet && echo valid
+valid
+$ LAB_SIDE=solution docker-compose -f compose.yaml config | grep -E 'image:|mem_limit:|published:|source:'
+  app1:
+    image: eclipse-temurin:25.0.5.1_2-jre
+    mem_limit: "402653184"
+        source: <lab>/solution/catalogue/target
+        published: "8091"
+  app2:
+    image: eclipse-temurin:25.0.5.1_2-jre
+    mem_limit: "402653184"
+        source: <lab>/solution/catalogue/target
+        published: "8092"
+  app3:
+    image: eclipse-temurin:25.0.5.1_2-jre
+    mem_limit: "402653184"
+        source: <lab>/solution/catalogue/target
+        published: "8093"
+  haproxy:
+    image: haproxy:3.4.10
+    mem_limit: "134217728"
+        source: <lab>/solution/haproxy
+        published: "8080"
+        published: "8404"
+  postgres:
+    image: postgres:19.0
+    mem_limit: "402653184"
+  valkey:
+    image: valkey/valkey:9.2.2
+    mem_limit: "134217728"
+  default:
+  command:
+  image: eclipse-temurin:25.0.5.1_2-jre
+  mem_limit: 384m
+  volumes:
+
+================================================================
+7. Solution, the main run, started 2026-12-25 14:42:35 UTC (85 s)
+$ tools/sandbox/with-services.sh postgres,valkey,haproxy -- bash labs/m03-balance-and-cache/verify.sh --solution
+----------------------------------------------------------------
+with-services: postgres 19.0 on localhost:57059 (677 ms)
+with-services: valkey 9.2.2 on localhost:57343 (173 ms)
+with-services: haproxy 3.4.11-d76dac1: HAPROXY_PORT=43451 HAPROXY_STATS_PORT=54919 (start it with your config)
+Java: openjdk version "25.0.5.1" 2026-11-17 LTS (specification 25)
+
+Build and tests: solution/catalogue (sh mvnw -q -B clean verify)
+  Tests run: 23, Failures: 0, Errors: 0, Skipped: 0
+
+Services: PostgreSQL localhost:57059, Valkey localhost:57343 (given); three instances and HAProxy started here
+
+Recording: java -jar catalogue/target/catalogue.jar record all (in solution/, about 2 minutes)
+  M3 lab recorder: balance and cache
+    balancer   http://127.0.0.1:43451 (HAProxy stats http://127.0.0.1:54919/stats;csv)
+    instances  app1 http://127.0.0.1:46893, app2 http://127.0.0.1:34867, app3 http://127.0.0.1:42819
+    load       200 requests a second, 10 s per measured period, open loop, Java 25.0.5.1+2-LTS
+  
+  Waiting for the three instances and HAProxy ... ready in 2.7 s
+    be_rr         roundrobin  app1 no check, app2 no check, app3 no check
+    be_catalogue  leastconn   app1 UP (L7OK), app2 UP (L7OK), app3 UP (L7OK)
+  
+  [lb] app3 in slow mode: every menu request waits 500 ms first; the cache is bypassed (?cache=off)
+    lb-roundrobin  be_rr         roundrobin  2,000 requests, 0 errors, p50 23.1 ms, p95 523.3 ms, p99 524.0 ms; app3 answered 33.4%
+    lb-leastconn   be_catalogue  leastconn   2,000 requests, 0 errors, p50 22.2 ms, p95 23.4 ms, p99 522.8 ms; app3 answered 2.9%
+  [cache] the same reads through be_catalogue, first bypassing the cache, then through it
+    nocache   2,000 requests, 0 errors, p50 21.8 ms, p95 23.2 ms, p99 23.6 ms, 2,000 database calls
+    cached    2,000 requests, 0 errors, p50 1.4 ms, p95 2.2 ms, p99 2.7 ms, 0 database calls (hit ratio 100.0%)
+    p95 without the cache ÷ p95 with it = 23.2 ÷ 2.2 = 10.5
+  [stampede] 1,000 open connections to app1; menu:42 changes price; all 1,000 read it at the same moment
+    dish 1 of menu:42 now costs ₹110.00 (menu version 2)
+    1,000 requests, 0 errors, p50 81.0 ms, p95 131.6 ms, p99 132.2 ms, max 132.3 ms; 1 database call, 0 stale menus
+  [stampede-lb] the same replay through HAProxy, which spreads the 1,000 reads over the three instances
+    dish 1 of menu:42 now costs ₹111.00 (menu version 3)
+    1,000 requests, 0 errors, p50 69.8 ms, p95 125.4 ms, p99 126.2 ms, max 126.4 ms; 3 database calls, 0 stale menus
+  [kill] be_catalogue (leastconn) for 20 s; app2 is killed (POST /admin/crash) 5 s in
+    4,000 requests, 0 errors, p50 1.2 ms, p95 2.2 ms, p99 2.6 ms
+    app2 killed at 5.0 s; HAProxy reported it DOWN at 6.6 s (1.6 s later)
+    errors: 0 before the kill, 0 between the kill and DOWN, 0 of 2,672 requests after DOWN
+    app2 is down now: start it again with `docker compose up -d app2` before you record anything else
+  
+  Recorded in results/results.csv and results/results.md
+    met       Round robin and least connections compared with one slow instance. be_rr used roundrobin (p95 523.3 ms) and be_catalogue used leastconn (p95 23.4 ms).
+    met       No request fails after the health-check interval. app2 was killed at 5.0 s and marked DOWN at 6.6 s; 0 of the 2672 requests sent after that failed.
+    met       Cached p95 is at least 5 times lower. p95 23.2 ms without the cache, 2.2 ms with it: 10.5 times lower.
+    met       A replayed stampede makes one database call. 1000 simultaneous requests for menu:42 made 1 database call; 0 errors, 0 stale menus.
+
+Done when, from solution/results/results.csv
+  ok    round robin p95 523.3 ms against least connections p95 23.4 ms with app3 slow
+  ok    no request failed after app2 went DOWN: killed at 5.0 s, DOWN at 6.6 s, 0 errors in the 2672 requests after (0 in between)
+  ok    cached p95 2.2 ms against 23.2 ms without the cache: 10.5 times lower
+  ok    the replayed stampede made 1 database call for 1000 requests (through HAProxy: 3, one per instance)
+
+PASS

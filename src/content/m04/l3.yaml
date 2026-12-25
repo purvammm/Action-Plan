@@ -1,0 +1,291 @@
+id: m04-l3
+num: "4.3"
+kind: concept
+title: "Indexes and query plans"
+minutes: 30
+label: Core
+prereqs: [m04-l2, m01-l5]
+topics: [databases, indexes, postgresql]
+notesPrompt: "Take your service's three hottest queries. For each, write the index that serves it with its column order, the plan node you expect in EXPLAIN, and the writes that index adds."
+
+simple: |
+  An index is a second, sorted copy of some columns that lets the database jump to the rows a query wants instead of reading the whole table. The order of the columns in the index decides which queries it can help, and an index can even carry the columns a query returns so the table is never touched. Every index also has to be updated on every write, so each one must earn its place. `EXPLAIN (ANALYZE, BUFFERS)` shows what the database really did and how many pages it read.
+
+analogy:
+  text: |
+    A railway timetable book for Pune station is sorted by train number, so "when does 12127 leave?" is a quick lookup. Its index at the back is sorted by destination and then by departure time, which answers "the next train to Mumbai after 18:00" in seconds, but not "every train leaving between 18:00 and 19:00", because the times are only in order within each destination. Printing an extra index for each new question makes the book thicker and every timetable change slower to publish.
+  limit: |
+    A printed index is updated once a season, while a database updates every index inside every transaction, so the cost of an extra index is paid continuously, not at the next edition.
+
+how: |
+  Lesson 4.2 showed how a B-tree works. This lesson is about choosing which B-trees to build, with the Diwali sale's `orders` table (a million rows) on PostgreSQL 19 as the running example.
+
+  ### Clustered and secondary indexes
+
+  | | MySQL InnoDB | PostgreSQL |
+  |---|---|---|
+  | Where rows live | inside the primary-key B-tree, the **clustered index**, in key order | in a **heap**: pages in roughly insertion order |
+  | A **secondary index** entry holds | the indexed columns plus the primary key | the indexed columns plus a tuple id (page, slot) |
+  | Lookup through a secondary index | descend it, then descend the clustered index by primary key | descend it, then fetch the heap page |
+  | Design consequence | keep primary keys short and increasing: every secondary index stores a copy, and random keys split the table itself | every index, the primary key included, is secondary; `CLUSTER` or `REPACK … USING INDEX` reorders the heap once, not on later writes |
+
+  {{diagram:m04-l3-clustered}}
+
+  ### Composite indexes and the leftmost-prefix rule
+
+  Merchant 42's dashboard asks for its 10 newest orders. Without an index PostgreSQL reads all 9,346 pages, throws away 998,000 rows and sorts the rest (28 ms). With `(merchant_id, created_at DESC)` the entries for merchant 42 sit together, newest first, so the scan reads 10 entries in order and stops: 13 pages, 0.05 ms, and no Sort node.
+
+  A composite index is sorted by its first column, then by the second within each value of the first, and so on. PostgreSQL's documentation states the rule: equality conditions on leading columns, plus one inequality on the next column, limit the part of the index that is read; conditions on later columns are only checked. So put **equality columns first, then the one range or sort column**. The **leftmost-prefix rule** follows: an index on `(merchant_id, created_at)` cannot seek to a time range alone, because the times are only in order within each merchant.
+
+  PostgreSQL 18 and later (and MySQL since 8.0.13) soften the rule with **skip scan**: the planner repeats the search once for each distinct leading value. Asking for one hour of orders across all merchants with only that index took 502 index searches and 1,578 pages (3.6 ms); an index that starts with `created_at` needed one search and 15 pages (0.4 ms). Skip scan rescues a leading column with a few hundred values, not one with 100,000 users.
+
+  ### Selectivity
+
+  **Selectivity** is the share of rows a condition matches. The planner estimates it from statistics that `ANALYZE` collects (`pg_stats`: the most common values and a histogram per column) and compares the cost of reading the table in order with that of jumping through an index (`random_page_cost` 4.0 against `seq_page_cost` 1.0 by default). In the example one index on `status` served `status = 'pending'` (1% of rows) with 105 pages in 1.5 ms, while `status = 'delivered'` (92%) got a sequential scan, which is the faster choice when most rows match.
+
+  What matters is pages, not rows. Pending orders are the newest ones, packed into the last hundred pages; had they been spread evenly, 1% of rows would have touched almost every page.
+
+  ### Covering and partial indexes
+
+  A **covering index** contains every column the query needs, so PostgreSQL runs an **Index Only Scan**: `INCLUDE (order_id, status, total_paise)` cut the dashboard to 5 pages with `Heap Fetches: 0`. It relies on the visibility map that `VACUUM` maintains, and it costs space: 64 MB against 21 MB for a one-column index.
+
+  A **partial index** indexes only the rows a query asks about. The support team's sweeper looks for orders stuck in `pending`; `CREATE INDEX … (created_at) WHERE status = 'pending'` is 240 kB, against 6.9 MB for the full `status` index, and answered in 72 pages. A unique partial index also enforces rules such as "at most one pending payment per order".
+
+  ### The write cost of every index
+
+  Every insert adds an entry to every index, and in PostgreSQL every update that cannot stay on its page as a heap-only tuple (HOT) adds an entry to every index too. In the second tab the same 200,000 orders went into a table with only its primary key and into one with five more indexes: WAL records rose from 400,549 to 1,407,410 (34 MB to 119 MB), index storage from 4.4 MB to 39 MB, and the insert took about three times as long. Replicas replay all of that WAL. Give each index the name of the query it serves, and drop the ones whose `pg_stat_user_indexes.idx_scan` stays at zero over a full business cycle.
+
+  {{diagram:m04-l3-pages}}
+
+  ### Reading `EXPLAIN (ANALYZE, BUFFERS)` in PostgreSQL 19
+
+  `EXPLAIN` shows the plan; `ANALYZE` runs the statement and adds what happened (wrap writes in `BEGIN … ROLLBACK`). Since PostgreSQL 18, `BUFFERS` is on by default whenever `ANALYZE` is, so `EXPLAIN ANALYZE` in 19 already prints buffer counts; 19 adds an `IO` option for prefetch and I/O request statistics, and `WAL` counts what a write logs. Read a plan from the most indented node outwards:
+
+  | Field | What to check |
+  |---|---|
+  | node type | `Seq Scan`, `Index Scan`, `Index Only Scan`, `Bitmap Index Scan` + `Bitmap Heap Scan` (many rows, fetched in page order), `Sort`, `Nested Loop`, `Hash Join` |
+  | `actual rows=… loops=…` | rows per loop × loops; an estimate (shown without `COSTS OFF`) wrong by 10 times or more means stale or missing statistics |
+  | `Buffers: shared hit / read` | 8 KB pages found in PostgreSQL's cache / fetched from the OS; the best single measure of work |
+  | `Rows Removed by Filter` | rows read and thrown away: an index is missing or not selective |
+  | `Index Searches` (18 and later) | descents into the index; more than 1 means a skip scan or an `IN` list |
+  | `Heap Fetches` | table visits an index-only scan still made, because `VACUUM` is behind |
+
+  > [!TIP]
+  > Compare plans by buffers before milliseconds: times swing with caches and machines, pages do not.
+
+diagrams:
+  - id: m04-l3-clustered
+    kind: arch
+    title: "A lookup by user_id in InnoDB and in PostgreSQL"
+    alt: >-
+      In MySQL InnoDB a secondary index on user_id gives the primary key order_id, and a second descent through
+      the clustered primary-key index finds the whole row. In PostgreSQL every index, including the primary key,
+      gives a tuple id, a page and slot in the heap, and the row is fetched from that heap page.
+    caption: "InnoDB pays a second B-tree descent; PostgreSQL pays a heap page fetch, unless an index-only scan answers from the index."
+    nodes:
+      - { id: sec, type: box, label: "Secondary index", sub: "user_id → order_id", at: [0, 0] }
+      - { id: clu, type: db, label: "Clustered index", sub: "order_id → row", at: [1, 0] }
+      - { id: idx, type: box, label: "Any index", sub: "user_id → page, slot", at: [0, 1] }
+      - { id: heap, type: db, label: "Heap", sub: "insertion order", at: [1, 1] }
+    edges:
+      - { from: sec, to: clu, label: "2nd descent", tone: accent }
+      - { from: idx, to: heap, label: "fetch page", tone: accent }
+    groups:
+      - { label: "MySQL InnoDB", nodes: [sec, clu] }
+      - { label: "PostgreSQL", nodes: [idx, heap] }
+  - id: m04-l3-pages
+    kind: bars
+    title: "Pages read per query in the worked example (recorded run)"
+    alt: >-
+      A logarithmic bar chart of the 8 KB pages each query read. The dashboard query with no index read 9,346
+      pages; with a composite index 13; with a covering index 5. One hour across all merchants read 1,578 pages by
+      skip scan and 15 with an index that starts with created_at. Pending orders read 105 pages through the status
+      index and 72 through a partial index.
+    caption: "From plans.sql on PostgreSQL 19.0. Every bar is one query; the right index turns thousands of pages into a handful."
+    scale: log
+    bars:
+      - { label: "Dashboard, no index", value: 9346, display: "9,346", tone: hot }
+      - { label: "Dashboard, composite index", value: 13, display: "13" }
+      - { label: "Dashboard, covering index", value: 5, display: "5", tone: ok }
+      - { label: "One hour, skip scan", value: 1578, display: "1,578", tone: warn }
+      - { label: "One hour, created_at index", value: 15, display: "15" }
+      - { label: "Pending, status index", value: 105, display: "105" }
+      - { label: "Pending over 1 h, partial", value: 72, display: "72" }
+
+example:
+  intro: |
+    Two scripts against PostgreSQL 19.0. `plans.sql` builds a million-row `orders` table for the Diwali sale (100,000 users, 500 merchants, ten days; the newest 1% still pending) and runs `EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF)` as indexes are added one at a time: composite, covering, skip scan, selectivity and partial. Buffer counts appear without asking for `BUFFERS` because PostgreSQL 18 and later include them with `ANALYZE`. `index_cost.sql` inserts the same 200,000 orders into a table with only its primary key and into one with five more indexes, and measures the WAL each insert writes.
+  tabs:
+    - id: plans
+      label: "Query plans (PostgreSQL 19)"
+      lang: sql
+      source: examples/m04/l3/query-plans/plans.sql
+      run: { cmd: "psql -X -q -f plans.sql", needs: [postgres], compare: digits, timeout: 180 }
+      note: |
+        With the course's Compose file: `docker compose exec -T postgres psql -U sangam -X -q < plans.sql`. Times differ between machines; node types, row counts and page counts stay close.
+    - id: cost
+      label: "The write cost of indexes"
+      lang: sql
+      source: examples/m04/l3/index-cost/index_cost.sql
+      run: { cmd: "psql -X -q -f index_cost.sql", needs: [postgres], compare: digits, timeout: 180 }
+      note: |
+        The course's sandbox runs PostgreSQL with `fsync = off`, which changes nothing here: WAL volume and buffer counts do not depend on it, only commit latency does.
+  after: |
+    In `plans.sql`, follow the `Buffers` lines. Section 1 reads every page of the table to find 2,000 rows and keeps 10. Section 2 reads the 3 index pages to merchant 42's newest entry and then 10 heap pages, one per order; there is no Sort node because the index already returns rows in `created_at DESC` order. Section 3 drops the heap visits: the same answer from 5 index pages. Section 4 is skip scan at work: `Index Searches: 502` means one descent per merchant, about a hundred times the work of section 5's single search. In section 6 the planner uses the `status` index for the 1% of pending rows and ignores it for the 92% of delivered ones. Section 7 and the size table show what a partial index buys: 240 kB instead of megabytes.
+
+    In `index_cost.sql`, compare the two `WAL` lines: the extra indexes add about a million WAL records for 200,000 rows, five per row, one per index. `Buffers: shared hit` rises from 0.55 million to 2.86 million because every insert descends six B-trees instead of one. The last query confirms both tables hold the same rows.
+
+tryit:
+  - id: t1
+    type: single
+    task: choose
+    q: "SangamOne's merchant app shows a merchant's pending orders, newest first, 20 at a time: `WHERE merchant_id = $1 AND status = 'pending' ORDER BY created_at DESC LIMIT 20`. Which index serves it best?"
+    options:
+      - text: "(merchant_id, status, created_at DESC)"
+        correct: true
+        why: "Two equality columns first, then the sort column: the scan jumps to this merchant's pending entries, already newest first, and stops after 20."
+      - text: "(merchant_id, created_at DESC, status)"
+        why: "It finds the merchant and walks its orders newest first, but status is only checked, so it reads through delivered orders until it has found 20 pending ones."
+      - text: "(created_at DESC, merchant_id, status)"
+        why: "The leading column is the range, so every merchant's recent orders are interleaved; the scan reads far more entries than it returns."
+      - text: "(status)"
+        why: "It finds every pending order of every merchant, then must filter by merchant and sort; fine only while there are very few pending orders."
+  - id: t2
+    type: number
+    q: "The `orders_heavy` table has a primary key and five secondary indexes. An UPDATE changes `status` (which is indexed) on one row, and PostgreSQL writes a new row version on another page. How many new index entries does that update write?"
+    answer: 6
+    tolerance: { abs: 0 }
+    unit: "index entries"
+    why: |
+      Six: one in every index, the primary key included. A new row version on a different page has a new tuple id, so every index needs an entry that points to it, even indexes whose columns did not change. Only a HOT update (no indexed column changed and room on the same page) skips the indexes, and changing `status` rules HOT out here because `status` is indexed.
+  - id: t3
+    type: open
+    q: |
+      Design the indexes for SangamPay's `payments` table (`payment_id`, `user_id`, `merchant_id`, `client_id`, `idempotency_key`, `status`, `amount_paise`, `created_at`). The access patterns: fetch by `payment_id`; a user's history, newest first, 20 a page; a merchant's settlement total for one day; the status checker that finds payments pending for more than 5 minutes; and the rule that a client's idempotency key is used only once. Write the `CREATE INDEX` statements, say which plan node you expect for each, and say what you would watch after release.
+    model: |
+      ```sql
+      ALTER TABLE payments ADD PRIMARY KEY (payment_id);                               -- fetch by id: Index Scan
+      CREATE INDEX payments_user_recent ON payments (user_id, created_at DESC);         -- history: Index Scan, no Sort
+      CREATE INDEX payments_merchant_day ON payments (merchant_id, created_at)
+        INCLUDE (amount_paise, status);                                                -- settlement: Index Only Scan
+      CREATE INDEX payments_pending ON payments (created_at) WHERE status = 'pending';   -- status checker: tiny partial index
+      CREATE UNIQUE INDEX payments_idem ON payments (client_id, idempotency_key);       -- the rule, enforced by the database
+      ```
+
+      **Why this order.** Equality columns lead (`user_id`, `merchant_id`, `client_id`), then the range or sort column (`created_at`). The settlement query sums `amount_paise` for one merchant and day, so `INCLUDE` lets it skip the heap. The status checker reads only pending rows, a tiny share, so a partial index keeps it small and hot in memory. The unique index is the last line of defence against a retried payment, whatever the application does (lesson 4.4).
+
+      **What it costs.** Five indexes mean about five index entries per payment on top of the row, several times the WAL of the table alone; at SangamPay's Diwali peak of about 3,000 payments a second that is worth measuring before the sale, not after.
+
+      **What to watch.** `EXPLAIN (ANALYZE, BUFFERS)` of each query on production-sized data (pages read, `Heap Fetches` near zero for the settlement query), `idx_scan` per index in `pg_stat_user_indexes`, index size and bloat, WAL bytes per second, and the p99 of each query in `pg_stat_statements`.
+    checklist:
+      - "Puts equality columns before the range or sort column in every composite index"
+      - "Uses INCLUDE or a covering index for the settlement sum"
+      - "Uses a partial index for the pending sweep"
+      - "Enforces the idempotency rule with a unique index"
+      - "States the write cost and how to watch for unused or bloated indexes"
+
+mistakes:
+  - mistake: "Creating one single-column index per column"
+    fix: |
+      The planner can combine single-column indexes with a `BitmapAnd`, but that reads both indexes in full ranges and returns rows in page order, so it cannot serve `ORDER BY … LIMIT`. One composite index in the query's order (equality columns, then the range or sort column) does the job with one descent, and costs one index's writes instead of three.
+  - mistake: "Putting the range column first in a composite index"
+    fix: |
+      `(created_at, merchant_id)` for "merchant 42's orders today" reads every merchant's orders for the day and filters. Equality first: `(merchant_id, created_at)` jumps straight to merchant 42 and reads only its rows in time order.
+  - mistake: "Wrapping the indexed column in a function"
+    fix: |
+      `WHERE date(created_at) = '2027-10-28'` or `WHERE lower(email) = …` cannot use a plain index on the column. Rewrite the condition as a range (`created_at >= '2027-10-28' AND created_at < '2027-10-29'`) or create an expression index (`CREATE INDEX ON users (lower(email))`).
+  - mistake: "Reading `EXPLAIN` without `ANALYZE`, or on a toy database"
+    fix: |
+      Plain `EXPLAIN` shows estimates only, and on a table of a few thousand rows the planner sensibly prefers sequential scans. Run `EXPLAIN (ANALYZE, BUFFERS)` on production-sized data with fresh statistics (`ANALYZE` after bulk loads), and compare estimated with actual rows.
+  - mistake: "Expecting index-only scans on a table that VACUUM has not caught up with"
+    fix: |
+      An index-only scan must still visit the heap for pages that are not marked all-visible, which shows as a high `Heap Fetches` count. Tune autovacuum on busy tables so the visibility map stays current, or the covering index costs space without saving reads.
+
+production: |
+  **Building indexes on a live table.** `CREATE INDEX` blocks writes for the whole build; `CREATE INDEX CONCURRENTLY` does not, at the price of two table scans and waiting for older transactions. If it fails it leaves an `INVALID` index that still slows writes: check `\d` and drop it. Rebuild bloated indexes with `REINDEX CONCURRENTLY`.
+
+  **Finding the queries that need work.** `pg_stat_statements` ranks statements by total time; `auto_explain` logs the plans of slow statements; `log_min_duration_statement` catches outliers. Before a known peak such as the Diwali sale, replay the top queries with `EXPLAIN (ANALYZE, BUFFERS)` on a production-sized copy.
+
+  **Memory and cost.** Hot indexes must fit in memory to stay fast, and covering indexes are bigger (64 MB against 21 MB in the example). Physical replicas carry exactly the same indexes as the primary, so an index added for one report costs storage, WAL and memory on every replica too.
+
+  **Planner settings.** `random_page_cost` defaults to 4.0, which models spinning disks; on SSDs and cloud volumes many teams lower it to about 1.1 so the planner uses indexes for somewhat larger result sets. Change it per tablespace or database after measuring, not globally by habit.
+
+deeper: |
+  ### Other index types in PostgreSQL
+
+  B-tree is the default. **GIN** indexes the elements inside a value: JSONB keys and values (lesson 4.1's containment query), arrays and full-text search. **GiST** and **SP-GiST** handle geometry and ranges (lesson 6.4). **BRIN** stores the minimum and maximum of each block range, 128 pages by default, so an index over a time-ordered table of billions of rows takes kilobytes; it works only when the column follows the physical order. **Hash** indexes support equality only. Extensions add more, such as pgvector's HNSW for similarity search.
+
+  ### Correlation and extended statistics
+
+  `pg_stats.correlation` measures how closely a column's order follows the physical order of the table; near 1 for `created_at` in an append-only table, which is why the pending orders in the example sat on a hundred pages. When two columns are correlated (city and pin code), the planner multiplies their selectivities and underestimates; `CREATE STATISTICS … (dependencies, ndistinct) ON city, pin_code FROM addresses` fixes the estimate.
+
+  ### Deduplication and bottom-up deletion
+
+  Since PostgreSQL 13 a B-tree stores a repeated key once with a list of tuple ids (`deduplicate_items`, on by default), which is why the `status` index with four distinct values took only 6.9 MB for a million rows. Since 14, bottom-up deletion removes dead entries from a page that is about to split because of non-HOT updates, which slows the bloat those updates cause.
+
+  ### MySQL specifics
+
+  InnoDB secondary indexes always contain the primary key, so an index on `(merchant_id)` already covers `SELECT order_id … WHERE merchant_id = ?`. MySQL 8 has invisible indexes (`ALTER TABLE … ALTER INDEX … INVISIBLE`) to test whether anything still needs an index before dropping it, and `EXPLAIN ANALYZE` (since 8.0.18) for executed plans.
+
+interview:
+  answer: |
+    I index from the access patterns. For each hot query I put the equality columns first, then the one range or sort column, so the scan seeks straight to the rows already in order; if the query is hot enough I add INCLUDE columns for an index-only scan, and I use partial indexes for small subsets like pending orders. Then I check with `EXPLAIN (ANALYZE, BUFFERS)` on production-sized data: the node type, estimated against actual rows, and pages read. And I remember the write side: in my test five extra indexes tripled the WAL for the same inserts, so every index has to name the query it serves.
+  followups:
+    - q: "What is the difference between a clustered and a secondary index?"
+      a: |
+        A clustered index stores the rows themselves in key order: InnoDB's primary key works that way, so secondary indexes hold the primary key and a lookup descends two B-trees. PostgreSQL has no clustered index: rows live in a heap and every index, the primary key too, points at a page and slot. That's why InnoDB wants short, increasing primary keys, and why PostgreSQL index scans pay a heap fetch unless an index-only scan applies.
+    - q: "The planner ignores your index. Why might that be?"
+      a: |
+        The condition matches too many rows, so a sequential scan really is cheaper; the statistics are stale, so the estimate is wrong; the query wraps the column in a function or compares a different type; the index doesn't start with a column the query constrains, and skip scan isn't worth it; or the table is small. I'd compare estimated and actual rows in `EXPLAIN (ANALYZE, BUFFERS)`, refresh the statistics with `ANALYZE`, and rewrite the condition or the index.
+
+recall:
+  line: "Equality columns first, then one range or sort column; INCLUDE for index-only scans; partial indexes for small hot subsets; every index costs every write; read `EXPLAIN (ANALYZE, BUFFERS)` by node, actual rows and pages."
+  cards:
+    - front: "The column-order rule for a composite B-tree index?"
+      back: "Equality columns first, then one range or sort column; later columns are only filtered. A condition on a later column alone needs skip scan (PostgreSQL 18+, MySQL 8.0.13+) or another index."
+    - front: "What does a covering index buy in PostgreSQL, and what does it need?"
+      back: "An Index Only Scan that never visits the table (Heap Fetches: 0), if VACUUM keeps the visibility map current. It costs extra index size."
+    - front: "Why did five extra indexes make 200,000 inserts so much more expensive?"
+      back: "Each row adds an entry to every index: WAL records rose from about 400,000 to 1.4 million and WAL from 34 MB to 119 MB."
+    - front: "What do Buffers, Index Searches and Heap Fetches mean in `EXPLAIN (ANALYZE)`?"
+      back: "8 KB pages hit in cache or read; descents into the index (more than 1 means skip scan or IN lists); table visits an index-only scan still made."
+
+quick:
+  - id: q1
+    type: single
+    q: "An index exists on `(merchant_id, created_at)`. Which query can it serve with a single index search?"
+    options:
+      - text: "`WHERE merchant_id = 42 AND created_at >= '2027-10-28'`"
+        correct: true
+        why: "Equality on the leading column plus a range on the next one: one descent, then a contiguous run of entries."
+      - text: "`WHERE created_at >= '2027-10-28'`"
+        why: "The leading column is not constrained. PostgreSQL 18+ may skip-scan with one search per merchant, but not with a single search."
+      - text: "`WHERE status = 'pending'`"
+        why: "status is not in the index at all."
+      - text: "`WHERE merchant_id > 40 AND created_at = '2027-10-28 20:00'`"
+        why: "The range on the leading column means created_at is only checked, not used to narrow the scan."
+  - id: q2
+    type: text
+    q: "Which `EXPLAIN (ANALYZE)` line tells you that an index-only scan still had to visit the table?"
+    accept: ["Heap Fetches", "heap fetches"]
+    why: |
+      `Heap Fetches`. It counts rows whose page was not marked all-visible, so the scan had to check the heap. Zero is the goal; a high number means VACUUM is behind.
+  - id: q3
+    type: multi
+    q: "Which statements about PostgreSQL 19's EXPLAIN are true?"
+    options:
+      - text: "`EXPLAIN ANALYZE` prints buffer counts even if you do not ask for `BUFFERS`"
+        correct: true
+        why: "Since PostgreSQL 18, `BUFFERS` is included by default whenever `ANALYZE` is used."
+      - text: "`EXPLAIN ANALYZE` really executes the statement"
+        correct: true
+        why: "That is how it reports actual rows and times; wrap INSERT, UPDATE and DELETE in BEGIN … ROLLBACK."
+      - text: "The IO option is on by default"
+        why: "IO is new in 19 and off by default; it reports prefetch and I/O request statistics for scans."
+      - text: "Index Searches above 1 always means the index is broken"
+        why: "It means more than one descent, as in a skip scan or an IN list, which can be the best plan."
+
+references:
+  - { title: "PostgreSQL 19 documentation: Multicolumn Indexes", url: "https://www.postgresql.org/docs/19/indexes-multicolumn.html", publisher: "PostgreSQL Global Development Group" }
+  - { title: "PostgreSQL 19 documentation: Using EXPLAIN", url: "https://www.postgresql.org/docs/19/using-explain.html", publisher: "PostgreSQL Global Development Group" }
+  - { title: "MySQL 8.4 Reference Manual: Clustered and Secondary Indexes", url: "https://dev.mysql.com/doc/refman/8.4/en/innodb-index-types.html", publisher: "Oracle" }

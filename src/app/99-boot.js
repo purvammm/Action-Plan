@@ -23,6 +23,12 @@
   /** Missing banks become empty, so every screen renders while content is still being written. */
   function normalise(c) {
     const C = c && typeof c === 'object' ? c : {};
+    // The build stores each distinct downloadable file once (C.fileBlobs) and maps paths to blob indexes.
+    if (Array.isArray(C.fileBlobs) && C.files && typeof C.files === 'object') {
+      const blobs = C.fileBlobs;
+      for (const k of Object.keys(C.files)) if (typeof C.files[k] === 'number') C.files[k] = blobs[C.files[k]] || '';
+      delete C.fileBlobs;
+    }
     C.meta = Object.assign({ title: 'System Design Blueprint', subtitle: '', storageKey: 'system-design-course:v1', schemaVersion: 1, counts: {} }, C.meta || {});
     for (const k of ['phases', 'modules', 'sessions', 'questions', 'drills', 'prompts', 'projects', 'cheatsheets', 'glossary', 'commands', 'facts', 'sources', 'search']) if (!Array.isArray(C[k])) C[k] = [];
     for (const k of ['lessons', 'labs', 'reviews', 'checkpoints', 'diagrams', 'presets', 'files', 'calibration', 'interview', 'paces']) if (!C[k] || typeof C[k] !== 'object' || Array.isArray(C[k])) C[k] = {};

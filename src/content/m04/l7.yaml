@@ -1,0 +1,419 @@
+id: m04-l7
+num: "4.7"
+kind: concept
+title: "Consistent hashing and its alternatives"
+minutes: 30
+label: Core
+prereqs: [m03-l1, m04-l1]
+topics: [partitioning, consistent-hashing, distributed-data]
+notesPrompt: "For a cache or store you know, write how it maps a key to a node, what share of keys moves when one node joins, and where a failed node's keys go."
+
+simple: |
+  When data is spread over several machines, every client must agree which machine holds each key. Taking the key's hash modulo the number of machines works until a machine joins or fails; then almost every key changes machine at once. Consistent hashing puts machines and keys on a circle, so a change moves only the keys of the machine that came or went. Rendezvous hashing, jump hash and Maglev reach the same goal with different costs.
+
+analogy:
+  text: |
+    Picture the houses along Bengaluru's Outer Ring Road, each getting its gas cylinders from the next distributor clockwise. When a new distributor opens, only the houses between it and the previous distributor switch; everyone else keeps their supplier. If houses were instead assigned by house number modulo the number of distributors, one new distributor would reassign almost every house in the city. And a distributor that opens several small outlets spread around the road (virtual nodes) ends up with a fairer share of houses than one big depot.
+  limit: |
+    Houses all order about the same amount, while some keys are far hotter than others, so even perfectly fair arcs leave a celebrity's key overloading one node (lesson 4.6).
+
+how: |
+  **Partitioning** (sharding) splits one dataset across several nodes so that each node stores and serves only part of the keys; lesson 4.6 covers how to choose the partition key and rebalance. This lesson needs only one piece of it: a function from key to node that every client and server computes the same way, and that changes as little as possible when nodes join or leave.
+
+  ### Why hash mod n fails
+
+  `node = hash(key) mod n` spreads keys evenly and costs nothing to compute. But going from n to n + 1 nodes changes the owner of about n/(n + 1) of the keys: 4 to 5 nodes moved 79.2% of 10,000 keys in the worked example. For a cache that is a mass miss and a stampede on the database (lesson 3.5); for a store it means copying 80% of the data.
+
+  ### The ring
+
+  Consistent hashing (Karger and others, 1997) maps keys and nodes into the same space, here the 2^32 values of a 32-bit hash, read as a circle. A key belongs to the first node point clockwise from its own position, wrapping past the top. The M4 lab's `ConsistentHashRing` keeps the points in a `TreeMap` and finds the owner with `ceilingEntry(position(key))`, which is O(log P) for P points; positions are `mix32(FNV-1a(s))`, the same function the ring widget uses.
+
+  {{diagram:m04-l7-ring}}
+
+  When a node joins, it takes over the arcs that end at its points and nothing else moves: about 1/(n + 1) of the keys, all of them to the new node. When a node leaves, only its keys move, to the next points clockwise.
+
+  ### Virtual nodes
+
+  With one point per node, arc lengths are random and very uneven. In the example, node C held 55% of the keys with one point per node, and when it failed all 5,488 of its keys landed on B, the next node clockwise. So each node puts many points on the ring, **virtual nodes**: a node's share becomes the sum of many small arcs, and its spread shrinks roughly as 1/√v for v points. The measured imbalance (largest load ÷ mean load) was 2.38 with 1 point, 1.37 with 8, 1.10 with 64 and 1.08 with 256. A failed node's keys now spread over all the survivors (with 64 points: 552 to A, 778 to B and 882 to D), and a bigger machine simply gets more points. The cost is memory for n × v points and a slightly slower lookup. Cassandra defaults to 16 tokens per node plus an allocator that places them evenly; Envoy's ring hash defaults to at least 1,024 entries.
+
+  ### Replicas on the ring
+
+  To keep N copies, walk clockwise from the key's position and take the first N **distinct** nodes, skipping further points of a node already chosen (and, in production, of a zone already chosen). In the example `order:SGM-ORD-2027-000042` is stored on E, A and D. With virtual nodes, a failed node's replicas are scattered across many nodes, so re-replication is spread out instead of loading one neighbour. Lesson 4.8 builds read and write quorums on this list.
+
+  ### How much data moves
+
+  Adding the (n + 1)th node moves about D/(n + 1) of D bytes; removing one of n moves D/n; modulo moves about D × n/(n + 1). A 9-node SangamOne cluster holding 18 TB should move about 1.8 TB when a tenth node joins, against 16.2 TB with modulo. The new node receives all of it, so its disk and network set the duration: at 200 MB/s, about 2.5 hours. Add capacity days before the Diwali sale, not during it. Predict the moved share before each change in the widget, then compare consistent, rendezvous and modulo hashing:
+
+  {{widget:ring preset=add-node}}
+
+  ### Rendezvous, jump hash and Maglev
+
+  **Rendezvous hashing** (highest random weight, Thaler and Ravishankar, 1998) scores every node with `hash(node + key)` and picks the highest score. A new node takes exactly the keys it now wins; a failed node's keys spread evenly over the rest (852, 868 and 880 in the example); the top N scores are the replicas. There is no ring and no virtual nodes, but a lookup costs O(n), fine for tens of nodes.
+
+  **Jump consistent hash** (Lamping and Veach, 2014) is a five-line loop with no memory and near-perfect balance (imbalance 1.02, 19.7% moved). Its catch: buckets are numbered 0 to n − 1 and can only be added or removed at the end. Removing C from the middle renumbered the buckets, moved 41% of keys and gave all of C's keys to D. It suits numbered, replicated shards that only grow, not servers that fail at random.
+
+  **Maglev** (lesson 3.1) fills a lookup table of a prime size, 65,537 in Envoy, by letting nodes take turns along their own permutation of the slots. Lookups are one array read and balance is near perfect (20.1% moved), but a change moves somewhat more than the minimum (Envoy's documentation: about twice as many keys as a ring when hosts are removed) and rebuilds the table. The recorded run compares all of them on the same 10,000 keys:
+
+  {{diagram:m04-l7-moved}}
+
+  ### Which one to use where
+
+  | Scheme | Lookup | Memory | Moves when a node joins | A failed node's keys | Use it for |
+  |---|---|---|---|---|---|
+  | `hash mod n` | O(1) | none | about n/(n + 1) | reshuffled | a node count that never changes |
+  | Ring with virtual nodes | O(log nv) | n × v points | about 1/(n + 1) | spread over survivors | storage nodes that join and leave, client-side cache sharding, weighted nodes |
+  | Rendezvous | O(n) | none | about 1/(n + 1) | spread evenly | small pools: picking cache servers or replicas |
+  | Jump hash | O(log n) | none | about 1/(n + 1) | not supported (only the last bucket) | numbered shards that only grow |
+  | Maglev | O(1) | M slots | slightly above 1/(n + 1) | spread, with small extra churn | load balancers at high request rates |
+
+  Many systems avoid moving individual keys altogether: Valkey Cluster hashes every key to one of 16,384 fixed slots (`CRC16(key) mod 16384`) and moves whole slots between nodes. Fixed partitions like these are the subject of lesson 4.6.
+
+diagrams:
+  - id: m04-l7-ring
+    kind: ring
+    title: "Three nodes with two virtual nodes each"
+    alt: >-
+      A hash ring drawn as a circle with six points, two for each of nodes A, B and C, at their real positions:
+      B1 at 14 degrees, C0 at 52, B0 at 107, A1 at 127, A0 at 197 and C1 at 324. Each key belongs to the first point
+      clockwise: Arjun's cart (cart:u_arjun, labelled cart) at 91 degrees goes to B0, order 42 at 132 degrees to A0, Farhan's profile
+      (user:u_farhan) at 300 degrees to C1, and Kavya's (user:u_kavya) at 350 degrees wraps past the top to B1. Even
+      with two points each, C owns 46% of the ring.
+    caption: "Real positions from the lab's position function, mix32(FNV-1a), for the keys cart:u_arjun, order:SGM-ORD-2027-000042, user:u_farhan and user:u_kavya. Shares: A 25%, B 29%, C 46%: two points per node are far too few."
+    nodes:
+      - { id: b1, label: "B1", at: 14, group: B }
+      - { id: c0, label: "C0", at: 52.2, group: C }
+      - { id: b0, label: "B0", at: 107, group: B }
+      - { id: a1, label: "A1", at: 126.7, group: A }
+      - { id: a0, label: "A0", at: 197.3, group: A }
+      - { id: c1, label: "C1", at: 323.5, group: C }
+    keys:
+      - { label: "cart", at: 91.4 }
+      - { label: "order 42", at: 132.3 }
+      - { label: "Farhan", at: 299.9 }
+      - { label: "Kavya", at: 349.7 }
+    arcs: true
+  - id: m04-l7-moved
+    kind: bars
+    title: "Keys that move when a fifth node joins (recorded run)"
+    alt: >-
+      Bars from the worked example's recorded run on 10,000 keys when node E joins A, B, C and D. Modulo hashing moves
+      79.2%. The ring moves 7.4% with one virtual node, 15.3% with 8, 19.9% with 64 and 21.7% with 256. Rendezvous
+      moves 20.3%, jump consistent hash 19.7% and Maglev 20.1%. The ideal is 20%.
+    caption: "From RingMovement.java. With few virtual nodes the new node's share is down to luck; everything except modulo stays near the ideal 1/5."
+    scale: linear
+    unit: "%"
+    bars:
+      - { label: "hash mod n", value: 79.2, display: "79.2%", tone: hot }
+      - { label: "ring, 1 vnode", value: 7.4, display: "7.4%", tone: warn }
+      - { label: "ring, 8 vnodes", value: 15.3, display: "15.3%" }
+      - { label: "ring, 64 vnodes", value: 19.9, display: "19.9%", tone: ok }
+      - { label: "ring, 256 vnodes", value: 21.7, display: "21.7%" }
+      - { label: "rendezvous", value: 20.3, display: "20.3%", tone: ok }
+      - { label: "jump hash", value: 19.7, display: "19.7%", tone: ok }
+      - { label: "Maglev", value: 20.1, display: "20.1%", tone: ok }
+
+example:
+  intro: |
+    `RingMovement.java` runs the M4 lab's own code rather than a copy: `ConsistentHashRing`, `RendezvousRouter`, `ModuloRouter` and the seeded keys from `Keys`, all in `labs/m04-shard-it-yourself/solution`. Its first line reproduces the ring widget's first scenario on the same 1,000 keys, so the lesson, the widget and the lab agree. Jump consistent hash and Maglev are written out in the file and wrapped as routers so the lab's `Router.moved` and `Router.imbalance` measure all five schemes the same way. The second tab shows the lab's ring.
+  tabs:
+    - id: movement
+      label: "RingMovement.java (uses the lab's code)"
+      lang: java
+      run: { file: "RingMovement.java", cmd: "./mvnw -q -B compile && java -cp target/classes RingMovement.java", cwd: "labs/m04-shard-it-yourself/solution", compare: exact, timeout: 600 }
+      note: |
+        Save the file in `labs/m04-shard-it-yourself/solution` (WSL 2, macOS or Linux), then run the command shown: `./mvnw -q compile` builds the lab's classes, and Java's source launcher runs this file against them. On Windows without WSL use `mvnw.cmd -q compile`. The output is the same on every machine.
+      code: |
+        // RingMovement.java: how many keys move when a node joins or fails, for the M4 lab's ring, rendezvous and
+        // modulo routers, plus jump consistent hash and Maglev written out below. Lesson 4.7.
+        // Run from labs/m04-shard-it-yourself/solution:  ./mvnw -q compile && java -cp target/classes RingMovement.java
+        import example.sangam.shard.*;
+        import java.util.*;
+        import java.util.function.Function;
+
+        public class RingMovement {
+
+            // Jump consistent hash (Lamping and Veach, 2014): buckets 0 … n-1, no table, O(log n) steps.
+            static int jump(long key, int buckets) {
+                long b = -1, j = 0;
+                while (j < buckets) {
+                    b = j;
+                    key = key * 2862933555777941757L + 1;
+                    j = (long) ((b + 1) * ((double) (1L << 31) / (double) ((key >>> 33) + 1)));
+                }
+                return (int) b;
+            }
+
+            // A 64-bit key for jump hash: two 32-bit FNV-1a hashes, spread with the same finaliser the ring uses.
+            static long key64(String key) {
+                return ((long) Fnv1a.mix32(Fnv1a.hash32(key)) << 32) | (Fnv1a.mix32(Fnv1a.hash32(key + "#2")) & 0xFFFFFFFFL);
+            }
+
+            // Maglev (Eisenbud et al., 2016): each node walks its own permutation of M slots; nodes take turns
+            // claiming their next free slot until the table is full. Lookup is table[hash(key) mod M].
+            static String[] maglev(List<String> nodes, int m) {
+                String[] table = new String[m];
+                int n = nodes.size(), filled = 0;
+                long[] offset = new long[n], skip = new long[n], next = new long[n];
+                for (int i = 0; i < n; i++) {
+                    offset[i] = Integer.toUnsignedLong(Fnv1a.mix32(Fnv1a.hash32(nodes.get(i) + "#offset"))) % m;
+                    skip[i] = Integer.toUnsignedLong(Fnv1a.mix32(Fnv1a.hash32(nodes.get(i) + "#skip"))) % (m - 1) + 1;
+                }
+                while (true) {
+                    for (int i = 0; i < n; i++) {
+                        int slot;
+                        do slot = (int) ((offset[i] + next[i]++ * skip[i]) % m); while (table[slot] != null);
+                        table[slot] = nodes.get(i);
+                        if (++filled == m) return table;
+                    }
+                }
+            }
+
+            // A router from a function, so jump and Maglev can be measured with the lab's Router helpers.
+            static Router router(List<String> nodes, Function<String, String> route) {
+                return new Router() {
+                    public String route(String key) { return route.apply(key); }
+                    public List<String> nodes() { return nodes; }
+                };
+            }
+            static Router jumpRouter(List<String> nodes) { return router(nodes, k -> nodes.get(jump(key64(k), nodes.size()))); }
+            static Router maglevRouter(List<String> nodes) {
+                String[] t = maglev(nodes, 65_537);    // M must be prime; 65,537 is the size Envoy uses
+                return router(nodes, k -> t[(int) (ConsistentHashRing.position(k) % t.length)]);
+            }
+
+            static void row(String name, List<String> keys, Router before, Router after) {
+                int moved = Router.moved(keys, before, after);
+                System.out.printf("  %-24s %,7d %7.1f%% %10.2f%n", name, moved, 100.0 * moved / keys.size(),
+                        Router.imbalance(Router.loads(after, keys)));
+            }
+
+            public static void main(String[] args) {
+                List<String> four = List.of("A", "B", "C", "D"), five = List.of("A", "B", "C", "D", "E");
+
+                // 1. The ring widget's first scenario, on the same seeded keys: A–D with 8 virtual nodes, then E joins.
+                List<String> widgetKeys = Keys.seeded(42, 1_000);
+                ConsistentHashRing ring = new ConsistentHashRing(four, 8);
+                ConsistentHashRing grown = new ConsistentHashRing(five, 8);
+                System.out.printf("1. The widget's scenario: A, B, C, D with 8 virtual nodes each, 1,000 keys; E joins.%n");
+                System.out.printf("   Ring: %d keys move, all to E. Rendezvous: %d. Modulo: %d.%n",
+                        Router.moved(widgetKeys, ring, grown),
+                        Router.moved(widgetKeys, new RendezvousRouter(four), new RendezvousRouter(five)),
+                        Router.moved(widgetKeys, new ModuloRouter(four), new ModuloRouter(five)));
+                String key = "order:SGM-ORD-2027-000042";
+                System.out.printf("   %s sits at position %,d; its three replicas clockwise: %s%n%n",
+                        key, ConsistentHashRing.position(key), grown.replicas(key, 3));
+
+                // 2. Moved share and balance on 10,000 keys when E joins. Ideal: 20% moved, imbalance 1.00.
+                List<String> keys = Keys.seeded(42, 10_000);
+                System.out.printf("2. E joins A, B, C and D (10,000 keys; the ideal is 1/5 = 20%% moved):%n");
+                System.out.printf("  %-24s %7s %8s %10s%n", "scheme", "moved", "share", "imbalance");
+                row("modulo (hash mod n)", keys, new ModuloRouter(four), new ModuloRouter(five));
+                for (int v : new int[] {1, 8, 64, 256})
+                    row("ring, " + v + " vnode" + (v == 1 ? "" : "s"), keys, new ConsistentHashRing(four, v), new ConsistentHashRing(five, v));
+                row("rendezvous", keys, new RendezvousRouter(four), new RendezvousRouter(five));
+                row("jump consistent hash", keys, jumpRouter(four), jumpRouter(five));
+                row("Maglev (M = 65,537)", keys, maglevRouter(four), maglevRouter(five));
+
+                // 3. C fails. Who takes over its keys?
+                List<String> left = List.of("A", "B", "D");
+                System.out.printf("%n3. C fails: where C's keys go (10,000 keys)%n");
+                for (int v : new int[] {1, 64}) printHeirs("ring, " + v + " vnode" + (v == 1 ? "" : "s"), keys,
+                        new ConsistentHashRing(four, v), new ConsistentHashRing(left, v));
+                printHeirs("rendezvous", keys, new RendezvousRouter(four), new RendezvousRouter(left));
+                printHeirs("jump (C's bucket renumbered)", keys, jumpRouter(four), jumpRouter(left));
+            }
+
+            static void printHeirs(String name, List<String> keys, Router before, Router after) {
+                Map<String, Integer> heirs = new TreeMap<>();
+                int moved = 0;
+                for (String k : keys) {
+                    String was = before.route(k), now = after.route(k);
+                    if (!was.equals(now)) moved++;
+                    if (was.equals("C")) heirs.merge(now, 1, Integer::sum);
+                }
+                System.out.printf("  %-30s C's keys went to %s; %,d keys moved in all%n", name, heirs, moved);
+            }
+        }
+    - id: ring
+      label: "ConsistentHashRing.java (the M4 lab)"
+      lang: java
+      source: labs/m04-shard-it-yourself/solution/src/main/java/example/sangam/shard/ConsistentHashRing.java
+      status: config
+      usedBy: movement
+      highlight: [86, 87, 88, 89, 90, 91, 92, 93]
+      note: |
+        The lab's ring, unchanged. `pointFor` is the whole lookup: `ceilingEntry` finds the first point at or after the key's position, and `firstEntry` wraps past the top. In the lab you build this class yourself and measure it against modulo hashing.
+  after: |
+    Section 1 matches the widget: 154 of 1,000 keys move to E (15.4%, below the ideal 20% because with 8 points E's arcs happen to be short), against 204 for rendezvous and 781 for modulo. The replica line shows the clockwise walk collecting three distinct nodes.
+
+    Section 2 is the table to remember. Modulo moves four keys in five. The ring moves close to 1/5 once it has enough points, and its imbalance falls from 2.38 to 1.08 as points go from 1 to 256. Rendezvous, jump hash and Maglev are all near the ideal with imbalances of about 1.02 to 1.03, without any virtual nodes.
+
+    Section 3 shows what happens to a failed node's data. With one point per node, B inherits everything C held (5,488 keys, more than half the data); with 64 points, A, B and D share it. Jump hash cannot remove a bucket from the middle: renumbering hands all of C's keys to D and also moves a share of D's keys, 4,119 keys in all.
+
+tryit:
+  - id: t1
+    type: number
+    q: "A SangamOne key-value cluster of 9 nodes holds 18 TB, placed with consistent hashing and many virtual nodes per node. A tenth node joins. About how many TB move?"
+    answer: 1.8
+    tolerance: { rel: 0.1 }
+    unit: "TB"
+    why: |
+      The new node takes about 1/(n + 1) = 1/10 of the data: 18 TB ÷ 10 = 1.8 TB, all of it to the new node. With `hash mod n` about 9/10 of the data, 16.2 TB, would change node. At 200 MB/s into the new node, 1.8 TB takes about 2.5 hours.
+  - id: t2
+    type: single
+    task: predict
+    q: "A ring has four nodes with one point each. Node C fails. Before you read section 3 of the output: where do C's keys go?"
+    options:
+      - text: "All of them to the next node clockwise"
+        correct: true
+        why: "C owned one arc; the first point after it now owns that whole arc. In the recorded run B received all 5,488 of C's keys and its load more than doubled."
+      - text: "Evenly to the three remaining nodes"
+        why: "That needs many points per node (or rendezvous hashing): then C's many small arcs end before points of different nodes."
+      - text: "They are lost, because no node owns their arc"
+        why: "The ring always has an owner for every position: the first point clockwise, wrapping past the top."
+      - text: "Almost every key in the cluster moves"
+        why: "That is modulo hashing. On a ring only the failed node's keys move."
+  - id: t3
+    type: match
+    q: "Match each job to the key-to-node scheme that suits it best."
+    pairs:
+      - left: "A layer 4 load balancer choosing a backend for millions of packets a second"
+        right: "Maglev"
+        why: "One array read per lookup and near-perfect balance; the small extra churn when backends change is acceptable."
+      - left: "Storage nodes of different sizes that join and fail at random"
+        right: "A ring with virtual nodes"
+        why: "Bigger nodes get more points, and a failed node's keys spread over all survivors."
+      - left: "Numbered shards of a store that only ever grows"
+        right: "Jump consistent hash"
+        why: "No memory and near-perfect balance, as long as shards are only added at the end and each shard is replicated."
+      - left: "A client choosing 3 of 12 cache servers for a key"
+        right: "Rendezvous hashing"
+        why: "The top three scores are the replicas, and O(n) per lookup is nothing for 12 servers."
+    why: |
+      Every scheme except modulo moves about 1/(n + 1) of the keys when a node joins; they differ in lookup cost, memory, balance and which changes they support.
+  - id: t4
+    type: open
+    q: |
+      SangamEats shards its menu cache over 6 Valkey nodes with client-side hashing in every pod, currently `crc32(key) % 6`. Before the Diwali sale the team wants to add 2 nodes. Explain what would happen with the current scheme, which scheme you would switch to and how, how many cache misses to expect from the change, and how the pods must agree on the node list.
+    model: |
+      **Today.** Going from 6 to 8 nodes with modulo changes the owner of about 75% of keys (a key stays only if `h % 6 == h % 8`, which holds for 6 of the 24 possible values of `h % 24`, a quarter of keys). At once, three menus in four miss, and the database takes a stampede at the worst time.
+
+      **Switch to a ring with virtual nodes** (or rendezvous hashing, simple for 8 nodes). Do the switch on its own, well before the sale: changing the scheme itself remaps keys once, so warm up first by reading new and old owners for a while (read the new owner, fall back to the old one on a miss and copy the value), then drop the old scheme.
+
+      **The expansion itself.** With a ring and 100 or more points per node, adding 2 nodes to 6 moves about 2/8 = 25% of keys, all to the new nodes. Add them one at a time, an hour apart, so each change misses only about 1/7 and then 1/8 of keys while the database is quiet.
+
+      **Membership.** Every pod must use the same node list or keys are written to one node and read from another. Publish a versioned list (a configuration service or a Kubernetes ConfigMap watched by the pods, lesson 5.2), switch pods at a known version, and log the version with each cache error.
+    checklist:
+      - "Computes that modulo from 6 to 8 nodes moves about 75% of keys"
+      - "Chooses a ring with virtual nodes or rendezvous hashing and says why"
+      - "Plans the scheme change and the expansion as separate, gradual steps with a fallback read"
+      - "Estimates the misses from adding nodes as about 1/(n + 1) each"
+      - "Makes every pod agree on one versioned node list"
+
+mistakes:
+  - mistake: "Sharding a cache or store with `hash(key) % n`"
+    fix: |
+      It is perfectly even until n changes, and then about n/(n + 1) of the keys move at once: 80% when a fifth node joins. Use consistent hashing, rendezvous hashing or a fixed slot table from the start; changing the scheme later is itself a full reshuffle.
+  - mistake: "Putting one point per node on the ring"
+    fix: |
+      Arc lengths are then random: one node held 55% of the keys in the worked example, and its failure doubled its neighbour's load. Use 100 or more virtual nodes per node, or a token allocator (Cassandra's default of 16 tokens relies on one), and check the measured imbalance.
+  - mistake: "Hashing virtual-node names with a hash that does not mix well"
+    fix: |
+      Names such as `A#0` … `A#7` differ only in their last byte, and raw FNV-1a puts them within a few degrees of each other, so the points of one node cluster and the load stays uneven (an imbalance of 2.56 instead of 1.15 with 8 points, measured for the course's models). Pass the hash through a finaliser such as MurmurHash3's `mix32`, as the lab does, or use a strong hash.
+  - mistake: "Taking the next N points clockwise as the N replicas"
+    fix: |
+      With virtual nodes, the next points often belong to the same node, so two "replicas" sit on one machine. Skip points of nodes, and in production of zones, that are already in the list.
+  - mistake: "Letting clients build the ring from their own node lists"
+    fix: |
+      A pod that has not seen the new node writes keys to the old owner while others read the new one. Distribute one versioned membership list (gossip, as in lesson 4.8, or a coordination service) and change it in one step.
+
+production: |
+  **Data movement is a capacity event.** A joining node receives about 1/(n + 1) of the data, limited by its own disk and network, while the senders keep serving traffic. Throttle streaming, add one node at a time, and schedule expansions well before peaks such as the Diwali sale. For caches, expect a miss rate of about 1/(n + 1) right after the change and warm the new node first when the database has no headroom.
+
+  **Hashing does not fix hot keys.** A ring spreads keys evenly, not load: the scorecard key of the T20 final or a celebrity's profile still lands on one node. Replicate or split hot keys explicitly (lessons 3.5 and 4.6).
+
+  **Untrusted keys.** If users choose the keys (usernames, URLs), an attacker can craft many keys that land on one node with a public, unkeyed hash. Hash untrusted keys with a keyed hash such as SipHash, or put a fixed salt in the key.
+
+  **Watch it.** Track keys, bytes and requests per node and the largest-over-mean ratio, and alert when one node drifts above 1.2 times the mean. Log the ring version that clients use, so a pod with a stale node list shows up in the metrics.
+
+deeper: |
+  ### Why one point per node is so uneven
+
+  With n random points on a circle, the largest of the n arcs is about H(n)/n of the circle on average, where H(n) = 1 + 1/2 + … + 1/n. For 4 nodes that is 2.08/4, about 52% for the biggest node, against a fair 25%; the measured 2.38 imbalance is in that range. With v points per node each share is a sum of v arcs, so its relative spread falls as 1/√v: about 10% with 100 points.
+
+  ### Bounded loads
+
+  Consistent hashing with bounded loads (Mirrokni, Thorup and Zadimoghaddam, 2016) caps every node at a factor such as 1.25 of the average load; a request for a full node moves on to the next one. Envoy's ring hash and Maglev balancers offer it as `hash_balance_factor`, and HAProxy as `hash-balance-factor`. It trades a little key affinity for protection against hot spots.
+
+  ### Fixed partitions
+
+  The Dynamo paper's final strategy split the hash space into a fixed number of equal partitions and assigned whole partitions to nodes. Valkey Cluster's 16,384 slots and the partitions of a Kafka topic follow the same idea: the key-to-partition function stays fixed, and moving a partition is an explicit, observable operation. Lesson 4.6 compares fixed partition counts with splitting.
+
+  ### Weighted rendezvous
+
+  Rendezvous hashing supports unequal nodes with weighted scores, for example `-w / ln(u)` where u is the node's hash of the key mapped to (0, 1); a node with twice the weight wins twice as many keys, and changing one weight moves only the keys that node gains or loses.
+
+interview:
+  answer: |
+    With hash mod n, adding a fifth node to four moves about 80% of the keys, which for a cache is a stampede. Consistent hashing puts nodes and keys on the same hash ring; a key belongs to the first node point clockwise. A new node takes only the arcs that end at its points, so about 1/(n + 1) of the keys move, all to it. One point per node gives very uneven arcs, so each node gets around a hundred virtual nodes; that evens the load, lets bigger machines take more points, and spreads a failed node's keys over all the survivors. Replicas are the next distinct nodes clockwise.
+  followups:
+    - q: "How do you place replicas, and what happens when a node fails?"
+      a: |
+        Walk clockwise from the key and take the first N distinct nodes, skipping extra points of a node already chosen and, in production, nodes in a zone already chosen. When a node fails, its keys are already on the next replicas, reads continue from them, and re-replication streams from many nodes because its virtual nodes were scattered around the ring.
+    - q: "When would you use something other than a ring?"
+      a: |
+        Rendezvous hashing for small pools, because it needs no virtual nodes and spreads a failed node's keys evenly. Maglev in load balancers, for one-array-read lookups. Jump hash for numbered shards that only grow, since it can't remove a bucket from the middle. And often a fixed slot table, like Valkey Cluster's 16,384 slots, when operators want to move data explicitly.
+
+recall:
+  line: "Modulo moves n/(n + 1) of keys when a node joins; a ring moves about 1/(n + 1); use 100+ virtual nodes for balance and failure spreading; replicas are the next distinct nodes clockwise; rendezvous, jump and Maglev trade lookup cost, memory and flexibility."
+  cards:
+    - front: "What share of keys moves when node n + 1 joins, under modulo and under consistent hashing?"
+      back: "Modulo: about n/(n + 1) (80% from 4 to 5 nodes). Consistent hashing: about 1/(n + 1) (20%), all to the new node."
+    - front: "Why use virtual nodes?"
+      back: "One point per node gives random, uneven arcs (imbalance 2.38 measured for 4 nodes) and dumps a failed node on one neighbour; many points even the load (1.08 with 256) and spread failures."
+    - front: "The catch with jump consistent hash?"
+      back: "Buckets are numbered 0 to n − 1 and only the last can be added or removed; removing one in the middle renumbers and moves far more keys."
+    - front: "How does Valkey Cluster map keys to nodes?"
+      back: "CRC16(key) mod 16,384 gives a fixed slot; slots are assigned to nodes and moved whole when nodes join or leave."
+
+quick:
+  - id: q1
+    type: single
+    q: "On a consistent-hash ring, which node owns a key?"
+    options:
+      - text: "The first node point clockwise from the key's position, wrapping past the top"
+        correct: true
+        why: "That is the whole rule; the lab's ring implements it with TreeMap.ceilingEntry and falls back to firstEntry."
+      - text: "The node point nearest to the key in either direction"
+        why: "Ownership is one-directional; the nearest point counter-clockwise owns nothing for this key."
+      - text: "hash(key) mod the number of points"
+        why: "That would be modulo hashing over points, with the same mass reshuffle when points are added."
+      - text: "The node with the most free space"
+        why: "Placement depends only on positions on the ring, which every client can compute without asking anyone."
+  - id: q2
+    type: number
+    q: "A store uses `hash(key) % n` over 4 nodes and grows to 5. Roughly what percentage of keys change node?"
+    answer: 80
+    tolerance: { abs: 3 }
+    unit: "%"
+    why: |
+      A key stays only if `h % 4 == h % 5`, which holds for 4 of every 20 values of `h % 20`, so about 4/5 move. The recorded run moved 79.2%. Consistent hashing would move about 20%.
+  - id: q3
+    type: multi
+    q: "Which statements are true?"
+    options:
+      - text: "Rendezvous hashing needs no virtual nodes to balance load"
+        correct: true
+        why: "Each key compares a fresh score for every node, so wins spread evenly; the cost is O(n) work per lookup."
+      - text: "Maglev looks up a key with one array read"
+        correct: true
+        why: "The table maps hash(key) mod M to a backend; building the table is the expensive part."
+      - text: "Jump consistent hash can remove any node with minimal movement"
+        why: "Only the last bucket can be removed cheaply; removing one in the middle renumbers the rest."
+      - text: "Consistent hashing also spreads hot keys across nodes"
+        why: "It spreads keys, not popularity: one hot key still lands on one node."
+
+references:
+  - { title: "Consistent hashing and random trees (Karger et al., STOC 1997)", url: "https://dl.acm.org/doi/10.1145/258533.258660", publisher: "ACM" }
+  - { title: "A Fast, Minimal Memory, Consistent Hash Algorithm (Lamping and Veach)", url: "https://arxiv.org/abs/1406.2294", publisher: "arXiv" }
+  - { title: "Envoy documentation: Load balancers (ring hash and Maglev)", url: "https://www.envoyproxy.io/docs/envoy/latest/intro/arch_overview/upstream/load_balancing/load_balancers", publisher: "Envoy project" }

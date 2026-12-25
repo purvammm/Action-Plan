@@ -1,0 +1,208 @@
+id: m04-review
+module: m04
+title: "Review: databases, replication and partitioning"
+minutes: 60
+intro: |
+  The carts have a home, and the Diwali sale is ten days away. One question is still open on the platform team's board: SangamPay's payments table, which will pass 10 billion rows within four months of the sale. This review checks what the module taught: a mixed quiz with six questions on this module and four from modules 1 to 3 (about 20 minutes), your due flashcards and weakest topic, and a 25-minute mini-round on the schema and shard key for that table. Do the mini-round on the canvas or on paper with a timer, and commit before you open the model answer.
+weakest: true
+
+quiz:
+  - id: m04-r01
+    type: estimate
+    q: "UPI carried {{fact:upi-monthly-volume}}, and SangamPay handles a tenth of that: about 2.47 billion payments a month. Estimate the storage for 120 days of payments at 500 bytes each, with 60% more for four secondary indexes and three copies."
+    inputs: { writesPerMonth: 2471500000, readsPerWrite: 3, writeSize: 500, indexOverhead: 0.6, retentionYears: 0.3288 }
+    ask: storageTotal
+    why: |
+      2.47 billion ÷ 30 = 82.4 million payments a day; × 120 days = 9.9 billion rows. × 500 B × 1.6 × 3 copies = **23.7 TB**, 7.9 TB per copy. Unlike carts, every payment is a new row that stays, so the calculator's sum is the data held. You will need this number in the mini-round.
+  - id: m04-r02
+    type: single
+    q: "SangamPay range-partitions payments by created_at across 16 shards. What happens at 20:00 on Diwali evening?"
+    options:
+      - text: "Every new payment lands in the shard that owns the newest time range, so one shard takes all the inserts"
+        correct: true
+        why: "Time-ordered keys always sort after every stored key, so the newest range is the hot spot; the other 15 shards only serve reads of older payments (lesson 4.6)."
+      - text: "Inserts spread evenly, because payments arrive evenly over time"
+        why: "They arrive over time, but at any moment they all fall into the same, newest range."
+      - text: "Only reads concentrate; writes spread"
+        why: "It is the other way round: writes pile onto the newest range, and reads of history spread over time."
+      - text: "The shard with the oldest range is hot, because it holds the most rows"
+        why: "Old ranges hold data but take no new writes."
+  - id: m04-r03
+    type: single
+    q: "Payments are partitioned by month on created_at. Why does `ALTER TABLE payments ADD UNIQUE (payer_id, idempotency_key)` fail in PostgreSQL 19?"
+    options:
+      - text: "A unique constraint on a partitioned table must include every partition-key column, because each partition's index enforces uniqueness only inside that partition"
+        correct: true
+        why: "PostgreSQL 19 answers \"UNIQUE constraint on partitioned table must include all partitioning columns\". Keep idempotency keys in their own unpartitioned table keyed by (payer_id, idempotency_key) and clean it after 30 days (lesson 4.6)."
+      - text: "Unique constraints cannot include uuid columns"
+        why: "uuid columns can be part of a unique constraint; the problem is the missing partition column."
+      - text: "PostgreSQL 19 no longer allows unique constraints on partitioned tables"
+        why: "It allows them when they include the partition key, for example PRIMARY KEY (payment_id, created_at)."
+      - text: "The statement needs CONCURRENTLY"
+        why: "CONCURRENTLY applies to building indexes and detaching partitions; it would not change the rule."
+  - id: m04-r04
+    type: multi
+    q: "Each payments shard has a primary in Mumbai zone a, a synchronous standby in zone b and an asynchronous replica in Hyderabad. Which statements are true?"
+    options:
+      - text: "Every commit waits until zone b has flushed its WAL, about one round trip between zones"
+        correct: true
+        why: "That wait is the price of losing no acknowledged commit when the primary dies (lesson 4.5)."
+      - text: "If the whole Mumbai region is lost, Hyderabad may lack the last moments of commits, so the recovery point is seconds, not zero"
+        correct: true
+        why: "Hyderabad is asynchronous, so it trails by its replication lag."
+      - text: "Reads from the Hyderabad replica always see the latest commit"
+        why: "It is asynchronous: reads there can be behind, so read-your-writes needs a position token or the primary."
+      - text: "With a synchronous standby, fencing the old primary is unnecessary during failover"
+        why: "A cut-off primary that keeps accepting writes is still split brain; fence it before promoting."
+  - id: m04-r05
+    type: number
+    q: "SangamKV's sessions keyspace keeps N = 3 replicas with strict quorums, R = W = 2. How many replicas of a key can be down while both gets and puts on it still succeed?"
+    answer: 1
+    tolerance: { abs: 0 }
+    unit: "replicas"
+    why: |
+      Two of the three must answer, so **one** can be down; with two down, gets and puts both fail. A sloppy quorum would keep puts working, but sessions need read-your-writes, so they stay strict (lesson 4.8).
+  - id: m04-r06
+    type: single
+    q: "A SangamKV node's disk is 70% full, and compaction keeps failing on it. What is the most likely reason?"
+    options:
+      - text: "Compaction writes the merged files before it deletes the old ones, so it needs free space for its largest merge"
+        correct: true
+        why: "A big size-tiered merge needs free space equal to its inputs; keep disks under about half full (lessons 4.2 and 4.8)."
+      - text: "The Bloom filters have filled the disk"
+        why: "At about 10 bits per key they are small next to the data."
+      - text: "The commit log cannot be deleted while compaction runs"
+        why: "Commit log segments are freed once their memtables are flushed; compaction does not hold them."
+      - text: "Tombstones must be written to a separate disk"
+        why: "Tombstones are ordinary entries in the same SSTables."
+  - id: m04-r07
+    type: number
+    q: "SangamPay's payment-status API promises 99.99% availability. How many minutes of downtime does that allow in a 30-day month?"
+    answer: 4.32
+    tolerance: { rel: 0.05 }
+    unit: "minutes"
+    why: |
+      43,200 minutes × 0.01% = **4.32 minutes**. One unplanned database failover that takes five minutes spends more than the month's budget (lesson 1.2).
+  - id: m04-r08
+    type: single
+    q: "A payments primary commits 3,000 transactions a second on cloud block storage, where one fsync takes {{fact:lat-fsync-ebs}}. One fsync per commit, one after another, would need 4.2 seconds of fsync every second. How does the database keep up?"
+    options:
+      - text: "Group commit: one fsync of the write-ahead log makes every commit waiting for it durable together"
+        correct: true
+        why: "Commits that arrive during one flush share the next one, so the number of fsyncs a second stays far below the number of commits (lesson 2.9)."
+      - text: "It skips fsync and relies on the page cache"
+        why: "Then a crash or power loss loses acknowledged commits."
+      - text: "Each connection writes to its own log file"
+        why: "That means more fsyncs, not fewer."
+      - text: "The application must batch payments into one transaction"
+        why: "The database already batches the flushes; merging unrelated payments into one transaction would couple their failures."
+  - id: m04-r09
+    type: single
+    q: "SangamPay caches each payment's status in Valkey for the \"processing\" screen. When the bank confirms a payment, how do you stop the screen from showing PENDING for long?"
+    options:
+      - text: "Commit SUCCESS in PostgreSQL, then delete the cache key, and keep a short TTL in case a delete is lost"
+        correct: true
+        why: "Delete after the commit: the next read loads the committed state. The TTL bounds the damage if a pod crashes between the commit and the delete (lesson 3.4)."
+      - text: "Write SUCCESS to Valkey first, then commit"
+        why: "If the commit fails, the screen shows a payment that never succeeded."
+      - text: "Rely on a 10-minute TTL alone"
+        why: "The screen would show PENDING for up to ten minutes after the money moved."
+      - text: "Update Valkey and PostgreSQL in parallel"
+        why: "The two writes can finish in either order, and a failure leaves them disagreeing."
+  - id: m04-r10
+    type: match
+    q: "Match each load-balancing algorithm to the situation it suits best."
+    pairs:
+      - left: "Round robin"
+        right: "Identical pods serving requests of similar cost"
+      - left: "Least outstanding requests"
+        right: "Requests vary widely in cost, so some pods fall behind"
+      - left: "Consistent hashing"
+        right: "Each key's requests should reach the pod that caches that key"
+      - left: "Weighted round robin"
+        right: "A pool that mixes 4-vCPU and 8-vCPU servers"
+    why: |
+      Round robin assumes equal servers and equal work; least outstanding requests sends new work to whichever pod has the least in flight, so a pod stuck on expensive requests gets fewer; consistent hashing keeps keys on stable servers; weights express known differences in capacity (lesson 3.1).
+
+miniround:
+  title: "Schema and shard key for 10 billion payment rows"
+  minutes: 25
+  prompt: |
+    "SangamPay handles a tenth of India's UPI payments: about 2.47 billion a month at November 2026's volume. Today they sit in one PostgreSQL table, which will pass 10 billion rows within about four months. Design the schema and the shard key. The last 120 days must stay online; older payments move to an archive that still answers within seconds, and RBI rules keep every copy in India. The access patterns are: create a payment (clients retry, so it must be idempotent); update its status two or three times as BharatSwitch and the banks respond; get one payment by id (status checks and bank callbacks); a payer's history, newest first; a merchant's payments for one day (settlement and the dashboard); and look up a payment by the switch's reference number during reconciliation. Say what happens on Diwali evening and when one large merchant runs a sale."
+
+    Cover the numbers, the access patterns, the shard key and its rejected alternatives, IDs and routing, the tables with their keys and indexes, idempotency, the views the shard key does not serve, hot spots, the archive and growth. You do not design the payment flow or the ledger (lessons 8.3 and 8.4).
+  checklist:
+    - "Numbers: about 954 payments a second on average and 2,900 at the peak, 9.9 billion rows and 23.7 TB (7.9 TB per copy) for 120 days"
+    - "The access patterns listed with rates before the key is chosen"
+    - "Shard key: a hash of the payer's user id into many logical buckets (for example 4,096) mapped to fewer physical shards"
+    - "Rejected keys with reasons: merchant id (hot merchants), created_at (one hot shard), payment id (history becomes scatter-gather)"
+    - "A payment id that carries its bucket, so a get by id needs no lookup"
+    - "Idempotency on the payer's shard: a separate table keyed by (payer_id, idempotency_key), because a partitioned table's unique keys must include the partition column"
+    - "Monthly partitions inside each shard, detached and archived in India after 120 days"
+    - "Merchant days and switch references served by separate, differently keyed views fed by change data capture"
+    - "Diwali evening and a big merchant's sale: why the chosen key stays even"
+    - "Growth: moving buckets between shards, and what changes at 10 times the volume"
+  model: |
+    **Numbers (3 minutes).** 2.47 billion payments a month is 82.4 million a day: **954 a second** on average and **about 2,900** at a three-times evening peak (the estimator gives 2,861). Status checks, history and dashboards add about 8,600 reads a second at the peak. 120 days hold **9.9 billion payments**. At 500 bytes per payment (the row plus its status history), 60% more for indexes and three copies, that is **23.7 TB, 7.9 TB per copy**, growing by about 2 TB per copy every month until the archive starts trimming. Five years would be 361 TB. The write rate alone would fit a few large primaries; the size is what forces sharding, because a 7.9 TB primary means restores and index builds that take hours and a vacuum that never catches up.
+
+    **Access patterns (3 minutes).**
+
+    | # | Access pattern | Peak rate | Served by |
+    |---|---|---|---|
+    | AP1 | create a payment, idempotently | 2,900/s | the payer's shard |
+    | AP2 | update its status (two or three times) | about 6,000/s | the shard in the payment id |
+    | AP3 | get one payment by id | about 5,000/s | the shard in the payment id |
+    | AP4 | a payer's history, newest first | about 2,500/s | the payer's shard |
+    | AP5 | a merchant's payments for a day | dashboards, nightly settlement | a merchant-keyed view |
+    | AP6 | a payment by switch reference | nightly reconciliation | a reference lookup table |
+
+    **Shard key (5 minutes).**
+
+    | Candidate | AP1, AP3, AP4 | Diwali evening | Verdict |
+    |---|---|---|---|
+    | hash of payer id | one shard each | even: no person pays fast enough to be hot | **chosen** |
+    | hash of payment id | AP4 asks all 16 shards | even | history becomes scatter-gather |
+    | merchant id | AP4 scatters; AP5 is one shard | a merchant with 15% of payments gives its shard about 20% of all writes, 3.2 times a fair share | hot shards |
+    | created_at ranges | AP4 is one range | every insert on the newest shard | one hot shard |
+
+    The payer's hash picks one of **4,096 logical buckets**, and a 4,096-entry routing table maps buckets to **16 physical shards** (256 buckets each). Each shard is a PostgreSQL 19 primary with a synchronous standby in another Mumbai zone and an asynchronous replica in Hyderabad. RBI's rule for payment data is {{fact:rule-rbi-payment-data-local}}, so every copy, backup and archive stays in India. Per shard: about 494 GB per copy and about 180 new payments a second at the peak.
+
+    **IDs and routing (2 minutes).** `payment_id` is a 64-bit number: 41 bits of milliseconds since SangamPay's epoch, 12 bits of bucket and 10 bits of sequence (lesson 6.3 builds such IDs). Any pod finds a payment's shard from its id alone, so AP2 and AP3 never need a lookup; the receipt id `SGM-PAY-2027-…` is a rendering of `payment_id`.
+
+    **Schema (5 minutes).** On every shard:
+
+    ```sql
+    CREATE TABLE payments (
+      payment_id   bigint      NOT NULL,              -- time | bucket | sequence
+      created_at   timestamptz NOT NULL,
+      payer_id     bigint      NOT NULL,              -- shard key: bucket = hash(payer_id) mod 4096
+      payee_vpa    text        NOT NULL,
+      merchant_id  bigint,                            -- null for person-to-person payments
+      amount_paise bigint      NOT NULL CHECK (amount_paise > 0),
+      status       text        NOT NULL DEFAULT 'CREATED',
+      switch_ref   text,                              -- BharatSwitch's reference, set when it arrives
+      updated_at   timestamptz NOT NULL DEFAULT now(),
+      PRIMARY KEY (payment_id, created_at)            -- unique keys must include the partition column
+    ) PARTITION BY RANGE (created_at);
+    CREATE TABLE payments_2027_01 PARTITION OF payments FOR VALUES FROM ('2027-01-01') TO ('2027-02-01');
+    CREATE INDEX payments_by_payer ON payments (payer_id, created_at DESC);      -- AP4
+
+    CREATE TABLE payment_requests (                   -- idempotency: not partitioned, cleaned after 30 days
+      payer_id        bigint      NOT NULL,
+      idempotency_key uuid        NOT NULL,
+      payment_id      bigint      NOT NULL,
+      request_hash    bytea       NOT NULL,
+      created_at      timestamptz NOT NULL DEFAULT now(),
+      PRIMARY KEY (payer_id, idempotency_key)
+    );
+    ```
+
+    A create runs in one transaction on the payer's shard: `INSERT INTO payment_requests … ON CONFLICT (payer_id, idempotency_key) DO SELECT RETURNING (old.payer_id IS NULL) AS inserted, payment_id`. A first attempt inserts and goes on to insert the payment; a retry gets the original `payment_id` back and returns the stored result. A `UNIQUE (payer_id, idempotency_key)` on `payments` itself is impossible: PostgreSQL 19 refuses a unique constraint on a partitioned table that lacks the partition column. Status changes go to a `payment_events` table partitioned the same way.
+
+    **The views the key does not serve (3 minutes).** Change data capture (logical decoding on every shard) feeds two other stores. `merchant_payments (merchant_id, day, payment_id, amount_paise, status)`, sharded by merchant, serves dashboards a few seconds behind and the nightly settlement, which reconciles against the ledger; a very large merchant's day is split across several sub-keys so that its sale does not heat one shard. `switch_refs (switch_ref PRIMARY KEY, payment_id)`, sharded by a hash of the reference, answers reconciliation lookups in one hop. The payee side of person-to-person payments comes from the same feed, into the ledger of lesson 8.4.
+
+    **Hot spots (2 minutes).** Diwali evening triples the rate, and the payer hash spreads it over all 16 shards: about 180 new payments a second each. A big merchant's sale changes nothing on the write path, because merchants are not the key; only its merchant view needs the split. No single payer can be hot, and abuse is rate-limited before it reaches the database.
+
+    **Archive and growth (2 minutes).** Every month, the partition that has passed 120 days is detached (`ALTER TABLE payments DETACH PARTITION … CONCURRENTLY`), written as compressed columnar files to object storage in Mumbai with a copy in Hyderabad, and dropped; an index per month finds a payment by id or payer within seconds. Online data stays near 7.9 TB per copy. At ten times the volume, move whole buckets to new shards (copy a bucket with logical replication, switch its routing entry, delete the old copy); 4,096 buckets allow up to 4,096 shards without changing the key.
+
+    **Failures (1 minute).** A primary fails: fence it, promote the synchronous standby (nothing acknowledged is lost, under a minute of errors for 1/16 of payers). Mumbai is lost: promote the Hyderabad replicas, with a recovery point of seconds and a recovery time of about 15 minutes.

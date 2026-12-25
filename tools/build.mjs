@@ -2,7 +2,7 @@
 // Builds system-design-course.html from src/ (docs/ARCHITECTURE.md §1).
 //   node tools/build.mjs            validate (fail on errors), then build
 //   node tools/build.mjs --dev      build even with content errors (printed as warnings); COURSE.meta.dev = true
-//   node tools/build.mjs --minify   minify scripts with terser (dev dependency) if it is installed
+//   node tools/build.mjs --minify   minify scripts with terser (default for full builds; --no-minify keeps them readable)
 //   node tools/build.mjs --out <file>
 //   node tools/build.mjs --root <dir>  take the content (src/content, examples/, labs/, generated/, research/) from another
 //                                      project root, for example tests/fixtures/content; the app, styles and shared
@@ -16,7 +16,8 @@ import { loadContent, ROOT } from './lib/content.mjs';
 
 const args = process.argv.slice(2);
 const dev = args.includes('--dev');
-const minify = args.includes('--minify');
+// Full builds minify scripts with terser (a dev dependency); dev builds keep them readable. --minify / --no-minify override.
+const minify = args.includes('--minify') || (!dev && !args.includes('--no-minify'));
 const outIdx = args.indexOf('--out');
 const OUT = path.resolve(ROOT, outIdx >= 0 ? args[outIdx + 1] : 'system-design-course.html');
 const rootArg = args.find((a) => a.startsWith('--root='));
@@ -91,6 +92,19 @@ if (minify) {
   }
 }
 script = script.replace(/<\/script/gi, '<\\/script').replace(/<!--/g, '<\\!--');
+
+// Downloadable files: store each distinct text once (labs repeat the Maven wrapper scripts, about 115 KB a copy).
+if (course.files && typeof course.files === 'object') {
+  const index = new Map();
+  const blobs = [];
+  const files = {};
+  for (const [p, text] of Object.entries(course.files)) {
+    if (!index.has(text)) { index.set(text, blobs.length); blobs.push(text); }
+    files[p] = index.get(text);
+  }
+  course.files = files;
+  course.fileBlobs = blobs;
+}
 
 // Data: gzip + base64 (dev builds keep plain JSON for easier debugging)
 const json = JSON.stringify(course);

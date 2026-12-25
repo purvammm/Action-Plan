@@ -36,7 +36,7 @@
     if (kind === 'bytes') return f.bytes ? f.bytes(n) : `${U.fmtNum(n)} B`;
     if (kind === 'fraction') return `${U.fmtNum(n * 100, 1)}%`;
     if (kind === 'factor') return `× ${U.fmtNum(n, 2)}`;
-    if (kind === 'years') return U.plural(n, 'year');
+    if (kind === 'years') return n < 1 ? `about ${Math.round(n * 365)} days` : (Number.isInteger(n) ? U.plural(n, 'year') : `${U.fmtNum(n, 2)} years`);
     if (kind === 'qps') return `${U.fmtNum(n)} QPS`;
     if (Math.abs(n) >= 1e6) return f.compact ? f.compact(n) : U.fmtNum(n);
     return U.fmtNum(n, 2);

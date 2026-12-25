@@ -1,0 +1,215 @@
+id: m04
+num: 4
+title: "Databases, replication and partitioning"
+short: "Databases"
+phase: 2
+
+intro: |
+  The Diwali sale is coming. In six weeks SangamOne opens its biggest sale of the year: 40 million shoppers on the first day, carts that each change ten times in a day, orders that must be written exactly once, and SangamPay handling a tenth of India's UPI payments while merchants run their own offers. Final night in module 3 was mostly reads, and caches absorbed them. The sale is writes, and writes land on databases: every order, every payment, every cart change must be stored, indexed, copied to another zone and found again, and no cache can take that load away.
+
+  This module shows how to choose, index, replicate and split a data store from its access patterns, the core of most deep dives. Lesson 4.1 starts from the questions a design must answer and picks a data model and a database from them. Lessons 4.2 and 4.3 open the box: B-trees and LSM-trees, then the indexes and query plans that decide whether a query reads ten rows or ten million. Lesson 4.4 covers transactions, isolation levels and the anomalies they allow, and what to do about a hot row. Lessons 4.5 to 4.7 make one database many: replication and its lag, partitioning and its hot spots, and consistent hashing with its alternatives. The walkthrough (4.8) puts it all together in a Dynamo-style key-value store for the sale's carts.
+
+  The lab builds a consistent-hashing ring with virtual nodes and a three-replica quorum simulator in Java, the same model as this module's ring and quorum widgets. The review ends with a 25-minute mini-round: the schema and shard key for 10 billion SangamPay payment rows.
+
+objectives:
+  - "Choose a data model and a database from the access patterns, and say what the choice costs"
+  - "Explain how B-tree and LSM-tree storage engines read and write, compare their read, write and space amplification, and pick one for a workload"
+  - "Design composite and covering indexes for the queries you have, read an `EXPLAIN (ANALYZE, BUFFERS)` plan, and count each index's write cost"
+  - "Name the anomaly each isolation level allows and fix lost updates, write skew and hot rows with the right lock, constraint or queue"
+  - "Choose a replication mode and a failover plan, and give users read-your-writes and monotonic reads on top of lagging replicas"
+  - "Choose a partition key, predict hot spots and cross-shard queries, and compute how many keys move when a node joins under modulo, consistent and rendezvous hashing"
+  - "Design a Dynamo-style key-value store with N, R and W chosen per request, sloppy quorums, conflict resolution and anti-entropy"
+
+quiz:
+  - id: m04-q01
+    type: single
+    q: "SangamPay needs a store for its payments ledger, and SangamChat one for 150 million users' messages. Which pairing fits their access patterns?"
+    options:
+      - text: "PostgreSQL for the ledger; a wide-column store partitioned by conversation for the messages"
+        correct: true
+        why: "The ledger needs multi-row transactions and constraints that stop a double spend. Messages are written once, read as the recent slice of one conversation and grow without end, which suits an LSM-based wide-column store keyed by conversation and time (lesson 4.1)."
+      - text: "A document store for both, because JSON is flexible"
+        why: "Flexibility is not the requirement: the ledger needs transactions and constraints across rows, and messages need partitioning by conversation at a very high write rate."
+      - text: "Valkey for the ledger and PostgreSQL for the messages"
+        why: "An in-memory cache is not the system of record for money, and one PostgreSQL primary would struggle with chat's write rate and size."
+      - text: "A graph database for the messages, because users are connected"
+        why: "Messages are read by conversation and time, not by walking relationships; the contact graph is a different access pattern."
+  - id: m04-q02
+    type: single
+    q: "SangamRide stores every driver location: 500,000 writes a second, appended in time order, read back as one driver's trip by time range. Which storage engine fits, and why?"
+    options:
+      - text: "An LSM-tree: writes become sequential appends to a log and a memtable, and compaction sorts them into files by key"
+        correct: true
+        why: "LSM-trees turn random inserts into sequential I/O and pay for it with compaction and some read amplification; logs and time series prefer them (lesson 4.2)."
+      - text: "A B-tree, because time-range reads are faster"
+        why: "B-trees read ranges well, but half a million inserts a second spread over many pages mean random page writes and page splits; here the write path decides."
+      - text: "A B-tree, because LSM-trees cannot read ranges"
+        why: "LSM-trees read ranges by merging sorted runs; it costs a little more per read, but it works."
+      - text: "Either: the storage engine does not change write throughput"
+        why: "Write amplification and I/O patterns differ by an order of magnitude between the two."
+  - id: m04-q03
+    type: text
+    q: "In an LSM-tree, what small structure stored with each SSTable lets a lookup for one key skip the files that cannot contain it?"
+    accept: ["bloom filter", "a bloom filter", "bloom filters"]
+    why: |
+      A **Bloom filter** answers "definitely not here" or "perhaps here". At about 10 bits per key it is wrong about 1% of the time (RocksDB's documented figure), so a get for a missing key reads almost no data files (lessons 4.2 and 4.8).
+  - id: m04-q04
+    type: single
+    q: "The `orders` table has an index on `(merchant_id, created_at)`. Which query can use it to read just the rows it returns, already in order?"
+    options:
+      - text: "`WHERE merchant_id = 42 AND created_at >= '2026-11-01' ORDER BY created_at DESC LIMIT 20`"
+        correct: true
+        why: "Equality on the leading column plus a range on the next one is one contiguous, sorted slice of the index (lesson 4.3)."
+      - text: "`WHERE created_at >= '2026-11-01'`"
+        why: "Without merchant_id the rows are spread through the whole index. PostgreSQL must scan all of it, or skip-scan it, which pays off only when there are few distinct merchants."
+      - text: "`WHERE merchant_id = 42 OR customer_id = 7`"
+        why: "The customer's rows are not in this index; the OR needs a second index and a bitmap OR of the two."
+      - text: "`WHERE lower(merchant_name) = 'sangam cafe'`"
+        why: "The index does not contain merchant_name, and a condition on an expression needs an index on that expression."
+  - id: m04-q05
+    type: number
+    q: "The Diwali sale's hottest deal has a stock row that every order updates. Each update holds the row lock for 4 ms, from the statement that locks it to the end of COMMIT. At most how many updates a second can that one row take?"
+    answer: 250
+    tolerance: { rel: 0.05 }
+    unit: "updates a second"
+    why: |
+      1 ÷ 0.004 s = **250**. More servers do not help: shorten the time the lock is held, split the stock into several rows, or move the decrement off the hot row (lesson 4.4).
+  - id: m04-q06
+    type: match
+    q: "Match each anomaly to the story that shows it."
+    pairs:
+      - left: "Lost update"
+        right: "Two requests read stock 5, each sells one unit, and both write 4"
+      - left: "Write skew"
+        right: "Two doctors each check that someone else is on call, and both go off call"
+      - left: "Phantom"
+        right: "Two transactions each check that no booking overlaps 10:00–11:00, and each inserts one"
+      - left: "Non-repeatable read"
+        right: "A report reads one payment's status twice in a transaction and sees PENDING, then SUCCESS"
+    why: |
+      A lost update overwrites a change to the same row; write skew breaks a rule across rows that each transaction read; a phantom is a row that appears inside a range another transaction checked; a non-repeatable read sees a committed change between two reads. PostgreSQL's REPEATABLE READ stops the lost update (with a serialisation error) and the non-repeatable read; rules broken by write skew and phantoms need SERIALIZABLE or a lock on a row that stands for the rule (lesson 4.4).
+  - id: m04-q07
+    type: single
+    q: "Kavya changes her delivery address, and the next page reads from an asynchronous replica 300 ms behind, which still shows the old address. Which fix gives her read-your-writes without sending every read to the leader?"
+    options:
+      - text: "Remember the WAL position of her write and have the replica wait until it has replayed it (PostgreSQL 19's WAIT FOR LSN), or read her own profile from the leader for a few seconds after a write"
+        correct: true
+        why: "Only the user who wrote needs the guarantee, and only briefly; both fixes target exactly that (lesson 4.5)."
+      - text: "Make every replica synchronous"
+        why: "Every commit would then wait for every replica, and one slow or failed replica would stop writes: a heavy price for one user's view."
+      - text: "Retry the read until the address changes"
+        why: "The page does not know the new value, so it cannot tell a stale answer from a current one."
+      - text: "Cache the profile in Valkey with a long TTL"
+        why: "A cache is one more copy that can be stale unless the write path updates it."
+  - id: m04-q08
+    type: multi
+    q: "Which statements about single-leader replication and failover are true?"
+    options:
+      - text: "With asynchronous replication, a promoted replica can lack commits that the old leader had already acknowledged"
+        correct: true
+        why: "Those commits never reached it, so they are lost unless they are recovered from the old leader (lesson 4.5)."
+      - text: "The old leader must be fenced before the new one accepts writes"
+        correct: true
+        why: "Otherwise two leaders accept writes: split brain. Fencing, leases or cutting the old leader's power prevent it."
+      - text: "Reading from two replicas with different lag can show a newer value and then an older one"
+        correct: true
+        why: "That breaks monotonic reads; pinning each user to one replica, or reading at a remembered position, fixes it."
+      - text: "Semi-synchronous replication means an acknowledged commit can never be lost"
+        why: "It waits for one replica. If that replica fails with the leader, or the leader falls back to asynchronous after a time-out, acknowledged commits can still be lost."
+  - id: m04-q09
+    type: single
+    q: "SangamOne Social keeps like counts sharded by post id. During the T20 final one celebrity's post draws 30% of all likes. What spreads the writes?"
+    options:
+      - text: "Split the post's counter into N keys (post#0 … post#N−1), add each like to a random one, and sum them on read"
+        correct: true
+        why: "Write sharding turns one hot key into N keys on different shards; reads pay N lookups, so only hot posts get it (lesson 4.6)."
+      - text: "Add more shards"
+        why: "One key still lives on one shard, however many shards there are."
+      - text: "Partition by post id ranges instead of hashes"
+        why: "The post is still one key in one range."
+      - text: "Raise the replication factor"
+        why: "Replicas add read capacity, but every write goes to every replica, so the write hot spot grows."
+  - id: m04-q10
+    type: multi
+    q: "SangamEats shards orders by customer id. Restaurants need \"today's orders for restaurant 42\". Which statements are true?"
+    options:
+      - text: "With a local secondary index on restaurant_id, the query asks every shard, and its latency is the slowest shard's"
+        correct: true
+        why: "Each shard indexes only its own orders, so the query is a scatter-gather (lesson 4.6)."
+      - text: "A global index partitioned by restaurant_id makes the read one shard, but each order write now touches two shards"
+        correct: true
+        why: "The order and its index entry live on different shards; most systems update the global index asynchronously, so it can lag."
+      - text: "Sharding by restaurant id instead makes both access patterns single-shard"
+        why: "Then a customer's order history becomes the scatter-gather, and the busiest restaurants become hot shards."
+      - text: "A local index on restaurant_id makes the query single-shard"
+        why: "Local indexes cover one shard's rows each, so every shard must still be asked."
+  - id: m04-q11
+    type: number
+    q: "A ring has 9 nodes with many virtual nodes each, and a 10th node joins. About what percentage of the keys move?"
+    answer: 10
+    tolerance: { abs: 1 }
+    unit: "%"
+    why: |
+      The new node takes about 1/(n + 1) = 1/10 of the ring, so **about 10%** of keys move, all of them to the new node. Modulo hashing would move about 90%. The M4 lab measures 19.9% for four nodes becoming five, with 64 virtual nodes each, against an ideal of 20% (lesson 4.7).
+  - id: m04-q12
+    type: order
+    q: "Put the steps of a SangamKV put (N = 3, W = 2) in order."
+    items:
+      - "The client library hashes the key and finds its three replicas on the ring"
+      - "The coordinator merges the put's context and adds one to its own counter in the version vector"
+      - "The coordinator writes the new version to its commit log and memtable and sends it to the other replicas"
+      - "The coordinator waits for two acknowledgements, counting its own"
+      - "The client receives the new context for its next put"
+      - "Later, a stand-in hands a hinted write back to a replica that was down"
+    why: |
+      Placement, then versioning, then the write to every replica, then the W acknowledgements and the answer. Hinted handoff happens later, outside the request (lesson 4.8).
+  - id: m04-q13
+    type: number
+    q: "SangamKV keeps N = 3 replicas, and the cart badge reads with R = 1. What is the smallest W that would guarantee those reads see every acknowledged put?"
+    answer: 3
+    tolerance: { abs: 0 }
+    unit: "replicas"
+    why: |
+      R + W > N needs W > 2, so **W = 3**: every put would wait for all three replicas and fail when any one is down. That is why SangamKV keeps W = 2 and accepts a badge that can be a moment behind (lesson 4.8).
+  - id: m04-q14
+    type: single
+    q: "Kavya's phone and laptop add different items to one cart at the same moment, through different coordinators. What does each conflict rule do?"
+    options:
+      - text: "Version vectors keep both versions as siblings for the cart service to merge; last-writer-wins keeps the version with the higher timestamp and drops the other"
+        correct: true
+        why: "Neither put's context includes the other, so they are concurrent. Only the application knows how to merge a cart (lesson 4.8)."
+      - text: "Both rules keep both items, because the store merges the JSON"
+        why: "The store treats values as bytes; merging is the application's job."
+      - text: "Last-writer-wins keeps the add that happened later in real time"
+        why: "It keeps the higher timestamp. If the later add's coordinator has a slow clock, the earlier add wins."
+      - text: "Version vectors reject the second put with an error"
+        why: "A leaderless store tries never to refuse a write; it keeps siblings instead."
+  - id: m04-q15
+    type: text
+    q: "Two replicas compare a token range by exchanging hashes of its halves, quarters and so on, and stream only the slices whose hashes differ. What is this hash structure called?"
+    accept: ["merkle tree", "a merkle tree", "merkle trees", "hash tree", "a hash tree"]
+    why: |
+      A **Merkle tree**. In the walkthrough's run, a tree of depth 16 finds 100 missed puts among a million carts by comparing 1,893 hashes, where a per-key comparison would send 16 MB of digests (lesson 4.8).
+
+summary: |
+  **Choosing a store (4.1).** List the access patterns first, with rates, then pick the model: relational for transactions, constraints and joins; key-value for lookups by key; document for self-contained aggregates; wide-column for huge, append-heavy, partitioned data; graph, time-series and search stores for their own queries. PostgreSQL scales further than its reputation; partition it when one primary's size or write rate runs out.
+
+  **Storage engines (4.2).** B-trees update fixed-size pages in place behind a write-ahead log: predictable reads, random writes. LSM-trees append to a log and a memtable, flush sorted SSTables and compact them: fast sequential writes, more read and space amplification, Bloom filters (about 1% false positives at 10 bits per key) to skip files.
+
+  **Indexes (4.3).** A composite index serves equality on its leading columns plus one range after them; a covering index answers from the index alone; every index costs every write. Read `EXPLAIN (ANALYZE, BUFFERS)` for rows, loops and pages, not just cost.
+
+  **Transactions (4.4).** MVCC lets readers and writers pass each other. Fix lost updates with an atomic update, `FOR UPDATE`, a version check or REPEATABLE READ with retries; write skew and phantoms need SERIALIZABLE or a lock on a row that stands for the rule. Unique constraints are the last defence, `SKIP LOCKED` makes a work queue, and one hot row takes at most 1 ÷ its lock hold time.
+
+  **Replication (4.5).** Synchronous replicas cost a round trip per commit, asynchronous ones lose the last commits on failover; fence the old leader. Lag breaks read-your-writes and monotonic reads: read your own writes from the leader, or wait on the replica for your write's position (`WAIT FOR LSN` in PostgreSQL 19). Multi-leader setups must resolve conflicts, often by last-writer-wins.
+
+  **Partitioning (4.6, 4.7).** Hash partitioning spreads load and loses order; range keeps order and attracts hot spots at the newest key. Choose the key from the access patterns, split hot keys with suffixes, and price cross-shard queries and global indexes. A ring with virtual nodes moves about 1/(n + 1) of keys when a node joins; rendezvous and jump hashing are alternatives.
+
+  **Key-value store (4.8).** N replicas, R and W chosen per request, R + W > N for overlap (not linearizability); sloppy quorums and hints keep writes available; version vectors keep concurrent puts as siblings where last-writer-wins would drop one; read repair, Merkle trees and gossip keep replicas converging.
+
+cheatsheets: [cs-databases, cs-replication-consistency, cs-partitioning]
+
+references:
+  - { title: "Designing Data-Intensive Applications, 2nd edition (Martin Kleppmann and Chris Riccomini, March 2026)", url: "https://dataintensive.net/", publisher: "O'Reilly Media" }
+  - { title: "Dynamo: Amazon's Highly Available Key-value Store (SOSP 2007)", url: "https://www.allthingsdistributed.com/files/amazon-dynamo-sosp2007.pdf", publisher: "ACM Symposium on Operating Systems Principles" }
+  - { title: "PostgreSQL 19 documentation: Transaction Isolation", url: "https://www.postgresql.org/docs/19/transaction-iso.html", publisher: "PostgreSQL Global Development Group" }
+  - { title: "PostgreSQL 19 documentation: High Availability, Load Balancing, and Replication", url: "https://www.postgresql.org/docs/19/high-availability.html", publisher: "PostgreSQL Global Development Group" }

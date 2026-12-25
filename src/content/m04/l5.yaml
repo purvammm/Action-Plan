@@ -1,0 +1,431 @@
+id: m04-l5
+num: "4.5"
+kind: concept
+title: "Replication: single-leader and multi-leader"
+minutes: 60
+label: Core
+prereqs: [m04-l4, m02-l9]
+topics: [databases, replication, consistency]
+notesPrompt: "For one database you use, write down where its copies live, what a commit waits for, how far behind a replica can fall, and what a user sees in the minute after the primary dies."
+
+simple: |
+  Replication keeps copies of the same data on several machines, so the data survives a machine failing and reads can be spread out. Usually one copy, the leader, takes every write and streams it to the others, the followers. If the leader waits for a follower before saying "done", a write survives a crash but each write is slower; if it does not wait, followers lag behind, and a user can miss the order they placed a second ago. When the leader dies, a follower is promoted, and the hard part is making sure the old leader stops taking writes.
+
+analogy:
+  text: |
+    A Diwali sale catalogue is printed in Mumbai and couriered to branch counters in Pune and Hyderabad. Only Mumbai changes prices (the leader); the branches read the copies (followers), always in the order they were printed. A customer who just asked Mumbai for a correction may walk into a branch whose courier has not arrived yet (replication lag). Mumbai can refuse to confirm a correction until a branch signs for it (synchronous), or confirm at once and trust the courier (asynchronous). If Mumbai's phones go dead, head office makes Hyderabad the printer, and must also make sure Mumbai stops printing, or two catalogues circulate (split brain).
+  limit: |
+    Couriers take hours and lose nothing; replicas lag by milliseconds, and the last few writes before a crash are lost for good unless a copy confirmed them.
+
+how: |
+  ### Why copies, and why one leader
+
+  Before the Diwali sale, SangamOne's platform team reviews the orders database: one PostgreSQL 19 **primary** (the leader) in Mumbai zone A, a **standby** (a follower that can take over) in zone B, a **read replica** (a follower that serves reads) in zone C for "My orders" and merchant dashboards, and a disaster-recovery standby in Hyderabad. Replication buys four things:
+
+  - **Availability**: losing a machine or a zone means promoting a copy, not restoring a backup.
+  - **Durability**: a committed write that exists on two machines survives the loss of one.
+  - **Read capacity**: replicas serve reads that would otherwise queue on the primary.
+  - **Latency**: a copy near the user answers faster, which matters once Lena reads from Frankfurt (lesson 6.9).
+
+  In **single-leader** replication every write goes to the leader. PostgreSQL's **streaming replication** sends the leader's write-ahead log (WAL, lesson 2.9) to each follower, which replays it record by record; MySQL ships its binary log the same way. Because a follower replays one log in commit order, it is always an exact copy of the leader as it was a moment ago. It can be old, but it is never inconsistent.
+
+  {{diagram:m04-l5-topology}}
+
+  ### What a commit waits for
+
+  The leader can acknowledge a commit at different points:
+
+  | Mode (PostgreSQL 19 setting) | `COMMIT` returns when | A failover loses | Extra commit time, zone B / Hyderabad |
+  |---|---|---|---|
+  | Asynchronous (`synchronous_standby_names` empty, or `synchronous_commit = local`) | the leader's own WAL flush is done | whatever the standby had not received: the replication lag | none |
+  | Synchronous, `synchronous_commit = remote_write` | the standby has written the WAL to its operating system | nothing, unless the standby's machine crashes too | one round trip: about 1.5 ms / 13.5 ms |
+  | Synchronous, `on` | the standby has flushed the WAL to disk | nothing | a round trip plus the standby's flush |
+  | Synchronous, `remote_apply` | the standby has replayed it, so queries there see it | nothing | plus the replay |
+
+  The round trips are {{fact:lat-cross-zone-rtt}} between zones and {{fact:lat-mum-hyd-rtt}} to Hyderabad. The worked example measures this on a real PostgreSQL 19 primary and standby joined by a link that adds 7 ms each way, about the Hyderabad round trip:
+
+  {{diagram:m04-l5-sync-latency}}
+
+  So the team makes the zone-B standby synchronous and keeps Hyderabad asynchronous: about 1.5 ms extra per commit is affordable, 13.5 ms on every payment is not, and an RPO (recovery point objective, the data you may lose) of a second or two in a regional disaster is the business's accepted price. Synchronous replication has a second cost: if the synchronous standby cannot be reached, commits wait. In the worked example, with the link cut, an `INSERT` sat in the `SyncRep` wait until it was cancelled, and the cancel printed `canceling wait for synchronous replication … The transaction has already committed locally, but might not have been replicated to the standby.` A cancelled or timed-out commit is therefore not a failed one; the client must treat it as unknown. Two standbys with `synchronous_standby_names = 'ANY 1 (zone_b, zone_c)'` (quorum commit) let either one fail without stopping writes.
+
+  **Semi-synchronous** replication is MySQL's name for a middle way. After writing its binary log, the source waits until at least one replica says it has received the transaction and written it to its relay log; it does not wait for the replica to apply it. If no replica answers within `rpl_semi_sync_source_timeout` (10,000 ms by default in MySQL 8.4), the source falls back to asynchronous replication until a replica catches up: durability while things are healthy, availability when they are not. With the default wait point, `AFTER_SYNC`, other sessions cannot see the transaction until a replica has it. Failover managers for PostgreSQL make the same choice explicit: Patroni's `synchronous_mode` falls back to asynchronous when no synchronous standby is left, and `synchronous_mode_strict` blocks writes instead.
+
+  ### Replication lag and its anomalies
+
+  **Replication lag** is how far a follower's replayed position trails the leader. Usually it is milliseconds. It grows under heavy write bursts, when a long query on a replica conflicts with replay (PostgreSQL delays replay up to `max_standby_streaming_delay`, 30 seconds by default, before cancelling the query), during network trouble, and while a new replica catches up. Three anomalies follow when reads go to replicas:
+
+  - **Read-your-writes** (also called read-after-write consistency): a user must see their own changes. Kavya places an order, the app opens "My orders" on a replica that has not replayed it, and the order is missing; she may well order again.
+  - **Monotonic reads**: a user must not see time go backwards. Her first refresh hits a replica that has the order, her second a replica that does not, and the order vanishes.
+  - **Consistent prefix**: readers must see writes in an order that makes sense. The payment for an order is written after the order, but on another shard (lesson 4.6) that replicates separately, so a merchant's dashboard can show "₹2,499 received" for an order it cannot find.
+
+  ### Fixes for reading your own writes
+
+  | Fix | How | Guarantees | Cost |
+  |---|---|---|---|
+  | Leader reads for what the user just changed | route "my orders" (or every read for a few seconds after a write) to the primary | read-your-writes while lag stays under the window | primary load; the window is a guess |
+  | One replica per user | route each user's reads to the same replica (hash the user id) | monotonic reads | not read-your-writes; that replica's outages and lag hit the same users |
+  | A position token | the write returns the leader's LSN; the replica waits until it has replayed that LSN before reading | read-your-writes and, if the token keeps the highest LSN the user has seen, monotonic reads | a short wait; a fallback when the wait is too long |
+  | Read both from leaders, or co-locate | keep causally related rows on one shard (order and payment together) | consistent prefix | constrains the partition key |
+
+  A **log sequence number** (LSN) is a position in the WAL, such as `0/04009390`. PostgreSQL 19 adds the `WAIT FOR LSN` command for exactly this pattern. After the commit, the order service runs `SELECT pg_current_wal_insert_lsn()` on the primary and returns the result to the app as a read token (a cookie or a response header). A read on a replica first runs:
+
+  ```sql
+  WAIT FOR LSN '0/04009390' WITH (TIMEOUT '200ms', NO_THROW);
+  ```
+
+  It returns `success` once the replica has replayed that position (the default mode, `standby_replay`), or `timeout`, in which case the service reads from the primary.
+
+  {{diagram:m04-l5-ryw}}
+
+  `standby_write` and `standby_flush` modes wait only for the WAL to arrive or be flushed, and the worked example shows why that is not enough: `standby_flush` answered `success` in 9 ms while Kavya's order was still invisible on the standby. `WAIT` must run as a top-level command, before the transaction takes its snapshot, and on a primary it accepts only `MODE 'primary_flush'`.
+
+  The simulation in the worked example routes 10,000 "My orders" reads for 2,000 users while one replica stalls for 2.5 seconds every 20 seconds. Random replicas show 320 reads without the user's new order and 135 that went back in time. A one-second leader window leaves 24 misses (the stall outlasts the window) and sends 15.6% of all reads to the primary. Waiting for the token fixes all of them with 0.7% of reads on the primary and an average wait of 1.4 ms.
+
+  ### Failover and split brain
+
+  **Failover** turns a follower into the leader. It has five steps, and the order matters:
+
+  1. **Detect.** The primary misses heartbeats. Patroni, a common failover manager for PostgreSQL, keeps a leader key with a 30-second time to live in etcd or another consensus store and starts a failover when it expires. Faster detection means more false alarms.
+  2. **Fence the old leader**, so it cannot accept writes even if it is only cut off, not dead: it demotes itself when it cannot renew its lease, or something powers it off or blocks its traffic. Lesson 5.2 adds fencing tokens.
+  3. **Choose** the most up-to-date candidate; with synchronous replication, the synchronous standby, which has every acknowledged commit.
+  4. **Promote** it (`SELECT pg_promote()`). PostgreSQL starts a new **timeline**, a numbered history, so the old and new histories cannot be confused.
+  5. **Repoint clients**: a DNS name or virtual IP, a proxy with a health check, or a multi-host connection string that asks for the primary (`target_session_attrs=read-write` in libpq, `targetServerType=primary` in the JDBC driver).
+
+  Skip step 2 and you get **split brain**: two leaders accepting writes. The worked example does it on purpose. With the link to Hyderabad down, it promotes the standby while the Mumbai primary keeps running:
+
+  {{diagram:m04-l5-split-brain}}
+
+  Mumbai ends with orders 101, 102 and 103 on timeline 1; Hyderabad with 101 and 104 on timeline 2. Order 102 is the one whose synchronous wait was cancelled: committed in Mumbai, never replicated. To rejoin, Mumbai must be rewound with `pg_rewind`, which discards 102 and 103. With asynchronous replication some loss is built in: Hyderabad lagging 400 ms behind 2,860 payment writes a second (SangamPay's peak at a tenth of UPI, Sprint 7 of the M1 lab) misses about 1,140 committed payments after a regional failover, and reconciliation has to find them.
+
+  ### Multi-leader replication
+
+  **Multi-leader** (or active-active) replication lets more than one node accept writes and replicate to the others. Teams choose it so that each region writes locally (a Frankfurt user does not pay {{fact:lat-mum-fra-rtt}} per write to Mumbai), so a region keeps working when the link between regions fails, and for devices that work offline, where every phone is a leader. The price is **write conflicts**: two leaders change the same data before either hears of the other.
+
+  The worked example runs two PostgreSQL 19 servers with logical replication in both directions (`origin = none`, so changes are not sent back where they came from). While the link is down, Kavya fixes her pin code to 411004 in the app (served by Mumbai) and a support agent in Hyderabad adds "Lane 7" to her address line. When the link returns, each server applies the other's row:
+
+  {{diagram:m04-l5-multileader}}
+
+  The servers swap values and stay different: Mumbai has the new address line with the old pin code, Hyderabad the old line with the new pin code, and each has lost one edit. PostgreSQL detects the clash (`conflict=update_origin_differs`, logged and counted in `pg_stat_subscription_stats` when `track_commit_timestamp` is on) but, as its documentation says, currently always applies the remote update; an insert that breaks a unique constraint (`insert_exists`) instead stops replication until someone fixes it by hand. A multi-leader design needs a rule that makes every copy reach the same answer:
+
+  | Strategy | How | Every copy agrees? | What is lost |
+  |---|---|---|---|
+  | Avoid conflicts | each record has a home region and all its writes go there | yes | nothing, but a region's records are unwritable while it is down |
+  | Last-writer-wins (LWW) | keep the version with the latest timestamp | yes | the other write, silently |
+  | Merge | keep both versions and combine them: per field, with a CRDT (a data type whose concurrent updates always merge to the same result, lesson 7.5), or by asking the user | yes, if the merge is deterministic | nothing, if the merge is right |
+
+  Last-writer-wins needs comparable timestamps, and clocks drift. Kavya's change reaches Mumbai at 18:00:00.100; the agent saves in Hyderabad at 18:00:00.300 real time, but Hyderabad's clock runs 400 ms slow and stamps 17:59:59.900. LWW keeps Kavya's write and drops the agent's later one, and no error appears anywhere; with correct clocks it would have dropped Kavya's instead. A per-field merge keeps both changes, which is right for an address. Products document their rule: DynamoDB global tables in multi-Region eventual consistency mode use last-writer-wins, and their multi-Region strong consistency mode instead copies every write to a second region before it succeeds, avoiding conflicts at the price of a cross-region round trip per write.
+
+  For SangamOne the team avoids conflicts: Indian users' records live in Mumbai, Lena's EU records in Frankfurt (they must stay in the EU anyway), and Hyderabad is a standby, not a second leader.
+
+diagrams:
+  - id: m04-l5-topology
+    kind: arch
+    title: The orders database before the Diwali sale
+    alt: >-
+      The order service writes to the PostgreSQL primary in Mumbai zone A. The primary streams WAL synchronously
+      to a standby in zone B, about 1.5 ms away, and asynchronously to a read replica in zone C, which serves
+      "My orders" reads, and to a disaster-recovery standby in Hyderabad, a 13.5 ms round trip away.
+    caption: "One leader, three followers: one synchronous standby for zero loss in Mumbai, asynchronous copies for reads and for regional disasters."
+    nodes:
+      - { id: app, type: service, label: "Order service", at: [0, 1] }
+      - { id: primary, type: db, label: "Primary", sub: "Mumbai zone A", at: [1, 1] }
+      - { id: sync, type: db, label: "Sync standby", sub: "zone B", at: [2, 0] }
+      - { id: replica, type: db, label: "Read replica", sub: "zone C", at: [2, 2] }
+      - { id: dr, type: db, label: "DR standby", sub: "Hyderabad", at: [3, 1] }
+    edges:
+      - { from: app, to: primary, label: "writes" }
+      - { from: primary, to: sync, kind: event, label: "WAL, sync", tone: accent }
+      - { from: primary, to: replica, kind: event, label: "WAL, async" }
+      - { from: primary, to: dr, kind: event, label: "async, 13.5 ms" }
+      - { from: app, to: replica, label: "reads", via: [[0, 2]] }
+    groups:
+      - { label: "Mumbai", nodes: [app, primary, sync, replica] }
+  - id: m04-l5-sync-latency
+    kind: bars
+    title: "Commit latency by synchronous_commit level (recorded run)"
+    alt: >-
+      Average commit latency over 40 commits each, with a synchronous standby behind a link that adds 7 ms each
+      way. Local commits, which do not wait for the standby, take about 0.1 ms. remote_write, on and
+      remote_apply each take about 15 ms, because each waits for one round trip to the standby.
+    caption: "From the worked example's first tab. The sandbox's fsync is off, so the standby's flush adds almost nothing here."
+    scale: log
+    unit: ms
+    bars:
+      - { label: "local (no wait for the standby)", value: 0.119, display: "0.12 ms", tone: ok }
+      - { label: "remote_write", value: 15.208, display: "15.2 ms" }
+      - { label: "on", value: 15.217, display: "15.2 ms" }
+      - { label: "remote_apply", value: 15.301, display: "15.3 ms" }
+  - id: m04-l5-ryw
+    kind: seq
+    title: Reading your own write from a replica
+    alt: >-
+      Kavya places an order. The order service commits it on the primary, reads the primary's WAL position and
+      returns it to the app as a read token. When she opens My orders, a plain replica read finds nothing because
+      the replica has not replayed the order yet. With the token, the service first runs WAIT FOR LSN on the
+      replica, which returns success once the order is replayed, and the read finds it.
+    caption: "If the wait times out (here after 200 ms), the service reads from the primary instead."
+    actors:
+      - { id: svc, label: "Order service", type: service }
+      - { id: pri, label: "Primary", type: db }
+      - { id: rep, label: "Replica", type: db }
+    steps:
+      - { note: "Kavya places an order", over: [svc] }
+      - { from: svc, to: pri, label: "INSERT; COMMIT" }
+      - { from: svc, to: pri, label: "read the WAL position" }
+      - { from: pri, to: svc, kind: return, label: "0/04009390: her token" }
+      - { note: "She opens My orders", over: [svc] }
+      - frame: alt
+        label: "no token"
+        steps:
+          - { from: svc, to: rep, label: "SELECT" }
+          - { from: rep, to: svc, kind: return, label: "0 rows", tone: hot }
+        else:
+          label: "WAIT FOR LSN first"
+          steps:
+            - { from: svc, to: rep, label: "WAIT FOR LSN" }
+            - { from: rep, to: svc, kind: return, label: "success" }
+            - { from: svc, to: rep, label: "SELECT" }
+            - { from: rep, to: svc, kind: return, label: "her order", tone: ok }
+  - id: m04-l5-split-brain
+    kind: seq
+    title: Failover without fencing gives two primaries
+    alt: >-
+      The link between Mumbai and Hyderabad fails. The failover step promotes Hyderabad to primary on timeline 2,
+      but nothing stops the Mumbai primary, which is still running. Application servers that still point at Mumbai
+      write order 103 there while others write order 104 to Hyderabad, so the two databases now hold different
+      histories.
+    caption: "Recorded in the worked example: Mumbai holds orders 101, 102 and 103; Hyderabad holds 101 and 104."
+    actors:
+      - { id: apps, label: "App servers", type: service }
+      - { id: mum, label: "Mumbai primary", type: db }
+      - { id: hyd, label: "Hyderabad", type: db }
+    steps:
+      - { note: "The link between the regions fails", over: [mum, hyd], tone: warn }
+      - { from: apps, to: hyd, label: "pg_promote(): timeline 2" }
+      - { from: apps, to: mum, label: "INSERT order 103", tone: hot }
+      - { from: apps, to: hyd, label: "INSERT order 104" }
+      - { note: "Two leaders, two histories", over: [mum, hyd], tone: hot }
+  - id: m04-l5-multileader
+    kind: seq
+    title: A write conflict between two leaders
+    alt: >-
+      While the link is down, Kavya's app changes her pin code on the Mumbai leader and a support agent changes her
+      address line on the Hyderabad leader. When the link returns, Mumbai sends its whole row to Hyderabad and
+      Hyderabad sends its row to Mumbai. Each applies the other's row, so the two copies swap values and each loses
+      one edit.
+    caption: "Recorded on two PostgreSQL 19 servers with logical replication in both directions."
+    actors:
+      - { id: mum, label: "Mumbai leader", type: db }
+      - { id: hyd, label: "Hyderabad leader", type: db }
+    steps:
+      - { note: "Link down", over: [mum, hyd], tone: warn }
+      - { note: "Kavya's app: pin = 411004", over: [mum] }
+      - { note: "Support agent: line1 += Lane 7", over: [hyd] }
+      - { note: "Link back", over: [mum, hyd] }
+      - { from: mum, to: hyd, kind: event, label: "row: old line1, 411004" }
+      - { from: hyd, to: mum, kind: event, label: "row: Lane 7, 411001" }
+      - { note: "Copies swapped: each lost one edit", over: [mum, hyd], tone: hot }
+
+example:
+  intro: |
+    Three runs. `replica.sh` builds a real PostgreSQL 19 streaming standby from the primary with `pg_basebackup`, behind a Toxiproxy link that adds 7 ms each way, and walks through lag, `WAIT FOR LSN`, the four synchronous levels, a cut-off synchronous standby and a failover that ends in split brain. The standby applies WAL 2 seconds late (`recovery_min_apply_delay`) in the first part, so the lag is long enough to see. `ReplicaReads.java` simulates read routing for 2,000 users. `multileader.sh` starts two PostgreSQL 19 servers with logical replication in both directions and edits one row on both sides while the link is down.
+  tabs:
+    - id: replica
+      label: "Primary and standby (PostgreSQL 19)"
+      lang: bash
+      source: examples/m04/l5/replica/replica.sh
+      run: { cmd: "bash replica.sh", needs: [postgres], compare: digits, timeout: 180 }
+      note: |
+        Needs `pg_basebackup`, `pg_ctl` and `postgres` on the PATH besides a running primary (`PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD`; defaults `localhost:5432` and `sangam`). The course's PostgreSQL container has them, so on a laptop copy the script in with `docker compose cp replica.sh postgres:/tmp/` and run `docker compose exec -u postgres postgres bash /tmp/replica.sh`. Without Toxiproxy the two servers talk directly and the synchronous levels cost microseconds instead of a round trip.
+    - id: reads
+      label: "Routing replica reads (simulated)"
+      lang: java
+      source: examples/m04/l5/replica-reads/ReplicaReads.java
+      run: { cmd: "java ReplicaReads.java", compare: digits, timeout: 120 }
+      note: |
+        Simulated, with fixed seeds, so the table is the same on every run and machine.
+    - id: multi
+      label: "Two leaders, one conflict (PostgreSQL 19)"
+      lang: bash
+      source: examples/m04/l5/multileader/multileader.sh
+      run: { cmd: "bash multileader.sh", compare: digits, timeout: 120 }
+      note: |
+        Starts its own two servers with `initdb` and `pg_ctl` on free ports and deletes them afterwards; inside the course's container, run it as the `postgres` user as above.
+  after: |
+    In `replica.sh`, part 1 is read-your-writes failing for real: the order is committed on Mumbai, and Hyderabad answers `(0 rows)`. `standby_flush` reports `success` within milliseconds because the WAL has arrived, but the next read still finds nothing: arrived is not applied. A 100 ms wait times out, and a wait without a limit returns after about 1.8 seconds, when the 2-second apply delay ends; then the order is there. `pg_stat_replication` shows the same story in its three columns: written and flushed after about 15 ms, replayed after about 2 seconds.
+
+    Part 2 is the cost of synchronous replication on a 14 ms round trip: about 0.12 ms per commit without waiting for the standby, about 15 ms with any of the three synchronous levels, because each waits for one round trip. Part 3 shows its other cost: with the standby cut off, the commit waits in `SyncRep` until something cancels it, and the cancel does not undo it, as the second `SELECT` proves. Part 4 is the failover done wrong: Hyderabad promotes itself to timeline 2 while Mumbai, still on timeline 1, keeps accepting orders, and the two lists of orders differ.
+
+    `ReplicaReads` prints the numbers used in the fixes table. The sticky replica removes every "went back in time" read but none of the missing orders. `multileader.sh` ends with the two leaders disagreeing, the conflict counted once on Mumbai, and Mumbai's log line with the local and remote rows it chose between.
+
+tryit:
+  - id: t1
+    type: number
+    q: "At the Diwali peak SangamPay writes 2,860 payments a second to the Mumbai primary. The asynchronous standby in Hyderabad is 400 ms behind when Mumbai is lost and Hyderabad is promoted. About how many committed payments are missing on the new primary?"
+    answer: 1144
+    tolerance: { rel: 0.05 }
+    unit: "payments"
+    why: |
+      Everything committed in the last 400 ms before the failure had not reached Hyderabad: 2,860 × 0.4 ≈ 1,144 payments. That is the RPO of asynchronous replication, in rows. Each must be found again, for example from the bank's records during reconciliation, which is why payments keep a synchronous standby in a second zone.
+  - id: t2
+    type: single
+    task: predict
+    q: "Before you run `replica.sh`: Kavya's order has committed on Mumbai, and `WAIT FOR LSN '<her token>' WITH (MODE 'standby_flush')` on Hyderabad returns `success`. Is her order visible to a SELECT on Hyderabad now?"
+    options:
+      - text: "Not necessarily: standby_flush only says the WAL is on Hyderabad's disk, not that it has been replayed"
+        correct: true
+        why: "The recorded run shows success after 9 ms and then 0 rows, because replay was 2 seconds behind. Only the default mode, standby_replay, means the change is visible."
+      - text: "Yes: success means the LSN has been reached"
+        why: "Reached by the flush position. Visibility depends on the replay position, which can trail it."
+      - text: "No: WAIT FOR LSN only works on the primary"
+        why: "Its standby modes work only on a standby; on a primary only MODE 'primary_flush' is accepted."
+      - text: "Yes, because PostgreSQL applies WAL as soon as it is flushed"
+        why: "Replay is a separate process that can be delayed by conflicts, load or recovery_min_apply_delay."
+  - id: t3
+    type: order
+    q: "Put the steps of a safe failover in order."
+    items:
+      - "Detect that the primary has stopped renewing its lease"
+      - "Fence the old primary so it cannot accept writes"
+      - "Choose the most up-to-date standby (the synchronous one)"
+      - "Promote it, which starts a new timeline"
+      - "Repoint clients to the new primary"
+      - "Rebuild the old primary as a standby with pg_rewind"
+    why: |
+      Fencing comes before promotion: if the old primary is only cut off, promoting first gives two leaders for a while, as part 4 of the worked example shows. Choosing the synchronous standby means no acknowledged commit is lost; `pg_rewind` discards whatever the old primary wrote that the new one never received.
+  - id: t4
+    type: open
+    q: |
+      Design replication for SangamOne's orders and payments for the Diwali sale. Targets: no acknowledged payment lost if a Mumbai zone fails; under 2 seconds of data lost and under 15 minutes of downtime if all of Mumbai fails; "My orders" must show a just-placed order; payment commits should stay under 10 ms at the p99. State the copies, what each commit waits for, how reads are routed, and what happens in each failure.
+    model: |
+      **Copies.** A PostgreSQL 19 primary in Mumbai zone A, two standbys in zones B and C, a read replica for dashboards, and an asynchronous standby in Hyderabad.
+
+      **Commits.** `synchronous_standby_names = 'ANY 1 (zone_b, zone_c)'` with `synchronous_commit = on`: every payment waits for one standby's flush, about 1.5 ms more (a cross-zone round trip), well inside 10 ms, and either standby can fail without stopping writes. Hyderabad stays asynchronous, because 13.5 ms per payment would eat the budget.
+
+      **Reads.** "My orders" uses a read token: the service returns `pg_current_wal_insert_lsn()` after each order, and a replica read runs `WAIT FOR LSN … WITH (TIMEOUT '200ms', NO_THROW)` first, falling back to the primary on `timeout`. Dashboards read replicas without waiting. Balances and payment status at payment time read the primary.
+
+      **Zone failure.** Patroni (leader key in a three-node etcd across zones) promotes the synchronous standby in about 30 seconds; nothing acknowledged is lost. The old primary demotes itself when it cannot renew its key, and a fencing step blocks its traffic. Clients reconnect with `targetServerType=primary`; the app retries payments with the same idempotency key, and a cancelled commit (a `SyncRep` wait interrupted) is treated as unknown and checked, not as failed.
+
+      **Region failure.** An operator promotes Hyderabad: lag on the dashboard has been under 1 second, so the RPO target holds, and DNS plus warm application servers there give about 15 minutes of RTO. Payments committed in the lost second are found by reconciliation against BharatSwitch's records.
+
+      **Measure:** replication lag per standby (`pg_stat_replication.replay_lag`), commit p99, `SyncRep` waits, and a failover drill before the sale.
+    checklist:
+      - "Uses a synchronous standby in another zone (with ANY 1 of two) and keeps the far region asynchronous, with the latency arithmetic"
+      - "Gives read-your-writes with a token and WAIT FOR LSN (or leader reads) and says what happens on time-out"
+      - "Describes failover with fencing, and says a cancelled synchronous commit is unknown, not failed"
+      - "States RPO and RTO for the region failure and how lost payments are found"
+      - "Names what to monitor and a failover drill"
+
+mistakes:
+  - mistake: "Reading from a replica right after a write and trusting the result"
+    fix: |
+      The replica may not have replayed the write yet. Read the user's own data from the primary, or carry the commit's LSN and run `WAIT FOR LSN` (PostgreSQL 19) on the replica with a timeout and a fallback to the primary.
+  - mistake: "Believing a synchronous standby always shows the latest data"
+    fix: |
+      With `synchronous_commit = on` the standby has flushed the WAL, not replayed it, so a read there can still be stale. Only `remote_apply` waits for replay, and it costs more on every commit.
+  - mistake: "Treating a cancelled or timed-out commit as a failed one"
+    fix: |
+      PostgreSQL warns "already committed locally" when a synchronous wait is cancelled, and a client time-out can hide a commit that succeeded. Mark the outcome unknown, look the row up by its idempotency key, and retry with the same key.
+  - mistake: "Promoting a standby without fencing the old primary"
+    fix: |
+      A primary that is cut off rather than dead keeps accepting writes, and you get two histories; `pg_rewind` later throws one away. Fence first (lease expiry with self-demotion, blocking its traffic, or power-off), and elect through a majority quorum so only one side can win.
+  - mistake: "Choosing multi-leader replication to look more available, without a conflict rule"
+    fix: |
+      Two leaders that update the same row diverge or silently lose a write, as the worked example shows. Prefer one home region per record; if you must accept writes everywhere, decide per field how conflicts merge, and do not use last-writer-wins for money.
+  - mistake: "Making the far region synchronous"
+    fix: |
+      Every commit then pays the cross-region round trip ({{fact:lat-mum-hyd-rtt}} to Hyderabad) and stops when that link fails. Keep synchronous copies within the region's zones and the far copy asynchronous, with its RPO written down.
+
+production: |
+  **Monitor lag in time and bytes.** `pg_stat_replication` on the primary shows `write_lag`, `flush_lag` and `replay_lag` per standby, and `pg_wal_lsn_diff(pg_current_wal_lsn(), replay_lsn)` the bytes behind. Alert when replay lag passes what your read routing assumes, and take lagging replicas out of the read pool rather than serving stale pages.
+
+  **Replication slots keep WAL for absent replicas.** A slot guarantees a replica can catch up after a disconnection, but a replica that never comes back makes the primary keep WAL until its disk fills. Cap it with `max_slot_wal_keep_size`.
+
+  **Conflicts on replicas.** Long queries on a hot standby (a standby that also serves reads) can be cancelled when replay needs to remove row versions they still read (`max_standby_streaming_delay`), or can hold back clean-up on the primary if `hot_standby_feedback` is on. Put long reports on a replica of their own.
+
+  **Practise failover.** Run planned switchovers and unplanned failover drills before the sale: measure detection, promotion and reconnection separately, and check that applications retry with idempotency keys. A failover nobody has rehearsed takes longer than the runbook says.
+
+  **Cost.** Each copy is a full server plus storage: a synchronous standby doubles the database bill, and every read replica adds one more. Cross-region replication also pays for data transfer between regions. Size replicas for failover, not only for reads: a promoted standby must carry the whole write load.
+
+  **Security.** Replication connections carry every row: use TLS, a dedicated role with only the `REPLICATION` attribute, and `pg_hba.conf` entries limited to the standbys' addresses. Data that must stay in a region (EU personal data, Indian payment data under RBI's storage rule) must not be replicated out of it.
+
+deeper: |
+  ### Physical and logical replication
+
+  Streaming replication is **physical**: it copies WAL, so a standby is a byte-for-byte copy of the whole cluster, same major version, read-only. **Logical** replication decodes the WAL into row changes for chosen tables and applies them as SQL on another server, which may be a different major version or have extra indexes and tables. That makes it the tool for upgrades with little downtime, for feeding other systems, and for the multi-leader setup in the worked example. PostgreSQL 19 can now enable logical decoding without a restart when `wal_level` is `replica` (it raises `effective_wal_level` when the first logical slot appears), and it replicates sequence values.
+
+  ### Session guarantees
+
+  Read-your-writes and monotonic reads come from Terry and colleagues' "Session Guarantees for Weakly Consistent Replicated Data" (1994), which adds two more: monotonic writes (a user's writes apply in the order made) and writes-follow-reads (a reply is ordered after the post it answers). Consistent prefix is from Terry's "Replicated Data Consistency Explained Through Baseball" (2013). All of them can be built from the same idea as the LSN token: a session remembers the newest position it has written or seen, and every server it reads from must have caught up to it.
+
+  ### Version vectors and hybrid logical clocks
+
+  A **version vector** keeps one counter per replica that has written a record. If one vector is at least as large in every entry, its version descends from the other and replaces it; if each is larger somewhere, the writes were concurrent and both are kept as siblings for a merge. Lesson 4.8 builds this into a key-value store. A **hybrid logical clock** combines physical time with a logical counter, so timestamps follow causality even when clocks drift a little; CockroachDB and YugabyteDB order transactions with them.
+
+  ### Why the leader is elected by a majority
+
+  A failover manager must never let both sides of a network partition promote. Keeping the leader key in a consensus store with an odd number of members (three etcd nodes in three zones) means only the side that can reach a majority can hold it. Lesson 5.2 covers leases, Raft and fencing tokens; distributed SQL databases (lesson 4.6) run this consensus for every partition, which removes the separate failover manager.
+
+interview:
+  answer: |
+    I'd use one leader with followers. Payments commit with a synchronous standby in another zone, which costs about a cross-zone round trip, a millisecond or two, and loses nothing acknowledged if a zone fails; the DR copy in another region stays asynchronous, so its RPO is its lag. Replicas serve reads, but a user's own data needs read-your-writes: I return the commit's LSN as a token and have the replica WAIT FOR LSN with a short timeout, falling back to the leader. On failover I fence the old leader before promoting, or I get split brain.
+  followups:
+    - q: "Why not make every replica synchronous?"
+      a: |
+        Every commit would wait for the slowest one, and losing any of them would stop writes. One synchronous standby, or ANY 1 of two, gives zero loss for a zone failure; the rest stay asynchronous and their lag is monitored.
+    - q: "Two regions both accept writes to a user's address. What happens on a conflict?"
+      a: |
+        With last-writer-wins one edit disappears silently, and clock skew can make it the later one. I'd rather avoid conflicts by giving each user a home region, and where that is impossible, merge per field or keep both versions and resolve them in the application.
+
+recall:
+  line: "Async commits are fast and lose the lag on failover; sync commits wait a round trip and block if the standby is gone; replica reads need read-your-writes (leader reads or LSN tokens with WAIT FOR LSN); fence before you promote; multi-leader needs a conflict rule, and LWW loses writes."
+  cards:
+    - front: "What does a commit wait for with synchronous_commit = on and a synchronous standby?"
+      back: "The standby's flush of the commit's WAL: no acknowledged commit is lost if the primary dies, but a read on the standby can still be stale."
+    - front: "How does PostgreSQL 19 give read-your-writes on a replica?"
+      back: "Keep the commit's LSN, then run WAIT FOR LSN 'lsn' WITH (TIMEOUT …, NO_THROW) on the replica before reading; on timeout, read the primary."
+    - front: "What is split brain, and what prevents it?"
+      back: "Two nodes acting as leader after a failover; prevented by fencing the old leader and electing through a majority quorum."
+    - front: "Why does last-writer-wins lose data?"
+      back: "It keeps one of two concurrent writes by timestamp and drops the other silently; with clock skew it may drop the later one."
+
+quick:
+  - id: q1
+    type: single
+    q: "Hyderabad is an asynchronous standby, 300 ms behind, when Mumbai's primary fails. What does promoting Hyderabad cost?"
+    options:
+      - text: "The transactions committed in Mumbai's last 300 ms or so are lost"
+        correct: true
+        why: "They were acknowledged to clients but had not reached Hyderabad; that loss is the RPO of asynchronous replication."
+      - text: "Nothing, because WAL is replayed from Mumbai's disk after promotion"
+        why: "Mumbai is down; the new primary cannot read its WAL. A later pg_rewind of Mumbai discards those transactions."
+      - text: "Every write blocks until Mumbai returns"
+        why: "That is the risk of a synchronous standby that disappears, not of promoting an asynchronous one."
+      - text: "Reads become stale on Hyderabad for 300 ms"
+        why: "After promotion Hyderabad is the primary and reads are current; what is missing never arrives."
+  - id: q2
+    type: multi
+    q: "Which read-routing rules guarantee monotonic reads for a user?"
+    options:
+      - text: "Always reading that user from the same replica"
+        correct: true
+        why: "One replica's replayed position only moves forward."
+      - text: "Reading from the leader"
+        correct: true
+        why: "The leader has every committed write."
+      - text: "Carrying the highest LSN the user has seen and waiting for it on any replica"
+        correct: true
+        why: "Every read then sees at least everything earlier reads saw."
+      - text: "Picking a random replica for each read"
+        why: "Replicas lag by different amounts, so a later read can hit a replica that is further behind."
+  - id: q3
+    type: text
+    q: "Name the PostgreSQL 19 command a session on a standby runs to wait until the standby has replayed a given WAL position."
+    accept: ["WAIT FOR LSN", "WAIT FOR LSN 'lsn'", "WAIT"]
+    why: |
+      `WAIT FOR LSN 'lsn' [WITH (MODE …, TIMEOUT …, NO_THROW)]`. Its default mode, `standby_replay`, returns once the change is visible on the standby; it must run before the transaction takes its snapshot.
+
+references:
+  - { title: "PostgreSQL 19 documentation: WAIT (wait for WAL to reach a target LSN)", url: "https://www.postgresql.org/docs/19/sql-wait.html", publisher: "PostgreSQL Global Development Group" }
+  - { title: "PostgreSQL 19 documentation: Log-Shipping Standby Servers and Synchronous Replication", url: "https://www.postgresql.org/docs/19/warm-standby.html", publisher: "PostgreSQL Global Development Group" }
+  - { title: "PostgreSQL 19 documentation: Logical Replication Conflicts", url: "https://www.postgresql.org/docs/19/logical-replication-conflicts.html", publisher: "PostgreSQL Global Development Group" }

@@ -1,0 +1,390 @@
+id: m04-l1
+num: "4.1"
+kind: concept
+title: "Data models and choosing a database"
+minutes: 60
+label: Core
+prereqs: [m01-l5, m01-l4]
+topics: [databases, data-modelling, nosql]
+notesPrompt: "For a product you know, list its five busiest access patterns with a rate and a consistency need for each, then the store you would put each one on and which store is the system of record."
+
+simple: |
+  A data model is the shape your data takes inside a database: tables that refer to each other, values looked up by a key, whole documents, rows grouped and sorted by a partition key, a graph of connections, time-stamped points, or a searchable index. Each shape makes some questions cheap and others expensive. So you choose a database by first writing down the questions: what is read and written, how often, how fast and how correct it must be. Most products end up with one system of record that holds the truth and a few faster copies made from it.
+
+analogy:
+  text: |
+    A wedding planner in Jaipur keeps several kinds of records for one wedding. The master guest register has one row per guest, linked to families, rooms and meals, and can answer any question by cross-referencing (relational). The caterer's token counter finds a meal from a token number instantly and does nothing else (key-value). A folder per family holds everything about that family in one place, easy to hand over, awkward for "who is vegetarian?" (document). There is a chart of who is related to whom (graph), an hourly log of plates served (time series) and index cards by nickname (search). The planner treats the register as the truth and copies everything else from it.
+  limit: |
+    At a wedding someone can fix the copies by hand the night before, while derived databases must be kept in step automatically and continuously, which is the hard part of using several stores (lesson 5.4 covers the outbox pattern that does it safely).
+
+how: |
+  ### Start from the access patterns
+
+  Lesson 1.5 built SangamLink's schema from an access-pattern table. The same method chooses the database, so start there, not with a product name. The Diwali sale is coming, and SangamOne's commerce platform must take orders and payments at a forecast peak of about 3,000 a second, the figure lesson 2.9 used for SangamPay's ledger:
+
+  | # | Access pattern | Peak rate (forecast) | What it needs |
+  |---|---|---|---|
+  | AP1 | place an order and charge it | 3,000/s | all or nothing; never lost, never twice |
+  | AP2 | open one order | 30,000/s | read your own writes |
+  | AP3 | a user's orders, newest first | 5,000/s | an index on (user, time) |
+  | AP4 | product search ("brass diya") | 20,000/s | full text, typos, ranking; seconds of staleness are fine |
+  | AP5 | cart and session on every page | 50,000/s | under 1 ms; a lost cart is annoying, not fatal |
+  | AP6 | orders per minute on the live sale dashboard | 10/s | aggregates over time |
+  | AP7 | accounts that share a device or UPI handle | 50/s | multi-hop relationships |
+
+  Then work through five steps:
+
+  1. **Name the system of record** for each entity: the store whose copy is the truth. Data that must be correct (orders, payments, stock) goes in a transactional store.
+  2. **Give every access pattern one key or index** that serves it in one operation.
+  3. **Add a derived store only for patterns the record cannot serve cheaply** (search, analytics, caches), fed asynchronously from the record's change stream and rebuildable from it.
+  4. **Check the hottest pattern's latency** and the strictest pattern's consistency against the candidate stores.
+  5. **Estimate size and growth** per store (lesson 1.4); the numbers often decide between one node and a partitioned system.
+
+  {{diagram:m04-l1-diwali-stores}}
+
+  ### The families of data models
+
+  | Model | Shape | Cheap | Expensive or impossible | Examples (December 2026) |
+  |---|---|---|---|---|
+  | Relational | rows in tables, foreign keys, SQL | ad hoc queries, joins, multi-row transactions, constraints | writes beyond one primary without sharding | PostgreSQL 19, MySQL 8.4 and 9.7 |
+  | Key-value | an opaque value per key | get and set by key in well under a millisecond | any question not asked by key | Valkey 9.2, Redis 8.12 |
+  | Document | JSON-like documents with nested fields and secondary indexes | reading or writing one whole aggregate | joins across documents; transactions over many documents cost more | MongoDB 8.0 and 9.0; JSONB columns in PostgreSQL |
+  | Wide-column | rows grouped into partitions by a partition key, sorted by clustering columns | huge write rates, time-ordered reads within a partition, multi-region | joins, ad hoc queries, transactions across partitions | Cassandra 5.0, ScyllaDB, HBase |
+  | Graph | nodes and edges with properties | traversals of several hops | scans and aggregates over everything | Neo4j; recursive SQL queries |
+  | Time series | time-stamped points per series | ingest, recent ranges, roll-ups, retention by age | updates and random point reads | Prometheus, TimescaleDB on PostgreSQL |
+  | Search | an inverted index over text and fields | full-text relevance, facets, typo tolerance | being the system of record | OpenSearch 3.10, Elasticsearch 9.6 (lesson 6.1) |
+
+  **Relational** stores keep each fact once, enforce constraints and let the planner answer questions nobody planned for, which is why money lives there. PostgreSQL also stores documents: a `jsonb` column with a GIN index answers containment queries such as "every order with the diya set" (the worked example).
+
+  **Key-value** stores make the key the whole query. Valkey keeps everything in memory, and its data types (hashes, sorted sets, streams) go beyond plain values (lessons 3.4 and 3.6); the price is RAM and asynchronous replication.
+
+  **Document** stores keep together what is read together. MongoDB's own guidance is that "data that's accessed together should be stored together": embed what is bounded and read with its parent (an order's lines), reference what is shared or grows without limit (a merchant's orders). A document is at most 16 MiB, a collection has at most 64 indexes, and there are no foreign keys, so the application keeps references consistent. Multi-document transactions exist (replica sets since 4.0, sharded clusters since 4.2) but cost more than single-document writes.
+
+  **Wide-column** stores are modelled query first: one table per query, the partition key chosen so that each query reads one partition, the clustering columns giving the order inside it. Partitions are spread over nodes by hashing (lesson 4.7). Cassandra 5.0 offers lightweight transactions (compare-and-set) within one partition; general transactions across partitions arrive with Accord in Cassandra 6.0, still an alpha release in December 2026. DynamoDB uses the same partition-key-plus-sort-key idea as a managed service.
+
+  **Graph** databases traverse relationships hop by hop, so "accounts within three hops of a device flagged for fraud" stays fast however large the graph. In PostgreSQL the same question is a recursive query; the SQL:2023 graph syntax (SQL/PGQ) was committed for PostgreSQL 19 and reverted before release.
+
+  **Time-series** stores append points and expire them by age; lesson 4.2 showed why their engines are log-structured. **Search** engines are always derived stores: fed from the record, eventually consistent, rebuildable.
+
+  ### The key is the design
+
+  Whatever the model, one decision does most of the work: the key each access pattern looks up.
+
+  | Model | What you choose | SangamOne example |
+  |---|---|---|
+  | Relational | a primary key, plus one index per other pattern | `orders (order_id)` and an index on `(user_id, created_at DESC)` for AP3 |
+  | Key-value | the whole lookup key, usually `prefix:id` | `cart:u_kavya`, `session:<token>` |
+  | Document | `_id`, plus secondary indexes | `{ _id: "SGM-ORD-2027-000042", user_id: "u_kavya", items: [ … ] }` |
+  | Wide-column | a partition key and clustering columns | `((conversation_id, day), message_id DESC)` |
+  | DynamoDB | a partition key and a sort key | `PK = USER#u_kavya`, `SK = ORDER#2027-10-28T20:15#SGM-ORD-2027-000042` |
+
+  Where the store hashes the partition key to place data (key-value clusters, wide-column stores, DynamoDB), the key also decides which node does the work. A key that everyone reads or writes, such as one celebrity's profile or the sale's most popular product, concentrates load on one node however many nodes there are; lessons 4.6 and 4.7 return to this.
+
+  ### Normalisation and denormalisation
+
+  **Normalising** means storing each fact once: every non-key column depends on the key, the whole key and nothing but the key (third normal form, in practice). An update then touches one row, constraints can check the data, and reads join tables. **Denormalising** means storing data in the shape it is read: order lines embedded in the order, a product name copied into each line, a per-user order count, a search index. Reads get cheaper and avoid joins, which matters most when the joined rows live on different shards; every copy must be updated on each change, or it drifts.
+
+  The worked example measures both on 200,000 Diwali-sale orders in PostgreSQL 19. Opening one order read 24 pages through three joined tables and 4 pages as one document. Storage came out about equal (106 MB against 110 MB), because documents repeat their field names. Renaming one product changed 1 row in the normalised model and 16,000 order documents in the embedded one.
+
+  Not every copy is duplication. The price on an order line is the price the customer paid; it must not change when the catalogue does. That is a **snapshot**, a fact about the order, and copying it is correct modelling.
+
+  > [!TIP]
+  > Normalise the system of record. Denormalise into derived read models where a measured access pattern needs it, kept in step in the same transaction (a summary row), by a materialised view, or from the change stream (change data capture, lesson 3.4), and reconcile them now and then.
+
+  ### The "SQL does not scale" myth
+
+  The claim mixes up two things: the relational model and a single machine. One machine goes far. In the worked example one PostgreSQL 19 instance on the course's 8-vCPU build machine answered about 147,000 primary-key reads a second with the data in memory (pgbench, prepared statements), and lesson 2.9 measured about 21,600 durable commits a second with group commit on a cloud volume. SangamPay's Diwali peak of about 3,000 payments a second fits on one well-sized primary with headroom. For scale, the whole UPI network averaged {{fact:upi-avg-per-second}}.
+
+  {{diagram:m04-l1-one-node}}
+
+  A single primary stops being enough for specific, measurable reasons: the write rate one WAL can absorb, terabytes per node (backups and replica rebuilds take hours), a working set larger than memory, and geography (Frankfurt is {{fact:lat-mum-fra-rtt}} from a Mumbai primary). Relational systems then scale out too: read replicas (lesson 4.5), partitioning tables by time, sharding with Citus for PostgreSQL or Vitess for MySQL (lesson 4.6), or distributed SQL databases such as CockroachDB and YugabyteDB, which keep SQL and transactions across nodes at the price of a consensus round trip per write. NoSQL stores scale out by giving things up: joins, transactions across partitions and questions not asked by key. That trade, not magic, is the honest answer in an interview.
+
+  ### A decision table
+
+  | | PostgreSQL 19 | MySQL 8.4 / 9.7 (InnoDB) | DynamoDB | Cassandra 5.0 | MongoDB 8.0 / 9.0 | Valkey 9.2 / Redis 8.12 |
+  |---|---|---|---|---|---|---|
+  | Model | relational, plus `jsonb` documents | relational | key-value and document: partition key plus optional sort key | wide-column | document | in-memory keys with data types |
+  | Transactions | ACID; serialisable isolation available | ACID; serialisable available | up to 100 items per transaction | lightweight transactions within one partition | multi-document ACID | `MULTI`/`EXEC` and scripts, within one node (one hash slot in Cluster) |
+  | Consistency | strong on the primary; replicas lag (lesson 4.5) | the same | strong or eventual per read; global secondary indexes are eventual | tunable per request: `ONE`, `QUORUM`, `ALL` | majority write concern by default | asynchronous replication: a failover can lose acknowledged writes |
+  | Scaling out | replicas; sharding with Citus or in the application | replicas; sharding with Vitess | automatic partitions, each up to 3,000 read units and 1,000 write units a second | add nodes to the ring | sharding by a shard key | Cluster: 16,384 hash slots |
+  | Limits to know | one primary's write rate; vacuum | one primary's write rate | 400 KB items; 20 global secondary indexes by default; patterns fixed up front | no joins; one table per query; tombstones | 16 MiB documents; 64 indexes | memory is the limit and the bill |
+  | Choose it for | orders, payments, ledgers, most OLTP | the same, where the team runs MySQL | known access patterns at any scale on AWS | write-heavy, time-ordered data across regions | aggregates of varying shape: catalogue, profiles | caches, sessions, counters, rate limits, leaderboards |
+
+  > [!INTERVIEW]
+  > Say the access pattern before the product: "Payments need multi-row transactions and constraints, so the ledger is relational; chat is append-only and read by conversation at 200,000 writes a second, so it is wide-column." Then give the one number that decided it.
+
+diagrams:
+  - id: m04-l1-diwali-stores
+    kind: arch
+    title: "The Diwali sale's data: one system of record, three derived stores"
+    alt: >-
+      The SangamOne app calls the commerce API, which writes orders, payments and the catalogue to PostgreSQL 19, the
+      system of record, at up to 3,000 orders a second, and keeps carts and sessions in Valkey. PostgreSQL's change
+      stream feeds OpenSearch for product search and an analytics store for the live sale dashboard; both can be rebuilt
+      from the record.
+    caption: "Start with two databases, not six: PostgreSQL holds the truth, Valkey holds what can be lost, and search and analytics are rebuilt from the change stream."
+    nodes:
+      - { id: app, type: client, label: "App", at: [0, 1] }
+      - { id: api, type: service, label: "Commerce API", sub: "orders, carts", at: [1, 1] }
+      - { id: pg, type: db, label: "PostgreSQL", sub: "the record", badge: "truth", at: [2, 0] }
+      - { id: valkey, type: cache, label: "Valkey", sub: "carts, sessions", at: [2, 2] }
+      - { id: cdc, type: log, label: "Changes", sub: "CDC, Kafka", at: [3, 0] }
+      - { id: search, type: search, label: "OpenSearch", sub: "search", at: [4, 0] }
+      - { id: olap, type: db, label: "Analytics", sub: "per minute", at: [4, 1] }
+    edges:
+      - { from: app, to: api }
+      - { from: api, to: pg, label: "3,000/s", tone: accent }
+      - { from: api, to: valkey, label: "50,000/s" }
+      - { from: pg, to: cdc, kind: event, label: "changes" }
+      - { from: cdc, to: search, kind: event }
+      - { from: cdc, to: olap, kind: event }
+  - id: m04-l1-one-node
+    kind: bars
+    title: "One PostgreSQL node against the Diwali sale's peak"
+    alt: >-
+      A logarithmic bar chart. One PostgreSQL 19 instance on the course's 8-vCPU build machine served about 147,000
+      primary-key reads a second in the worked example, and lesson 2.9 measured about 21,600 durable commits a second
+      with group commit. The Diwali forecast needs about 3,000 payments a second and 30,000 order reads a second.
+    caption: "Measured on one build machine (data in memory; commits on a cloud volume). Forecast bars are the sale's peak; one node has headroom for both."
+    scale: log
+    unit: "per second"
+    bars:
+      - { label: "Primary-key reads, measured", value: 146730, display: "≈ 147,000", tone: ok }
+      - { label: "Order reads, forecast peak", value: 30000, display: "30,000" }
+      - { label: "Durable commits, measured (2.9)", value: 21600, display: "≈ 21,600", tone: ok }
+      - { label: "Payments, forecast peak", value: 3000, display: "3,000", tone: accent }
+
+example:
+  intro: |
+    Three tabs. `order_models.sql` loads 200,000 Diwali-sale orders into PostgreSQL 19 twice, as normalised tables (`orders`, `order_items`, `products`) and as one `jsonb` document per order, then measures the reads each model makes cheap and the write each makes expensive. The console tab tests the "SQL does not scale" claim with `pgbench`, which ships with PostgreSQL: it loads 2 million accounts and runs primary-key lookups from 16 clients for 10 seconds. The CQL tab shows how SangamChat's messages would be modelled in Cassandra, query first.
+  tabs:
+    - id: models
+      label: "Normalised and document (PostgreSQL 19)"
+      lang: sql
+      source: examples/m04/l1/order-models/order_models.sql
+      run: { cmd: "psql -X -q -f order_models.sql", needs: [postgres], compare: digits, timeout: 180 }
+      note: |
+        With the course's Compose file: `docker compose exec -T postgres psql -U sangam -X -q < order_models.sql`. The data is generated with fixed arithmetic and a fixed seed, so row counts and page counts repeat on every run.
+    - id: myth
+      label: "One node's read rate (pgbench)"
+      lang: console
+      commands:
+        - cmd: "nproc"
+        - cmd: "pgbench -i -q -s 20"
+        - cmd: "pgbench -n -S -M prepared -c 16 -j 4 -T 10"
+      run: { needs: [postgres], compare: none, timeout: 180 }
+      note: |
+        `-i -s 20` creates 2 million rows in `pgbench_accounts`; `-S` runs one primary-key `SELECT` per transaction, `-M prepared` uses prepared statements as JDBC does, `-c 16 -j 4` is 16 client connections on 4 threads. The client runs on the same machine and takes CPU too, so the server alone could do more. With Compose: `docker compose exec postgres pgbench -U sangam …`. Results depend on the machine, so only the exit codes are compared.
+    - id: chat
+      label: "SangamChat messages (Cassandra CQL)"
+      lang: sql
+      code: |
+        -- One partition per conversation per day keeps partitions bounded. Inside a partition, rows are
+        -- sorted newest first, so "the latest 50 messages" is one sequential read on one set of replicas.
+        CREATE KEYSPACE chat
+          WITH replication = {'class': 'NetworkTopologyStrategy', 'mumbai': 3, 'hyderabad': 3};
+
+        CREATE TABLE chat.messages_by_conversation (
+          conversation_id text,
+          day             date,
+          message_id      timeuuid,
+          sender_id       text,
+          body            text,
+          PRIMARY KEY ((conversation_id, day), message_id)
+        ) WITH CLUSTERING ORDER BY (message_id DESC)
+          AND compaction = {'class': 'TimeWindowCompactionStrategy',
+                            'compaction_window_unit': 'DAYS', 'compaction_window_size': 1}
+          AND default_time_to_live = 31536000;   -- 365 days; expired daily files are dropped whole
+
+        -- Write: an append. No read before the write and no lock.
+        INSERT INTO chat.messages_by_conversation (conversation_id, day, message_id, sender_id, body)
+        VALUES ('c_kavya_farhan', '2027-10-28', now(), 'u_kavya', 'The Diwali sale opens at 8 pm');
+
+        -- Read: the newest 50 messages of today's partition for one conversation.
+        SELECT sender_id, body, to_timestamp(message_id) AS sent_at
+        FROM chat.messages_by_conversation
+        WHERE conversation_id = 'c_kavya_farhan' AND day = '2027-10-28'
+        LIMIT 50;
+      status: illustrative
+      note: |
+        Not run: Cassandra is not part of the course's sandbox or Compose file. The statements follow the CQL reference for Cassandra 5.0 (`PRIMARY KEY ((a, b), c)`, `CLUSTERING ORDER BY`, the time-window compaction options and `to_timestamp`). The data-centre names `mumbai` and `hyderabad` are whatever the cluster's snitch reports.
+  after: |
+    In the SQL run, compare the two AP1 plans. The normalised read is three index scans joined by nested loops: 4 pages for the order, 8 for its five lines and 12 for five product lookups, 24 in all. The document read is one index scan of 4 pages. Neither is slow at this size, but the gap grows with every extra join and turns into network round trips when the tables live on different shards. The GIN index finds the 16,000 orders that contain the diya set in 9 index pages; counting them still visits the 8,427 table pages that hold them. The last two queries are the bill for embedding: one row for the normalised rename, 16,000 rewritten documents for the embedded one.
+
+    In the pgbench run, the last line is the number to quote: about 147,000 single-row lookups a second, an average latency of about 0.1 ms, from one PostgreSQL server on 8 vCPUs with the data in memory. That is a ceiling for the simplest query, not a promise for real ones, but it shows the order of magnitude: most products never need more reads than one well-indexed primary and a few replicas can serve.
+
+    The CQL tab has no output. Read it for the modelling: the partition key `(conversation_id, day)` decides which nodes hold a message and keeps partitions from growing forever, the clustering column `message_id DESC` gives the order inside a partition, and the table exists for one query.
+
+tryit:
+  - id: t1
+    type: estimate
+    q: "SangamPay assumes a 10% share of UPI's November 2026 volume: about 2,471.5 million payments a month, each stored as a 2 KB record (payment, ledger legs and status history), with the estimator's defaults of 30% index overhead and three copies. Estimate the ledger's storage at the end of year one."
+    inputs: { writesPerMonth: 2471500000, readsPerWrite: 3, writeSize: 2000 }
+    ask: storageYear1
+    why: |
+      About 82.4 million payments a day × 365 × 2,000 bytes = 60 TB of raw records a year; × 1.3 for indexes = 78 TB per copy; × 3 copies ≈ 235 TB. The write rate (about 950 a second on average, 2,860 at a threefold peak) fits one primary; the 78 TB per copy a year does not sit comfortably on one node, so the ledger stays relational but is partitioned by month and later sharded by account (lesson 4.6). That is the number that drives the design.
+  - id: t2
+    type: match
+    q: "Match each SangamOne access pattern to the data model that serves it best."
+    pairs:
+      - left: "A payment's debit and credit legs that must commit together"
+        right: "Relational"
+        why: "Multi-row transactions, constraints and unique keys are exactly what a relational database guarantees."
+      - left: "A conversation's latest 50 messages, 200,000 writes a second"
+        right: "Wide-column"
+        why: "Append-only, read by one partition key in time order, at a write rate far beyond one primary."
+      - left: "A cart read on every page view, under a millisecond"
+        right: "Key-value in memory"
+        why: "One key, one value, sub-millisecond, and losing a cart in a rare failover is acceptable."
+      - left: "Search for \"brass diya\" with typo tolerance"
+        right: "Search engine"
+        why: "An inverted index with analysers and ranking, fed from the catalogue as a derived store."
+      - left: "Accounts within three hops of a flagged device"
+        right: "Graph"
+        why: "Traversals of several hops are what graph stores keep fast as the graph grows."
+      - left: "Orders per minute on the live sale dashboard"
+        right: "Time series"
+        why: "Time-stamped points appended and rolled up over windows, expired by age."
+    why: |
+      Each model makes a different question cheap. The relational record stays the truth; the others are chosen per access pattern, and most of them are derived from the record.
+  - id: t3
+    type: single
+    task: predict
+    q: "Before you run order_models.sql: the product `DIYA-12` appears on 16,000 of the 600,000 order lines, never twice in one order. When it is renamed, how many rows must change in the document model, where every order embeds its products' names?"
+    options:
+      - text: "16,000: one per order that contains it"
+        correct: true
+        why: "Every order document holding a copy of the name must be rewritten; the recorded run rewrote 16,000."
+      - text: "One, the product row"
+        why: "That is the normalised model, where the name is stored once and joined at read time."
+      - text: "All 200,000 orders"
+        why: "Only documents that embed this product need the new name."
+      - text: "None, because jsonb stores a reference to the product"
+        why: "A jsonb value is a copy, not a reference; PostgreSQL does not update it when the product row changes."
+  - id: t4
+    type: open
+    q: |
+      An interviewer asks: "SQL or NoSQL for a payments ledger, and for a chat message store?" Answer for SangamPay's ledger (about 2,860 payments a second at peak, 78 TB a year per copy) and SangamChat's messages (about 208,000 writes a second at the evening peak). For each, name the model, the key design, the consistency you need and the one number that decided it.
+    model: |
+      **Ledger: relational (PostgreSQL).** Each payment writes a debit and a credit leg that must commit together or not at all; unique constraints on `(client_id, idempotency_key)` and on the payment id stop double entries; finance and reconciliation ask ad hoc questions, so joins and SQL matter. Consistency: serialisable or carefully locked updates on the primary, synchronous commit on, a synchronous standby for durability (lesson 4.5). At about 2,860 payments a second one primary with group commit copes (lesson 2.9 measured about 21,600 commits a second). The number that shapes it is 78 TB a year per copy: partition the tables by month, archive old partitions, and shard by account when one primary is no longer enough, or move to a distributed SQL database that keeps transactions.
+
+      **Chat messages: wide-column (Cassandra or ScyllaDB).** The workload is about 208,000 appends a second at the evening peak, far beyond one primary's WAL, and every read is "the latest messages of one conversation". Partition key `(conversation_id, day)` so partitions stay bounded, clustering column `message_id` (a timeuuid) descending, replication factor 3 with `LOCAL_QUORUM` writes and reads, a TTL with time-window compaction for retention. No joins and no multi-partition transactions are needed. The number that decided it is the write rate; the 2.6 PB a year (three copies) seals it.
+
+      **What the interviewer listens for.** The access pattern and a number before the product name, the guarantee each workload needs, and an honest note of what is given up: the ledger gives up easy horizontal scaling, the chat store gives up joins and ad hoc queries.
+    checklist:
+      - "Chooses relational for the ledger because of multi-row transactions and constraints"
+      - "Uses unique keys or constraints to prevent double entries"
+      - "Chooses a wide-column store for chat because of the write rate and the single access path"
+      - "Designs a bounded partition key and a time-ordered clustering column"
+      - "States the consistency level and the number that decided each choice"
+
+mistakes:
+  - mistake: "Choosing the database before writing the access patterns"
+    fix: |
+      The product name comes last. Write each access pattern with its peak rate, latency target and consistency need; the store follows from the strictest and the hottest of them, and the estimate (size and growth) decides between one node and a partitioned system.
+  - mistake: "Picking a NoSQL store \"for scale\" at a few thousand writes a second"
+    fix: |
+      One PostgreSQL primary handles SangamPay's 3,000 payments a second with headroom. Moving to a store without joins or multi-row transactions at that size gives up correctness tools for capacity you do not need yet. Revisit the choice when a measured limit (write rate, terabytes per node, geography) approaches.
+  - mistake: "Embedding unbounded or shared data in documents"
+    fix: |
+      Putting every order inside the merchant's document makes one document grow forever (16 MiB is MongoDB's hard limit) and turns it into a hot spot that every order rewrites. Embed what is bounded and read with its parent; reference what grows or is shared.
+  - mistake: "Treating every copied value as duplication"
+    fix: |
+      The price and address on an order are snapshots: facts about the order that must not change with the catalogue or the profile. Copy them on purpose. Denormalised copies of current facts (a product name for display, a follower count) are the ones that must be kept in step.
+  - mistake: "Using a cache or a search index as the system of record"
+    fix: |
+      Valkey replicates asynchronously, so a failover can lose writes it already acknowledged, and search indexes are eventually consistent by design. Keep the truth in a durable transactional store and make every derived store rebuildable from it.
+  - mistake: "Modelling Cassandra or DynamoDB tables like relational ones"
+    fix: |
+      These stores answer queries by partition key, so a normalised schema needs joins they do not have, and a badly chosen partition key concentrates load: one DynamoDB partition serves at most 3,000 read units and 1,000 write units a second. Design one table (or one key layout) per query, and bound partitions with a time bucket.
+
+production: |
+  **Every database is an operations commitment.** Each store needs backups that are tested by restoring, upgrades, monitoring, on-call knowledge and security review. Start with PostgreSQL for the record and Valkey for what may be lost, and add a store when a measured access pattern needs it. Restore time grows with node size: 10 TB at 500 MB/s is about 5.5 hours, one more reason to partition early.
+
+  **Residency and regulation.** RBI's rule for where payment system data may be stored is short: {{fact:rule-rbi-payment-data-local}}. SangamOne's policy keeps Lena's EU personal data in the Frankfurt region (lesson 6.8 covers the GDPR's rules on transfers). Choose stores that can pin data to a region (per-region PostgreSQL clusters, Cassandra's per-data-centre replication, region-scoped DynamoDB tables) and keep derived copies, such as search indexes and caches, inside the same boundary.
+
+  **Schema change.** Relational schemas change with expand-and-contract migrations: add the new column, write both, backfill, switch reads, drop the old one. Document stores move the same work into the application: give documents a schema version field and validate them (MongoDB schema validation, PostgreSQL `CHECK` constraints on `jsonb`).
+
+  **Cost.** Managed services trade money for operations. Compare servers at {{fact:price-server-month}} for each machine, plus the people to run them, with request-priced services at your forecast peak, including replicas, backups, indexes and cross-region traffic, which often exceed the base price.
+
+deeper: |
+  ### Normal forms in one paragraph
+
+  First normal form: one value per cell, no repeating groups. Second: no column depends on only part of a composite key. Third: no column depends on another non-key column (a pin code's city belongs in a pin-code table). Boyce–Codd normal form tightens the third for overlapping candidate keys. Most OLTP schemas aim for third normal form and then denormalise deliberately.
+
+  ### DynamoDB single-table design
+
+  DynamoDB works best when items that are read together share a partition key: `PK = USER#u_kavya` with `SK = PROFILE` for the profile and `SK = ORDER#2027-10-28T20:15#SGM-ORD-2027-000042` for each order, so one `Query` returns the profile and the latest orders sorted by the sort key. Global secondary indexes with overloaded attributes (`GSI1PK = MERCHANT#m_sangam_cafe`) serve the next access pattern; they are updated asynchronously, "within a fraction of a second, under normal conditions" in AWS's words.
+
+  ### Multi-model PostgreSQL
+
+  Before adding a database, check whether an extension covers the pattern: `jsonb` with GIN for documents, PostGIS for geography (lesson 6.4), pgvector for embeddings (lesson 7.7), full-text search with `tsvector` for modest search needs, TimescaleDB for time series, and recursive common table expressions for graphs. One store means one backup, one failover plan and transactions across all of it; the price is that one primary's limits apply to everything.
+
+  ### Event sourcing
+
+  Some systems make an append-only log of events the system of record and derive every table from it; a ledger is the classic case (lesson 8.4). It gives a full history and lets you rebuild read models, at the cost of more moving parts and harder ad hoc queries on current state.
+
+interview:
+  answer: |
+    For the ledger I'd use a relational database like PostgreSQL. Every payment writes debit and credit legs that must commit together, unique constraints stop double entries, and finance asks ad hoc questions. At SangamPay's peak of about 3,000 payments a second one primary with group commit copes; the 78 terabytes a year per copy is what pushes me to partition by month and later shard by account. For chat I'd use a wide-column store like Cassandra: about 200,000 appends a second, always read as one conversation's latest messages, no joins. Partition by conversation and day, cluster by message id newest first.
+  followups:
+    - q: "Isn't SQL hard to scale?"
+      a: |
+        Less than people think. One PostgreSQL node did about 147,000 primary-key reads a second on an 8-vCPU machine in my test, and group commit gives tens of thousands of durable writes a second. When one primary isn't enough, there are read replicas, time partitioning, sharding with Citus or Vitess, or distributed SQL. NoSQL stores scale out by restricting you to the partition key, without joins or cross-partition transactions. That's the real trade.
+    - q: "When would you denormalise?"
+      a: |
+        When a measured hot read needs a join that's too slow or would cross shards. I keep the normalised system of record and build the denormalised copy in the same transaction, as a materialised view, or from change data capture, and I accept bounded staleness for it. I don't denormalise money, and I keep snapshots like the price paid on the order because they're facts, not copies.
+
+recall:
+  line: "Access patterns first; one transactional system of record plus rebuildable derived stores; normalise the record, denormalise read models on measured need; one SQL node goes far, and relational scales out by sharding or distributed SQL while NoSQL scales by restricting queries to the key."
+  cards:
+    - front: "SQL or NoSQL for a payments ledger, and why?"
+      back: "Relational: debit and credit legs commit together, constraints and unique keys stop double entries, and ad hoc queries matter. Partition by time and shard by account as it grows."
+    - front: "Embed or reference in a document model?"
+      back: "Embed what is bounded and read with its parent (an order's lines); reference what is shared or grows without limit (a merchant's orders). MongoDB documents max out at 16 MiB."
+    - front: "Why is \"SQL does not scale\" a myth?"
+      back: "It confuses the model with one machine. One PostgreSQL node served about 147,000 key reads a second; relational systems scale out with replicas, sharding or distributed SQL. NoSQL scales by giving up joins and cross-partition transactions."
+    - front: "What is a snapshot in data modelling?"
+      back: "A copied value that records a fact at a moment, such as the price paid on an order line. It must not change with the source, so it is not denormalisation."
+
+quick:
+  - id: q1
+    type: single
+    q: "Which pairing of access pattern and store is the weakest choice?"
+    options:
+      - text: "Valkey as the only store of SangamPay's payments"
+        correct: true
+        why: "Valkey replicates asynchronously, so a failover can lose acknowledged writes; payments need a durable, transactional system of record."
+      - text: "PostgreSQL for orders and payments"
+        why: "A good fit: transactions, constraints and ad hoc queries, with plenty of single-node headroom at 3,000 writes a second."
+      - text: "Cassandra for chat messages partitioned by conversation and day"
+        why: "A good fit: append-only writes at high rates, read by one partition in time order."
+      - text: "OpenSearch for product search, fed from the catalogue"
+        why: "A good fit, as long as it stays a derived store that can be rebuilt from the catalogue."
+  - id: q2
+    type: number
+    q: "What is the maximum size of one item in DynamoDB, in KB?"
+    answer: 400
+    tolerance: { abs: 0 }
+    unit: "KB"
+    why: |
+      400 KB, counting attribute names as well as values. Larger objects go to object storage with a pointer in the item. MongoDB's limit for a document is 16 MiB.
+  - id: q3
+    type: multi
+    q: "Which statements about normalisation and denormalisation are true?"
+    options:
+      - text: "In a normalised schema, renaming a product changes one row"
+        correct: true
+        why: "The name is stored once and joined at read time; the worked example changed 1 row."
+      - text: "Denormalised copies must be updated on every change to their source, or they drift"
+        correct: true
+        why: "That is the cost of cheaper reads: 16,000 rewritten documents for one rename in the example."
+      - text: "The price on an order line should be updated when the catalogue price changes"
+        why: "It is a snapshot of what the customer paid, a fact about the order, and must not change."
+      - text: "Documents always take much less space than normalised tables"
+        why: "They repeat field names in every document; the example stored about the same, 110 MB against 106 MB."
+
+references:
+  - { title: "PostgreSQL 19 documentation: JSON Types", url: "https://www.postgresql.org/docs/19/datatype-json.html", publisher: "PostgreSQL Global Development Group" }
+  - { title: "Apache Cassandra documentation: Data Modeling", url: "https://cassandra.apache.org/doc/latest/cassandra/developing/data-modeling/index.html", publisher: "Apache Software Foundation" }
+  - { title: "Amazon DynamoDB Developer Guide: Best practices for designing and using partition keys", url: "https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/bp-partition-key-design.html", publisher: "Amazon Web Services" }

@@ -1,0 +1,347 @@
+id: m04-l2
+num: "4.2"
+kind: concept
+title: "Storage engines: B-trees and LSM-trees"
+minutes: 60
+label: Core
+prereqs: [m02-l9, m04-l1]
+topics: [databases, storage-engines, durability]
+notesPrompt: "For one database you use, write its storage engine and page or file size, what one updated row costs on disk, and which of read, write or space amplification your busiest table pays most."
+
+simple: |
+  Under every database sits a storage engine: the code that lays keys and values out on disk and finds them again. A B-tree keeps keys sorted in fixed-size pages and changes those pages in place, so reads are quick and predictable. An LSM-tree collects writes in memory, writes them out as sorted files it never changes, and merges those files in the background, so writes are cheap. Each pays somewhere else: B-trees in scattered page writes, LSM-trees in extra reads and background merging.
+
+analogy:
+  text: |
+    A kirana shop in Pune keeps a khata, a credit book sorted by customer name with several customers to a page. When Kavya buys on credit, the shopkeeper opens her page and rewrites her balance; when a page fills, he tapes in a new one and moves half the names across (a B-tree). In the Diwali rush he cannot flip pages for every sale, so his assistant drops a slip per sale in a box, sorts the day's slips by name at closing time and ties them into a bundle; on Sunday they merge the week's bundles into one, keeping only each customer's latest total (an LSM-tree with compaction). To answer "what does Kavya owe?" they check the box, then the bundles newest first, skipping any bundle whose cover list of names does not include her (a Bloom filter).
+  limit: |
+    The Sunday merge in the shop happens when the counter is closed, while a database compacts during business hours on the same disks and CPUs that serve customers, which is where LSM latency spikes come from.
+
+how: |
+  ### What an engine must do, and the three costs
+
+  A storage engine answers four requests: read one key, scan a range of keys in order, write or delete a key, and come back intact after a crash. Lesson 2.9 showed the last one: every engine appends changes to a write-ahead log (WAL) and forces it before it acknowledges a commit. The engines differ in where the data lives after that, and you compare them with three ratios:
+
+  | Cost | Definition | Why you care |
+  |---|---|---|
+  | **Read amplification** | pages or files read per lookup | latency, IOPS |
+  | **Write amplification** | bytes written to the device ÷ bytes the application wrote (lesson 2.9) | disk throughput, cloud I/O bills, SSD wear |
+  | **Space amplification** | bytes on disk ÷ bytes of live data | disk size and cost |
+
+  No engine minimises all three at once; this is known as the RUM conjecture (read, update, memory). B-trees spend writes to keep reads cheap; LSM-trees spend reads and space to keep writes cheap, then buy reads back with compaction and Bloom filters.
+
+  ### B-trees: pages, splits and the WAL
+
+  A B-tree (strictly a B+tree) stores sorted keys in fixed-size **pages**: 8 KB in PostgreSQL and 16 KB in MySQL's InnoDB. Leaf pages hold the keys and either the row or a pointer to it; internal pages hold separator keys and child page numbers; leaves are linked so a range scan walks sideways. An 8 KB page holds a few hundred `bigint` keys, so the tree is shallow: in the worked example a million order ids fill 2,733 leaf pages under 11 internal pages and one root, three levels in all. A billion keys need four. A point lookup touches one page per level plus the table page (`Buffers: shared hit=4` in the example's plan), and because the upper levels are small enough to stay in memory, only the leaf and the table page are likely to need a disk read.
+
+  An insert descends to the right leaf and adds the key if there is room. If the leaf is full it **splits**: a new page is allocated, about half the keys move to it, and a separator for the new page is added to the parent, which can split in turn. When the root splits, the tree gains a level.
+
+  {{diagram:m04-l2-btree-split}}
+
+  Where the keys arrive decides how full the pages end up. PostgreSQL treats the rightmost leaf specially: when the new key is the largest so far, it leaves the old page 90% full (the B-tree default `fillfactor`) and starts a fresh one, so increasing keys such as a sequence or a UUIDv7 give tightly packed pages. Random keys split pages everywhere, and a page that split once fills slowly again, so the average leaf ends up about two-thirds full (theory: ln 2 ≈ 69%). The example measured 65.6% and 37% more pages (29 MB against 21 MB) for the same million keys.
+
+  Every page change goes to the WAL first, and the first change to a page after a checkpoint logs the **whole 8 KB page** (`full_page_writes`, which protects against torn pages, lesson 2.9). Ten thousand inserts at the right edge of the index dirtied 84 pages and wrote 1.3 MB of WAL; ten thousand inserts scattered through the randomly built index dirtied 3,565 pages and wrote 20.7 MB, 16 times more. Replicas and backups pay that again.
+
+  B-trees update in place, so the device sees random page writes. Change one 100-byte row and the engine eventually writes its 8 KB page: up to 80 bytes written per byte changed when updates are scattered, much less when many changes land on the same hot pages between checkpoints. PostgreSQL also writes a new row version for each update (its MVCC, lesson 4.4) and cleans old versions up with `VACUUM`; InnoDB updates in place and keeps old versions in undo logs.
+
+  ### LSM-trees: memtables, SSTables and compaction
+
+  A log-structured merge-tree (LSM-tree) never updates in place. A write is appended to the WAL and inserted into the **memtable**, a sorted structure in memory (a skip list in RocksDB, 64 MB by default). When the memtable is full it is frozen and written out sequentially as an **SSTable** (sorted string table): sorted data blocks of a few KB, an index of the blocks, a Bloom filter and a footer. SSTables are immutable. An update is just a newer version of the key in a newer file; a delete writes a **tombstone**, a marker that hides older versions until compaction removes both.
+
+  A read checks the memtable, then the SSTables from newest to oldest, and stops at the first version it finds. With many files that is a lot of searching, so the engine keeps merging files in the background: **compaction** reads several sorted runs, merges them like the merge step of merge sort, keeps the newest version of each key, drops shadowed versions and expired tombstones, and writes new files.
+
+  {{diagram:m04-l2-lsm-paths}}
+
+  ### Size-tiered and levelled compaction
+
+  **Size-tiered** compaction (Cassandra's default `SizeTieredCompactionStrategy`, called universal compaction in RocksDB) waits until there are four runs of similar size (`min_threshold` 4) and merges them into one run about four times larger. Each byte is rewritten roughly once per tier, so write amplification stays low, but there are always several overlapping runs to search, old versions survive until the big runs merge, and the largest merge needs free disk space equal to its inputs.
+
+  **Levelled** compaction (RocksDB's default, Cassandra's `LeveledCompactionStrategy`) keeps level 0 for fresh flushes and makes every level below it a single sorted run split into non-overlapping files, each level 10 times larger than the one above (RocksDB: a base level of up to 256 MB, `max_bytes_for_level_base`, and `max_bytes_for_level_multiplier` 10; Cassandra LCS: 160 MB files, fanout 10). Compaction merges a slice of one level into the overlapping files of the next. A read looks at no more than one file per level, and old versions disappear quickly, but a byte is rewritten up to about ten times per level; RocksDB's documentation calls the usual write amplification of levelled compaction "often larger than 10".
+
+  The worked example runs the same 4 million writes (each of a million order ids updated about four times) through a toy LSM with each policy:
+
+  {{diagram:m04-l2-amplification}}
+
+  | Policy | Write amp | Space amp | Runs searched for a missing key, no Bloom filter | With Bloom filters | Fits |
+  |---|---|---|---|---|---|
+  | No compaction | 1.00 | 4.05 | 398 | 3.25 | nothing real: reads degrade without limit |
+  | Size-tiered | 3.80 | 2.05 | 8 | 0.07 | write-heavy ingest with spare disk |
+  | Levelled | 7.11 | 1.06 | 4 | 0.03 | read-heavy or update-heavy data, tight disks |
+
+  Two more policies exist for data that expires. **Time-window** compaction (Cassandra's `TimeWindowCompactionStrategy`, "designed for TTL'ed, mostly immutable time-series data") only merges files from the same window, one day by default; when everything in a window's file has expired, the whole file is dropped without being rewritten. RocksDB's **FIFO** style simply deletes the oldest file. Cassandra 5.0's `UnifiedCompactionStrategy` can be tuned to behave like either size-tiered or levelled.
+
+  ### Bloom filters
+
+  A **Bloom filter** is a bit array of m bits plus k hash functions. Adding a key sets k bits; checking a key reads those k bits. If any is 0 the key is certainly not in the file; if all are 1 it probably is. With n keys the false-positive rate is about (1 − e^(−kn/m))^k, lowest when k = (m/n) × ln 2. At 10 bits per key that gives k = 7 and a rate of 0.82%, which is why RocksDB's documentation pairs "9.9 bits per key" with a 1% false-positive rate.
+
+  The arithmetic interviewers like: a node with 5 billion keys at 10 bits per key needs 6.25 GB of Bloom filters, and they must stay in memory to be useful. In return, a lookup for a missing key in the example's levelled tree searched 0.03 files instead of 4. Bloom filters answer membership only, so they do nothing for range scans (prefix Bloom filters help scans over one prefix). Lesson 3.5 used the same structure in front of a cache.
+
+  ### Which engines use which
+
+  | Structure | Engines |
+  |---|---|
+  | B-tree | PostgreSQL (rows in a heap, every index a B-tree, 8 KB pages); MySQL InnoDB (rows stored inside the primary-key B+tree, 16 KB pages); MongoDB's WiredTiger (B-trees with a journal and a checkpoint every 60 seconds); SQLite, SQL Server, Oracle |
+  | LSM-tree | RocksDB (levelled by default; the engine under YugabyteDB's DocDB and many others), Pebble in CockroachDB, Cassandra, ScyllaDB, HBase, LevelDB |
+  | LSM-like | search engines built on Lucene, such as OpenSearch and Elasticsearch (immutable segments merged in the background); Prometheus's time-series database (an in-memory head block protected by a WAL, then two-hour blocks compacted into larger ones) |
+
+  ### Why logs and time series prefer LSM-trees
+
+  Time series and event logs are written far more than they are read, almost always append new keys, read mostly the recent past and delete by age. SangamRide's driver locations arrive at 500,000 writes a second and SangamAds' clicks at a million a second at peak (the `ride-locations` and `ad-clicks` presets). An LSM-tree turns that stream into large sequential writes, keeps the newest data in memory where most reads want it, compresses immutable sorted files well (Prometheus averages one to two bytes per sample), and deletes expired data by dropping whole files instead of deleting rows one at a time.
+
+  A B-tree can serve time series too. Time-ordered keys append at the right edge, which the example showed packs pages 90% full, and partitioning a table by day turns retention into dropping a partition; extensions such as TimescaleDB do this on PostgreSQL. B-trees struggle when every event also updates several secondary indexes with random keys, which scatters page writes as the example showed, and when old rows are deleted row by row.
+
+  > [!INTERVIEW]
+  > For "B-tree or LSM-tree for a write-heavy time series?", answer with the access pattern and the three amplifications, not a product name: appends and recent-range reads favour an LSM-tree with time-window compaction; point reads and updates on a working set that fits in memory favour a B-tree; then name the price you accept.
+
+diagrams:
+  - id: m04-l2-btree-split
+    kind: tree
+    title: "A leaf split: inserting 65 into a full page"
+    alt: >-
+      A B-tree root page with the separators 40, 60 and 80 points to four leaf pages: 10 20 30; 40 50; 60 65 70;
+      and 80 90. The leaf that held 40 50 60 70 was full, so inserting 65 split it in two: 40 and 50 stayed, 60, 65
+      and 70 moved to a new page, and the separator 60 was added to the root.
+    caption: "Simplified to four keys a page; a real 8 KB page holds a few hundred. Random keys cause splits all over the tree; increasing keys split only the rightmost leaf."
+    root:
+      label: "Root page"
+      sub: "separators 40 · 60 · 80"
+      children:
+        - { label: "Leaf 1", sub: "10 20 30" }
+        - { label: "Leaf 2", sub: "40 50 (was full)", tone: warn }
+        - { label: "Leaf 3 (new)", sub: "60 65 70", tone: accent }
+        - { label: "Leaf 4", sub: "80 90" }
+  - id: m04-l2-lsm-paths
+    kind: stack
+    title: "Where an LSM-tree keeps data, newest at the top"
+    alt: >-
+      Five layers from top to bottom: the memtable in memory, where every write lands after the WAL; an immutable
+      memtable being flushed; level 0 with overlapping SSTables from recent flushes; level 1, one sorted run of up to
+      256 MB; and level 2 and below, each ten times larger. A flush moves the memtable to level 0, compaction merges
+      level 0 into level 1 and each level into the next, and a read searches from the top down until it finds the key.
+    caption: "Simplified to RocksDB's default levelled layout. A read stops at the first version it finds; Bloom filters let it skip files that cannot hold the key."
+    layers:
+      - { label: "Memtable (memory, sorted)", sub: "every write, after the WAL append", tone: accent }
+      - { label: "Immutable memtable", sub: "being flushed to disk" }
+      - { label: "Level 0: overlapping SSTables", sub: "up to 4 recent flushes" }
+      - { label: "Level 1: one sorted run", sub: "up to 256 MB, non-overlapping files" }
+      - { label: "Level 2 and below", sub: "each 10 times the level above", tone: muted }
+    side:
+      - { from: 0, to: 2, label: "flush" }
+      - { from: 2, to: 4, label: "compaction", tone: accent }
+  - id: m04-l2-amplification
+    kind: bars
+    title: "Write and space amplification in the toy LSM (recorded run)"
+    alt: >-
+      Grouped bars from the worked example's recorded run of 4 million writes to a million keys. Without
+      compaction, write amplification is 1.00 and space amplification 4.05. Size-tiered compaction gives 3.80 and
+      2.05. Levelled compaction gives 7.11 and 1.06: it writes the most and stores the least.
+    caption: "From ToyLsm.java. A real engine adds one more write for the WAL, and more levels raise levelled write amplification further."
+    scale: linear
+    unit: "×"
+    series: ["write amplification", "space amplification"]
+    bars:
+      - { label: "No compaction", values: [1.00, 4.05], display: "1.00 / 4.05" }
+      - { label: "Size-tiered", values: [3.80, 2.05], display: "3.80 / 2.05" }
+      - { label: "Levelled", values: [7.11, 1.06], display: "7.11 / 1.06" }
+
+example:
+  intro: |
+    Two runs. `ToyLsm.java` is a small LSM-tree in plain Java: a `TreeMap` memtable of 10,000 entries, immutable sorted runs with a 10-bit-per-key Bloom filter each, and three compaction policies. It writes 4 million order-status updates (a million order ids, each written about four times) and counts every entry written to "disk", then measures how many runs a lookup has to search. `btree_splits.sql` asks PostgreSQL 19 what page splits do: the same million keys go into one table in key order and into another in random order, then `pgstatindex` (from the `pgstattuple` extension) reports the levels, pages and fill of each index, and `EXPLAIN (ANALYZE, WAL)` counts the WAL that new inserts write after a checkpoint.
+  tabs:
+    - id: lsm
+      label: "Toy LSM-tree (Java 25)"
+      lang: java
+      source: examples/m04/l2/toy-lsm/ToyLsm.java
+      run: { cmd: "java ToyLsm.java", compare: exact, timeout: 180 }
+      note: |
+        Seeded, so the output is the same on every machine; it takes about 10 seconds and a few hundred MB of heap. Entries stand in for bytes: every entry counts as the same size.
+    - id: btree
+      label: "B-tree splits (PostgreSQL 19)"
+      lang: sql
+      source: examples/m04/l2/btree-splits/btree_splits.sql
+      run: { cmd: "psql -X -q -f btree_splits.sql", needs: [postgres], compare: digits, timeout: 180 }
+      note: |
+        With the course's Compose file: `docker compose exec -T postgres psql -U sangam -X -q < btree_splits.sql`. `pgstattuple` ships with PostgreSQL; creating it needs a superuser, which the course's `sangam` user is.
+  after: |
+    In the Java run, read across each row. Without compaction nothing is rewritten (write amplification 1.00, slightly below 1 for keys updated twice while still in the memtable), but four versions of most keys stay on disk (space 4.05) and a lookup for a missing key must search all 398 runs; Bloom filters cut that to 3.25, about 398 × 0.82%. Size-tiered compaction writes each entry about four times in all (3.80, the flush included) and still keeps old versions in its biggest runs: the shape line shows a 923,308-entry run in tier 4 overlapping two 474,000-entry runs in tier 3. Levelled compaction writes each entry about seven times (7.11) but keeps one copy of almost every key: level 3 holds 980,554 of the 981,668 live keys, so space amplification is 1.06. With Bloom filters, both compacting policies answer a lookup with about one run searched.
+
+    In the SQL run, section 1 shows the cost of random insertion order: 37% more leaf pages, 65.6% fill instead of 90%, and more WAL even for the initial load. Section 2 is the shape of a B-tree lookup: four pages, one per level plus the table page. Section 3 is the one to remember: after a checkpoint, 10,000 inserts at the right edge wrote 3 full-page images and 1.3 MB of WAL, while 10,000 inserts scattered through the index wrote about 3,450 full-page images and 20.7 MB. Section 4 shows that a rebuild (`REINDEX`) packs the pages back to 90%, which is a one-off repair, not a fix for the insertion pattern.
+
+tryit:
+  - id: t1
+    type: single
+    task: predict
+    q: "Before you run btree_splits.sql: one million keys are inserted into a B-tree in random order. Roughly how full will the leaf pages be at the end?"
+    options:
+      - text: "About two-thirds full"
+        correct: true
+        why: "Random keys split pages all over the tree, and each half-empty page fills slowly again; the average settles near ln 2, about 69%. The recorded run measured 65.6%."
+      - text: "About 90% full, the fillfactor"
+        why: "That is what increasing keys give, because PostgreSQL fills the rightmost page to the fillfactor before starting a new one. Random keys never benefit from that rule."
+      - text: "About half full"
+        why: "Every split leaves two half-full pages, but the pages keep receiving keys afterwards, so the average is well above 50%."
+      - text: "Completely full"
+        why: "A page is only completely full just before it splits; most pages are somewhere between half full and full."
+  - id: t2
+    type: number
+    q: "A SangamRide location store keeps 5 billion keys on one node and builds its Bloom filters with 10 bits per key. How much memory do the filters need, in GB?"
+    answer: 6.25
+    tolerance: { rel: 0.05 }
+    unit: "GB"
+    why: |
+      5,000,000,000 keys × 10 bits = 50,000,000,000 bits = 6,250,000,000 bytes, about 6.25 GB. That memory buys a false-positive rate of about 0.8%. At 5 bits per key the memory halves, but the rate rises to about 9%, so roughly one check in eleven of a file that lacks the key reads it for nothing.
+  - id: t3
+    type: match
+    q: "Match each SangamOne workload to the storage layout that suits it best."
+    pairs:
+      - left: "Order rows read and updated by key, 20,000 reads a second, working set in memory"
+        right: "B-tree (PostgreSQL or InnoDB)"
+        why: "Point reads and in-place updates on a cached working set are what B-trees do best: three or four page reads at most, usually all from memory."
+      - left: "Driver locations, 500,000 writes a second, kept for 30 days"
+        right: "LSM-tree with time-window compaction"
+        why: "Append-only, time-ordered and expiring: flushes are sequential and whole files are dropped when their window expires."
+      - left: "A key-value store with heavy overwrites on disks that are nearly full"
+        right: "LSM-tree with levelled compaction"
+        why: "Levelled compaction keeps about one copy of each key (space amplification near 1.1) at the price of more rewriting."
+      - left: "Raw ad clicks ingested at peak, rarely read, plenty of spare disk"
+        right: "LSM-tree with size-tiered compaction"
+        why: "Size-tiered compaction rewrites the least per byte ingested; it pays in space and in read amplification, which this workload can afford."
+    why: |
+      Start from the access pattern, then choose the amplification you can afford: B-trees pay in writes, levelled LSM-trees in rewriting, size-tiered LSM-trees in space and reads.
+  - id: t4
+    type: open
+    task: choose
+    q: |
+      SangamAds stores raw click events: a million clicks a second at peak, about 200 bytes each, kept for three months, read by advertiser and hour for billing disputes. Choose the storage engine and compaction policy, estimate what compaction writes, say what the Bloom filters cost and how old data is deleted, and name the metric that would warn you that compaction is falling behind.
+    model: |
+      **Engine.** An LSM-tree store partitioned by `(advertiser_id, hour)` with the click time and id as the sort key: Cassandra or ScyllaDB, or RocksDB under a custom service. Writes are append-only and time-ordered; reads are ranges within one advertiser and hour.
+
+      **Compaction.** Time-window compaction with one-hour or one-day windows. Files from different windows never merge, so a click is rewritten only a few times while its window is young, roughly 2 to 4 times in all (simplified); levelled compaction would rewrite it 10 times or more for no benefit, because clicks are never updated.
+
+      **Volume.** The `ad-clicks` preset gives 28.8 billion clicks a day, so about 5.8 TB a day of raw data (28.8 billion × 200 bytes), roughly 525 TB for three months before replication and compression. At a write amplification of 3, the cluster writes about 17 TB a day; that sets the disk throughput per node.
+
+      **Bloom filters.** Cassandra's filters cover partition keys, and there are only advertisers × hours of those, so they stay small. An engine that filters every key, such as RocksDB by default, would need about 3.3 TB of filter memory for 2.6 trillion clicks at 10 bits per key. Point lookups by click id are rare, so filter on the partition prefix only (RocksDB's prefix filters) and let the partition key narrow each read to one advertiser and hour.
+
+      **Deletion.** A table TTL of 90 days; with time windows, whole files expire and are dropped, with no tombstone scans and no rewrite.
+
+      **Warning signs.** Pending compactions and the number of files per read (SSTables per read in Cassandra, level 0 file count in RocksDB, where writes slow down at 20 files and stop at 36 by default), plus the p99 read latency. Rising counts mean compaction is behind and reads are about to get slower.
+    checklist:
+      - "Chooses an LSM-tree and justifies it from append-only, time-ordered writes"
+      - "Picks time-window compaction and explains why levelled would waste writes"
+      - "Estimates daily volume and what compaction adds to it"
+      - "Notices that per-key Bloom filters for trillions of keys cost terabytes, and filters on partitions or prefixes instead"
+      - "Deletes by TTL and dropped files, not row by row"
+      - "Names a compaction-backlog metric"
+
+mistakes:
+  - mistake: "Assuming an LSM-tree always writes less than a B-tree"
+    fix: |
+      Levelled compaction often rewrites each byte more than 10 times, which can exceed a B-tree's page writes for small, hot working sets. What LSM-trees avoid is random I/O, not writing. Measure the write amplification on your own workload, and size disks and IOPS for compaction as well as ingest.
+  - mistake: "Using random UUIDv4 primary keys on a write-heavy B-tree table"
+    fix: |
+      Random keys split pages all over the index, leave them about two-thirds full and multiply WAL after every checkpoint (16 times in the worked example). Use time-ordered keys such as a sequence or UUIDv7 (lesson 6.3) so inserts land at the right edge.
+  - mistake: "Deleting expired rows one by one in Cassandra"
+    fix: |
+      Every delete writes a tombstone that reads must step over until compaction removes it, which cannot happen before `gc_grace_seconds` (10 days by default). Cassandra warns at 1,000 tombstones in one query and fails it at 100,000. Write with a TTL and use time-window compaction, so whole files expire together.
+  - mistake: "Sizing disks for the live data only"
+    fix: |
+      Compaction writes the merged file before it deletes its inputs, so size-tiered compaction needs free space equal to its largest merge: keep size-tiered nodes under about half full. Levelled compaction needs about 10% headroom, and B-tree tables bloat between vacuums.
+  - mistake: "Expecting Bloom filters to speed up range scans"
+    fix: |
+      A Bloom filter answers "is this exact key in this file?". A range scan must still merge every run whose key range overlaps it. Help scans with fewer runs (levelled or time-window compaction), partition keys that narrow the range, and prefix Bloom filters where the engine has them.
+  - mistake: "Leaving compaction unmonitored until reads slow down"
+    fix: |
+      When compaction falls behind, level 0 fills, reads search more files and RocksDB starts throttling writes (slowdown at 20 level-0 files, stop at 36 by default). Track pending compaction bytes, files per read and stall time, and throttle or scale before a known peak such as the Diwali sale.
+
+production: |
+  **Reading the bill.** Write amplification is money in the cloud: provisioned IOPS and throughput, cross-zone replication traffic and SSD wear all scale with bytes written, not bytes the application sent. A B-tree table with five random-key indexes and an LSM table with levelled compaction can each turn 1 GB of new data into 10 GB or more of device writes. Measure it (`pg_stat_wal` and `pg_stat_io` in PostgreSQL, compaction statistics in RocksDB and Cassandra) before you size volumes.
+
+  **Tail latency.** B-tree engines stall on checkpoints and page splits; LSM engines on compaction bursts and write stalls. Spread PostgreSQL checkpoints over time (`checkpoint_completion_target`, 0.9 by default) and give LSM compaction a rate limit and enough threads, so background work cannot starve foreground reads.
+
+  **Memory budget.** B-trees want the hot pages in the buffer pool; LSM-trees want memtables, the block cache and every Bloom filter in memory. A node with 5 billion keys spends 6.25 GB on filters alone at 10 bits per key.
+
+  **Operations.** Choose the compaction policy per table, not per cluster: levelled for read-heavy or update-heavy tables, time-window for TTL'd events, size-tiered only where disk is plentiful. Changing it later rewrites the whole table. For B-tree tables, watch index bloat and rebuild online (`REINDEX CONCURRENTLY`) when it grows.
+
+deeper: |
+  ### Why levels are 10 times apart
+
+  With level sizes growing by a factor F, a key passes through about log_F(data ÷ memtable) levels and is rewritten up to F times at each, so levelled write amplification grows roughly as F × number of levels, while read cost grows with the number of levels. F = 10 is a compromise that keeps levels to five or six for terabytes of data. RocksDB's `level_compaction_dynamic_level_bytes` (the default since version 8.4) sizes levels from the bottom up, so the last level always holds about 90% of the data and space amplification stays near 1.1.
+
+  ### Key-value separation
+
+  Large values make every compaction expensive. WiscKey-style designs (RocksDB's BlobDB, Titan in TiKV) keep only keys and pointers in the LSM-tree and put values in a separate log, so compaction moves small entries; the price is an extra read per lookup and a garbage collector for the value log.
+
+  ### Copy-on-write B-trees
+
+  LMDB and bbolt never update a page in place: a change copies the leaf and every page up to the root, then switches the root pointer atomically. They need no WAL and readers never block, but every write rewrites a whole path of pages, and the database file needs compaction of its own.
+
+  ### Heap tables and HOT updates in PostgreSQL
+
+  PostgreSQL stores rows in a heap, and each update writes a new row version. If no indexed column changed and the page has room, the new version stays on the same page as a heap-only tuple (HOT) and no index is touched; a table `fillfactor` below 100 leaves that room. Lesson 4.3 shows why every extra index makes HOT less likely.
+
+  ### Write stalls
+
+  RocksDB slows writes when level 0 reaches 20 files (`level0_slowdown_writes_trigger`) and stops them at 36 (`level0_stop_writes_trigger`), and also when pending compaction bytes pass a soft and a hard limit. A stall is the engine protecting its read path; the fix is more compaction throughput or less ingest, not higher limits.
+
+interview:
+  answer: |
+    For a write-heavy time series I'd pick an LSM-tree. Writes go to a WAL and an in-memory memtable and are flushed as sorted, immutable files, so the disk sees sequential writes, and with time-window compaction expired data is dropped file by file. The price is read amplification, which Bloom filters at about 10 bits per key cut to roughly one file per lookup, plus compaction I/O. If the workload were mostly point reads and updates on a working set that fits in memory, a B-tree like PostgreSQL's would win: three or four page reads and no background merging. I'd also keep the keys time-ordered either way.
+  followups:
+    - q: "What is write amplification, and how do the two designs compare?"
+      a: |
+        Bytes written to the device divided by bytes the application wrote. A B-tree writes whole pages for small changes, and after each checkpoint a full page image to the WAL, so scattered updates can cost tens of times their size. A levelled LSM-tree rewrites each byte up to about ten times per level, often more than 10 in total; size-tiered is closer to the number of tiers, three to five. In my toy run it was 7.1 levelled against 3.8 size-tiered, for space amplification of 1.06 against 2.05.
+    - q: "Why does an LSM read need a Bloom filter, and what does it cost?"
+      a: |
+        A key can be in the memtable or any of several files, and checking each file costs a block read. A Bloom filter per file says "certainly not here" for almost every file without the key, so a lookup touches about one file. It costs memory: 10 bits per key gives a 0.8% false-positive rate, which is 6.25 GB for 5 billion keys, and it does nothing for range scans.
+
+recall:
+  line: "B-trees update 8–16 KB pages in place (cheap reads, scattered writes, splits); LSM-trees append to a memtable and immutable SSTables merged by compaction (cheap writes, extra reads and space); levelled compacts more and stores less than size-tiered; Bloom filters at 10 bits per key give about 1% false positives."
+  cards:
+    - front: "What happens when a B-tree leaf is full and a key arrives?"
+      back: "The page splits: about half its keys move to a new page and a separator is added to the parent, which can split in turn; a root split adds a level."
+    - front: "Size-tiered versus levelled compaction: which costs more writes, which more space?"
+      back: "Levelled rewrites more (about 10 times per level) but keeps space amplification near 1.1; size-tiered rewrites less but keeps old versions, up to about 2 times the space."
+    - front: "False-positive rate of a Bloom filter with 10 bits per key and 7 hash functions?"
+      back: "About 0.8% (1 − e^(−0.7))^7. Memory: 10 bits per key, 6.25 GB for 5 billion keys."
+    - front: "Why do time series suit LSM-trees?"
+      back: "Append-only, time-ordered writes become sequential flushes, recent data stays in memory, and expired data is dropped file by file with time-window compaction."
+
+quick:
+  - id: q1
+    type: single
+    q: "In a levelled LSM-tree, how many SSTables can a point read have to search below level 0?"
+    options:
+      - text: "At most one per level"
+        correct: true
+        why: "Each level below level 0 is one sorted run of non-overlapping files, so only one file per level can hold the key."
+      - text: "Every file in every level"
+        why: "That is the case without compaction, or for level 0, whose files overlap."
+      - text: "Exactly one in the whole tree"
+        why: "The key may be in any level; the read checks levels from newest to oldest and stops at the first version it finds."
+      - text: "None, because the Bloom filter answers the read"
+        why: "A Bloom filter can only say a key is absent. A possible match still has to be read from the file."
+  - id: q2
+    type: text
+    q: "What is the name of the marker an LSM-tree writes to delete a key, which hides older versions until compaction removes them?"
+    accept: ["tombstone", "a tombstone", "tombstones"]
+    why: |
+      A tombstone. Files are immutable, so a delete is a newer entry that says "no value". Reads must step over tombstones until compaction drops them, which is why bulk deletes hurt LSM reads.
+  - id: q3
+    type: multi
+    q: "Which statements about B-trees in PostgreSQL are true?"
+    options:
+      - text: "A page holds a few hundred bigint keys, so a million keys fit in three levels"
+        correct: true
+        why: "The worked example shows 2,733 leaf pages, 11 internal pages and one root for a million keys."
+      - text: "Increasing keys fill leaf pages to the fillfactor, 90% by default"
+        correct: true
+        why: "PostgreSQL leaves the rightmost page at the fillfactor and starts a new one when the new key is the largest."
+      - text: "Random insert order leaves pages about as full as sequential order"
+        why: "Random order left them 65.6% full in the example, with 37% more pages."
+      - text: "Indexes are updated only at checkpoints, so inserts cost no WAL"
+        why: "Every index change is logged in the WAL before the page changes; the first change after a checkpoint logs the whole page."
+
+references:
+  - { title: "PostgreSQL 19 documentation: B-Tree Indexes", url: "https://www.postgresql.org/docs/19/btree.html", publisher: "PostgreSQL Global Development Group" }
+  - { title: "RocksDB wiki: Compaction", url: "https://github.com/facebook/rocksdb/wiki/Compaction", publisher: "RocksDB project" }
+  - { title: "Apache Cassandra documentation: Compaction", url: "https://cassandra.apache.org/doc/latest/cassandra/managing/operating/compaction/overview.html", publisher: "Apache Software Foundation" }

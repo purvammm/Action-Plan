@@ -1,0 +1,423 @@
+id: m04-l6
+num: "4.6"
+kind: concept
+title: "Partitioning, rebalancing and hot spots"
+minutes: 60
+label: Core
+prereqs: [m04-l5, m04-l7, m04-l3]
+topics: [databases, partitioning, scaling]
+notesPrompt: "For one large table you know, write its partition key, the two queries it must serve without asking every partition, and the one key that could grow hot. What would you do on the day it does?"
+
+simple: |
+  When one database cannot hold or serve all the data, you split the rows into partitions (also called shards) and spread them over machines; a partition key decides where each row lives. A good key spreads the load evenly and keeps the rows one request needs together. A bad key sends every new order to the same machine, or puts a celebrity seller's whole flash deal on one shard. Adding machines means moving data, so the scheme should move as little as possible while the system keeps serving.
+
+analogy:
+  text: |
+    A courier company sorting Diwali parcels can split them between its hubs by pin code range, so all of Pune's 411 parcels go to one hub: easy to answer "everything for Pune?", but Pune's festival rush buries that hub. It can split them by the last digit of the tracking number instead: the hubs share the rush evenly, but "everything for Pune?" now means phoning every hub. And when one shop in Pune ships a third of all parcels, the courier gives that shop's parcels a suffix and spreads them over several hubs on purpose.
+  limit: |
+    Parcels are sorted once; data partitions are moved while reads and writes continue, so every move copies rows over the network and must catch up with the changes made during the copy.
+
+how: |
+  ### Why partition, and what the key decides
+
+  Replication (lesson 4.5) copies all the data to every node; **partitioning** splits it, so each node holds and serves a part. Large systems do both: each partition is replicated. The number that usually forces it is storage, not traffic. SangamPay at a tenth of UPI's volume (Sprint 7 of the M1 lab) writes 2.47 billion payments a month: at 2 KB each with 30% for indexes, that is about 78 TB per copy in the first year and about 547 TB after seven. The course assumes a PostgreSQL primary should hold at most about 4 TB, so that rebuilding a replica or restoring a backup takes hours rather than days; seven years of payments then need about 137 partitions per copy. Its peak of about 2,860 writes a second is then only about 21 a second per partition.
+
+  The **partition key** is the column, or columns, whose value chooses a row's partition. It decides three things at once:
+
+  - **Which queries stay on one partition.** A query that names the key goes to one partition; any other query must ask all of them.
+  - **How evenly the load spreads.** Hot keys and monotonic keys concentrate traffic.
+  - **What moves when you add nodes.** The scheme that maps keys to partitions, and partitions to nodes, sets the cost of growth.
+
+  This lesson uses the Diwali sale's orders: about 2,000 orders a second at the peak, from about 2,000 merchants, with one flash deal at `m_blasters_store` (the Bengaluru Blasters fan store) taking 3 of every 10 orders.
+
+  ### Range partitioning
+
+  **Range partitioning** sorts the keys and gives each partition a contiguous range, such as orders by time or users by id from A to F. Range scans stay on one or a few partitions ("this merchant's orders since 18:00"), and pages come back in order. HBase regions, Spanner's splits, CockroachDB's ranges (split at 512 MiB by default), YugabyteDB's range-sharded tables and MongoDB's ranged shard keys all work this way.
+
+  The trap is a **monotonic key**: a timestamp, an auto-increment id or any key that grows with time. Every new order sorts after the last cut, so every insert lands in the last partition. In the worked example's simulation, partitioning by order time sends 100% of the minute's orders to one of eight shards. Ranges also go stale: cuts chosen last week fit last week's traffic.
+
+  ### Hash partitioning
+
+  **Hash partitioning** applies a hash function to the key and partitions by the hash: by ranges of the hash space, or by the hash modulo a partition count. Neighbouring keys land far apart, so load spreads evenly (12.7% on the busiest of eight shards for `hash(order_id)` in the simulation, against a fair share of 12.5%), but key order is gone: "orders between 18:00 and 18:10" must ask every partition. YugabyteDB hashes into a 16-bit space (0x0000 to 0xFFFF) that it splits into tablets; Cassandra hashes partition keys onto a token ring (lesson 4.7); PostgreSQL's `PARTITION BY HASH` uses a modulus and remainder.
+
+  ### Compound keys
+
+  A **compound key** combines both: hash the first part to choose the partition, and sort by the rest inside it. Cassandra writes it `PRIMARY KEY ((merchant_id), created_at, order_id)`; DynamoDB calls the parts the partition key and the sort key; in PostgreSQL the worked example partitions `orders` by hash of `merchant_id` with the primary key `(merchant_id, created_at, order_id)`. A merchant's dashboard ("my orders in the last ten minutes, newest first") reads one partition in order, which `EXPLAIN` confirms by naming a single partition.
+
+  Choose the first part from the queries that must be fast, and check its spread. Hashing by merchant puts each merchant's orders together, which is the point, and also puts `m_blasters_store`'s whole flash deal on one partition: 37.7% of the minute's orders on one shard in the simulation, 39.2% of the rows in PostgreSQL. A partition whose key never stops growing (one merchant over years) also needs a time bucket in the key, such as `(merchant_id, month)`, to stay a bounded size.
+
+  {{diagram:m04-l6-keys}}
+
+  ### Secondary indexes: local or global
+
+  Kavya's receipt is looked up by `order_id`, which is not the partition key. There are two ways to index it:
+
+  - A **local index** (document-partitioned): each partition indexes only its own rows. Writes stay on one partition, but a lookup by `order_id` must ask every partition and merge the answers. PostgreSQL's indexes on a partitioned table are local: in the worked example the receipt query plans eight index scans, and a unique index on `order_id` alone is refused (`UNIQUE constraint on partitioned table must include all partitioning columns`), because no single partition could check it.
+  - A **global index** (term-partitioned): the index is partitioned by the indexed value itself, so a lookup asks one index partition, then one data partition. The worked example builds one by hand, `order_lookup (order_id → merchant_id)` hash-partitioned by `order_id`, and the receipt becomes two single-partition reads. The price is on the write path: every order now writes to two partitions, often on two machines. DynamoDB keeps global secondary indexes up to date asynchronously, so they are eventually consistent; Spanner, CockroachDB and YugabyteDB update them in the same distributed transaction as the row.
+
+  {{diagram:m04-l6-indexes}}
+
+  ### Rebalancing: fixed partitions or splitting
+
+  Nodes are added for more storage or traffic and removed after failures, and data must move with them. Three approaches:
+
+  - **Hash modulo the node count** looks simple and is the one to avoid. Going from 8 shards to 10 changes the home of 80% of the keys in the worked example, because `h mod 8` and `h mod 10` agree for only one key in five.
+  - **A fixed number of partitions**, many more than nodes: 1,024 partitions spread over 8 nodes, each node owning about 128. A new node takes whole partitions from the others; the key-to-partition mapping never changes. Going to 10 nodes moves 204 of 1,024 partitions, 19.9% of the data, as close as whole partitions get to the minimum of 20% (the new nodes' fair share, 2 ÷ 10). Elasticsearch fixes an index's primary shard count when the index is created, and Kafka keys messages to a topic's fixed partitions. The count must be chosen up front: too few and partitions grow huge, too many and each carries overhead.
+  - **Dynamic splitting**: a range partition that grows past a size or load threshold splits in two, and one half can move to another node. CockroachDB splits ranges at 512 MiB, Spanner adds and removes split boundaries "based on size and load", and YugabyteDB can split tablets automatically as they grow. Splitting suits range partitioning and adapts to skew, but a new table starts as one partition, so before a known launch such as the sale, **pre-split** it.
+
+  Consistent hashing, which you met in lesson 4.7 in the session with indexes, is a third way to map keys to nodes so that a join or a leave moves only about 1 ÷ N of the keys. Whatever the scheme, a move is a copy of live data: snapshot the partition, stream the changes made during the copy, then switch ownership in a short cut-over. Throttle moves, watch the p99 while they run, and do not let automatic rebalancing kick in during an incident, when moving data adds load to nodes that are already struggling.
+
+  ### Routing requests
+
+  Something must turn "order SGM-ORD-2027-000042 of merchant m_blasters_store" into "partition 3, on node 5". There are three places to do it:
+
+  {{diagram:m04-l6-routing}}
+
+  - **In the client**: a partition-aware driver keeps the partition map and connects to the right node directly, the fastest path. Cassandra's token-aware drivers do this, and Redis Cluster clients follow `MOVED` redirects to learn the map.
+  - **In a proxy or router**: clients talk to a routing tier that knows the map, such as Vitess's `vtgate` in front of MySQL shards or MongoDB's `mongos`. Clients stay simple, at the cost of one more hop and one more tier to run.
+  - **On any node**: a node that receives a request for data it does not hold forwards it, acting as the **coordinator**. Cassandra and the distributed SQL databases work this way.
+
+  In every case the map itself lives in a small, strongly consistent store, such as ZooKeeper or etcd, MongoDB's config servers or CockroachDB's meta ranges, and routers cache it and refresh it when a node answers "not mine".
+
+  ### Hot spots: celebrity keys and write sharding
+
+  Hashing spreads keys, not load: one key's traffic always lands on one partition. A **celebrity key** (a celebrity's account, a flash deal, one train in the Tatkal window) can exceed what one partition can do; DynamoDB, for example, documents a maximum of 3,000 read units and 1,000 write units a second per partition (a unit is one strongly consistent read of up to 4 KB, or one write of up to 1 KB). Adding nodes does not help, because the key still lives on one of them.
+
+  **Write sharding** (also called salting) splits the hot key on purpose: `m_blasters_store#0` to `#7`, with each write picking a suffix. In the simulation the busiest shard falls from 37.7% to 16.6% of the orders, not to 12.5%, because the eight suffixes land on only six of the eight shards (two shards get two each); more suffixes even it out. The cost moves to the reads: the store's dashboard now reads eight partitions and merges them. So salt only the keys you know are hot, keep a list of them that readers also use, and for counters keep N sub-counters summed on read, which lesson 4.4 did inside one database. Try each pattern and fix:
+
+  {{widget:shards preset=celebrity}}
+
+  The widget's other scenarios show a Tatkal train on range shards and time-ordered order ids, where splitting the last range only moves the hot spot to the new last range.
+
+  ### Cross-shard queries and transactions
+
+  A query that cannot name the partition key goes to every partition (**scatter-gather**) and finishes when the slowest answers. If each shard has a 1% chance of a 50 ms pause (a garbage-collection pause, a checkpoint), a query to one shard meets one 1% of the time, and a query to 16 shards 1 − 0.99¹⁶ ≈ 15% of the time. The worked example measures it: a p99 of 19.9 ms for a routed query, 143.6 ms when asking 16 shards. Asking a replica as well when a shard has not answered within 10 ms (a **hedged request**) brings the 16-shard p99 back to 18.5 ms for 3.9% extra requests.
+
+  {{diagram:m04-l6-fanout}}
+
+  So design the key so that the frequent queries are single-partition, and serve the rest from copies shaped for them: a second table of orders keyed by user for "my orders", a global index for receipts, and an analytics store fed asynchronously for cross-merchant reports. Small tables that every shard joins against (currencies, pin codes) can be copied to every shard. Transactions are the same: an order, its payment and its ledger rows on one shard commit locally, while rows on two shards need two-phase commit or a saga (lesson 5.4). Partitioning the payment tables by merchant, like the orders, keeps the common transaction on one shard.
+
+  ### Distributed SQL in one picture
+
+  Distributed SQL databases such as Spanner, CockroachDB and YugabyteDB do all of the above inside the database:
+
+  {{diagram:m04-l6-distsql}}
+
+  - Tables and their indexes are stored as sorted key ranges (splits, ranges or tablets) that split automatically by size and load and move between nodes.
+  - Each range is replicated by its own consensus group (Paxos in Spanner, Raft in the other two, lesson 5.2), so a write commits when a majority of its replicas, usually in three zones, have it; one replica, the leader or leaseholder, serves the range's reads and writes.
+  - Any node accepts SQL and acts as the coordinator. A transaction that touches several ranges commits with two-phase commit across their groups, ordered by timestamps: TrueTime's bounded clock uncertainty in Spanner, hybrid logical clocks in CockroachDB and YugabyteDB.
+  - Global secondary indexes are just more ranges, updated in the same transaction, and CockroachDB runs at SERIALIZABLE by default.
+
+  What it does not remove: every write waits for a cross-zone consensus round trip (about 1.5 ms) and every multi-range transaction for more; a hot key is still one range with one leaseholder; and cross-region placement multiplies latency. For the Diwali sale, PostgreSQL partitioned by merchant and replicated as in lesson 4.5 is enough; distributed SQL earns its cost when one primary can no longer take the writes, the data outgrows what you want to shard by hand, or several regions must write the same rows with strong consistency.
+
+diagrams:
+  - id: m04-l6-keys
+    kind: bars
+    title: "Busiest of 8 shards for one minute of sale orders (simulated)"
+    alt: >-
+      Share of 120,000 orders on the busiest of eight shards under four partition keys. Range partitioning by order
+      time puts 100% on the last shard. Hashing the order id puts 12.7% on the busiest, close to the fair share of
+      12.5%. Hashing the merchant id puts 37.7% there, because one flash-deal merchant takes 30% of the orders.
+      Splitting that merchant's key into eight suffixes lowers it to 16.6%.
+    caption: "From PartitionKeys.java (seeded). The fair share on 8 shards is 12.5%."
+    scale: linear
+    unit: "%"
+    bars:
+      - { label: "Order time (range)", value: 100, display: "100%", tone: hot }
+      - { label: "hash(order_id)", value: 12.7, display: "12.7%", tone: ok }
+      - { label: "hash(merchant_id), then time", value: 37.7, display: "37.7%", tone: warn }
+      - { label: "Hot merchant split into #0…#7", value: 16.6, display: "16.6%" }
+  - id: m04-l6-indexes
+    kind: arch
+    title: Looking up an order by id with a local or a global index
+    alt: >-
+      On the left, orders are partitioned by merchant and each partition has its own index on order_id, so a lookup
+      by order id must ask all eight partitions. On the right, a separate lookup table partitioned by order_id maps
+      the order to its merchant, so the lookup reads one partition of the lookup table and then one partition of
+      the orders table.
+    caption: "A global index costs a second write per order; a local index costs a fan-out per lookup."
+    nodes:
+      - { id: q1, type: service, label: "Receipt lookup", at: [0, 0] }
+      - { id: p0, type: db, label: "orders_p0", sub: "with local index", at: [0, 1] }
+      - { id: p7, type: db, label: "orders_p7", sub: "with local index", at: [1, 1] }
+      - { id: q2, type: service, label: "Receipt lookup", at: [3, 0] }
+      - { id: lk, type: db, label: "order_lookup_p3", sub: "order_id → merchant", at: [2, 1] }
+      - { id: o3, type: db, label: "orders_p3", at: [3, 1] }
+    edges:
+      - { from: q1, to: p0, label: "ask all 8" }
+      - { from: q1, to: p7 }
+      - { from: q2, to: lk, label: "find merchant", step: 1 }
+      - { from: q2, to: o3, label: "read order", step: 2 }
+    groups:
+      - { label: "Local index", nodes: [q1, p0, p7] }
+      - { label: "Global index", nodes: [q2, lk, o3] }
+  - id: m04-l6-routing
+    kind: arch
+    title: Three places to route a request to its partition
+    alt: >-
+      Top row: a smart client that holds the partition map connects straight to shard 3, which holds the row.
+      Middle row: an application sends the request to a router or proxy, which holds the map and forwards it.
+      Bottom row: an application sends the request to any database node, which acts as the coordinator and
+      forwards it to shard 3.
+    caption: "All three read the same partition map, kept in a small strongly consistent store and cached."
+    nodes:
+      - { id: c1, type: service, label: "Smart client", sub: "holds the map", at: [0, 0] }
+      - { id: s1, type: db, label: "Shard 3", at: [2, 0] }
+      - { id: c2, type: service, label: "App", at: [0, 1] }
+      - { id: r2, type: gateway, label: "Router", sub: "holds the map", at: [1, 1] }
+      - { id: s2, type: db, label: "Shard 3", at: [2, 1] }
+      - { id: c3, type: service, label: "App", at: [0, 2] }
+      - { id: n3, type: db, label: "Any node", sub: "coordinator", at: [1, 2] }
+      - { id: s3, type: db, label: "Shard 3", at: [2, 2] }
+    edges:
+      - { from: c1, to: s1, label: "direct" }
+      - { from: c2, to: r2 }
+      - { from: r2, to: s2, label: "forward" }
+      - { from: c3, to: n3 }
+      - { from: n3, to: s3, label: "forward" }
+  - id: m04-l6-fanout
+    kind: bars
+    title: "p99 latency by number of shards asked (simulated)"
+    alt: >-
+      A routed query that asks one shard has a p99 of 19.9 ms. Asking 4 shards gives 125.6 ms, 16 shards 143.6 ms
+      and 64 shards 148.5 ms, because the query waits for the slowest shard and 1% of shard requests meet a pause
+      of 50 to 150 ms. Hedging the 16-shard query at 10 ms brings its p99 down to 18.5 ms.
+    caption: "From ScatterGather.java, 100,000 queries each (seeded)."
+    scale: linear
+    unit: ms
+    bars:
+      - { label: "1 shard (a routed query)", value: 19.9, display: "19.9 ms", tone: ok }
+      - { label: "4 shards", value: 125.6, display: "125.6 ms", tone: warn }
+      - { label: "16 shards", value: 143.6, display: "143.6 ms", tone: hot }
+      - { label: "64 shards", value: 148.5, display: "148.5 ms", tone: hot }
+      - { label: "16 shards, hedged at 10 ms", value: 18.5, display: "18.5 ms" }
+  - id: m04-l6-distsql
+    kind: arch
+    title: Distributed SQL in one picture
+    alt: >-
+      The order service sends SQL to any node of a distributed SQL cluster. That node coordinates the transaction
+      and sends reads and writes to the leaseholder of each key range involved: range one in zone A and range two in
+      zone B. Each leaseholder replicates its range's writes to replicas in the other two zones through a consensus
+      log and commits when a majority has them.
+    caption: "Ranges split and move by themselves; each is a small replicated log with one leaseholder."
+    nodes:
+      - { id: app, type: service, label: "Order service", at: [0, 1] }
+      - { id: gw, type: service, label: "Any node", sub: "SQL coordinator", at: [1, 1] }
+      - { id: r1, type: db, label: "Range 1", sub: "leaseholder, zone A", at: [2, 0] }
+      - { id: r2, type: db, label: "Range 2", sub: "leaseholder, zone B", at: [2, 2] }
+      - { id: f1, type: db, label: "Range 1 replicas", sub: "zones B and C", at: [3, 0] }
+      - { id: f2, type: db, label: "Range 2 replicas", sub: "zones A and C", at: [3, 2] }
+    edges:
+      - { from: app, to: gw, label: "SQL" }
+      - { from: gw, to: r1, label: "write" }
+      - { from: gw, to: r2, label: "write" }
+      - { from: r1, to: f1, kind: event, label: "Raft majority" }
+      - { from: r2, to: f2, kind: event, label: "Raft majority" }
+    groups:
+      - { label: "One cluster across zones A, B and C", nodes: [gw, r1, r2, f1, f2] }
+
+example:
+  intro: |
+    Three runs. `PartitionKeys.java` simulates one minute of the sale's orders on 8 shards under four partition keys, then counts how many keys move from 8 shards to 10. `partitions.sql` builds the same orders table in PostgreSQL 19, hash-partitioned by merchant into 8 partitions, and shows pruning, a local index, the unique index PostgreSQL refuses and a hand-made global index. `ScatterGather.java` simulates the tail latency of queries that ask 1 to 64 shards, and hedging.
+  tabs:
+    - id: keys
+      label: "Partition keys (simulated)"
+      lang: java
+      source: examples/m04/l6/partition-keys/PartitionKeys.java
+      run: { cmd: "java PartitionKeys.java", compare: digits, timeout: 120 }
+      note: |
+        Simulated, with fixed seeds. The last three lines of the rebalancing table are arithmetic on partition counts, not a simulation.
+    - id: pg
+      label: "PostgreSQL 19 partitions"
+      lang: sql
+      source: examples/m04/l6/partitions/partitions.sql
+      run: { cmd: "psql -X -q -f partitions.sql", needs: [postgres], compare: digits, timeout: 120 }
+      note: |
+        Reads `PGHOST`, `PGPORT`, `PGUSER` and `PGDATABASE` (default `localhost:5432`). With the course's Compose file: `docker compose exec -T postgres psql -U sangam -X -q < partitions.sql`.
+    - id: fanout
+      label: "Scatter-gather tail (simulated)"
+      lang: java
+      source: examples/m04/l6/scatter-gather/ScatterGather.java
+      run: { cmd: "java ScatterGather.java", compare: digits, timeout: 120 }
+  after: |
+    `PartitionKeys` gives the four shares in the first chart and the rebalancing numbers: 80% of keys move with hash modulo N, 19.9% with 1,024 fixed partitions, 12.5% when two ranges split (leaving those shards half-full and the old ones as they were), against a minimum of 20% for an even result. The "shards read" column is the other side of the trade: hashing the order id spreads the load but makes a merchant's dashboard read all eight shards, and salting the hot merchant makes only that merchant's reads fan out.
+
+    `partitions.sql` shows the same choices inside one PostgreSQL server. The flash-deal merchant's partition holds 39.2% of the rows. The dashboard query for `m_7` touches only `orders_p7`, the receipt query by `order_id` plans an `Append` over all eight partitions' local indexes, the unique index on `order_id` alone fails, and the lookup table turns the receipt into two single-partition reads: `order_lookup_p3`, then `orders_p3`. Kavya's order 42 is one of the flash-deal orders.
+
+    `ScatterGather` matches the theory column within a few tenths of a percent and shows where the time goes: the p50 barely moves with the fan-out, while the p99 jumps from about 20 ms to about 144 ms by 16 shards, since by then 15% of queries meet at least one slow shard. Hedging keeps the p99 near the single-shard value for about 4% more shard requests.
+
+tryit:
+  - id: t1
+    type: estimate
+    q: "SangamPay at a tenth of UPI writes 2.47 billion payments a month, about 2 KB each with 30% for indexes, kept for seven years. Estimate the storage for one copy after seven years."
+    inputs: { writesPerMonth: 2471500000, readsPerWrite: 3, writeSize: 2000, retentionYears: 7, replication: 1 }
+    ask: storageTotal
+    unit: bytes
+    why: |
+      2.47 billion ÷ 30 = 82.4 million payments a day; × 365 × 2 KB × 1.3 ≈ 78 TB a year; × 7 ≈ **547 TB per copy**. At the course's assumption of about 4 TB per PostgreSQL primary, that is about 137 partitions per copy, while the write rate of about 2,860 a second at the peak would need only a handful. Storage, not traffic, sets the partition count here.
+  - id: t2
+    type: match
+    q: "Match each access pattern to the partition key that serves it from one partition."
+    pairs:
+      - left: "A merchant's orders in the last hour, newest first"
+        right: "hash(merchant_id), then created_at inside the partition"
+        why: "A compound key: one partition per merchant, sorted by time within it."
+      - left: "Look up one order by its id, as evenly spread as possible"
+        right: "hash(order_id)"
+        why: "Every lookup names the key, and hashing spreads load evenly."
+      - left: "Delete everything older than 13 months, cheaply"
+        right: "range by month"
+        why: "Dropping a whole month's partition is far cheaper than deleting rows one by one."
+      - left: "A celebrity merchant's flash deal writing 30% of all orders"
+        right: "merchant_id plus a suffix #0…#7 for that merchant only"
+        why: "Write sharding spreads one hot key; its reads fan out to the eight suffixes."
+    why: |
+      Start from the queries that must be fast, choose the key that keeps each on one partition, then look for the key that could grow hot or grow with time.
+  - id: t3
+    type: single
+    task: predict
+    q: "Before you run `PartitionKeys`: a store with 8 shards uses shard = hash(key) mod N and grows to 10 shards. Roughly what share of keys must move?"
+    options:
+      - text: "About 80%"
+        correct: true
+        why: "h mod 8 and h mod 10 agree only when h mod 40 is 0 to 7, one key in five, so four in five move. The recorded run counts 80.0%."
+      - text: "About 20%"
+        why: "That is the minimum (the new shards' fair share), which fixed partitions or consistent hashing achieve; modulo N moves far more."
+      - text: "About 50%"
+        why: "Doubling from N to 2N moves half the keys; going from 8 to 10 moves more."
+      - text: "None, because hashing is stable"
+        why: "The hash is stable, but its remainder changes when N changes."
+  - id: t4
+    type: open
+    q: |
+      Partition the Diwali sale's `orders` table across shards. It must serve: a merchant's dashboard (orders in the last hour, newest first), a buyer's "My orders", and receipt lookups by order id, all under 50 ms at the p99; an order, its payment and its ledger rows must commit together; `m_blasters_store` may take 30% of orders for an hour. Give the partition key, the indexes or extra tables, how the hot merchant is handled, and how you add shards later.
+    model: |
+      **Key.** Partition `orders` by `hash(merchant_id)` with the primary key `(merchant_id, created_at, order_id)`: the dashboard reads one partition in order. Partition `payments` and `ledger_entries` by `merchant_id` too, so an order with its payment and ledger rows commits on one shard without two-phase commit.
+
+      **Other access patterns.** "My orders" gets its own table, `orders_by_buyer (buyer_id, created_at, order_id, merchant_id, total_paise)`, partitioned by `buyer_id` and written in the same transaction where both rows are on one shard, otherwise through the outbox (lesson 5.4), so it may lag by a second. Receipts use a global index, `order_lookup (order_id → merchant_id)`, partitioned by `order_id`: one read there, one on the merchant's shard. Order ids can also embed the shard number, which removes the lookup.
+
+      **The hot merchant.** Known in advance, so `m_blasters_store` is salted: writes go to `m_blasters_store#0` … `#15` by a random suffix, and its dashboard reads the 16 sub-partitions and merges them (its p99 rises; the flash deal's dashboard can be served from a pre-aggregated view refreshed every few seconds). A config list of salted merchants is read by both writers and readers.
+
+      **Growth.** 1,024 fixed hash partitions on 8 shards at the start; new shards take whole partitions (about 20% of the data moves from 8 to 10), copied with snapshot-plus-change-stream and a short cut-over, never during the sale. Pre-split and pre-place everything before the sale opens.
+
+      **Numbers.** 2,000 orders a second at the peak. Unsalted, the merchant's shard would take about 39% of them (780 a second); with 16 salts the merchant adds about 3.75% to each of the 8 shards, so each carries close to its fair 12.5%, about 250 orders a second.
+    checklist:
+      - "Chooses a compound key from the dashboard query and co-locates order, payment and ledger rows"
+      - "Serves the other patterns with a buyer-keyed copy and a global index (or a shard id in the order id), and says how each is kept up to date"
+      - "Handles the celebrity merchant with write sharding and says what it costs the reads"
+      - "Plans growth with fixed partitions or splitting, not hash modulo N, and pre-splits before the sale"
+      - "Checks the result against the p99 target and the load per shard"
+
+mistakes:
+  - mistake: "Partitioning by a timestamp or an auto-increment id"
+    fix: |
+      Every new row sorts after the last cut, so one partition takes every insert. Hash the key, or put a well-spread value first (`hash(merchant_id)`, then time), and keep time-range partitions only for retention inside one node.
+  - mistake: "Choosing the partition key from the data model instead of the queries"
+    fix: |
+      The key decides which queries are single-partition. List the frequent queries with their latency targets first; any query that cannot name the key will ask every partition, and its p99 grows with the partition count.
+  - mistake: "Using hash(key) mod N for the node count"
+    fix: |
+      Adding two shards to eight moves 80% of the keys. Use many fixed partitions mapped to nodes, range splitting, or consistent hashing (lesson 4.7), all of which move close to the minimum.
+  - mistake: "Expecting more shards to cool a hot key"
+    fix: |
+      A key lives on exactly one partition, so its traffic does not spread however many shards exist. Split that key into suffixes, cache it (lesson 3.5), or give it a dedicated partition, and measure the per-key load to find such keys before the sale.
+  - mistake: "Adding a global index without deciding how it stays consistent"
+    fix: |
+      An index on another partition is a second write. Either update it in the same distributed transaction (distributed SQL) or asynchronously, and then say how stale a lookup may be and what happens when it is (for example, fall back to asking every partition).
+  - mistake: "Moving data during the peak"
+    fix: |
+      A partition move copies data while serving traffic, adding load to the busiest nodes. Pre-split and rebalance before the sale, throttle moves, and pause automatic rebalancing during incidents.
+
+production: |
+  **Measure per partition, not per cluster.** Averages hide hot partitions: chart requests, CPU, storage and p99 for each partition and node, plus the top keys by request rate. The first sign of a celebrity key is one partition's p99 rising while the cluster average looks calm.
+
+  **Plan the partition count once, carefully.** With fixed partitions, choose enough for several years of growth (the SangamPay arithmetic gives about 137 at 4 TB each after seven years, so 1,024 leaves room) but not so many that per-partition overhead (files, connections, metadata, rebalancing time) dominates. Write down the maximum size and rate per partition you are prepared to run.
+
+  **Resharding is a project.** Moving to a new key, as opposed to adding nodes, means dual writes or change data capture into the new layout, backfilling, verifying counts and checksums, and switching reads gradually. Teams that partition well the first time avoid months of this work.
+
+  **Operations multiply.** Each partition needs backups, schema migrations and upgrades; a migration that takes a minute per partition takes over 17 hours on 1,024 partitions run one after another, so tooling must parallelise and track it. Cross-shard reports go to an analytics store, not to the serving shards.
+
+  **Cost and residency.** More, smaller nodes rebalance faster but cost more in per-node overhead; replicas multiply everything (lesson 4.5). Partitioning by region (Lena's EU data in Frankfurt) is also how data-residency rules are met, so the key may be fixed by law as well as by queries.
+
+deeper: |
+  ### Choosing the number of partitions
+
+  With fixed partitions the trade-off is size against overhead. Large partitions move slowly (a 100 GB partition at 100 MB/s takes about 17 minutes to copy) and hold back balance; tiny ones add metadata, file handles and coordination. Distributed SQL avoids the choice by splitting automatically (CockroachDB merges ranges below 128 MiB and splits above 512 MiB by default), and DynamoDB splits partitions as data or traffic grows.
+
+  ### Local indexes in Cassandra and DynamoDB
+
+  Cassandra's secondary indexes, including storage-attached indexes, are local to each node: a query by an indexed column without the partition key asks many nodes, so the usual advice is a separate table per query. DynamoDB's local secondary indexes share the table's partition key and so stay inside one partition; its global secondary indexes have their own partition key and are updated asynchronously.
+
+  ### Interleaving and co-location
+
+  Spanner can **interleave** a child table in its parent (`INTERLEAVE IN PARENT`), storing an order's lines physically between the order rows, so they stay in one split as long as they fit. Citus, the distributed PostgreSQL extension, co-locates tables distributed on the same column, so joins and transactions on that column stay on one node, and copies small reference tables to every node.
+
+  ### Celebrity reads versus celebrity writes
+
+  Read-hot keys are cheaper to fix than write-hot ones: read replicas of that partition, a cache with a short TTL, or a CDN copy multiply read capacity without changing the key. Write-hot keys need the key itself to change (suffixes, buckets, batching), or the writes to be turned into an append-only log that is aggregated later, which is what an ad-click pipeline does (lesson 8.7).
+
+interview:
+  answer: |
+    I pick the partition key from the queries that must be fast. For the sale's orders I'd hash the merchant id and sort by time inside the partition, so a merchant's dashboard is one partition, and keep each order's payment and ledger rows with it so the transaction stays on one shard. Other lookups get a global index or a copy keyed for them, because otherwise they scatter-gather and the p99 follows the slowest shard. I'd use many fixed partitions rather than hash mod N, so adding shards moves about the minimum, and I'd salt a known celebrity merchant into suffixes, accepting that its reads fan out.
+  followups:
+    - q: "A celebrity account appears overnight. What do you do?"
+      a: |
+        First see whether it is read-hot or write-hot. Reads I can absorb with a short-TTL cache or replicas of that partition. Writes need the key split into suffixes, with readers merging them, or the writes logged and aggregated later. In both cases I keep a list of hot keys and watch per-key rates, so the next one is found before it hurts.
+    - q: "Why not just use a distributed SQL database?"
+      a: |
+        It automates splitting, rebalancing, routing and global indexes, and gives serializable transactions. The price is a consensus round trip on every write and more for cross-range transactions, a more complex system to run, and hot keys that still live in one range. If one PostgreSQL primary per partition with replicas fits the load, I'd start there.
+
+recall:
+  line: "Range keeps order but monotonic keys make one hot partition; hash spreads load but scatters ranges; compound keys do both; local indexes scatter reads, global ones double writes; use fixed partitions or splitting, not mod N; salt celebrity keys; keep common queries single-partition."
+  cards:
+    - front: "Why is a timestamp a bad range partition key?"
+      back: "Every new row sorts after the last cut, so one partition takes all the inserts."
+    - front: "Local versus global secondary index?"
+      back: "Local: each partition indexes its own rows, so writes stay local and lookups ask every partition. Global: partitioned by the indexed value, so one lookup partition, but a second write per row."
+    - front: "Share of keys that move from 8 to 10 shards with mod N, and with fixed partitions?"
+      back: "About 80% with hash mod N; about 20%, the minimum, with fixed partitions moved whole."
+    - front: "What does write sharding cost?"
+      back: "Writes to a hot key spread over N suffixes, but every read of that key must ask N partitions and merge."
+
+quick:
+  - id: q1
+    type: single
+    q: "Orders are hash-partitioned by merchant_id. Which query must ask every partition?"
+    options:
+      - text: "All orders created in the last five minutes, across all merchants"
+        correct: true
+        why: "It does not name the partition key, so every partition may hold matching rows."
+      - text: "Merchant m_7's orders in the last hour"
+        why: "It names the key, so the router or planner goes to one partition."
+      - text: "Order SGM-ORD-2027-000042 of merchant m_blasters_store"
+        why: "The merchant is given, so it is a single-partition lookup."
+      - text: "Inserting a new order for m_sangam_cafe"
+        why: "The row's merchant_id picks its partition."
+  - id: q2
+    type: number
+    q: "A query asks 16 shards and waits for all of them. Each shard independently has a 1% chance of a slow answer. In what percentage of queries is at least one shard slow?"
+    answer: 14.9
+    tolerance: { abs: 0.5 }
+    unit: "%"
+    why: |
+      1 − 0.99¹⁶ = 1 − 0.851 ≈ 14.9%. The worked example's simulation measures 15.0%. With 64 shards it is about 47%, which is why the p99 of a scatter-gather query tracks the slow tail of the shards.
+  - id: q3
+    type: multi
+    q: "Which statements about PostgreSQL 19 declarative partitioning are true?"
+    options:
+      - text: "A query whose WHERE clause fixes the partition key can be pruned to one partition"
+        correct: true
+        why: "The worked example's dashboard query plans an Index Scan on orders_p7 only."
+      - text: "An index created on the partitioned table becomes a local index on every partition"
+        correct: true
+        why: "The receipt query appends eight index scans, one per partition."
+      - text: "A unique constraint must include every partition key column"
+        correct: true
+        why: "Each partition can only check uniqueness among its own rows, so the key must decide the partition."
+      - text: "It spreads partitions across several servers"
+        why: "It partitions a table inside one server; spreading across servers needs sharding on top (an extension such as Citus, or the application)."
+
+references:
+  - { title: "PostgreSQL 19 documentation: Table Partitioning", url: "https://www.postgresql.org/docs/19/ddl-partitioning.html", publisher: "PostgreSQL Global Development Group" }
+  - { title: "YugabyteDB documentation: Hash and range sharding", url: "https://docs.yugabyte.com/stable/architecture/docdb-sharding/sharding/", publisher: "Yugabyte" }
+  - { title: "Amazon DynamoDB Developer Guide: Best practices for designing and using partition keys", url: "https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/bp-partition-key-design.html", publisher: "Amazon Web Services" }

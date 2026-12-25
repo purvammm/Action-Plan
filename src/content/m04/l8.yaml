@@ -1,0 +1,892 @@
+id: m04-l8
+num: "4.8"
+kind: walkthrough
+title: "Design walkthrough: a distributed key-value store"
+minutes: 60
+label: Core
+prereqs: [m04-l2, m04-l5, m04-l7]
+topics: [key-value, quorums, replication, consistency, partitioning]
+assist: worked
+notesPrompt: "Write the three numbers that sized SangamKV and the N, R, W and conflict settings you gave carts and sessions. Then write two ways a read can be stale even when R + W > N."
+
+prompt: |
+  "The Diwali sale opens in six weeks. Three SangamOne teams have asked the platform team for the same thing: a place to keep small values by key that never refuses a write, survives losing a machine or a whole zone, and answers in a few milliseconds. The first tenant is the sale's cart service. On the opening day we expect **40 million shoppers**, each changing their cart about **10 times** and loading it about **30 times**. SangamPay wants to keep login sessions there too. Design a distributed key-value store with `get` and `put`. Each caller must be able to choose, request by request, how consistent the answer has to be."
+
+simple: |
+  A key-value store keeps values under keys, like a Java `HashMap` spread over many machines. SangamKV keeps three copies of every key on three machines in three separate data centres in Mumbai, so a machine or a whole building can fail without losing a cart. The hard part is what happens when the copies disagree: each request chooses between a quick answer from one copy and a safer answer from two, and the store must notice and repair copies that fall behind.
+
+analogy:
+  text: |
+    A family keeps its Diwali shopping list on three phones: Kavya's, her mother's and her brother's. Anyone can add an item on their own phone, and every evening the phones compare lists. If two people added different things while one phone was offline, the merged list keeps both. Before buying, Kavya checks with two of the three people, so at least one of them has probably seen the latest change.
+  limit: |
+    A family can sit down and talk through a clash, while a store must decide by fixed rules in milliseconds which copy is newer, and only the application (here, the cart service) knows how to merge two edits that really conflict.
+
+design:
+  requirements: |
+    **In scope (v1).** `get(key)`, `put(key, context, value)` and `delete(key, context)` on keys up to 256 bytes and values up to 1 MB (a cart averages 2 KB), with an optional time to live (TTL) per key. Keyspaces, one per tenant, each with its own replication factor, default consistency and conflict rule: `carts`, `sessions` and `recent` (recently viewed products). Consistency chosen per request: `ONE`, `QUORUM` or `ALL` replicas for reads and writes, and sloppy writes where a keyspace allows them. Grow by adding nodes without downtime; survive one node or one zone failing.
+
+    **Non-goals (v1).** Range scans and secondary indexes (hashing keys onto a ring throws away their order), transactions across keys, compare-and-set (see "Go deeper"), a query language, values over 1 MB (object storage, {{lesson:m06-l2}}) and active-active writes across regions: Hyderabad is for disaster recovery.
+
+    **Journeys.** Kavya in Pune adds a diya set on her phone a minute after the sale opens at midnight, and a saree from her laptop a few seconds later; both must be in the cart at checkout. Arjun in Bengaluru logs in to SangamPay, and his very next request must find the new session. The "recently viewed" strip may lose an item now and then.
+
+    **Reads and writes.** Each shopper makes 10 cart changes (puts) and 30 cart loads (gets) on the opening day: 3 reads per write. A put replaces the whole cart.
+
+    | Requirement | Target | Why |
+    |---|---|---|
+    | Put availability (carts) | 99.99%, including during a zone outage | a refused add-to-cart is a lost sale: at the peak, a minute of refusals is 2.2 million failed cart changes |
+    | Latency inside Mumbai | get p99 under 10 ms, put p99 under 15 ms, at the client, at the peak | the cart page makes several calls inside a 200 ms page budget |
+    | Durability | an acknowledged `QUORUM` put survives the loss of any one node or any one zone | a cart is money waiting to be spent |
+    | Consistency per keyspace | carts: no add is ever lost, concurrent changes are kept and merged; sessions: read-your-writes; recent: eventual, small losses allowed | consistency is chosen per feature ({{lesson:m01-l2}}) |
+    | Convergence | a replica that missed writes catches up within 3 hours by hints, and within 7 days by repair | bounds how long a stale copy can survive |
+    | Scale | 148,000 operations a second at the sale's peak, and more by adding nodes | from the estimate below |
+    | Privacy | carts and sessions are personal data under India's DPDP Act: kept in India (Mumbai, with Hyderabad for recovery) and deleted when the account is deleted | SangamOne's data-protection duties |
+
+  estimates:
+    preset: m04-l8-carts
+    expect:
+      writesPerDay: 400000000
+      readsPerDay: 1200000000
+      readWriteRatio: 3
+      peakWriteQps: 37037.04
+      peakReadQps: 111111.11
+      peakQps: 148148.15
+      storageTotal: 93609360000000
+      peakIngressBps: 74074074.07
+      peakEgressBps: 222222222.22
+      cacheBytes: 120000000000
+      servers: 25
+      costMonthlyInr: 1320000
+      "driver.factor": 2
+    discussion: |
+      The inputs: 40 million shoppers, 10 puts and 30 gets each, 2 KB per cart, and a **peak factor of 8**, because the first hour after the sale opens runs at eight times the day's average. Three copies, plus 30% for SSTable indexes, Bloom filters and compaction's spare space. A storage node is assumed to handle about 30,000 replica operations a second on 2 KB values (an assumption a load test replaces); each client operation costs up to three replica operations, so the calculator plans **10,000 client operations a second per node** at 60% busy. A node's disks and memory come with its price, and the traffic stays inside the Mumbai region, so the preset prices storage, cache and egress at zero and a node at ₹52,800 a month (below).
+
+      | Output | Value | What it decides |
+      |---|---|---|
+      | Puts | 4,630/s on average, **37,037/s at the peak** | the write path and the commit log |
+      | Gets | 13,889/s on average, **111,111/s at the peak** | read replicas per request and the block cache |
+      | Nodes | **25** at 10,000 client operations a second each, 60% busy | the cluster size: throughput, not data, sets it |
+      | Hot set | 120 GB: every cart touched on the day, with 1.5 times overhead | fits in memory with room to spare |
+      | Network at the peak | 222 MB/s of gets out (1.78 Gbit/s), 74 MB/s of puts in | modest across 25 or more nodes |
+      | Cost | ₹13.2 lakh a month for 25 nodes | the only real line for an in-region store |
+
+      **The storage line is a trap.** The calculator shows 93.6 TB after 30 days because it adds up every write as if each were kept, which is right for a log or a table of links. A put replaces the cart, and compaction throws the old version away. If about 100 million carts are alive at once (everyone who touched a cart in the last 30 days, abandoned carts included), the store holds 100 million × 2 KB × 1.3 × 3 copies = **0.78 TB**: about 29 GB per node, under 2% of each node's drive. The 93.6 TB is still useful: it is roughly what the cluster writes in a month, about 116 GB per node per day before compaction rewrites it, and that decides the drives' endurance rating, not their size.
+
+      Three refinements a strong candidate says out loud:
+
+      - **Replica operations, not client operations, load the nodes.** Each put goes to three replicas and each `QUORUM` get to two, so 148,148 client operations become about 333,000 replica operations a second: about 12,300 per node with 27 nodes, 41% of the assumed 30,000.
+      - **Round up for zones.** 25 nodes do not split evenly over three zones, so SangamKV runs **27, nine per zone**. If a zone fails at the peak, the other 18 nodes carry 8,230 client operations a second each, 82% of the planned 10,000. Planning at 60% busy is what pays for losing a zone.
+      - **Memory and money.** The 120 GB hot set times three copies is 360 GB, about 13 GB per node of 64 GiB, so almost every get is served from memory. A storage-optimised node with 8 vCPUs, 64 GiB and one 1,875 GB NVMe drive (AWS `i8g.2xlarge`) lists at US$0.7788 an hour on demand in Mumbai (AWS price list published 24 December 2026): US$568.52 for 730 hours, about **₹52,800 a month** at {{fact:fx-usd-inr}}. 27 nodes cost about ₹14.3 lakh a month. The sensitivity check says the bill moves with the number of shoppers and the peak factor (doubling either doubles it), and halves if a load test shows twice the per-node capacity.
+
+      {{widget:estimator preset=m04-l8-carts}}
+
+  api: |
+    Tenants call SangamKV through a client library (gRPC over HTTP/2 underneath, with deadlines, {{lesson:m02-l6}}):
+
+    ```java
+    public interface SangamKv {
+        GetResult get(String keyspace, String key, ReadOptions options);
+        PutResult put(String keyspace, String key, Context context, byte[] value, WriteOptions options);
+        PutResult delete(String keyspace, String key, Context context, WriteOptions options);   // writes a tombstone
+    }
+
+    enum Consistency { ONE, QUORUM, ALL }          // replicas that must answer: 1, a majority of N, all N
+    record Context(String encoded) {}               // opaque: the version vector of what a get returned
+    record ReadOptions(Consistency consistency, Duration timeout) {}
+    record WriteOptions(Consistency consistency, boolean sloppy, Duration ttl, Duration timeout) {}
+    record Versioned(byte[] value, boolean tombstone) {}
+    record GetResult(List<Versioned> siblings, Context context) {}   // one value, or several after concurrent puts
+    record PutResult(Context context) {}                            // pass it to the next put of this key
+    ```
+
+    A get that found concurrent versions, as the operations console shows it:
+
+    ```json
+    {"keyspace": "carts", "key": "cart:u_kavya", "consistency": "QUORUM",
+     "context": "eyJhOCI6MywiYzciOjF9",
+     "siblings": [
+       {"version": {"a8": 3},          "value": {"items": [{"sku": "KUR-118", "qty": 1}, {"sku": "DIYA-12", "qty": 1}]}},
+       {"version": {"a8": 2, "c7": 1}, "value": {"items": [{"sku": "KUR-118", "qty": 1}, {"sku": "SAR-0042", "qty": 1}]}}]}
+    ```
+
+    Each keyspace has defaults that a request may override:
+
+    ```yaml
+    keyspaces:
+      carts:    { n: 3, read: QUORUM, write: QUORUM, sloppy: true,  conflicts: siblings, ttl: 30d }
+      sessions: { n: 3, read: QUORUM, write: QUORUM, sloppy: false, conflicts: lww,      ttl: 30d }
+      recent:   { n: 3, read: ONE,    write: ONE,    sloppy: true,  conflicts: lww,      ttl: 7d }
+    ```
+
+    - **Consistency per request.** With N = 3, `ONE` waits for 1 replica, `QUORUM` for 2 and `ALL` for 3. The cart badge on product pages reads `ONE` (a second-old count is fine, and it is the busiest call); checkout reads `QUORUM`. Sessions write and read `QUORUM`, which gives read-your-writes after login.
+    - **The context.** A get returns an opaque context: the version vector of what it read, base64-encoded (the one above is `{"a8":3,"c7":1}`). The next put passes it back, so the store knows which versions the new value replaces. A put without a context on an existing cart creates a sibling instead of overwriting it.
+    - **Two different errors.** `Unavailable` means fewer than the required replicas are alive, so nothing was written; retry later. `Timeout` means the outcome is unknown: some replicas may have applied the put and will keep it. The client retries with the same context; a retry writes the same whole cart again under a newer version, which is harmless.
+    - **Deletes are writes.** A delete stores a tombstone with its own version, kept for a 10-day grace period so that repair can spread it before compaction purges it (deep dive 3).
+    - **Limits and access.** Keys up to 256 bytes, values up to 1 MB. Each tenant service authenticates with mutual TLS and is granted read or write per keyspace; the client library enforces per-tenant rate limits so that one tenant's batch job cannot starve the carts.
+    - **No scans.** There is no "list keys" call; the ring hashes keys, so a range query would have to ask every node.
+
+  data: |
+    | # | Access pattern | Peak rate | How SangamKV serves it |
+    |---|---|---|---|
+    | AP1 | get a cart by key | 111,111/s | the key's three replicas, `QUORUM` (2) or `ONE` (1) |
+    | AP2 | put a cart | 37,037/s | sent to all three replicas; `QUORUM` waits for 2 |
+    | AP3 | find a key's replicas | every request | the client library's copy of the ring, kept current by gossip |
+    | AP4 | hand back missed writes | after a failure | hints on stand-in nodes, replayed when the owner returns |
+    | AP5 | compare two replicas of a range | each range weekly | Merkle trees per token range |
+    | AP6 | membership and liveness | every second, every node | gossip with a failure detector |
+
+    ### Where a key lives: the ring
+
+    {{diagram:m04-l8-ring}}
+
+    Every node owns 16 points on a hash ring of 2^32 positions (16 is Apache Cassandra 5.0's default `num_tokens`), so 27 nodes place 432 points. A key's position is the hash of its name; its first replica is the node of the next point clockwise ({{lesson:m04-l7}}). For the other two replicas a plain ring takes the next two *different* nodes, and the worked example measures what that does to zones: of 100,000 cart keys, only **21.8%** end up with a copy in each of the three zones, 69.0% keep two copies in one zone and 9.2% keep all three in one zone. When a zone fails, every key with two copies there is down to one copy, below a quorum. So SangamKV walks on and **skips nodes in a zone it already has**: `cart:u_kavya` goes to c7 and b1, skips c4 (zone c again) and takes a8, and every key gets one copy per zone.
+
+    | Virtual nodes per node | Keys per node (27 nodes, 100,000 keys) | Imbalance (busiest ÷ mean) | Keys that move when a 28th node joins |
+    |---|---|---|---|
+    | 16 random points | 2,202 to 5,775 | 1.56 | 2.5% |
+    | 64 | 2,701 to 4,833 | 1.30 | 3.3% |
+    | 256 | 3,286 to 4,213 | 1.14 | 3.2% |
+
+    Sixteen random points leave the busiest node with 1.56 times the average load. More points even it out, but each point is a range that repair must compare and a set of neighbours whose failures can combine. SangamKV keeps 16 points and chooses their positions with a balancing allocator when a node joins, instead of drawing them at random; Cassandra 5.0's default configuration does the same (16 tokens with `allocate_tokens_for_local_replication_factor: 3`). When a node joins, it takes about 1/28 of the data, about 28 GB of the 780 GB, streamed from its new neighbours in minutes.
+
+    ### What a node stores per key
+
+    The key, its token, and one or more versions, each with the value bytes, a version vector (or a timestamp for last-writer-wins keyspaces), a tombstone flag and an expiry time. A version vector has one counter per replica that coordinated a put for the key, usually one to three entries for a cart, so it adds a few dozen bytes.
+
+    ### The storage engine on each node
+
+    {{diagram:m04-l8-lsm}}
+
+    Each node runs a log-structured merge tree (LSM tree, {{lesson:m04-l2}}), which suits a store where every put rewrites a whole value:
+
+    - **Commit log.** A put is appended to the commit log and inserted into the memtable. SangamKV acknowledges after a group commit: one `fsync` per millisecond covers every put that arrived in it, and an `fsync` on a data-centre NVMe drive takes about {{fact:lat-fsync-nvme}}. Cassandra's default is different on purpose: its commit log syncs every 10 seconds (`commitlog_sync: periodic`), and durability comes from the replicas in other zones. Group commit costs under 1 ms a put and puts every acknowledged cart on two drives, not just in two machines' memory, so even a power cut across two zones at once cannot lose it.
+    - **Memtable and SSTables.** The memtable is a sorted structure in memory; at 64 MB (RocksDB's default write buffer) it is written out as an immutable, sorted SSTable file.
+    - **Levelled compaction.** Carts are read three times per write, so SangamKV uses levelled compaction: files in each level have disjoint key ranges, a get reads at most one file per level, and compaction keeps only the newest version of each key. Size-tiered compaction writes less but leaves more files to check per read; it suits write-heavy keyspaces such as `recent`.
+    - **Bloom filters.** Each SSTable has a Bloom filter at 10 bits per key, about a 1% false-positive rate (RocksDB's documented figure), so a get skips the files that cannot hold its key.
+    - **Block cache.** About a third of the node's memory caches SSTable blocks (RocksDB's guidance); with 13 GB of hot carts per node, gets rarely touch the drive.
+    - **Expiry and deletes.** Compaction drops versions whose TTL has passed, and tombstones once the 10-day grace period is over.
+
+  diagram: m04-l8-hld
+
+  flow: |
+    ### A put, hop by hop
+
+    {{diagram:m04-l8-put}}
+
+    1. **Find the replicas.** Kavya's phone adds a diya set. The cart pod in zone a hashes `cart:u_kavya`, walks its copy of the ring and gets the replicas c7, b1 and a8.
+    2. **Pick a coordinator.** The client library sends the put to a8, the replica in its own zone: one same-zone round trip, {{fact:lat-same-zone-rtt}}. Any replica can coordinate, so there is no leader to fail over.
+    3. **Stamp a version.** a8 merges the context from the phone's last get (`{a8:2}`), adds one to its own counter (`{a8:3}`), appends the cart to its commit log and memtable, and sends it to c7 and b1 in parallel.
+    4. **A replica is down.** The failure detector has convicted b1, so the sloppy quorum sends b1's copy to b5, the next healthy node in zone b clockwise, with a hint naming b1.
+    5. **Wait for W = 2.** a8 answers once its own write and one other acknowledgement are in: c7's needs one round trip between zones, {{fact:lat-cross-zone-rtt}}, plus c7's group commit. The phone gets the new context `{a8:3}` 2 to 3 ms after it asked (simplified: no queueing).
+    6. **Hand back.** When gossip reports b1 alive again, b5 replays the hint to b1 and deletes it once b1 acknowledges.
+
+    ### A get, hop by hop
+
+    At checkout the cart service reads `QUORUM`. The coordinator a8 reads its own copy, which is usually in memory: memtable, Bloom filters, then one block from the block cache. It sends a digest request, which asks only for a hash of the value, to whichever of c7 and b1 has been answering faster. If the digest matches, a8 returns the cart after about one cross-zone round trip. If the digest does not match, a8 fetches the full value, reconciles the two (the newest version, or both as siblings), returns that, and writes the reconciled version back to the replica that was behind: **read repair** (deep dive 3). If the chosen replica has not answered by the keyspace's p99 latency, a8 also asks the third replica (a speculative retry), so one slow node costs a little extra work instead of a timeout.
+
+    The cart badge on a product page reads `ONE`: a8 answers from its own copy in well under a millisecond, and if a8 missed the newest change the badge is off by one item for a moment.
+
+  deepdives:
+    - title: "N, R and W per request: quorums, sloppy quorums and hinted handoff"
+      body: |
+        **The overlap rule.** A put goes to all N replicas and succeeds when W of them acknowledge; a get succeeds when R of them answer. If **R + W > N**, every set of R replicas shares at least one replica with every set of W, so a get that starts after a put was acknowledged reaches at least one replica that has it. With N = 3, `QUORUM` is 2, and 2 + 2 > 3.
+
+        **What each setting costs, measured.** The M4 lab replays 300 seeded operations on three replicas whose one-way latencies are 5, 10 and 40 ms (the worked example's first tab):
+
+        | R | W | R + W > N | Stale reads (of 146) | One replica down | Two replicas down |
+        |---|---|---|---|---|---|
+        | 1 | 1 | no | 26 | gets and puts work | gets and puts work |
+        | 1 | 2 | no | 2 | both work | puts fail |
+        | 2 | 1 | no | 12 | both work | gets fail |
+        | 2 | 2 | yes | 0 | both work | both fail (strict quorum) |
+        | 1 | 3 | yes | 0 | puts fail | puts fail |
+        | 3 | 1 | yes | 0 | gets fail | gets fail |
+
+        `QUORUM` both ways is the only overlapping setting that survives one replica down for gets and puts alike, which is why it is SangamKV's default.
+
+        **Latency is the slowest of the fastest.** A coordinator waiting for 2 of 3 answers waits for the second-fastest replica, so the 40 ms replica in the lab never sits on the path, while W = 3 always pays it. Inside Mumbai the slow replica is usually not far away but busy: in a garbage-collection pause or behind a compaction. Waiting for two hides one such node; speculative retries hide it for gets too.
+
+        **Per request, not per cluster.** The same carts are read `ONE` by the cart badge and `QUORUM` at checkout. Sessions are written and read `QUORUM`, so Arjun's next request finds the session he just created. Recently viewed products are written and read `ONE`, the cheapest setting, because a lost entry costs nothing.
+
+        **Sloppy quorums keep writes available.** With a strict quorum, a put fails when fewer than W home replicas can be reached. Carts allow a **sloppy quorum** instead: an unreachable home replica is replaced by the next healthy node in its zone, which stores the write together with a **hint** naming the intended owner, and the stand-in counts towards W. **Hinted handoff** replays the hint when the owner is reachable again. Cassandra keeps hints for nodes that have been down up to 3 hours (`max_hint_window`); after that, only read repair and anti-entropy fix the replica.
+
+        Replay the widget's partition scenario on the lab's simulator (B and C cut off from A until 400 ms, R = W = 2; the worked example's second tab) both ways:
+
+        | Strict quorum | Sloppy quorum with one spare |
+        |---|---|
+        | write 1 via A **fails**: A cannot reach a second home replica | write 1 is acknowledged by A and the spare S1 |
+        | read via B at 120 ms: nothing, which counts as fresh because no write was acknowledged | read via B at 120 ms: nothing, **stale**, although R + W > N |
+        | read via A at 200 ms fails | read via A at 200 ms fails: spares are never read |
+        | read via C at 600 ms returns write 1: A kept its failed write | read via C at 600 ms returns write 1; S1 has handed B its copy |
+
+        Two lessons sit in that table. A sloppy quorum buys availability by breaking the overlap: until the hint is handed back, a quorum read can miss an acknowledged write. And a failed write is not rolled back: replicas that applied it keep it, and it can appear later.
+
+        **Why R + W > N is not linearizability.** Linearizability means every read sees the latest completed write, as if there were one copy ({{lesson:m05-l1}}). Quorums fall short in four ways. A read that runs while a write is in progress can see the new value, and a later read the old one, if the write has so far reached only one replica; blocking read repair (Cassandra's default `read_repair` setting) closes this case for quorum reads by writing the value back before answering. Sloppy quorums break the overlap, as the table shows. Last-writer-wins with skewed clocks drops acknowledged writes (deep dive 2). And failed writes linger. Anything that must read-check-write atomically, such as reserving the last unit of stock or deducting a balance, needs consensus per key ({{lesson:m05-l2}}).
+
+        Predict each read in the widget's "R = 1, W = 1 and a missed write" scenario before you run it, then switch on read repair and run it again:
+
+        {{widget:quorum preset=fast}}
+    - title: "Two devices, one cart: vector clocks or last-writer-wins"
+      body: |
+        **The problem.** No leader orders the puts for a key, and any replica can coordinate. Kavya's phone and laptop both loaded her cart (one kurta, context `{a8:2}`). The phone adds a diya set through a8; a few seconds later the laptop, still holding the old context, adds a saree through c7. Neither put has seen the other.
+
+        {{diagram:m04-l8-siblings}}
+
+        **Last-writer-wins (LWW).** Every version carries a timestamp from the coordinator's clock (or the client's), and the highest wins; the other version is dropped without a trace. It is simple and small (8 bytes a version), and the application never sees a conflict. For the cart it is wrong twice over:
+
+        - **Concurrent adds lose one.** Whichever put carries the later timestamp wins: the saree or the diya set disappears, although both puts were acknowledged.
+        - **Clock skew loses later writes.** In the widget's "skew" scenario, C's clock runs 80 ms slow. Write 1 goes through A at 0 ms (timestamp 0); write 2 goes through C at 40 ms (timestamp −40). Both are acknowledged, both later reads return write 1, and write 2 is gone. Over 300 seeded operations with that one slow clock, the lab counts **15 acknowledged writes lost**. Clock synchronisation (NTP, chrony) narrows the skew but never removes it, so any two writes closer together than the remaining skew are at risk; Cassandra's documentation asks for synchronised clocks for exactly this reason.
+
+        **Version vectors.** The Dynamo paper calls them vector clocks; when the counters belong to replicas rather than to clients, the precise name is version vectors. A version vector holds one counter per coordinating replica. A put's context says which versions the client has seen; the coordinator merges them and adds one to its own counter. Two versions compare like this: if every counter of *x* is less than or equal to *y*'s, *x* happened before *y* and *y* replaces it; otherwise they are **concurrent**, and the store keeps both as **siblings**. The laptop's `{a8:2, c7:1}` and the phone's `{a8:3}` are concurrent (each has a counter the other lacks), so the next quorum get returns both with the merged context `{a8:3, c7:1}`. The cart service merges them and writes once with that context; a8 stores `{a8:4, c7:1}`, which replaces both. In the same skew scenario with version vectors, both reads return the siblings write 1 + write 2: nothing is lost, and nothing depends on clocks.
+
+        **Merging a cart correctly.** A plain union of the siblings' items never loses an add, but it can bring back an item that one device removed while the other still had it: a removal looks the same as "never added". SangamKV's cart format is an **add-wins set**: each added item carries a unique tag (the coordinator and counter that added it), a removal records the tags it removed, and the merge is "every tag added minus every tag removed". A quantity change is a removal plus an add. Concurrent "add again" and "remove" keep the item, which shoppers forgive more easily than a vanished saree.
+
+        **Keeping vectors small.** Counters belong to coordinating replicas, not to clients, so a cart's vector usually has one to three entries. Sloppy writes and nodes joining add entries over time; a vector can drop entries for nodes that left long ago, at the price of an occasional false conflict, which the merge absorbs.
+
+        **Per keyspace.**
+
+        | Keyspace | Conflict rule | Why |
+        |---|---|---|
+        | carts | version vectors, siblings merged by the cart service | concurrent changes from several devices are normal, and a lost add costs a sale |
+        | sessions | last-writer-wins | one writer: the login service creates a session and logout deletes it; refreshes only extend the expiry, so whichever wins is fine |
+        | recent | last-writer-wins | a lost "recently viewed" entry costs nothing |
+    - title: "Converging and keeping in touch: read repair, Merkle-tree anti-entropy and gossip"
+      body: |
+        **How replicas fall behind.** A replica misses writes while it is down or partitioned (hints cover that, for 3 hours), when a put reached only W of N replicas before the client moved on, and when a stand-in holding hints fails. Three mechanisms bring it back.
+
+        **Read repair** happens on the read path. A quorum get compares the full value from one replica with digests from the others; on a mismatch the coordinator reconciles them, returns the result and writes it back to the replicas that were behind. In the widget's "R = 1, W = 1 and a missed write" scenario, C misses write 3 while it is down: without read repair the reads via C at 250 and 350 ms both return write 1 (stale); with read repair, the first of them sends write 3 to C, and the read at 350 ms is fresh. Read repair only touches keys that are read, so hot carts converge within seconds and cold carts never do.
+
+        **Merkle-tree anti-entropy** covers the cold keys. For one token range, each replica builds a hash tree: each leaf hashes the keys and versions in a slice of the range, and each parent hashes its two children. Two replicas compare roots; where hashes are equal the whole subtree is equal, so they descend only into children that differ and then stream the rows of the differing leaves.
+
+        {{diagram:m04-l8-merkle}}
+
+        The worked example's third tab measures one range of 1,000,000 carts in which one replica missed 100 puts:
+
+        | Tree depth | Leaves | Hashes compared | Carts streamed | Data streamed | Tree memory |
+        |---|---|---|---|---|---|
+        | 8 | 256 | 361 | 312,197 | 624.4 MB | 4.1 KB |
+        | 12 | 4,096 | 1,093 | 24,584 | 49.2 MB | 65.5 KB |
+        | 16 | 65,536 | 1,893 | 1,551 | 3.1 MB | 1.0 MB |
+        | 20 | 1,048,576 | 2,693 | 186 | 393.5 KB | 16.8 MB |
+
+        Without a tree, finding the same 100 carts means sending 16 MB of per-key digests. With a shallow tree, each differing leaf drags its whole slice along: at depth 8, 80 leaves differ and 312,197 carts are streamed to fix 100. Depth 16 to 20 streams almost only what differs, at the price of tree memory per range, which is why Cassandra caps it (`repair_session_space`). Building a tree means reading every key in the range, so SangamKV repairs one range at a time, throttled, and each range once a week. Cassandra's incremental repair hashes only data written since the last repair.
+
+        **Repair has a deadline.** A delete is a tombstone, kept for a grace period (10 days, Cassandra's `gc_grace_seconds` default) and then purged by compaction. If a replica missed the delete and the others purge the tombstone first, the next repair finds the old value on that replica and copies it back: the deleted cart returns. Every range must be repaired more often than the grace period, so SangamKV alerts when a range's last repair is 7 days old.
+
+        **Gossip membership.** Every second each node picks a random peer and the two exchange what they know: every node's state with a heartbeat counter, its tokens, and the keyspace settings. New information spreads like a rumour. The worked example's fourth tab measures it with push-pull gossip (each exchange moves news both ways):
+
+        | Nodes | Rounds until every node knows (mean of 200 runs) | Worst run |
+        |---|---|---|
+        | 27 | 4.8 | 6 |
+        | 270 | 7.7 | 10 |
+        | 2,700 | 10.2 | 11 |
+        | 27,000 | 12.7 | 14 |
+
+        The rounds grow with the logarithm of the cluster size, so gossip scales without a central membership server on the request path. A few **seed** nodes, one per zone, are listed in every node's configuration: new nodes contact them first, and every node gossips with a seed now and then, so the cluster cannot split into groups that never hear of each other. Joining and leaving are explicit operator actions that gossip spreads; a node that is merely down stays a member, so its data does not move every time it restarts.
+
+        **Failure detection.** Each node records the gaps between fresh heartbeats it hears from each peer and computes a suspicion level, phi = silence ÷ (mean gap × ln 10), the phi accrual detector as Cassandra implements it; above the default threshold of 8 the peer is convicted as down. Phi passes 8 after a silence of 18.4 times the mean gap. In the simulation the mean gap is 1.16 s, and the 26 other nodes convict a crashed node **20.9 to 23.9 seconds** after it stops (mean 22.5 s). Down is each node's own decision, made from what it hears. During those 21 to 24 seconds coordinators still send to the dead node: puts do not notice at W = 2, because two other replicas acknowledge, and gets use speculative retries.
+
+  failures: |
+    | What fails | What tenants see | What the design does | How we know |
+    |---|---|---|---|
+    | One node crashes | nothing at `QUORUM`; `ONE` reads coordinated by it time out and are retried elsewhere | for about 22 s coordinators still send to it and two replicas acknowledge; once convicted, carts' writes go to a stand-in in its zone with hints; gets skip it | node-down alerts as seen by each node, hints pending |
+    | A slow node (GC pause, compaction) | slightly higher p99 | W = 2 and R = 2 wait for the fastest two; speculative retry asks the third replica after the p99 | per-replica latency, speculative retries a second |
+    | A zone (9 nodes) | nothing at `QUORUM`: every key still has two replicas | the other 18 nodes run at 82% of planned capacity at the peak; hints pile up for 3 hours | zone health, hint volume and age |
+    | A node down longer than the hint window | stale `ONE` reads from that node | it rejoins without serving reads until a repair of its ranges has finished; `QUORUM` reads are right all along | hint window exceeded, repair state |
+    | A drive fails | nothing | replace the node; it streams its 29 GB from the other replicas in minutes, then repairs | disk errors |
+    | A partition between zones | the minority side's strict `QUORUM` requests fail; carts stay writable through sloppy writes | siblings appear and are merged on the next read; hints flow back when it heals | partition alarm, siblings per read |
+    | A coordinator crashes mid-put | `Timeout`: unknown outcome | the client retries with the same context; a partial write may appear later and is replaced by the retry | timeouts per tenant |
+    | Clock skew | lost writes in last-writer-wins keyspaces | carts use version vectors; nodes alarm when their clock is more than 10 ms off | clock offset per node |
+    | Tombstone resurrection | a deleted cart returns | every range repaired within 7 days, inside the 10-day grace period | age of the last repair per range |
+    | A hot key | one key's three replicas overload | carts are per shopper, so no single key is hot; shared keys such as sale settings are cached in the pods for a second | top keys per node |
+    | The Mumbai region | the sale stops | a Hyderabad ring (N = 2), a round trip of {{fact:lat-mum-hyd-rtt}} away, receives every put asynchronously; recovery point a few seconds of puts, recovery time about 15 minutes to repoint tenants | probes from three cities |
+
+    **Degrading on purpose.** Under overload the cart service drops work in this order: the "recently viewed" strip, then the cart badge (served from the page's last value), and the cart itself last.
+
+  tradeoffs: |
+    | Decision | Chosen | Rejected | Why | Cost accepted |
+    |---|---|---|---|---|
+    | Replication | leaderless, N = 3, one replica per zone | a leader per range (Raft) | any replica takes a put, so a node failure never pauses writes and there is no failover | conflicts to resolve; no linearizable reads |
+    | Default quorum | R = 2, W = 2 | R = 1, W = 1 | overlap survives one replica down; latency is the second-fastest replica | two replica reads per get |
+    | Writes during failures | sloppy quorum with hints for carts | strict quorum everywhere | add-to-cart keeps working through a zone partition | quorum reads can be stale until hints return |
+    | Conflicts | version vectors and an add-wins merge for carts; last-writer-wins for sessions | last-writer-wins everywhere | no lost adds, nothing depends on clocks | siblings for the cart service to merge; larger versions |
+    | Placement | 16 allocated points per node, zone-aware walk | random 256 points, plain walk | one copy per zone for every key (a plain walk manages 21.8%), even load | a smarter join procedure |
+    | Storage engine | LSM tree, levelled compaction, group commit | B-tree; periodic commit log | sequential writes at 37,000 puts a second, few files per read, durable acknowledgements | compaction I/O and write amplification |
+    | Convergence | hints, read repair and weekly Merkle repair | hints alone | cold keys converge; deletes stay deleted | reading every range once a week |
+    | Membership | gossip with phi accrual, explicit joins and leaves | a coordination service on the request path | no single point of failure; logarithmic spread | about 22 s to convict a dead node |
+
+  levels:
+    sde1: |
+      A working main flow with prompting: keys hashed to nodes, three copies, `get` and `put`, and "use a quorum" without numbers. Often reaches for modulo hashing until asked what happens when a node is added, treats R + W > N as "strongly consistent", and stores carts with last-writer-wins without noticing lost adds. Rough numbers with help.
+    sde2: |
+      Drives the round. Sets targets per keyspace (writes available through a zone outage, a 10 ms get p99, read-your-writes for sessions), derives about 37,000 puts and 111,000 gets a second at the peak and notices that live data is under a terabyte because puts overwrite. Places keys on a ring with virtual nodes and one replica per zone, explains N, R and W with the overlap rule and the latency of waiting for the fastest two, adds sloppy quorums with hinted handoff for carts, and resolves concurrent cart changes with version vectors and a merge. Walks through a node failure, a slow node and a zone outage with what tenants see.
+    senior: |
+      Everything at SDE-2, faster, with judgement on top: states exactly why quorums are not linearizable and what to do when a tenant needs compare-and-set; quantifies placement (a plain walk leaves 78% of keys with two copies in one zone) and the repair trade-off (Merkle depth against streamed data, the tombstone deadline); knows how long failure detection takes and what happens meanwhile; prices the cluster and the extra tenant; plans Hyderabad with its recovery point and time; and says that at work they would run a mature Dynamo-style database rather than build one.
+
+  rubric:
+    requirements:
+      two: "Lists get and put with no sizes, no per-tenant consistency and no failure targets"
+      four: "Asks about value sizes, tenants and what each can tolerate, then states write availability through a zone outage, a 10 ms get p99 and read-your-writes for sessions"
+    estimation:
+      two: "Multiplies writes by size by days and sizes the cluster for 93.6 TB of storage"
+      four: "Derives 37,000 puts and 111,000 gets a second at the peak, sees that overwrites keep live data under 1 TB, and sizes 27 nodes from throughput and zone loss"
+    api:
+      two: "get(key) and put(key, value) with no context, no consistency option and no error semantics"
+      four: "get returns siblings and a context, put takes the context, consistency is chosen per request, and Unavailable is distinguished from Timeout"
+    hld:
+      two: "A load balancer in front of three database servers that each hold everything"
+      four: "A client library on a ring of 27 nodes in three zones, every node a coordinator with an LSM engine, gossip, hints and a repair scheduler, with rates on the arrows"
+    deepdives:
+      two: "Says \"use quorums and vector clocks\" without the overlap rule, the latency cost or what siblings mean for the cart"
+      four: "Explains R + W > N with measured stale reads per setting, sloppy quorums and hinted handoff, and version vectors with a merge that does not bring back removed items"
+    tradeoffs:
+      two: "Picks a leaderless design because Dynamo did, with nothing rejected"
+      four: "Compares leaderless and leader-per-range, strict and sloppy quorums, and LWW and version vectors per keyspace, each with the cost accepted"
+    reliability:
+      two: "Says the data is replicated and stops"
+      four: "Walks through a crashed node, a slow node, a zone outage, a node down past the hint window and tombstone resurrection, with what tenants see and the metric for each"
+    communication:
+      two: "Draws the ring in silence and never says which settings each tenant gets"
+      four: "States the plan, checks in before the deep dives, absorbs the wallet interruption by explaining what quorums cannot do, and closes with a three-minute summary"
+
+example:
+  sde2: |
+    What a strong SDE-2 candidate says and draws in 45 minutes.
+
+    **Minutes 0–5: requirements.** "Before I design: how big are values and keys? Is every operation on one key, or do we need scans? Which tenants, and what can each tolerate? Can a cart ever refuse a write?" The interviewer answers: 2 KB carts, single-key only, carts and sessions, and carts must never refuse a write. The candidate writes the targets: puts available through a zone outage, get p99 under 10 ms and put p99 under 15 ms in Mumbai, read-your-writes for sessions, no lost adds for carts.
+
+    **Minutes 5–10: estimates.** "40 million shoppers, 10 puts and 30 gets each: 400 million puts and 1.2 billion gets a day. With an eight-times peak at the opening hour that is about 37,000 puts and 111,000 gets a second. Puts overwrite, so the data is the live carts, about 100 million at 2 KB: 200 GB, under 1 TB with three copies and overhead. Storage does not drive this; throughput and availability do. At 10,000 client operations a second per node and 60% busy, 25 nodes; I'll run 27, nine per zone."
+
+    **Minutes 10–18: API and data.** `get` returning siblings and a context, `put` taking the context, consistency per request, and the two errors (`Unavailable`, `Timeout`). Keyspaces with defaults: carts `QUORUM` with sloppy writes and siblings, sessions `QUORUM` strict with last-writer-wins. Then the ring: 16 points per node, the first replica clockwise and the next ones in other zones.
+
+    **Minutes 18–30: high-level design.** The client library in every pod, 27 nodes in three zones, every node a coordinator with an LSM engine, hints and gossip, a repair scheduler and snapshots. Rates on the arrows. Then a put traced end to end (coordinator in the pod's zone, version stamped, sent to three replicas, answered after two acknowledgements in 2 to 3 ms) and a quorum get with a digest read.
+
+    **Minutes 30–42: two deep dives.** "I'd like to go deep on quorums and on conflicts. Is there something you'd rather see?"
+
+    - *Quorums*: the overlap rule, why R = W = 2 survives one replica down for reads and writes, latency as the second-fastest replica, sloppy quorums with hinted handoff for carts, and the honest caveat that quorums are not linearizable.
+    - *Conflicts*: "Two devices change one cart. Last-writer-wins would drop one add, and a slow clock drops later writes too. Version vectors tell me the two puts were concurrent, so I keep both as siblings and the cart service merges them as an add-wins set, so removed items do not come back."
+
+    When the interviewer asks what happens if a node is slow rather than dead, the candidate answers: W = 2 and R = 2 wait only for the fastest two, and a speculative retry sends the get to the third replica after the p99.
+
+    **Minutes 42–45: wrap-up.** A three-minute summary in the order scope, numbers, ring, quorums, conflicts, convergence, failures (the "Say this in the interview" answer below), ending with "Where would you like to go deeper?"
+
+    Why this scores as a hire at SDE-2: every setting is tied to a tenant's need and a number, both deep dives have mechanisms and measured effects, and the candidate never claims more consistency than quorums give.
+  senior: |
+    A senior candidate covers the SDE-2 answer in about 35 minutes and spends the rest on the hardest questions, with numbers.
+
+    - **What quorums cannot do.** "R + W > N gives overlap, not linearizability: concurrent reads can disagree, sloppy quorums break the overlap until hints return, and a failed write can surface later. Blocking read repair fixes the first case for quorum reads. If a tenant needs compare-and-set, for stock or a balance, I either run consensus per key, several round trips per operation, or send them to PostgreSQL. I would not add that to v1."
+    - **Placement quantified.** "A plain ring walk leaves 78% of keys with two copies in one zone, so I walk zone-aware. Sixteen random points per node give a busiest node at 1.56 times the mean; I keep 16 points and allocate them deliberately rather than paying for 256 in repair work."
+    - **Convergence with deadlines.** Hints for 3 hours, read repair for hot keys, and weekly Merkle repair per range at depth 16 to 20, which streams 1,551 or 186 carts to fix 100 instead of 312,197 at depth 8; every range inside the 10-day tombstone grace period, or deletes come back.
+    - **Failure detection in seconds.** About 22 seconds to convict a dead node with phi accrual at threshold 8; until then W = 2 hides it for puts and speculative retries for gets. A node down past the hint window repairs before it serves reads.
+    - **Cost and tenants.** 27 storage nodes at about ₹52,800 each is ₹14.3 lakh a month on demand. SangamPay sessions add about 36,000 operations a second at their own peak; if that peak met the sale's, the cluster would need about 31 nodes instead of 25, so the candidate asks for per-tenant quotas and a combined load test, and shrinks the cluster after the sale.
+    - **Regions and law.** A Hyderabad ring with N = 2 receives puts asynchronously: a recovery point of seconds and a recovery time of about 15 minutes to repoint tenants. Carts and sessions are personal data under the DPDP Act, so they stay in India, and a deleted account's tombstone leaves the disks after the grace period and compaction, and leaves backups when their retention ends.
+    - **Build or buy.** "At work I would run a mature Dynamo-style database, such as Apache Cassandra 5.0, or a managed service, and spend the effort on keyspace design and per-request settings. Designing it is how I show I know what those settings mean."
+
+    What this adds over SDE-2: the candidate leads with the limits of the design, quantifies placement, repair and detection, and ties cost and law to the choices.
+  intro: |
+    Four runs. The first two use the M4 lab's Java solution (`labs/m04-shard-it-yourself/solution`), the same model as the quorum and ring widgets: its own experiment table, then a program written for this page that replays the widget's quorum scenarios and measures replica placement for SangamKV's 27 nodes. The last two are standalone Java 25 programs: Merkle-tree anti-entropy between two replicas of a million carts, and gossip with a phi accrual failure detector.
+  tabs:
+    - id: lab-main
+      label: "M4 lab: moved keys and stale reads"
+      lang: console
+      commands:
+        - cmd: "./mvnw -q -B -DskipTests package"
+        - cmd: "java -cp target/classes example.sangam.shard.Main"
+      run: { cwd: labs/m04-shard-it-yourself/solution, compare: exact, timeout: 600 }
+      note: |
+        Run in the lab's `solution` folder; `./mvnw -q exec:java` runs the same `Main` (`src/main/java/example/sangam/shard/Main.java`). The quorum rows replay 300 seeded operations on three replicas whose one-way latencies are 5, 10 and 40 ms; the course's quorum widget replays the same schedules and gets the same classification for every read.
+    - id: scenarios
+      label: "Java 25: SangamKV scenarios on the lab code"
+      lang: java
+      code: |
+        import example.sangam.shard.ConsistentHashRing;
+        import example.sangam.shard.QuorumConfig;
+        import example.sangam.shard.QuorumSimulator;
+        import example.sangam.shard.QuorumSimulator.Mode;
+        import example.sangam.shard.Router;
+
+        import java.util.ArrayList;
+        import java.util.LinkedHashSet;
+        import java.util.List;
+        import java.util.Map;
+        import java.util.Set;
+        import java.util.stream.Collectors;
+
+        /**
+         * SangamKV's cart scenarios, replayed with the M4 lab's classes (run from the lab's solution folder):
+         * the quorum widget's four scenarios with QuorumSimulator, then replica placement for 27 nodes in three
+         * zones with ConsistentHashRing.
+         */
+        public class CartStoreScenarios {
+
+            public static void main(String[] args) {
+                System.out.println("== Quorums for cart:u_kavya (N = 3; one-way latency A 5 ms, B 10 ms, C 40 ms)");
+                show("overlap: R 2, W 2, 12 seeded operations", QuorumConfig.builder());
+                show("fast: R 1, W 1, C down from 95 to 180 ms", fast());
+                show("fast with read repair", fast().readRepair(true));
+                show("skew: C's clock 80 ms slow, last-writer-wins", skew());
+                show("skew with version vectors", skew().mode(Mode.VV));
+                show("partition: B and C cut off until 400 ms, strict quorum", cut());
+                show("partition with a sloppy quorum and one spare", cut().sloppy(true).spares(1));
+
+                System.out.println();
+                System.out.println("== Where cart keys live: 27 nodes in zones a, b and c, 100,000 cart keys");
+                List<String> nodes = new ArrayList<>();
+                for (String zone : List.of("a", "b", "c")) {
+                    for (int i = 1; i <= 9; i++) {
+                        nodes.add(zone + i);
+                    }
+                }
+                List<String> carts = new ArrayList<>();
+                for (int u = 0; u < 100_000; u++) {
+                    carts.add("cart:u" + u);
+                }
+                ConsistentHashRing ring = new ConsistentHashRing(nodes, 16);
+                int[] plain = new int[4];
+                int[] aware = new int[4];
+                for (String key : carts) {
+                    plain[zones(ring.replicas(key, 3))]++;
+                    aware[zones(zoneAware(ring, key, 3))]++;
+                }
+                System.out.printf("  next 3 distinct nodes clockwise: 3 zones %.1f%%, 2 zones %.1f%%, 1 zone %.1f%%%n",
+                        pct(plain[3], carts.size()), pct(plain[2], carts.size()), pct(plain[1], carts.size()));
+                System.out.printf("  zone-aware walk (skip nodes in a zone already used): 3 zones %.1f%%%n", pct(aware[3], carts.size()));
+                for (String key : List.of("cart:u_kavya", "cart:u_arjun")) {
+                    System.out.printf("  %-13s plain %s, zone-aware %s%n", key, ring.replicas(key, 3), zoneAware(ring, key, 3));
+                }
+                System.out.println("  virtual nodes  keys per node  imbalance  keys moved when a10 joins (ideal 1/28 = 3.6%)");
+                for (int vnodes : new int[] {16, 64, 256}) {
+                    ConsistentHashRing before = new ConsistentHashRing(nodes, vnodes);
+                    ConsistentHashRing after = new ConsistentHashRing(nodes, vnodes);
+                    after.addNode("a10");
+                    Map<String, Integer> load = Router.loads(before, carts);
+                    int min = load.values().stream().mapToInt(Integer::intValue).min().orElse(0);
+                    int max = load.values().stream().mapToInt(Integer::intValue).max().orElse(0);
+                    System.out.printf("  %13d  %,5d to %,5d  %9.2f  %.1f%%%n", vnodes, min, max, Router.imbalance(load),
+                            pct(Router.moved(carts, before, after), carts.size()));
+                }
+            }
+
+            // The quorum widget's scenarios (MODELS.md §11 presets); a builder starts from the widget's defaults.
+            static QuorumConfig.Builder fast() {
+                return QuorumConfig.builder().r(1).w(1).crash("C@95-180").ops("w:A@0", "r:C@20", "w:A@100", "r:B@140", "r:C@250", "r:C@350");
+            }
+
+            static QuorumConfig.Builder skew() {
+                return QuorumConfig.builder().skew(0, 0, -80).ops("w:A@0", "w:C@40", "r:B@200", "r:A@300");
+            }
+
+            static QuorumConfig.Builder cut() {
+                return QuorumConfig.builder().partition("B+C@0-400").ops("w:A@20", "r:B@120", "r:A@200", "r:C@600");
+            }
+
+            /** One quorum run: every operation's outcome, then lost writes and hinted handoffs. */
+            static void show(String title, QuorumConfig.Builder b) {
+                QuorumSimulator.Report r = new QuorumSimulator(b.build()).run();
+                StringBuilder line = new StringBuilder();
+                for (int id = 1; id <= r.reads().size() + r.writes().size(); id++) {
+                    if (r.writes().containsKey(id)) {
+                        line.append(" w").append(id).append(' ').append(r.writes().get(id));
+                    } else {
+                        List<Integer> got = r.results().get(id);
+                        String value = got == null ? "-" : got.isEmpty() ? "none" : got.stream().map(w -> "w" + w).collect(Collectors.joining("+"));
+                        line.append(" r").append(id).append('=').append(value).append(' ').append(r.reads().get(id));
+                    }
+                    line.append(',');
+                }
+                long stale = r.reads().values().stream().filter("stale"::equals).count();
+                long handoffs = r.log().stream().filter(s -> s.startsWith("Hinted handoff")).count();
+                System.out.println("- " + title);
+                if (r.reads().size() + r.writes().size() <= 8) {
+                    System.out.println("   " + line.substring(0, line.length() - 1).trim());
+                }
+                System.out.printf("   %d of %d reads stale, %d writes failed, lost to last-writer-wins %s, hinted handoffs %d%n",
+                        stale, r.reads().size(), r.writes().values().stream().filter("failed"::equals).count(), r.lost(), handoffs);
+            }
+
+            /** Walk clockwise from the key and take the next node whose zone (first letter) is not used yet. */
+            static List<String> zoneAware(ConsistentHashRing ring, String key, int n) {
+                long start = ConsistentHashRing.position(key);
+                List<ConsistentHashRing.Point> clockwise = new ArrayList<>(ring.pointMap().tailMap(start, true).values());
+                clockwise.addAll(ring.pointMap().headMap(start, false).values());
+                List<String> out = new ArrayList<>();
+                Set<Character> used = new LinkedHashSet<>();
+                for (ConsistentHashRing.Point p : clockwise) {
+                    if (out.size() == n) {
+                        break;
+                    }
+                    if (!out.contains(p.node()) && used.add(p.node().charAt(0))) {
+                        out.add(p.node());
+                    }
+                }
+                return out;
+            }
+
+            static int zones(List<String> replicas) {
+                return (int) replicas.stream().map(s -> s.charAt(0)).distinct().count();
+            }
+
+            static double pct(int part, int whole) {
+                return 100.0 * part / whole;
+            }
+        }
+      run: { file: "CartStoreScenarios.java", cmd: "./mvnw -q -B -DskipTests package && java -cp target/classes CartStoreScenarios.java", cwd: labs/m04-shard-it-yourself/solution, compare: exact, timeout: 600 }
+      note: |
+        Save the file in the lab's `solution` folder and run the command there: `java -cp target/classes CartStoreScenarios.java` runs one source file against the compiled lab classes. Operations are numbered in time order: `w1 ok` is an acknowledged write, `r2=none stale` a read that returned nothing although a write had been acknowledged, `r3=w1+w2` a read that returned two siblings, and `-` a read that failed.
+    - id: merkle
+      label: "Java 25: Merkle-tree repair"
+      lang: java
+      source: examples/m04/l8/merkle/MerkleSync.java
+      run: { cmd: "java MerkleSync.java", compare: exact, timeout: 120 }
+    - id: gossip
+      label: "Java 25: gossip and phi accrual"
+      lang: java
+      source: examples/m04/l8/gossip/Gossip.java
+      run: { cmd: "java Gossip.java", compare: exact, timeout: 120 }
+      note: |
+        Seeded, so every run prints the same numbers. Real clusters add network delays and lost messages, which make the mean gap between heartbeats, and with it the time to convict, a little longer.
+  after: |
+    In the lab's table, R + W > N is exactly the line between some stale reads and none: 26, 2 and 12 stale reads out of 146 for the three settings below it, 0 for the three at or above it. Under the table, one clock running 80 ms slow costs 15 acknowledged writes to last-writer-wins. The key-movement rows are lesson 4.7's argument in numbers: modulo hashing moves 79.2% of keys when a fifth node joins, the ring with 64 points moves 19.9%, close to the ideal 20%.
+
+    In the scenarios run, read the two partition lines side by side. The strict quorum fails write 1, yet the read at 600 ms returns it, because A kept it. The sloppy quorum acknowledges write 1, and the read via B at 120 ms is stale even though R + W > N; S1's hint reaches B after the partition heals. The placement lines are the reason for the zone-aware walk: a plain walk puts one copy in each zone for only 21.8% of keys.
+
+    The Merkle run shows the depth trade-off: from 312,197 carts streamed at depth 8 to 186 at depth 20, for 100 that really differ. The gossip run shows logarithmic spread (4.8 rounds for 27 nodes, 12.7 for 27,000) and about 22 seconds from a crash to every node convicting the dead node.
+
+tryit:
+  - id: t1
+    type: design
+    prompt: |
+      Close the design sections above. On the canvas, design SangamKV from memory in **25 minutes**: targets per keyspace, the estimate, the API with contexts and consistency, the ring and replica placement, the high-level design, and deep dives on quorums and on conflicts.
+
+      At minute 20 the interviewer adds: **"SangamPay also wants to keep each user's wallet balance in SangamKV and deduct from it on every payment, at 3,000 deductions a second at the peak."** Answer the request and finish with a one-minute summary.
+    minutes: 25
+    checklist:
+      - "Targets per keyspace: puts available through a zone outage, a 10 ms get p99, read-your-writes for sessions, no lost adds for carts"
+      - "The estimate: about 37,000 puts and 111,000 gets a second at the peak, live data under 1 TB because puts overwrite"
+      - "get returns siblings and a context; put takes the context; consistency per request; Unavailable versus Timeout"
+      - "A ring with virtual nodes and one replica per zone"
+      - "N, R and W with the overlap rule, and sloppy quorums with hinted handoff for carts"
+      - "Version vectors with an add-wins cart merge; last-writer-wins only where there is one writer"
+      - "Read repair, Merkle-tree repair inside the tombstone grace period, gossip and failure detection"
+      - "The wallet: refused for quorum writes, with the reason and an alternative"
+      - "Two failures with what tenants see (a node, a zone)"
+      - "A one-minute summary"
+    model: |
+      **Base design.** As in this walkthrough: 27 nodes in three zones, N = 3 with one replica per zone, `QUORUM` defaults, sloppy writes and version vectors for carts, strict `QUORUM` and last-writer-wins for sessions, an LSM engine per node, hints, read repair, weekly Merkle repair and gossip.
+
+      **The wallet request.**
+
+      - **Not with quorum puts.** A deduction is read, check, write: read ₹500, check that ₹200 is available, write ₹300. Two payments that run at once both read ₹500 and both write: under last-writer-wins one deduction disappears; with version vectors the store returns siblings ₹300 and ₹200, and no merge rule can tell what the balance should be. Quorums give overlap, not atomic read-modify-write, and the deep dive's caveats (sloppy quorums, lingering failed writes) make it worse.
+      - **Option 1: consensus per key.** Add a compare-and-set that runs a Paxos round among the key's replicas, as Cassandra's lightweight transactions do. It is linearizable for one key, but costs several round trips per deduction and still knows nothing about the payment that caused it.
+      - **Option 2, recommended: the ledger.** Money belongs in PostgreSQL as a double-entry ledger with an idempotency key per payment ({{lesson:m08-l4}}): a balance is derived from journal entries, and a row lock or a constraint stops a double spend. 3,000 deductions a second is well within a sharded PostgreSQL. SangamKV can still cache a read-only "balance as of" value for display, with `ONE` reads.
+      - **What to say.** "SangamKV is built to never refuse a write, and that is exactly what a balance must not do. I'd keep money out of it."
+
+      **One-minute summary.** "SangamKV is a leaderless key-value store: 27 nodes in three Mumbai zones, every key on three of them, one per zone. Puts go to all three and return after two; gets wait for two, so reads overlap writes, though that is not linearizability. Carts stay writable during failures through sloppy quorums and hints, and concurrent changes come back as siblings that the cart service merges. Replicas converge through read repair and weekly Merkle-tree repair. Balances stay in the PostgreSQL ledger, because quorums cannot do read-check-write."
+  - id: t2
+    type: estimate
+    q: "SangamPay sessions in SangamKV: 40 million new sessions a day, 500 bytes each, kept 30 days, three copies plus 30% overhead. Estimate the storage the sessions keyspace holds after 30 days."
+    preset: m04-l8-sessions
+    ask: storageTotal
+    why: |
+      40 million a day × 30 days × 500 B × 1.3 × 3 copies = **2.34 TB**. Unlike carts, every login creates a new key that lives until its TTL, so the calculator's sum of writes is right here. The keyspace adds about 87 GB per node, and its peak of about 36,000 operations a second matters more: if it met the sale's peak, the cluster would need about 31 nodes instead of 25.
+  - id: t3
+    type: number
+    task: predict
+    q: "A keyspace moves to N = 5 replicas, and puts use W = 2 to stay fast. What is the smallest R that still guarantees a read overlaps every acknowledged write?"
+    answer: 4
+    tolerance: { abs: 0 }
+    unit: "replicas"
+    why: |
+      Overlap needs R + W > N, so R > 5 − 2 = 3, and the smallest whole number is **4**. A quorum of 3 for both reads and writes also overlaps (3 + 3 > 5) and is the usual choice, because it survives two replicas down for both operations instead of one for reads.
+  - id: t4
+    type: single
+    task: predict
+    q: "C's clock runs 80 ms slow. Write 1 goes through A at 0 ms and write 2 through C at 40 ms; R = W = 2, last-writer-wins. Both writes are acknowledged. What does the read through B at 200 ms return?"
+    options:
+      - text: "Write 1: write 2 carries timestamp −40 and loses, although it came later"
+        correct: true
+        why: "Last-writer-wins compares timestamps, and C's slow clock stamped the later write with the earlier time. The lab and the widget's skew scenario both show write 2 lost."
+      - text: "Write 2, because it was acknowledged last"
+        why: "The store never sees real time, only the timestamps; write 2's is the smaller one."
+      - text: "Both writes, as siblings"
+        why: "That is what version vectors return; last-writer-wins keeps one version and drops the other."
+      - text: "Nothing: the read fails"
+        why: "All three replicas are up and connected, so the read gets its two answers."
+
+mistakes:
+  - mistake: "Treating R + W > N as strong consistency"
+    fix: |
+      It guarantees overlap: a read that starts after an acknowledged write reaches a replica that has it. It does not make reads linearizable: concurrent reads can disagree, sloppy quorums break the overlap until hints return, last-writer-wins drops writes under skew, and failed writes linger. Use consensus per key, or another store, for read-check-write.
+  - mistake: "Sizing a key-value store as writes × size × days"
+    fix: |
+      A put replaces the value. Carts written 400 million times a day still occupy only live carts × size: 0.78 TB with three copies, not 93.6 TB. Size storage from distinct live keys, and use the write volume for compaction and drive endurance.
+  - mistake: "Last-writer-wins for a shopping cart"
+    fix: |
+      Two devices adding at once lose one add, and a coordinator with a slow clock loses later writes (15 of 300 in the lab with one clock 80 ms slow). Use version vectors and merge siblings as an add-wins set; keep last-writer-wins for keyspaces with one writer.
+  - mistake: "Walking the ring for replicas without looking at zones"
+    fix: |
+      With 27 nodes in three zones, a plain walk gives only 21.8% of keys a copy in every zone; 78.2% keep two copies in one zone and lose their quorum when it fails. Skip nodes in a zone the key already uses.
+  - mistake: "Running repair less often than the tombstone grace period"
+    fix: |
+      A replica that missed a delete still holds the value. If the other replicas purge the tombstone first, repair copies the value back and the delete is undone. Repair every range within 7 days when the grace period is 10.
+  - mistake: "Reporting a timed-out put as failed"
+    fix: |
+      A timeout is an unknown outcome: some replicas may have applied the put and will spread it. Return `Timeout`, let the client retry with the same context, and keep `Unavailable` for the case where nothing was written.
+
+production: |
+  - **Buy before you build.** At work SangamOne would run a mature Dynamo-style database (Apache Cassandra 5.0 is the current release series) or a managed key-value service, and spend its effort on keyspace design, per-call consistency and operations. Managed stores expose the same choice per request: DynamoDB reads are eventually consistent by default, and `ConsistentRead=true` on a `GetItem` costs twice as much.
+  - **What to watch:** per-replica p99 and speculative retries a second; pending hints and their age per node; the age of the last repair per token range (alert at 7 days); siblings per read and the largest sibling set; tombstones read per get; compaction backlog and pending memtable flushes; disk use (keep it under half, because compaction needs room to rewrite files); each node's view of who is down; clock offsets.
+  - **The sale calendar.** Add nodes three weeks before the sale: each one streams about 28 GB, then the cluster repairs. Freeze membership changes for the sale week, restart nodes one zone at a time and never two zones at once, and load-test carts and sessions together at twice the estimate.
+  - **Cost.** 27 storage nodes cost about ₹14.3 lakh a month on demand. After the sale, decommission nodes back to the normal-day size (decommissioning streams their data to the others) and commit to the baseline for a discount.
+  - **Security.** Mutual TLS between clients and nodes and between nodes, per-keyspace grants per service, encryption at rest for drives and snapshots, and per-tenant rate limits so that a batch job writing to `recent` cannot starve the carts.
+  - **Deleting personal data.** When Kavya deletes her account, the cart service deletes `cart:u_kavya`. That writes a tombstone; the bytes leave the drives only after the 10-day grace period and the next compaction, and leave backups when their retention ends. The privacy notice states that retention period.
+
+deeper: |
+  **Compare-and-set on a leaderless store.** A linearizable "set if the version is still x" needs agreement among the key's replicas. Cassandra's lightweight transactions run Paxos per partition, at several round trips per operation, and only for one partition. Use it for rare, valuable updates (claiming a unique username), not for a hot balance.
+
+  **Reads that write back.** If every read waits for a quorum and, when replicas disagree, writes the newest value back to a quorum before answering, single-key reads and writes become linearizable (the ABD algorithm, after Attiya, Bar-Noy and Dolev). Cassandra's blocking read repair is close to that for quorum reads. It still gives no compare-and-set.
+
+  **A leader per range instead.** Stores such as TiKV and CockroachDB give each key range a Raft group: one leader orders writes, and reads from the leader are linearizable. Failover takes seconds, during which that range refuses writes, and every write for a range goes through one node. Choose it when tenants need transactions or compare-and-set; choose leaderless when writes must never stop.
+
+  **Dotted version vectors.** When many clients write through one coordinator, plain version vectors can make siblings pile up, because the coordinator cannot tell which sibling a client's put was meant to replace. Dotted version vectors (used in Riak) tag each sibling with the exact event that created it, so only truly concurrent siblings survive.
+
+  **Merge-friendly values.** The cart's add-wins set is a conflict-free replicated data type (CRDT). Counters work the same way: each replica keeps its own count and the value is the sum, so increments never conflict. {{lesson:m07-l5}} uses CRDTs for collaborative documents.
+
+  **Repair at scale.** Building a Merkle tree reads a whole range, so large clusters prefer incremental repair (only data written since the last one) and spread ranges over the week. Some systems keep their trees up to date on every write instead, which makes repair cheap but every write a little dearer.
+
+interview:
+  answer: |
+    Let me summarise. SangamKV is a key-value store for SangamOne's Diwali sale, with carts as the first tenant and SangamPay sessions as the second. Clients call get and put on single keys and choose, per request, how many replicas must answer. My targets are puts available even when a zone fails, a get p99 under ten milliseconds inside Mumbai, and no add-to-cart ever lost.
+
+    The numbers: forty million shoppers on the opening day, ten cart changes and thirty cart loads each, give about 37,000 puts and 111,000 gets a second at the peak. The data is small, because a put replaces the cart: about a hundred million live carts of two kilobytes, under a terabyte with three copies. So throughput and availability size the cluster, not storage: twenty-seven nodes, nine in each of three zones.
+
+    Keys are hashed onto a ring with sixteen points per node. The first replica is the next point clockwise, and I keep walking but skip nodes in a zone I already have, so every key has one copy per zone. A plain walk would leave over three quarters of keys with two copies in one zone.
+
+    Any replica can coordinate. A put goes to all three replicas and returns after two acknowledge; a get waits for two answers. Two plus two is more than three, so a read that starts after an acknowledged write sees it, though that is not linearizability. Carts allow sloppy quorums: if a replica is down, the next healthy node in its zone takes the write with a hint and hands it back later. Sessions use strict quorums, which gives read-your-writes after login.
+
+    Conflicts: carts carry version vectors, so two devices changing the cart at once produce siblings, and the cart service merges them as an add-wins set. Nothing depends on clocks. Sessions have one writer, so last-writer-wins is fine there.
+
+    Replicas converge in three ways: hints for short outages, read repair on quorum reads, and a weekly Merkle-tree repair per range that streams only the slices that differ, always inside the ten-day tombstone grace period. Gossip spreads membership, and a phi accrual detector convicts a dead node in about twenty seconds. Each node stores data in an LSM tree with a commit log, Bloom filters and levelled compaction.
+
+    If a zone fails, every key still has two replicas, and the other eighteen nodes run at about eighty per cent of planned capacity at the peak. Where would you like to go deeper?
+  followups:
+    - q: "SangamPay wants to keep wallet balances in SangamKV. Would you allow it?"
+      a: |
+        Not with quorum writes. A deduction is read, check, write; two concurrent payments both read ₹500 and both write, so last-writer-wins loses one deduction and version vectors return two balances that nothing can merge. I would keep balances in the PostgreSQL ledger with idempotency keys and locks. If a tenant truly needs compare-and-set in SangamKV, it costs a Paxos round per key, several round trips each time.
+    - q: "A node was down for five hours. What happens when it comes back?"
+      a: |
+        Its hints stopped being kept after three hours, so it lacks the writes from the last two hours of its outage. Quorum reads are still right, because the other two replicas have them, and read repair fixes keys as they are read. Before the node serves `ONE` reads again, I repair its ranges: Merkle trees against its peers, streaming only the slices that differ. Five hours is well inside the ten-day grace period, so no deletes come back.
+
+recall:
+  line: "SangamKV: a ring with one replica per zone, N = 3 with R = W = 2 per request, sloppy quorums and hints for carts, version vectors and a merge for concurrent puts, and read repair, Merkle-tree repair and gossip to converge."
+  cards:
+    - front: "What does R + W > N guarantee, and what does it not?"
+      back: "A read that starts after an acknowledged write reaches a replica that has it; it is not linearizability (concurrent reads, sloppy quorums, clock skew and failed writes break it)."
+    - front: "Sloppy quorum and hinted handoff in one line?"
+      back: "When a home replica is unreachable, the next healthy node takes the write with a hint naming the owner and hands it back when the owner returns."
+    - front: "Version vectors (vector clocks) versus last-writer-wins?"
+      back: "Vectors detect concurrent puts and keep both as siblings to merge; last-writer-wins keeps the highest timestamp and silently drops the other, and clock skew makes it drop later writes."
+    - front: "Why must repair run more often than the tombstone grace period?"
+      back: "A replica that missed a delete still has the value; once the others purge the tombstone, repair would copy the value back and undo the delete."
+
+quick:
+  - id: q1
+    type: single
+    q: "Why does SangamKV skip nodes in a zone the key already uses when it walks the ring for replicas?"
+    options:
+      - text: "A plain walk leaves 78% of keys with two copies in one zone, and those keys lose their quorum when that zone fails"
+        correct: true
+        why: "The worked example measures 21.8% of keys with a copy in every zone on a plain ring; the zone-aware walk makes it 100%."
+      - text: "It moves fewer keys when a node joins"
+        why: "Key movement depends on the points a new node takes, not on how replicas skip zones."
+      - text: "It balances the load between nodes"
+        why: "Balance comes from the number and placement of points per node."
+      - text: "It lets reads use R = 1 safely"
+        why: "R = 1 with W = 2 still does not overlap at N = 3, wherever the replicas sit."
+  - id: q2
+    type: text
+    q: "In a sloppy quorum, what does the stand-in node keep with the write so that it can return it to the replica that was down?"
+    accept: ["a hint", "hint", "hints", "a hinted handoff", "hinted handoff"]
+    why: |
+      A **hint**: the write plus the name of the intended owner. Hinted handoff replays it when gossip says the owner is back; Cassandra keeps hints for nodes down up to 3 hours.
+  - id: q3
+    type: multi
+    q: "Carts use R = 2, W = 2 and N = 3. Which of these can still make a quorum read return older data than the latest acknowledged put?"
+    options:
+      - text: "The put was acknowledged by a stand-in in a sloppy quorum, and the hint has not been handed back yet"
+        correct: true
+        why: "Reads ask only home replicas, so the overlap is broken until the handoff."
+      - text: "The keyspace uses last-writer-wins and the later put's coordinator has a slow clock"
+        correct: true
+        why: "The later put carries the older timestamp and loses, so reads return the earlier value."
+      - text: "All replicas are up and the read starts after a strict quorum put was acknowledged"
+        why: "That is exactly the case R + W > N covers: one of the two replicas read has the put."
+      - text: "Read repair sends the newest version to a replica that answered with an older one"
+        why: "Read repair removes staleness; it never introduces it."
+
+references:
+  - { title: "Dynamo: Amazon's Highly Available Key-value Store (SOSP 2007)", url: "https://www.allthingsdistributed.com/files/amazon-dynamo-sosp2007.pdf", publisher: "ACM Symposium on Operating Systems Principles" }
+  - { title: "Apache Cassandra documentation: Dynamo (consistent hashing, tunable consistency, gossip)", url: "https://cassandra.apache.org/doc/latest/cassandra/architecture/dynamo.html", publisher: "Apache Software Foundation" }
+  - { title: "RocksDB: setup options and basic tuning", url: "https://github.com/meta/rocksdb/wiki/Setup-Options-and-Basic-Tuning", publisher: "RocksDB project" }
+
+presets:
+  - id: m04-l8-carts
+    title: "SangamKV carts on the Diwali sale's opening day: 40 million shoppers"
+    source: "AWS on-demand price list for Asia Pacific (Mumbai), published 24 December 2026: i8g.2xlarge (8 vCPUs, 64 GiB, one 1,875 GB NVMe drive) at US$0.7788 an hour, converted at the RBI reference rate"
+    url: "https://aws.amazon.com/ec2/pricing/on-demand/"
+    checked: "2026-12-25"
+    fact: fx-usd-inr
+    note: "Each shopper makes 10 cart changes (puts) and 30 cart loads (gets) of about 2 KB; the first hour after the sale opens runs at 8 times the day's average. Carts expire 30 days after their last change. A storage node handles about 30,000 replica operations a second (an assumption to load-test), so 10,000 client operations at up to three replicas each. The hot set is every cart touched on the day. Storage, memory and in-region traffic come with the nodes, so they are priced at zero; a node (8 vCPUs, 64 GiB, one 1,875 GB NVMe drive) costs about ₹52,800 a month on demand in Mumbai. The storage output adds every put as if it were kept; a put replaces the cart, so live data is far smaller."
+    inputs: { dau: 40000000, writesPerUser: 10, readsPerUser: 30, peakFactor: 8, writeSize: 2000, retentionYears: 0.0822, cacheRule: items, cacheItems: 40000000, cacheItemSize: 2000, perServerQps: 10000, prices: { serverMonth: 52800, storageGbMonth: 0, egressGb: 0, cacheGbMonth: 0 } }
+  - id: m04-l8-sessions
+    title: "SangamPay sessions in SangamKV: 40 million new sessions a day"
+    note: "Each login creates a new 500-byte session key that lives 30 days and is read about 25 times (every SangamPay call checks it). Three copies plus 30% overhead. Every write is a new key, so the storage sum is the data held."
+    inputs: { writesPerDay: 40000000, readsPerWrite: 25, writeSize: 500, retentionYears: 0.0822 }
+
+diagrams:
+  - id: m04-l8-hld
+    kind: arch
+    title: SangamKV for the Diwali sale
+    alt: >-
+      Three tenant services, carts, SangamPay sessions and recently viewed, call SangamKV through a token-aware
+      client library with their own consistency settings. Every key has three replicas, one in each of three Mumbai
+      zones of nine nodes; the nodes gossip, keep hints for each other and coordinate requests, a repair scheduler
+      compares Merkle trees per token range, and daily snapshots are copied to Hyderabad.
+    nodes:
+      - { id: carts, type: service, label: "Cart service", sub: "37K puts, 111K gets/s", at: [0, 0] }
+      - { id: sessions, type: service, label: "SangamPay sessions", sub: "QUORUM, strict", at: [0, 1] }
+      - { id: recent, type: service, label: "Recently viewed", sub: "ONE, losses allowed", at: [0, 2] }
+      - { id: client, type: box, label: "SangamKV client", sub: "in every pod", at: [1, 1] }
+      - { id: za, type: db, label: "Zone a", sub: "9 nodes, LSM on NVMe", at: [2, 0] }
+      - { id: zb, type: db, label: "Zone b", sub: "9 nodes, LSM on NVMe", at: [2, 1] }
+      - { id: zc, type: db, label: "Zone c", sub: "9 nodes, LSM on NVMe", at: [2, 2] }
+      - { id: repair, type: scheduler, label: "Repair scheduler", sub: "Merkle trees, weekly", at: [3, 0] }
+      - { id: snaps, type: objstore, label: "Snapshots", sub: "copied to Hyderabad", at: [3, 2] }
+    edges:
+      - { from: carts, to: client, label: "QUORUM, sloppy" }
+      - { from: sessions, to: client }
+      - { from: recent, to: client }
+      - { from: client, to: za }
+      - { from: client, to: zb, label: "a copy per zone", tone: accent }
+      - { from: client, to: zc }
+      - { from: za, to: zb, kind: event, dir: both, label: "gossip" }
+      - { from: zb, to: zc, kind: event, dir: both, label: "hints" }
+      - { from: repair, to: za, label: "per range" }
+      - { from: zc, to: snaps, label: "daily" }
+    groups:
+      - { label: "SangamKV, Mumbai: 27 nodes", nodes: [za, zb, zc] }
+    notes:
+      - { at: [3, 1], text: "Every node coordinates, gossips and keeps hints" }
+  - id: m04-l8-ring
+    kind: ring
+    title: "Where cart:u_kavya lives (9 of the ring's 432 points)"
+    alt: >-
+      A hash ring with points of nine nodes from three zones. The key cart:u_kavya sits just before c7, so c7 holds
+      the first replica; walking clockwise, b1 in zone b takes the second; c4 is skipped because zone c already has a
+      copy; a8 in zone a takes the third, so the key has one copy in each zone.
+    caption: "Simplified: 27 nodes place 432 points. The walk from cart:u_kavya takes c7, then b1, skips c4 (zone c again) and takes a8."
+    nodes:
+      - { id: a5, label: "a5", at: 325, group: "zone a" }
+      - { id: b9, label: "b9", at: 10, group: "zone b" }
+      - { id: c7, label: "c7", at: 55, group: "zone c" }
+      - { id: b1, label: "b1", at: 95, group: "zone b" }
+      - { id: c4, label: "c4", at: 135, group: "zone c" }
+      - { id: a8, label: "a8", at: 175, group: "zone a" }
+      - { id: a2, label: "a2", at: 220, group: "zone a" }
+      - { id: b5, label: "b5", at: 255, group: "zone b" }
+      - { id: c1, label: "c1", at: 290, group: "zone c" }
+    keys:
+      - { label: "cart:u_kavya", at: 40 }
+    arcs: true
+  - id: m04-l8-put
+    kind: seq
+    title: A put while b1 is down (sloppy quorum and hinted handoff)
+    alt: >-
+      Kavya's phone adds a diya set. The cart pod in zone a sends the put to a8, the replica in its own zone, which
+      stamps version {a8:3}, writes it to its commit log and memtable, and sends it to c7 and, because b1 has been
+      convicted as down, to b5 with a hint for b1. a8 answers after its own write and c7's acknowledgement, about
+      2.5 ms after the request. When b1 is back, b5 hands the write to it and deletes the hint.
+    actors:
+      - { id: pod, label: "Cart pod (zone a)", type: service }
+      - { id: a8, label: "a8 (coordinator)", type: db }
+      - { id: c7, label: "c7", type: db }
+      - { id: b5, label: "b5 (stand-in)", type: db }
+      - { id: b1, label: "b1 (down)", type: db, tone: hot }
+    steps:
+      - { from: pod, to: a8, label: "put, context {a8:2}, W = 2", time: "0 ms" }
+      - { from: a8, to: a8, label: "{a8:3}: commit log, memtable" }
+      - { from: a8, to: c7, label: "write {a8:3}" }
+      - { from: a8, to: b5, label: "write, hint for b1" }
+      - { from: c7, to: a8, kind: return, label: "ack", time: "≈ 2.2 ms" }
+      - { from: a8, to: pod, kind: return, label: "ok, context {a8:3}", tone: ok, time: "≈ 2.5 ms" }
+      - { from: b5, to: a8, kind: return, label: "ack" }
+      - { divider: "later: b1 restarts and gossip reports it up" }
+      - { from: b5, to: b1, label: "hinted handoff {a8:3}" }
+      - { from: b1, to: b5, kind: return, label: "ack: b5 deletes the hint" }
+  - id: m04-l8-siblings
+    kind: seq
+    title: Two devices change one cart at once
+    alt: >-
+      Kavya's phone and laptop both loaded her cart with context {a8:2}. The phone adds a diya set through a8, which
+      stores version {a8:3}; the laptop adds a saree through c7, which stores {a8:2, c7:1}. Neither vector contains the
+      other, so the replicas keep both as siblings. At checkout a quorum get returns both with the merged context
+      {a8:3, c7:1}; the cart service merges the items and writes once, and a8 stores {a8:4, c7:1}, which replaces both.
+    actors:
+      - { id: phone, label: "Phone", type: client }
+      - { id: laptop, label: "Laptop", type: client }
+      - { id: a8, label: "a8", type: db }
+      - { id: c7, label: "c7", type: db }
+    steps:
+      - { note: "Both loaded the cart: kurta, context {a8:2}", over: [phone, laptop], tone: muted }
+      - { from: phone, to: a8, label: "put kurta + diya set, {a8:2}" }
+      - { from: a8, to: c7, label: "replicate {a8:3}" }
+      - { from: laptop, to: c7, label: "put kurta + saree, {a8:2}" }
+      - { from: c7, to: c7, label: "{a8:2, c7:1} vs {a8:3}: concurrent" }
+      - { from: c7, to: a8, label: "replicate {a8:2, c7:1}" }
+      - { divider: "checkout" }
+      - { from: phone, to: a8, label: "get, R = 2" }
+      - { from: a8, to: phone, kind: return, label: "2 siblings, {a8:3, c7:1}", tone: warn }
+      - { from: phone, to: phone, label: "merge: kurta, diya set, saree" }
+      - { from: phone, to: a8, label: "put merged, {a8:3, c7:1}" }
+      - { from: a8, to: phone, kind: return, label: "ok, {a8:4, c7:1}", tone: ok }
+  - id: m04-l8-merkle
+    kind: tree
+    title: Comparing one token range with a Merkle tree
+    alt: >-
+      Two replicas compare the root hashes of a token range. They differ, so the replicas compare the two halves:
+      the first half matches and is skipped, the second differs. They keep descending only into children whose
+      hashes differ, and at the bottom they stream the rows of the one leaf that differs.
+    root:
+      label: "Whole range"
+      sub: "hashes differ"
+      tone: hot
+      children:
+        - { label: "First half", sub: "equal: skip", tone: ok }
+        - label: "Second half"
+          sub: "differ"
+          tone: hot
+          children:
+            - { label: "Third quarter", sub: "equal: skip", tone: ok }
+            - label: "Fourth quarter"
+              sub: "differ"
+              tone: hot
+              children:
+                - { label: "Leaf 7", sub: "equal: skip", tone: ok }
+                - { label: "Leaf 8", sub: "differ: stream rows", tone: hot }
+  - id: m04-l8-lsm
+    kind: stack
+    title: The storage engine on each node (an LSM tree)
+    alt: >-
+      A put is appended to the commit log and inserted into the memtable in memory. At 64 MB the memtable is written
+      out as an immutable SSTable in level 0, and levelled compaction merges files into levels 1 to 4, keeping only
+      the newest version of each key. A get checks the memtable, then each level's Bloom filter, and reads one block,
+      usually from the block cache.
+    layers:
+      - { label: "Commit log (append only)", sub: "group commit: one fsync a millisecond" }
+      - { label: "Memtable (sorted, in RAM)", sub: "flushed at 64 MB" }
+      - { label: "Level 0 SSTables", sub: "flushed memtables" }
+      - { label: "Levels 1 to 4 SSTables", sub: "compaction keeps the newest version", tone: ok }
+    side:
+      - { from: 0, to: 1, label: "put: append, insert", tone: accent }
+      - { from: 1, to: 2, label: "flush" }
+      - { from: 2, to: 3, label: "compact" }
+      - { from: 1, to: 3, label: "get: Bloom filters, one block" }

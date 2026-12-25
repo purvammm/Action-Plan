@@ -1,0 +1,434 @@
+id: m04-l4
+num: "4.4"
+kind: concept
+title: "Transactions, isolation and contention"
+minutes: 60
+label: Core
+prereqs: [m04-l3, m02-l9]
+topics: [databases, transactions, concurrency]
+notesPrompt: "Pick one invariant from a system you know (stock never below zero, one active payout account, one order per tap). Write which anomaly could break it at your database's default isolation level, and which of this lesson's fixes you would use."
+
+simple: |
+  A transaction groups several changes so that they all happen or none do. Databases run many transactions at once, and the isolation level decides how much they may see of each other; PostgreSQL's default lets two buyers both read "10 hampers left" and both write "9". You fix that by letting the database do the arithmetic, by locking what you read, by checking a version number before you write, or by asking for a stricter level and retrying. Unique constraints catch the duplicates that slip past everything else.
+
+analogy:
+  text: |
+    A mithai shop in Pune on the evening before Diwali keeps one register for the last boxes of kaju katli. Two counter clerks each glance at it ("10 left"), each sells a box, and each writes "9 left": two boxes gone, one recorded. The shop can fix it three ways. Clerks can write "minus one" instead of a new total, so the register does the sum (an atomic update). A clerk can hold the register while selling, so the other waits (a lock). Or each entry can carry a page number, and a clerk whose page has turned must look again before writing (a version check).
+  limit: |
+    A database lets readers look at an older copy of the register while a clerk is writing on the current one, so nobody waits to read; that is fast, and it is also why two clerks can each check a rule on their own copy and break it together.
+
+how: |
+  ### What a transaction promises: ACID
+
+  A **transaction** is a group of statements between `BEGIN` and `COMMIT` that the database treats as one unit. The four promises have a name, ACID:
+
+  - **Atomicity**: all of the changes happen or none do. If the server crashes before the commit record reaches the write-ahead log (WAL, lesson 2.9), recovery leaves no trace of the transaction; a `ROLLBACK` does the same on purpose.
+  - **Consistency**: the database moves from one valid state to another, but only by the rules you declared: `NOT NULL`, `CHECK (stock >= 0)`, foreign keys, unique constraints. A rule that lives only in Java code is not protected by the "C".
+  - **Isolation**: transactions that run at the same time do not see each other's unfinished work. How much else they may see is the **isolation level**, and it is where most production bugs in this lesson come from.
+  - **Durability**: a committed transaction survives a crash, because its WAL records were flushed before `COMMIT` returned (about 1.4 ms on the build machine's cloud volume, {{fact:lat-fsync-ebs}}).
+
+  The Diwali sale makes the "I" concrete. At midnight `m_sangam_cafe` opens a flash deal on `shop.sangam.example`: 1,000 sweet hampers at ₹499, and the platform team expects about 1,500 checkout attempts a second in the first minute. Every one of them reads and writes the same few rows.
+
+  ### MVCC: readers and writers do not block each other
+
+  PostgreSQL, MySQL's InnoDB and Oracle use **multi-version concurrency control** (MVCC). An `UPDATE` does not overwrite a row in place; it writes a new **row version** and marks the old one as replaced. In PostgreSQL each version carries the id of the transaction that created it (`xmin`) and of the one that replaced it (`xmax`). A **snapshot** is the list of transactions that had committed when it was taken, and a query sees, for every row, the one version that its snapshot makes visible.
+
+  | Who | Waits for whom |
+  |---|---|
+  | A reader | nobody: it reads the version its snapshot sees |
+  | A writer | nobody, unless another uncommitted transaction has written or locked the same row |
+  | Two writers of one row | the second waits for the first to commit or roll back |
+
+  The price is garbage: replaced versions stay until `VACUUM` removes them, and it can remove a version only when no open snapshot might still need it. One transaction left open for an hour ("idle in transaction") holds back that clean-up for every table, so tables and indexes grow. `idle_in_transaction_session_timeout` ends such sessions.
+
+  ### Isolation levels and the anomalies they allow
+
+  An **anomaly** is a result that no one-at-a-time order of the same transactions could have produced. The SQL standard defines levels by the anomalies they forbid; PostgreSQL 19 implements three distinct ones:
+
+  | Level in PostgreSQL 19 | What a statement sees | Non-repeatable read and phantom | Lost update | Write skew |
+  |---|---|---|---|---|
+  | READ COMMITTED (the default; READ UNCOMMITTED behaves the same) | a new snapshot for every statement | possible | possible when the application reads, computes and writes back | possible |
+  | REPEATABLE READ (snapshot isolation) | one snapshot for the whole transaction | prevented | prevented: the second writer gets error `40001` | possible |
+  | SERIALIZABLE (serializable snapshot isolation) | one snapshot, plus checks for dangerous read-write patterns | prevented | prevented: `40001` | prevented: `40001` |
+
+  The codes are SQLSTATEs, the standard five-character error codes: `40001` is a serialization failure, and the application must retry the whole transaction. No level in PostgreSQL ever shows uncommitted data (a **dirty read**). A **non-repeatable read** is reading the same row twice in one transaction and getting two values. A **phantom** is a query whose set of matching rows changes because another transaction inserted or deleted rows. Defaults differ between products: PostgreSQL and Oracle use READ COMMITTED, MySQL's InnoDB uses REPEATABLE READ (with locks on index gaps for locking reads), and CockroachDB uses SERIALIZABLE. Say the product and the level in an interview; "ACID" alone does not tell anyone which anomalies are possible.
+
+  ### The lost update, and four fixes
+
+  A **lost update** happens when two transactions read a value, compute a new one in the application and write it back: the second write replaces the first. The worked example runs it for real with two JDBC sessions: Kavya's and Arjun's checkouts both read 10, both write 9, and two hampers leave the warehouse with one decrement recorded.
+
+  {{diagram:m04-l4-lost-update}}
+
+  The example then runs each fix against the same race, and every one ends with 8:
+
+  | Fix | The SQL | Who waits | What the loser sees | Use it when |
+  |---|---|---|---|---|
+  | Atomic update | `UPDATE deals SET stock = stock - 1 WHERE sku = ? AND stock > 0` | the second writer, until the first commits; then it re-checks the `WHERE` on the new row | nothing; `0 rows` means sold out | the rule fits in one statement |
+  | Pessimistic locking | `SELECT stock … FOR UPDATE`, decide in Java, `UPDATE` | every other transaction that locks the row | nothing; it just waits | the decision needs code, the transaction is short and conflicts are common |
+  | Optimistic locking | `UPDATE … SET stock = ?, version = version + 1 WHERE sku = ? AND version = ?` | nobody | `0 rows`: re-read and retry | conflicts are rare, or the read happens long before the write, as in a form; HTTP's `If-Match` (lesson 1.5) is the same idea |
+  | Stricter isolation | `REPEATABLE READ` or `SERIALIZABLE`, the same read-compute-write code | nobody at REPEATABLE READ except writers of one row | error `40001`: retry the whole transaction | many rules or complex reads, and you have a retry wrapper |
+
+  Pessimistic locks bring **deadlocks**: transaction A locks hamper then cooker, B locks cooker then hamper, and each waits for the other. PostgreSQL checks for cycles after `deadlock_timeout` (1 s by default) and aborts one with `40P01`. Lock rows in one fixed order (sort by primary key) and keep the work between `FOR UPDATE` and `COMMIT` short. `NOWAIT` makes a locked row an immediate error, and `lock_timeout` bounds any wait.
+
+  ### Write skew and phantoms
+
+  **Write skew** is subtler: two transactions read the same rows, check a rule, and each writes a *different* row. No row is written twice, so no lock or version check fires. `m_sangam_cafe` must keep at least one active payout bank account and has two; two admins switch off different ones at the same moment.
+
+  {{diagram:m04-l4-write-skew}}
+
+  At REPEATABLE READ both commit and the café has no account to be paid into. At SERIALIZABLE, PostgreSQL's serializable snapshot isolation (SSI) notices that each transaction read data the other changed, lets the first commit and fails the second with `40001: could not serialize access due to read/write dependencies among transactions`; the retry sees one active account and refuses.
+
+  When the rule is about rows that do not exist yet, the write skew comes from a phantom. The 18:00 delivery slot in Pune takes 3 orders and has 2; two checkouts each count 2, each insert one, and the slot has 4 orders for 3 riders. There is no row to lock, because the conflict is about a row that is being created. Three fixes:
+
+  - **SERIALIZABLE**, which tracks the rows and ranges each transaction read (predicate locks, shown as `SIReadLock` in `pg_locks`) and fails one of the two.
+  - **Materialise the conflict**: give the rule a row and lock it. Each checkout runs `SELECT … FROM slots WHERE slot_id = ? FOR UPDATE` before counting, so the second waits and then counts 3. Better still, keep a `booked` column on the slot and use the atomic update `SET booked = booked + 1 WHERE booked < capacity`.
+  - **A constraint** where one exists: an exclusion constraint such as `EXCLUDE USING gist (screen WITH =, show_time WITH &&)` (with the `btree_gist` extension) forbids overlapping bookings for a cinema screen outright.
+
+  ### Unique constraints are the last defence
+
+  Kavya taps "Place order", the request times out, and the app retries with the same **idempotency key** (a client-chosen id for one logical request, lesson 1.5) while the first request is still running. If the order service checks "is there an order with this key?" and then inserts, both requests see none and both insert: two orders, two charges. A `UNIQUE (idem_key)` constraint closes the gap. The second `INSERT` waits for the first transaction, because the index already holds its uncommitted entry, and fails with `23505` once that commits; the service catches `23505`, reads the existing order and returns it. Put every invariant you can into the schema (`UNIQUE`, `CHECK`, foreign keys, exclusion constraints): application checks race, constraints do not.
+
+  PostgreSQL 19 turns "insert, or give me the row that is already there" into one statement:
+
+  ```sql
+  INSERT INTO orders (idem_key, amount_paise) VALUES ('idem-kavya-7f3a', 249900)
+  ON CONFLICT (idem_key) DO SELECT
+  RETURNING order_id, old.order_id IS NULL AS inserted;
+  ```
+
+  The first request inserts and gets `inserted = t`. The retry waits for the first transaction, then returns the same `order_id` with `inserted = f` instead of an error. `DO SELECT` needs a conflict target and a `RETURNING` clause (without one, PostgreSQL answers `42601: ON CONFLICT DO SELECT requires a RETURNING clause`), and `DO SELECT FOR UPDATE` also locks the existing row. The older options were `DO NOTHING`, which returns no row on a conflict and needs a second query, and `DO UPDATE SET idem_key = EXCLUDED.idem_key`, which writes a new row version just to return the old one. One detail survives every variant: a `DEFAULT nextval(…)` is evaluated before the conflict is found, so replays leave gaps in the sequence.
+
+  ### SELECT … FOR UPDATE SKIP LOCKED as a work queue
+
+  Every order writes a row to an `outbox` table in its own transaction (lesson 5.4 explains why), and workers send the confirmation e-mails. Each worker claims a job like this:
+
+  ```sql
+  BEGIN;
+  SELECT id FROM outbox WHERE status = 'new' ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED;
+  -- send the e-mail for that id
+  UPDATE outbox SET status = 'sent' WHERE id = $1;
+  COMMIT;
+  ```
+
+  `SKIP LOCKED` makes the query pass over rows that another transaction has locked instead of waiting for them, so four workers take four different jobs at once, and the row lock held until `COMMIT` stops two workers from sending the same e-mail. In the worked example four workers drain 200 jobs of 5 ms each in about 0.38 seconds, 50 jobs each; with plain `FOR UPDATE` they queue behind the same first row and take about 1.2 seconds, the time one worker would need.
+
+  {{diagram:m04-l4-skip-locked}}
+
+  Three cautions. A job's lock lasts as long as its transaction, so a slow external call holds a connection; for long jobs, commit the claim with a lease (`claimed_until = now() + interval '30 s'`) and let others reclaim expired leases. Order is only approximate: a skipped row is taken a moment later. And every claim is an update that leaves a dead row version, so give the queue a partial index (`WHERE status = 'new'`) and let autovacuum keep up. A table queue like this serves hundreds to a few thousand jobs a second; beyond that, or when many consumers need the same events, use a log such as Kafka (lesson 5.3).
+
+  ### Hot rows
+
+  A **hot row** is a row that a large share of concurrent transactions must write. A row lock lasts from the statement that takes it until `COMMIT`, so however many servers you add, one row accepts at most **1 ÷ (lock hold time)** writes a second. In the worked example, 16 checkouts update one counter row and then do 2 ms of other work in the same transaction: about 380 orders a second. Moving the counter update to the end of the transaction, just before `COMMIT`, raises it to about 4,300; spreading the counter over 16 rows gives about 2,700.
+
+  {{diagram:m04-l4-hot-row}}
+
+  The sandbox runs PostgreSQL with `fsync` off, so its commits are almost free. On a production volume the commit's flush adds about 1.4 ms and the client's `COMMIT` round trip about 0.3 ms ({{fact:lat-same-zone-rtt}}) to every lock hold. The flash deal's stock row, updated first in a transaction that then takes 2 ms more, is held about 3.7 ms per sale: at most about 270 sales a second against 1,500 attempts. The queue of waiting transactions grows, connections run out, and checkouts time out. The cures, cheapest first:
+
+  - **Update the hot row last**, right before `COMMIT`, so the lock is held for the flush alone.
+  - **Split the row**: 1,000 hampers in 10 stock rows of 100, each checkout picking a random row that still has stock; a counter becomes N rows summed on read. Lesson 4.6 calls this write sharding.
+  - **Batch**: add up increments in memory or in Valkey and apply them every 100 ms.
+  - **Admit before you lock**: an atomic `DECR` in Valkey hands out 1,000 tokens at about 100,000 operations a second, and only token holders reach the database, which still checks `stock >= 0`.
+
+  Hot rows are not only counters: one merchant's balance, one show's seat map and one popular post's like count behave the same way. Find them with `pg_stat_activity` (many sessions waiting on `Lock` / `transactionid` for the same row) and with the lock-wait messages that PostgreSQL 19 logs by default (`log_lock_waits` is now on).
+
+diagrams:
+  - id: m04-l4-lost-update
+    kind: seq
+    title: A lost update, and the atomic update that prevents it
+    alt: >-
+      Kavya's and Arjun's checkouts both read a stock of 10 hampers, both compute 9 in Java and both write 9, so
+      two sales leave the stock at 9. With one atomic UPDATE instead, Arjun's statement waits for Kavya's row lock,
+      re-reads the committed stock of 9 and writes 8.
+    caption: "Recorded on PostgreSQL 19 at READ COMMITTED in the worked example. The atomic update makes the database do the subtraction on the latest committed row."
+    actors:
+      - { id: a, label: "Kavya's checkout", type: service }
+      - { id: db, label: "PostgreSQL", type: db }
+      - { id: b, label: "Arjun's checkout", type: service }
+    steps:
+      - frame: alt
+        label: "read, compute in Java, write back"
+        steps:
+          - { from: a, to: db, label: "SELECT stock → 10" }
+          - { from: b, to: db, label: "SELECT stock → 10" }
+          - { from: a, to: db, label: "UPDATE stock = 9; COMMIT" }
+          - { from: b, to: db, label: "UPDATE stock = 9; COMMIT", tone: hot }
+          - { note: "Two sales, stock 9: one decrement lost", over: [a, b], tone: hot }
+        else:
+          label: "one atomic UPDATE"
+          steps:
+            - { from: a, to: db, label: "UPDATE stock = stock − 1" }
+            - { from: b, to: db, label: "UPDATE stock = stock − 1 (waits)" }
+            - { from: a, to: db, label: "COMMIT" }
+            - { from: db, to: b, kind: return, label: "lock granted: re-reads 9, writes 8", tone: ok }
+  - id: m04-l4-write-skew
+    kind: seq
+    title: Write skew at REPEATABLE READ
+    alt: >-
+      Two admins of m_sangam_cafe each count the active payout accounts and see 2. One switches off the Deccan Bank
+      account and the other the Kaveri Bank account. They write different rows, so both commit, and the café is
+      left with no active account. At SERIALIZABLE the second transaction fails with error 40001 instead.
+    caption: "Each transaction checked the rule on its own snapshot. Recorded in the worked example's second tab."
+    actors:
+      - { id: a, label: "Admin A", type: user }
+      - { id: db, label: "payouts table", type: db }
+      - { id: b, label: "Admin B", type: user }
+    steps:
+      - { from: a, to: db, label: "count active → 2" }
+      - { from: b, to: db, label: "count active → 2" }
+      - { from: a, to: db, label: "Deccan Bank off; COMMIT" }
+      - { from: b, to: db, label: "Kaveri Bank off; COMMIT", tone: hot }
+      - { note: "0 active accounts, and no row was written twice", over: [a, b], tone: hot }
+  - id: m04-l4-skip-locked
+    kind: seq
+    title: Two workers share an outbox with SKIP LOCKED
+    alt: >-
+      Worker 1 claims outbox job 1 with SELECT … FOR UPDATE SKIP LOCKED. Worker 2 runs the same query a moment
+      later; job 1 is locked, so it skips it and claims job 2 without waiting. Each sends its e-mail, marks its job
+      sent and commits, which releases the lock.
+    caption: "No job is sent twice, because a claimed row stays locked until COMMIT; no worker waits, because locked rows are skipped."
+    actors:
+      - { id: w1, label: "Worker 1", type: worker }
+      - { id: db, label: "outbox", type: db }
+      - { id: w2, label: "Worker 2", type: worker }
+    steps:
+      - { from: w1, to: db, label: "claim next job" }
+      - { from: db, to: w1, kind: return, label: "job 1, locked" }
+      - { from: w2, to: db, label: "claim next job" }
+      - { from: db, to: w2, kind: return, label: "job 2 (skips 1)", tone: ok }
+      - { note: "Both send their e-mails (5 ms); each row stays locked", over: [w1, w2] }
+      - { from: w1, to: db, label: "sent; COMMIT" }
+      - { from: w2, to: db, label: "sent; COMMIT" }
+  - id: m04-l4-hot-row
+    kind: bars
+    title: "One hot counter row: orders a second (recorded run)"
+    alt: >-
+      Three bars from the worked example, 16 concurrent checkouts and 640 orders. Updating the counter first and
+      then doing 2 ms of other work allows about 380 orders a second, because every transaction holds the row lock
+      for its whole length. Updating it last, just before COMMIT, allows about 4,300. Spreading the counter over 16
+      rows allows about 2,700.
+    caption: "The sandbox's PostgreSQL runs with fsync off; on a real volume every lock hold also includes the commit's flush."
+    scale: linear
+    unit: "orders/s"
+    bars:
+      - { label: "Counter first, 2 ms of work, COMMIT", value: 377, tone: hot }
+      - { label: "2 ms of work, counter last, COMMIT", value: 4271, tone: ok }
+      - { label: "One of 16 counter rows, updated first", value: 2681 }
+
+example:
+  intro: |
+    Four Java 25 programs in one Maven project (`examples/m04/l4/contention`, PostgreSQL JDBC 42.7.15). Each opens two or more JDBC sessions to PostgreSQL 19 and replays a race step by step; `Session.java` prints every statement with its session's name when the statement returns, so a statement that had to wait appears after the commit it waited for, and `pg_blocking_pids()` confirms who held the lock. `LostUpdate` is the flash-deal race and four fixes. `WriteSkew` breaks two rules at REPEATABLE READ and READ COMMITTED and keeps them with SERIALIZABLE and a row lock. `InsertOrGet` replays Kavya's retried "Place order" with and without a unique constraint and with PostgreSQL 19's `ON CONFLICT DO SELECT`. `Contention` measures an outbox queue and a hot counter row.
+  tabs:
+    - id: lost
+      label: "Lost update, four fixes"
+      lang: java
+      source: examples/m04/l4/contention/src/main/java/example/sangam/orders/LostUpdate.java
+      run: { cmd: "./mvnw -q -B compile exec:java -Dexec.mainClass=example.sangam.orders.LostUpdate", cwd: ".", needs: [postgres], compare: digits, timeout: 300 }
+      note: |
+        Reads `PGHOST`, `PGPORT`, `PGDATABASE`, `PGUSER` and `PGPASSWORD`, with `localhost:5432` and `sangam` as the defaults, so it runs unchanged against the course's Compose file. Every program creates its own tables.
+    - id: skew
+      label: "Write skew and phantoms"
+      lang: java
+      source: examples/m04/l4/contention/src/main/java/example/sangam/orders/WriteSkew.java
+      run: { cmd: "./mvnw -q -B compile exec:java -Dexec.mainClass=example.sangam.orders.WriteSkew", cwd: ".", needs: [postgres], compare: digits, timeout: 300 }
+    - id: idem
+      label: "Unique constraint, ON CONFLICT DO SELECT"
+      lang: java
+      source: examples/m04/l4/contention/src/main/java/example/sangam/orders/InsertOrGet.java
+      run: { cmd: "./mvnw -q -B compile exec:java -Dexec.mainClass=example.sangam.orders.InsertOrGet", cwd: ".", needs: [postgres], compare: digits, timeout: 300 }
+      note: |
+        `ON CONFLICT … DO SELECT` and `RETURNING old.…` need PostgreSQL 19; on 18 and earlier the statement is a syntax error.
+    - id: contention
+      label: "SKIP LOCKED and a hot row"
+      lang: java
+      source: examples/m04/l4/contention/src/main/java/example/sangam/orders/Contention.java
+      run: { cmd: "./mvnw -q -B compile exec:java -Dexec.mainClass=example.sangam.orders.Contention", cwd: ".", needs: [postgres], compare: digits, timeout: 300 }
+      note: |
+        Timings depend on the machine. The sandbox's PostgreSQL runs with `fsync = off`; with `fsync = on` every transaction also waits for a WAL flush, which lowers the hot-row numbers most.
+  after: |
+    `LostUpdate` shows the bug and four cures. In section 1 neither session waits for anything, and the stock ends at 9. In section 2 the `pg_blocking_pids()` line is the row lock at work: Arjun's `UPDATE` cannot proceed until Kavya's transaction commits, and then PostgreSQL re-evaluates `stock > 0` on the committed row (stock 9) before writing 8. Section 3 makes the wait happen earlier, at the read. Section 4 never waits: Arjun's write finds `version = 1` gone, updates 0 rows, re-reads 9 and version 2, and succeeds. Section 5 is the same race at REPEATABLE READ; PostgreSQL refuses the stale write with SQLSTATE `40001`, and the retry, in a new transaction with a new snapshot, sees 9.
+
+    `WriteSkew` breaks rules that no single row holds. At REPEATABLE READ the café ends with 0 active accounts, and at READ COMMITTED the 18:00 slot ends with 4 orders for 3 riders. SERIALIZABLE fails Arjun's transaction with `40001` in both cases, and the retry refuses. Section 5 gets the same result at READ COMMITTED by locking the slot's row first: the second checkout waits, then counts 3.
+
+    `InsertOrGet` shows why the constraint matters more than the check. Without `UNIQUE`, the retried tap creates a second order. With it, the retry's `INSERT` waits for the first transaction and fails with `23505`, and the service must catch that and read. With `ON CONFLICT DO SELECT`, the retry waits and returns the first request's order, `inserted = f`, in one round trip.
+
+    `Contention` gives the numbers used above: about 0.38 seconds for four workers with `SKIP LOCKED` against about 1.2 seconds with plain `FOR UPDATE`, and a hot row that moves from about 380 to about 4,300 orders a second when its update moves from the start of the transaction to the end. Sixteen counter rows give about 2,700, not 16 times 380, because checkouts pick rows at random and still collide; the workers' shares under plain `FOR UPDATE` are uneven because whoever wakes first takes the next row.
+
+tryit:
+  - id: t1
+    type: single
+    task: predict
+    q: "Before you run `WriteSkew`: at REPEATABLE READ, both admins count 2 active accounts and each switches off a different one. What happens when they commit?"
+    options:
+      - text: "Both commits succeed and the café has no active account"
+        correct: true
+        why: "They wrote different rows, so neither saw a write conflict on its snapshot. Snapshot isolation does not check reads against other transactions' writes; the recorded run ends with 0 active accounts."
+      - text: "The second commit fails with 40001: could not serialize access due to concurrent update"
+        why: "That error needs both transactions to change the same row. Here each changed a different row."
+      - text: "The second admin's UPDATE waits for the first admin's lock, then sees 1 active account"
+        why: "Row locks only block writers of the same row, and a REPEATABLE READ transaction keeps its first snapshot anyway."
+      - text: "PostgreSQL detects a deadlock and aborts one transaction"
+        why: "Nobody waits for anybody, so there is no cycle to detect."
+  - id: t2
+    type: number
+    q: "The flash deal's stock row is updated at the start of each checkout transaction, which then does 2 ms of other work; the commit's WAL flush takes 1.4 ms and the client's COMMIT round trip 0.3 ms. At most how many sales a second can go through that one row?"
+    answer: 270
+    tolerance: { rel: 0.1 }
+    unit: "sales a second"
+    why: |
+      The lock is held from the `UPDATE` until the commit finishes: 2 + 1.4 + 0.3 = 3.7 ms. One row admits one holder at a time, so at most 1,000 ÷ 3.7 ≈ 270 sales a second, whatever the number of servers. Updating the row last cuts the hold to about 1.7 ms (about 590 a second); ten stock rows multiply it by about ten.
+  - id: t3
+    type: match
+    q: "Match each Diwali-sale bug to the anomaly behind it."
+    pairs:
+      - left: "Two checkouts read 10 hampers, both write 9"
+        right: "Lost update"
+        why: "Both read-modify-write cycles used the same old value."
+      - left: "Two admins switch off the café's two payout accounts at once"
+        right: "Write skew"
+        why: "Each checked the rule and wrote a different row."
+      - left: "Two checkouts count 2 orders in a slot for 3 and both insert"
+        right: "Phantom"
+        why: "The rows that would have conflicted did not exist when each counted."
+      - left: "A retried tap creates a second order with the same idempotency key"
+        right: "A check-then-insert race with no unique constraint"
+        why: "Both requests checked before either inserted; only a unique index can make the second fail or wait."
+    why: |
+      Naming the anomaly picks the fix: an atomic update or a version check for lost updates, SERIALIZABLE or a lock on a row that stands for the rule for write skew and phantoms, and a unique constraint for duplicates.
+  - id: t4
+    type: open
+    q: |
+      Design the stock check for the midnight flash deal: 1,000 hampers, about 1,500 checkout attempts a second for the first minute, and about 20,000 buyers in total. No hamper may be sold twice and a retried checkout must not create a second order. Say which rows each checkout touches, at which isolation level, in what order, what the database enforces, and roughly how many sales a second your design allows.
+    model: |
+      **Numbers first.** 1,500 attempts a second against one stock row that is held for at least the commit's flush (about 1.4 ms, plus the round trip) caps sales at a few hundred a second, so one row cannot be the only gate.
+
+      **Admit in Valkey, decide in PostgreSQL.** A Valkey key `deal:hamper-1kg:tokens` starts at 1,000. Each checkout first runs `DECR`; a result below zero means sold out, answered at once without touching the database (about 100,000 operations a second, lesson 1.4). The 1,000 winners continue. If a winner's payment fails or its hold expires, the service `INCR`s the token back.
+
+      **Split the stock row.** The deal's stock is 10 rows of 100 (`deal_stock(sku, bucket, stock)` with `CHECK (stock >= 0)`). A checkout picks a random bucket and runs `UPDATE deal_stock SET stock = stock - 1 WHERE sku = $1 AND bucket = $2 AND stock > 0`; on 0 rows it tries the next bucket. Ten rows allow roughly ten times the throughput of one.
+
+      **One short transaction at READ COMMITTED,** with the contended statement last: `BEGIN; INSERT INTO orders (idem_key, …) … ON CONFLICT (idem_key) DO SELECT RETURNING order_id, old.order_id IS NULL AS inserted;` then, only if inserted, the bucket `UPDATE`, then `COMMIT`. The payment call happens outside this transaction (lesson 5.4), against a hold that expires.
+
+      **The database enforces** `UNIQUE (idem_key)` (a retried tap returns the first order) and `CHECK (stock >= 0)` (even a bug in the token logic cannot oversell).
+
+      **Capacity.** With the bucket update last, each lock is held for about 1.7 ms: about 590 sales a second per bucket, about 5,900 across ten, far above the 1,000 tokens that reach the database in the first second or two.
+    checklist:
+      - "Shows that one stock row caps sales at a few hundred a second, with the arithmetic"
+      - "Keeps losers out of the database (a token counter, a queue or a waiting room)"
+      - "Uses an atomic conditional update or a split stock row rather than read-compute-write"
+      - "Puts the contended update last in a short transaction, with no payment call inside it"
+      - "Backs the rules with UNIQUE (idem_key) and CHECK (stock >= 0), and handles the retry with ON CONFLICT DO SELECT or 23505"
+
+mistakes:
+  - mistake: "Reading a value, changing it in Java and writing it back at READ COMMITTED"
+    fix: |
+      That is the lost update. Let SQL do the change (`SET stock = stock - 1 WHERE stock > 0`) and check the row count, or lock the row with `FOR UPDATE`, or add a version column and update `WHERE version = ?`.
+  - mistake: "Assuming REPEATABLE READ means \"no anomalies\""
+    fix: |
+      In PostgreSQL it is snapshot isolation: it stops lost updates on one row but allows write skew across rows. Rules that span rows need SERIALIZABLE, a lock on a row that stands for the rule, or a constraint. Oracle's level called SERIALIZABLE is also snapshot isolation.
+  - mistake: "Using REPEATABLE READ or SERIALIZABLE without a retry loop"
+    fix: |
+      Both levels report conflicts as SQLSTATE `40001`, and SERIALIZABLE can also fail transactions that would have been fine. Wrap the whole transaction in a retry helper (three or so attempts with jittered back-off), keep the body free of side effects such as e-mails, and count retries in your metrics.
+  - mistake: "Holding a transaction open across a payment call, a user's think time or a slow loop"
+    fix: |
+      Row locks and the snapshot last until `COMMIT`: other checkouts queue, hot rows seize up, and `VACUUM` cannot clean up behind an old snapshot. Do the remote call outside the transaction, put the contended statement last, and set `idle_in_transaction_session_timeout` and `lock_timeout`.
+  - mistake: "Checking for a duplicate in code and relying on that check"
+    fix: |
+      Two requests can both pass the check before either inserts. Declare `UNIQUE` (or a unique partial index), and treat `23505` as "it already exists: read it and return it", or use `ON CONFLICT (…) DO SELECT … RETURNING` on PostgreSQL 19.
+  - mistake: "Locking rows in whatever order the request lists them"
+    fix: |
+      Two checkouts that lock the same items in different orders deadlock, and PostgreSQL aborts one after `deadlock_timeout` (1 s) with `40P01`. Sort the keys and lock them in that order, in as few statements as possible (`SELECT … WHERE sku = ANY($1) ORDER BY sku FOR UPDATE`).
+
+production: |
+  **Choose the level per transaction, not per database.** Most traffic is fine at READ COMMITTED with atomic updates and constraints. Run the few transactions that check multi-row rules (payout accounts, seat maps, ledger postings) at SERIALIZABLE with `SET TRANSACTION ISOLATION LEVEL SERIALIZABLE`, through one retry helper. SERIALIZABLE costs memory for predicate locks (`max_pred_locks_per_transaction`) and some false aborts, more so when queries scan whole tables; declaring read-only transactions `READ ONLY` helps.
+
+  **Bound every wait.** `lock_timeout` (for example 2 s on checkout paths), `statement_timeout`, `idle_in_transaction_session_timeout`, and client time-outs a little longer than the database's. A request that gives up must be safe to retry, which is why the idempotency key and its unique constraint go together.
+
+  **Watch contention directly.** `pg_stat_activity` shows sessions waiting on `Lock` events and `pg_blocking_pids()` who blocks them; `pg_stat_database` counts deadlocks; PostgreSQL 19 logs every lock wait longer than `deadlock_timeout` by default. Graph retries per second by SQLSTATE (`40001`, `40P01`, `23505`): a rise before a sale means a hot row is forming.
+
+  **Connection pools and isolation.** A transaction-mode pooler such as PgBouncer hands a server connection to a client only for one transaction, so session settings and advisory locks do not carry over; set the isolation level inside each transaction.
+
+  **Security.** Bind parameters (`?`, `$1`) for every value, as the examples do; never format user input into SQL. Give the order service a role that can insert orders and update stock but cannot drop the constraints that protect them.
+
+deeper: |
+  ### How SSI decides
+
+  Serializable snapshot isolation (Cahill, Röhm and Fekete, 2008; PostgreSQL since 9.1, described by Ports and Grittner, VLDB 2012) runs every transaction on a snapshot, as REPEATABLE READ does, and records **rw-antidependencies**: T1 read a version that T2 later replaced. A cycle needs a "pivot" transaction with one of these edges coming in and one going out; PostgreSQL aborts a transaction when it sees such a structure among overlapping transactions, before the anomaly can commit. It is conservative, so some aborted transactions would have been safe, but it adds no blocking. `SERIALIZABLE READ ONLY DEFERRABLE` waits for a snapshot that cannot be part of a cycle and then runs a long report with no risk of abort.
+
+  ### Row lock strengths
+
+  `FOR UPDATE` blocks every other row lock. An ordinary `UPDATE` that does not change key columns takes the weaker `FOR NO KEY UPDATE`, which still lets foreign-key checks (which take `FOR KEY SHARE`) proceed; that is why inserting an order that references a merchant does not wait for someone updating the merchant's name. `FOR SHARE` lets several readers lock a row against changes at once.
+
+  ### Read Committed re-checks only the row it waits for
+
+  After waiting for a row lock, a READ COMMITTED `UPDATE` re-evaluates its `WHERE` clause on the new version of that row, which is what made the atomic decrement correct. It does not re-run the whole query: rows that started matching because of the other transaction are not found, and the PostgreSQL manual shows a `DELETE … WHERE hits = 10` that deletes nothing for this reason. Single-row predicates are safe at READ COMMITTED; complex ones belong in REPEATABLE READ or SERIALIZABLE.
+
+  ### Advisory locks and exclusion constraints
+
+  `pg_advisory_xact_lock(hashtext('slot:PUN-1101-18'))` locks a name instead of a row, which materialises a conflict without a table, and is released at commit. Exclusion constraints generalise unique ones: `EXCLUDE USING gist (room WITH =, stay WITH &&)` (with the `btree_gist` extension) rejects any two bookings of one hotel room whose date ranges overlap, the cleanest fix for booking-style phantoms.
+
+  ### Locking instead of snapshots
+
+  Two-phase locking (2PL) gets serializability by holding read locks too: readers block writers and writers block readers. MySQL's InnoDB uses next-key locks (a row plus the gap before it) for locking reads at REPEATABLE READ, which blocks inserts into a scanned range and so stops phantoms for those reads, at the cost of more waiting and more deadlocks. SQL Server offers both locking and snapshot-based levels.
+
+interview:
+  answer: |
+    I first say which anomaly can break the rule. A lost update, two checkouts reading 10 and writing 9, I fix with an atomic UPDATE like stock = stock − 1 where stock > 0, or with a version check when the read comes long before the write. Write skew, where two transactions check a rule and change different rows, survives REPEATABLE READ, so I use SERIALIZABLE with a retry on 40001, or lock one row that stands for the rule. And I always back the rule with a constraint, a unique key on the idempotency key and a check that stock stays non-negative, because code checks race and constraints don't.
+  followups:
+    - q: "Your stock row is updated by every checkout. What happens at 2,000 checkouts a second?"
+      a: |
+        One row takes at most one over the lock hold time: with a 1.4 ms flush and a round trip, a few hundred a second at best. I'd update it last in the transaction, split the stock into ten bucket rows, and keep losers out of the database with a Valkey token counter, while a CHECK constraint still forbids negative stock.
+    - q: "How would you build a job queue on PostgreSQL, and when would you stop?"
+      a: |
+        A jobs table with a partial index on new jobs, and workers that claim with SELECT … FOR UPDATE SKIP LOCKED, so each takes a different row without waiting and the lock stops double processing. Long jobs get a lease column so a crashed worker's job comes back. Past a few thousand jobs a second, or when several consumers need the same events, I'd move to a log like Kafka.
+
+recall:
+  line: "Lost update: atomic update, FOR UPDATE, version check or REPEATABLE READ + retry; write skew and phantoms: SERIALIZABLE or lock a row that stands for the rule; constraints are the last defence; SKIP LOCKED makes a queue; a hot row takes at most 1 ÷ lock hold time."
+  cards:
+    - front: "What does PostgreSQL's REPEATABLE READ prevent, and what does it still allow?"
+      back: "It prevents non-repeatable reads, phantoms and lost updates on one row (error 40001); it still allows write skew across rows."
+    - front: "What does INSERT … ON CONFLICT (k) DO SELECT … RETURNING do in PostgreSQL 19?"
+      back: "Inserts the row, or returns the existing conflicting row (waiting for an in-progress insert to commit); it needs a conflict target and RETURNING."
+    - front: "Why does SELECT … FOR UPDATE SKIP LOCKED suit a work queue?"
+      back: "Each worker skips rows others have locked, so workers take different jobs without waiting, and the lock until COMMIT stops double processing."
+    - front: "What is the most writes a second one hot row can take?"
+      back: "1 ÷ the lock hold time, from the statement that locks it to the end of COMMIT; for example 1 ÷ 3.7 ms ≈ 270."
+
+quick:
+  - id: q1
+    type: single
+    q: "Two checkouts run `UPDATE deals SET stock = stock - 1 WHERE sku = 'HAMPER-1KG' AND stock > 0` at the same time at READ COMMITTED, starting from 10. What is the stock after both commit?"
+    options:
+      - text: "8: the second waits for the first's row lock and then applies its change to the committed row"
+        correct: true
+        why: "After the wait, PostgreSQL re-checks the WHERE clause on the new version (stock 9) and subtracts from it."
+      - text: "9: one of the updates is lost"
+        why: "That happens when the application computes the new value; here the database does the subtraction on the latest row."
+      - text: "The second fails with error 40001"
+        why: "READ COMMITTED does not raise serialization failures; REPEATABLE READ would if the application had written a computed value."
+      - text: "It depends on which transaction started first"
+        why: "Either order gives 8; only the waiting changes."
+  - id: q2
+    type: text
+    q: "Which clause makes `SELECT … FOR UPDATE` pass over rows that other transactions have locked, so that queue workers do not wait for each other?"
+    accept: ["SKIP LOCKED", "FOR UPDATE SKIP LOCKED"]
+    why: |
+      `SKIP LOCKED` returns only rows it can lock at once. `NOWAIT` raises an error instead, and plain `FOR UPDATE` waits.
+  - id: q3
+    type: multi
+    q: "Which of these stop the delivery-slot phantom (two checkouts each count 2 orders in a slot for 3 and both insert)?"
+    options:
+      - text: "Running both transactions at SERIALIZABLE and retrying on 40001"
+        correct: true
+        why: "SSI notices that each read what the other inserted and fails one; the retry counts 3."
+      - text: "Locking the slot's row with SELECT … FOR UPDATE before counting"
+        correct: true
+        why: "The second checkout waits for the first to commit, then counts 3. The row stands for the rule."
+      - text: "A booked counter on the slot row, changed with UPDATE … SET booked = booked + 1 WHERE booked < capacity"
+        correct: true
+        why: "The atomic conditional update serialises bookings on one row and refuses the fourth."
+      - text: "Running both at REPEATABLE READ"
+        why: "Each still counts 2 on its own snapshot and inserts a different row, so both commit."
+
+references:
+  - { title: "PostgreSQL 19 documentation: Transaction Isolation", url: "https://www.postgresql.org/docs/19/transaction-iso.html", publisher: "PostgreSQL Global Development Group" }
+  - { title: "PostgreSQL 19 documentation: INSERT (ON CONFLICT DO SELECT)", url: "https://www.postgresql.org/docs/19/sql-insert.html", publisher: "PostgreSQL Global Development Group" }
+  - { title: "PostgreSQL 19 documentation: SELECT, the locking clause (FOR UPDATE, SKIP LOCKED)", url: "https://www.postgresql.org/docs/19/sql-select.html", publisher: "PostgreSQL Global Development Group" }
