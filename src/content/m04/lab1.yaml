@@ -1,0 +1,268 @@
+id: m04-lab1
+num: Lab 4
+title: Search the error codes
+project: P2
+minutes: 60
+dir: labs/m04-search-error-codes
+goal: |
+  Measure Pravah Mitra's retrieval layer before anything depends on it. You index the 400 FAQ entries and the 40
+  dashboard error codes in three engines over the same {{model:local.embed}} vectors: exact search with NumPy, an
+  HNSW index in PostgreSQL with pgvector, and an HNSW graph in Qdrant. For 240 queries you measure what the
+  approximate indexes lose in recall@10 against exact search, and what they save in latency, at three `ef_search`
+  values. Then you set vector search against BM25 on 160 error-code lookups typed the way customers type them, in
+  English, Hindi and Hinglish, and find where each one ranks the wrong document first.
+
+  This is lessons [4.3](#/learn/m04/l3) to [4.5](#/learn/m04/l5) measured on Pravah's own data. The tables are your
+  evidence for the pgvector-or-Qdrant decision in lesson [4.4](#/learn/m04/l4) and the starting point for the hybrid
+  search you build in M6.
+done_when: |
+  `./verify.sh` (or `./verify.ps1` in PowerShell) prints **PASS**. One script, `search_bench.py`, prints the recall
+  and latency table and the code-lookup table and saves `out/recall_latency.png`; the checks confirm the table's
+  shape, that pgvector served its HNSW rows from an HNSW index and Qdrant from its graph, and that HNSW recall@10 at
+  the highest `ef_search` is at least 0.95 of exact search's.
+cost: |
+  Free and local by default: no API calls. The lab ships the 679 vectors recorded from {{model:local.embed}} on
+  25 December 2026 in `fixtures/`, so when your Ollama reports the same model digest nothing is embedded and a run
+  takes about 10 to 20 seconds. Otherwise the script embeds the 679 texts once and caches them in `.cache/`: about a
+  minute at the 12 to 14 texts per second lesson [4.2](#/learn/m04/l2) measured on 8 CPU cores, longer on a busy
+  laptop. The two container images are about 250 MB to download. Beyond Ollama, the run needs about 300 MB of memory:
+  160 MB for the script and under 100 MB each for PostgreSQL and Qdrant, as measured in the build sandbox.
+
+  Optional: `./verify.sh --live` embeds the same texts with {{model:openai.embed}} at 768 dimensions instead. That
+  is 41,239 input tokens, counted with `cl100k_base`, at {{price:openai.embed:input}}: well under one US cent, and
+  only synthetic Pravah text leaves your machine.
+setup: |
+  You need Docker (on Windows 11, Docker Desktop with the WSL 2 back end), `uv`, Ollama with the embedding model from
+  lesson [4.1](#/learn/m04/l1), and the course folder, because the script reads `labs/data/pravah` next to this lab.
+  On Windows, run every command in the Ubuntu (WSL 2) terminal and keep the code in the Linux file system, for
+  example `~/pravah`. The commands are the same on macOS and Linux.
+
+  ```console
+  $ cd ~/pravah/labs/m04-search-error-codes
+  $ docker compose up -d
+  $ docker compose ps
+  $ ollama pull {{model:local.embed}}
+  $ uv sync
+  ```
+
+  `compose.yaml` starts PostgreSQL 17 with pgvector {{fact:ver.pgvector}} and Qdrant {{fact:ver.qdrant}}, published on
+  127.0.0.1 only: port 5432 for PostgreSQL, 6333 for Qdrant's REST API and 6334 for its gRPC API. Wait until
+  `docker compose ps` shows the `postgres` service as healthy. If you do not run Ollama natively,
+  `docker compose --profile ollama up -d` starts it in a container as well (about 3.5 GB to download); pull the model
+  there with `docker compose exec ollama ollama pull {{model:local.embed}}`. The defaults (`DATABASE_URL`,
+  `QDRANT_URL`, `OLLAMA_HOST`) are listed in `.env.example`; copy it to `.env` only to change them.
+
+  The download on this page carries the text files only: it has no `solution/` folder and no recorded vectors
+  (`fixtures/embeddings.npz`). Clone the repository to get both, or work from the download and let the first run
+  embed the 679 texts with your Ollama.
+steps:
+  - title: Run the reference solution once
+    body: |
+      Prove that the services and the data are in place before you change anything. In a clone of the repository:
+
+      ```console
+      $ ./verify.sh
+      ```
+
+      The `embeddings:` line says where the vectors came from: with the recorded digest, 679 come from `fixtures/`
+      and none are embedded now. Read the two tables, then open `out/recall_latency.png`: recall against p95 latency
+      on the left, the code-lookup results on the right. Keep this output; you compare your own run with it at the end.
+      Working from the download instead? Run `uv run python starter/search_bench.py` once: it embeds and caches the
+      texts, checks both databases and lists the five steps still to write.
+  - title: "Exact search, the ground truth (code step 1)"
+    body: |
+      Open `starter/search_bench.py`. The five code steps sit together near the top, marked `Step 1` to `Step 5`; everything below them is the
+      measuring harness, which you should read but need not change. Write `exact_top_k`: one matrix-vector product
+      gives all 440 scores (the vectors are unit length, so the dot product is the cosine), `np.argpartition` picks the
+      best `k` without sorting everything, and you sort only those `k`.
+
+      Before you run it, predict how long one exact search over 440 vectors of 768 dimensions takes: it is about
+      338,000 multiply-adds.
+
+      ```console
+      $ uv run python starter/search_bench.py
+      ```
+
+      The NumPy row appears, and the vector columns of the code-lookup table fill in. The recall column still shows
+      `-` until code step 2, and the end of the output lists the steps still to write.
+  - title: "Recall@10 against exact search (code step 2)"
+    body: |
+      Write `recall_at_k`: the share of the true top-10 ids that a search returned, whatever their order. Run the
+      script again. The NumPy row must read 1.000, because it is compared with itself; that row proves the metric is
+      wired correctly before any index is involved. The self-checks at the end flag a wrong formula.
+  - title: "pgvector HNSW (code step 3)"
+    body: |
+      Write `pgvector_index_sql()`, the `CREATE INDEX` statement for an HNSW index that serves cosine distance, with
+      `m` 16 and `ef_construction` 64 (the constants `M` and `EF_CONSTRUCTION`), and `pgvector_search_sql()`, the
+      k-nearest query with the query vector and `k` as its two `%s` parameters. Lesson [4.4](#/learn/m04/l4) has both
+      patterns; the operator class must match the operator, and the index serves only an `ORDER BY` on the distance
+      operator itself, ascending, with a `LIMIT`.
+
+      Read what the harness does around your SQL, because each line is a production habit:
+
+      - The table stores the 3,080-byte `vector(768)` values with `STORAGE PLAIN`, inside the row instead of in the
+        TOAST table, as the pgvector README recommends for speed.
+      - The exact row runs with `SET enable_indexscan = off`, the README's way to check recall. The HNSW rows run with
+        `SET enable_seqscan = off`, because at 440 rows the planner picks a sequential scan by itself; the script
+        prints that choice.
+      - `hnsw.ef_search` is changed with `set_config()`, because `SET` cannot take a bind parameter.
+
+      Predict pgvector's recall@10 at `ef_search` 10, then run the script and compare.
+  - title: "Qdrant HNSW, and the thresholds that hide it (code step 4)"
+    body: |
+      Write `qdrant_search()` first: `client.query_points(...)` with `models.SearchParams(hnsw_ef=ef)`, or
+      `exact=True` when `ef` is `None`, returning the point ids. Then write `qdrant_collection_config()` with only
+      `vectors_config` (768 dimensions, cosine) and `hnsw_config` (`m` 16, `ef_construct` 64), and run the script. The
+      `Qdrant:` line reports a full scan with 0 of 440 vectors indexed, and every Qdrant row reads 1.000 at every
+      `hnsw_ef`: a perfect score that measures nothing.
+
+      The collection holds about 1,320 KB of vectors, below Qdrant's default indexing threshold of 10,000 KB, and in
+      Qdrant {{fact:m04.qdrant.optimizer}}. Add
+      `optimizers_config=models.OptimizersConfigDiff(indexing_threshold=10)` and run again: the graph now exists, but
+      the line still says full scan, because `full_scan_threshold` (in the HNSW settings) sends any search over less
+      vector data than its value to a full scan. Add `full_scan_threshold=10`, the smallest value Qdrant accepts. Only
+      then does recall at `hnsw_ef` 10 drop below 1.000, because only then is the graph searched.
+  - title: "A BM25 tokeniser for codes (code step 5)"
+    body: |
+      Write `tokenise()` as in lesson [4.5](#/learn/m04/l5): lower-case the text, rewrite every code to one form with a
+      hyphen (`E17` and `e-17` become `e-17`), and keep codes and Devanagari words whole, with their vowel signs. Run
+      the script; any self-check case that fails is printed with what your function returned.
+
+      Then read the code-lookup table. hit@1 is the share of queries whose first result is relevant (written from the
+      section the query must cite, such as `error-code-reference#e-17`); hit@10 is the share with a relevant result in
+      the first ten. Under the table the script prints lookups where vectors and BM25 disagree.
+  - title: Verify, then read your tables like a reviewer
+    body: |
+      ```console
+      $ ./verify.sh --starter
+      ```
+
+      When it prints PASS, answer these from your own numbers; the build run's numbers are in the expected output
+      below.
+
+      - **Recall.** At 440 vectors both graphs are close to exact. In ten consecutive runs in the build sandbox,
+        pgvector reached 0.994 to 0.998 at `ef_search` 10 and 1.000 at 40, and Qdrant 0.975 to 0.979 at `hnsw_ef` 10
+        and 0.999 to 1.000 at 40. Both graphs are built with randomness, so each build differs slightly (another ten
+        runs on a busier machine gave Qdrant 0.958 to 0.978 at 10); that is why you monitor recall against exact
+        search instead of measuring it once.
+      - **Latency.** Over the same ten runs the median p50 was 0.05 ms for NumPy, 0.17 to 0.24 ms for pgvector HNSW,
+        0.40 ms for pgvector's exact scan and about 1 ms for every Qdrant row over gRPC, against 2.2 ms over REST.
+        Raising `ef_search` from 10 to 40 added about 0.07 ms in pgvector and nothing measurable in Qdrant. At this
+        size you are timing the round trip and the client library, not the graph, and embedding the query on a CPU
+        costs far more than any of these searches.
+      - **The planner.** At 440 rows PostgreSQL chose a sequential scan, yet the forced HNSW scan answered in 0.17 to
+        0.24 ms against the exact scan's 0.40 ms. Both are under a millisecond, so the choice costs a user nothing
+        here; it is a reminder that the planner's costs are estimates, and that you read `EXPLAIN` before you trust a
+        latency figure.
+      - **Codes.** For the `en` template ("What does E-01 mean?", filled with every code) vector search ranks the
+        right code first 0.975 of the time, but for `en-short` ("E-01 on my Swift, what now?") only 0.450: it returns
+        a neighbouring code, so E-02 gets the entry about E-20. BM25 wins `en-short` with 0.750 but drowns in the
+        Hindi and Hinglish templates (0.100 and 0.175), whose filler words match one FAQ entry better than the code
+        matches its own document. Neither retriever is safe alone, which is the case for the identifier router of
+        lesson 4.5 and the fusion in M6.
+expected_output: |
+  $ ./verify.sh    # 25 December 2026, course build sandbox: native PostgreSQL, Qdrant and Ollama (no Docker)
+  Lab 4 · Search the error codes
+  corpus: 440 documents (400 FAQ entries, 40 error codes); queries: 240 (160 code lookups, 80 RAG questions)
+  embeddings: {{model:local.embed}}, digest 85462619ee72, 768 dims
+    679 recorded in fixtures/, 0 from .cache/, 0 embedded now
+  machine: Intel(R) Xeon(R) Platinum 8488C, 8 logical CPUs, load average 5.4; Linux 6.1.193-244.421.amzn2023.x86_64
+  software: Python 3.13.13, numpy 2.5.5, psycopg 3.3.11, pgvector-python 0.5.1, qdrant-client 1.21.0, rank-bm25 0.2.2
+  servers: PostgreSQL 17.12 with pgvector 1.0.0, Qdrant 1.21.0, Ollama 0.40.25
+  pgvector: index lab4_kb_hnsw (hnsw, 1768 kB) built in 0.06 s
+    the planner's own choice at 440 rows: Limit > Sort > Seq Scan on lab4_kb
+  Qdrant: HNSW graph, 440 of 440 vectors, m=16 ef_construct=64 (ready after 0.3 s)
+
+  Recall@10 against exact search, and latency per query (240 queries x 3 rounds after a warm-up round)
+  engine    search          setting        recall@10   p50 ms   p95 ms  plan
+  NumPy     exact           -                  1.000     0.04     0.06  matrix product
+  pgvector  exact           -                  1.000     0.38     0.59  seq scan
+  pgvector  HNSW            ef_search=10       0.995     0.17     0.26  index scan
+  pgvector  HNSW            ef_search=20       1.000     0.19     0.33  index scan
+  pgvector  HNSW            ef_search=40       1.000     0.23     0.38  index scan
+  Qdrant    exact           -                  1.000     0.96     1.23  full scan
+  Qdrant    HNSW            hnsw_ef=10         0.977     0.99     1.30  HNSW graph
+  Qdrant    HNSW            hnsw_ef=20         0.995     1.01     1.23  HNSW graph
+  Qdrant    HNSW            hnsw_ef=40         1.000     1.01     1.28  HNSW graph
+  Qdrant    HNSW over REST  hnsw_ef=40         1.000     2.22     2.87  HNSW graph
+
+  Code lookups and questions: share with a relevant document first (hit@1) and in the top 10 (hit@10)
+  slice         n  vectors@1  BM25@1  vectors@10  BM25@10  example
+  en           40      0.975   0.625       1.000    1.000  What does E-01 mean?
+  en-short     40      0.450   0.750       0.825    1.000  E-01 on my Swift, what now?
+  hi           40      0.900   0.100       1.000    0.350  डैशबोर्ड पर E-01 दिख रहा है, इसका क्या मतलब है?
+  hinglish     40      0.775   0.175       0.975    0.325  Scooter pe E-01 aa raha hai, kya karun?
+  questions    68      0.632   0.471       0.912    0.794  RAG questions (en, hi, hinglish)
+
+  Vectors miss the code but BM25 ranks it first in 15 of 160 code lookups, for example:
+    "E-02 on my Swift, what now?"
+       vectors  FAQ-0351  I got E-20 on my Swift Pro. How do I fix it?
+       BM25     FAQ-0333  My dashboard is showing E-02. What should I do?
+
+  BM25 misses the code but vectors rank it first in 73 of 160 code lookups, for example:
+    "What does E-02 mean?"
+       vectors  FAQ-0333  My dashboard is showing E-02. What should I do?
+       BM25     FAQ-0302  What does a red error code on the dashboard mean?
+    "Scooter pe E-02 aa raha hai, kya karun?"
+       vectors  FAQ-0333  My dashboard is showing E-02. What should I do?
+       BM25     FAQ-0390  Paani se nikalne ke baad dashboard pe E-17 aa raha hai, kya karun?
+
+  saved out/recall_latency.png, out/recall_latency.csv, out/code_lookups.csv
+  check: 10 result rows and 5 lookup slices; plans used the HNSW index and graph; plot 92 KB
+  check: HNSW recall@10 at ef 40: pgvector 1.000, Qdrant 1.000 (target 0.950 of exact search)
+  PASS
+verify: |
+  Run `./verify.sh --starter` (macOS, Linux, WSL) or `./verify.ps1 -Starter` (PowerShell with `uv`). The script
+  deletes `out/`, runs your `search_bench.py`, and then `tools/check_results.py` checks:
+
+  - both tables have every row: NumPy exact; pgvector exact and HNSW at `ef_search` 10, 20 and 40; Qdrant exact and
+    HNSW at `hnsw_ef` 10, 20 and 40 over gRPC, and at 40 over REST; and five lookup slices with their query counts;
+  - every recall and hit rate is a number from 0 to 1, with p95 at or above p50;
+  - the plans: pgvector's exact row was a sequential scan and its HNSW rows used an HNSW index, and Qdrant searched
+    a graph holding all 440 vectors;
+  - exact search in PostgreSQL and in Qdrant agrees with NumPy (recall at least 0.99);
+  - HNSW recall@10 at `ef_search` 40 is at least 0.95 of exact search's, in both engines;
+  - your `exact_top_k`, `recall_at_k` and `tokenise` pass their self-checks, and the plot is a real PNG.
+
+  PASS comes after two summary lines, the second of them like `check: HNSW recall@10 at ef 40: pgvector 1.000,
+  Qdrant 1.000 (target 0.950 of exact search)`. FAIL lists each problem with the step that fixes it, for example
+  `tokenise('E-17 aa raha hai') returned ['e', '17', 'aa', 'raha', 'hai'] ... (step 5)`. `--reembed` (`-Reembed`)
+  embeds every text again with your Ollama, and `--live` (`-Live`) uses the hosted model; the checks are the same.
+
+  What ran in the build environment: everything above, on Linux with native PostgreSQL 17.12 and pgvector 1.0.0,
+  Qdrant 1.21.0 and Ollama 0.40.25, because the build sandbox has no Docker; `compose.yaml` was written for you but
+  not run there. `verify.ps1` was run with PowerShell 7.7 on Linux, not on Windows. The `--live` code path was run
+  only against Ollama's OpenAI-compatible endpoint; no call went to the hosted API.
+troubleshooting:
+  - problem: "`Cannot reach PostgreSQL at postgresql://pravah:***@localhost:5432/pravah`, or `docker compose up` says port 5432 is already allocated"
+    fix: |
+      Another PostgreSQL, often a local install, holds port 5432. Stop it, or change the host side of the mapping in
+      `compose.yaml` to `"127.0.0.1:5433:5432"` and put `DATABASE_URL=postgresql://pravah:pravah@localhost:5433/pravah`
+      in `.env`. Wait for `docker compose ps` to show `postgres` as healthy before you run. The same applies to Qdrant:
+      the script needs 6334 (gRPC) as well as 6333 (REST), and `QDRANT_URL` moves both if you change the host.
+  - problem: "`679 texts are not in fixtures/ or .cache/ and Ollama is not reachable`, or embedding takes many minutes"
+    fix: |
+      Your Ollama reports a different digest for the model (or you used `--reembed`), so the script must embed, and
+      it cannot reach Ollama. Start it (`ollama serve`, or the desktop app), run `ollama pull {{model:local.embed}}` and
+      check `curl http://localhost:11434/api/version`. With the Windows Ollama app and the lab in WSL, turn on mirrored
+      networking (`networkingMode=mirrored` under `[wsl2]` in `%UserProfile%\.wslconfig`, then `wsl --shutdown`). On a
+      CPU, 679 texts take about a minute; close heavy applications, and the cache means you pay it once.
+  - problem: "FAIL with \"no HNSW index was used\" or \"no HNSW graph was searched\""
+    fix: |
+      For pgvector, order by the distance operator itself, ascending, with `LIMIT` (`ORDER BY embedding <=> %s LIMIT %s`,
+      never `ORDER BY 1 - (embedding <=> %s) DESC`), and build the index `USING hnsw` with `vector_cosine_ops`, the
+      class that serves `<=>`. For Qdrant, lower both thresholds below the collection's 1,320 KB of vectors:
+      `indexing_threshold` in `optimizers_config` and `full_scan_threshold` in `hnsw_config`, which cannot go below 10.
+      Without them every Qdrant row is an exact scan, and recall reads 1.000 at every setting.
+cleanup: |
+  `docker compose down -v` stops both containers and deletes their data (add `--profile ollama` if you started
+  Ollama in a container). `rm -rf out .cache .venv` removes the outputs, your embedding cache and the environment.
+  Keep the embedding model for M5; `ollama rm {{model:local.embed}}` frees about 0.6 GB if you need the space. Nothing
+  runs in the cloud. If you put an API key in `.env` for `--live`, delete the file or the key when you are done.
+reflection: From your own tables, what would you put in front of retrieval for messages that contain an error code, and which measurement would prove it beats both vector search and BM25 on the 160 code lookups?
+checklist:
+  - The reference solution printed PASS on my machine
+  - I predicted pgvector's recall@10 at `ef_search` 10 before running code step 3
+  - I saw Qdrant fall back to a full scan before I lowered `indexing_threshold` and `full_scan_threshold`, and I can say what each one controls
+  - "`./verify.sh --starter` prints PASS"
+  - I can say, with numbers from my run, where vector search and BM25 each rank the wrong document first
