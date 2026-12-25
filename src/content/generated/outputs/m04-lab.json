@@ -1,0 +1,54 @@
+{
+ "ranAt": "2026-12-25",
+ "tools": "AWS CLI 2.44.7 · AWS Emulator 1.0.1367 · Java 25.0.5.1 · Python 3.12.13 · Node.js 24.24.0",
+ "outputs": {
+  "m04-lab-base": {
+   "out": "$ ./base-emulator.sh\n== kl-vpc: two public subnets, internet gateway, no NAT gateway\nvpc-0000000000000008f, subnets subnet-000000000000000a9 subnet-000000000000000ac, security group kl-alb-sg sg-000000000000000af\n== kl-catalogue-fn from base-cdk/lambda/catalogue.py\narn:aws:lambda:ap-south-1:000000000000:function:kl-catalogue-fn\n== kl-alb: HTTP 80, 403 by default, /api/* to kl-catalogue-tg only with the X-KL-Origin-Verify value\nkl-alb\tinternet-facing\tactive\t127.0.0.1:40841\n== Private storefront bucket with base-cdk/site/index.html\nkl-storefront-ea194b5b: Block Public Access on, no bucket policy yet",
+   "exit": 0,
+   "env": "emulator",
+   "ms": 17675,
+   "ranAt": "2026-12-25",
+   "tools": "AWS CLI 2.44.7 · AWS Emulator 1.0.1367 · Java 25.0.5.1 · Python 3.12.13 · Node.js 24.24.0"
+  },
+  "m04-lab-build": {
+   "out": "$ solution/build-edge.sh\n== 0. Check the JSON files and find what base-cdk deployed\nbucket kl-storefront-ea194b5b; load balancer 127.0.0.1:40841; the X-KL-Origin-Verify value comes from its listener rule\n== 1. Origin access control kl-storefront-oac (origin access controls take no tags)\ncreated EY40VCM27RHAX2: CloudFront signs every request to the bucket with SigV4\n== 2. Web ACL kl-edge-acl in the CLOUDFRONT scope (us-east-1)\ncreated arn:aws:wafv2:us-east-1:000000000000:global/webacl/kl-edge-acl/2739a0bc-7fe0-4d9f-9d50-a4bd008bd478\nkl-rate-per-ip\tIP\t100\t60\tBlock\n== 3. Distribution: the bucket by default, /api/* to kl-alb, the default certificate, kl-edge-acl\ncreated EZR9NQP0VJJ7H1\ns3-storefront, alb-api\t/api/*\tPriceClass_200\n== 4. Bucket policy: CloudFront may read objects only for this distribution, and never without TLS\nAllowCloudFrontServicePrincipalReadOnly: Allow s3:GetObject\nDenyInsecureTransport: Deny s3:*\n== 5. Wait until the distribution is deployed to the edge locations (usually a few minutes)\nDeployed. Storefront: https://127.0.0.1:38357/   API: https://127.0.0.1:38357/api/catalogue?city=pune",
+   "exit": 0,
+   "env": "emulator",
+   "ms": 9384,
+   "ranAt": "2026-12-25",
+   "tools": "AWS CLI 2.44.7 · AWS Emulator 1.0.1367 · Java 25.0.5.1 · Python 3.12.13 · Node.js 24.24.0"
+  },
+  "m04-lab-burst": {
+   "out": "$ source ./lab-env.sh\ndistribution EZR9NQP0VJJ7H1  https://127.0.0.1:38357/\nbucket       kl-storefront-ea194b5b\nkl-alb       127.0.0.1:40841\nkl-edge-acl  2739a0bc-7fe0-4d9f-9d50-a4bd008bd478\n$ { for i in $(seq 1 300); do curl -4 -s -o /dev/null -w '%{http_code}\\n' \"https://$DOMAIN/\" & sleep 0.2; done; wait; } | sort | uniq -c\n    136 200\n    164 429\n$ aws wafv2 get-sampled-requests --web-acl-arn \"$ACL_ARN\" --rule-metric-name kl-rate-per-ip --scope CLOUDFRONT --region us-east-1 \\\n  --time-window StartTime=$(date -u -d '-10 min' +%s),EndTime=$(date -u +%s) --max-items 100 --output json \\\n  --query '{sampled: length(SampledRequests), action: SampledRequests[0].Action, matchedInWindow: PopulationSize}'\n{\n    \"sampled\": 100,\n    \"action\": \"BLOCK\",\n    \"matchedInWindow\": 160\n}\n$ aws wafv2 get-rate-based-statement-managed-keys --scope CLOUDFRONT --region us-east-1 --web-acl-name kl-edge-acl \\\n  --web-acl-id \"$ACL_ID\" --rule-name kl-rate-per-ip --query ManagedKeysIPV4.Addresses --output text\n127.0.0.1/32",
+   "exit": 0,
+   "env": "emulator",
+   "ms": 64431,
+   "ranAt": "2026-12-25",
+   "tools": "AWS CLI 2.44.7 · AWS Emulator 1.0.1367 · Java 25.0.5.1 · Python 3.12.13 · Node.js 24.24.0"
+  },
+  "m04-lab-checks": {
+   "out": "$ source ./lab-env.sh\ndistribution EZR9NQP0VJJ7H1  https://127.0.0.1:38357/\nbucket       kl-storefront-ea194b5b\nkl-alb       127.0.0.1:40841\nkl-edge-acl  2739a0bc-7fe0-4d9f-9d50-a4bd008bd478\n$ curl -s -D - -o /dev/null \"https://$DOMAIN/\" | grep -i '^x-cache'\nX-Cache: Miss from cloudfront\r\n$ curl -s -D - -o /dev/null \"https://$DOMAIN/\" | grep -i '^x-cache'\nX-Cache: Hit from cloudfront\r\n$ curl -s -o /dev/null -w 'bucket URL: %{http_code}\\n' \"$BUCKET_URL\"\nbucket URL: 403\n$ curl -s \"https://$DOMAIN/api/catalogue?city=pune\" | jq -c '{city, skus: [.items[].sku], servedBy}'\n{\"city\":\"pune\",\"skus\":[\"PR-ATTA-5KG\",\"PR-TOORDAL-1KG\",\"PR-SUNOIL-1L\"],\"servedBy\":\"kl-catalogue-fn\"}\n$ curl -s -D - -o /dev/null \"https://$DOMAIN/api/catalogue?city=pune\" | grep -i '^x-cache'\nX-Cache: Miss from cloudfront\r\n$ curl -s -w ' %{http_code}\\n' \"http://$ALB_DNS/api/catalogue?city=pune\"\n{\"error\":\"Use the CloudFront address.\"} 403\n$ curl -s -o /dev/null -w 'plain HTTP: %{http_code} -> %{redirect_url}\\n' \"http://$DOMAIN/\"\nplain HTTP: 301 -> https://127.0.0.1:38357/",
+   "exit": 0,
+   "env": "emulator",
+   "ms": 2754,
+   "ranAt": "2026-12-25",
+   "tools": "AWS CLI 2.44.7 · AWS Emulator 1.0.1367 · Java 25.0.5.1 · Python 3.12.13 · Node.js 24.24.0"
+  },
+  "m04-lab-cleanup": {
+   "out": "disabled distribution EZR9NQP0VJJ7H1; waiting until that is deployed (usually a few minutes)\ndeleted distribution EZR9NQP0VJJ7H1\ndeleted origin access control EY40VCM27RHAX2\ndeleted web ACL kl-edge-acl (us-east-1)\nemptied bucket kl-storefront-ea194b5b\nstack KlEdgeBase: not found\ndeleted load balancer kl-alb\ndeleted target group kl-catalogue-tg\ndeleted function kl-catalogue-fn\ndeleted role kl-catalogue-fn-role\ndeleted bucket kl-storefront-ea194b5b\ndeleted kl-vpc vpc-0000000000000008f with its subnets, route table and internet gateway\nKiranaLoop sweep: 2026-12-25 04:24 UTC, Regions: ap-south-1 ap-south-2 us-east-1\nSTATE REGION      CHECK                          RESOURCE\nSKIP  ap-south-2  Region not enabled             -\n\nSkipped (not enabled): ap-south-2\nPASS: nothing billable found in 60 checks.",
+   "exit": 0,
+   "env": "emulator",
+   "ms": 63813,
+   "ranAt": "2026-12-25",
+   "tools": "AWS CLI 2.44.7 · AWS Emulator 1.0.1367 · Java 25.0.5.1 · Python 3.12.13 · Node.js 24.24.0"
+  },
+  "m04-lab-verify": {
+   "out": "PASS  base: bucket kl-storefront-ea194b5b and load balancer kl-alb\nPASS  distribution EZR9NQP0VJJ7H1 is enabled and deployed: https://127.0.0.1:38357/\nPASS  viewers get HTTPS with the default *.cloudfront.net certificate\nPASS  default behaviour: requests to the bucket are signed by kl-storefront-oac (EY40VCM27RHAX2)\nPASS  default behaviour: HTTP is redirected to HTTPS\nPASS  /api/* behaviour: origin kl-alb\nPASS  /api/* behaviour: managed CachingDisabled policy, so no API answer is cached\nPASS  /api/* origin: CloudFront adds the X-KL-Origin-Verify header\nPASS  kl-edge-acl is attached to the distribution\nPASS  kl-edge-acl: rule kl-rate-per-ip blocks an IP address that sends more than 100 requests in 60 s\nPASS  bucket: all four Block Public Access settings are on\nPASS  bucket policy: CloudFront may read objects only for distribution EZR9NQP0VJJ7H1\nPASS  bucket policy: requests without TLS are denied\nINFO  kl-rate-per-ip is still blocking 1 address(es), probably yours after the burst; waiting until it lets them through\nPASS  / is served from the edge cache (request 1: Hit from cloudfront, request 2: Hit from cloudfront)\nPASS  direct request to the bucket is refused: 403\nPASS  /api/catalogue through CloudFront: 200 from kl-catalogue-fn (X-Cache: Miss from cloudfront)\nPASS  direct request to kl-alb (no origin header) is refused: 403\nPASS  CloudWatch AWS/WAFV2 BlockedRequests for kl-rate-per-ip in the last 3 hours: 164\nAll checks passed.",
+   "exit": 0,
+   "env": "emulator",
+   "ms": 53708,
+   "ranAt": "2026-12-25",
+   "tools": "AWS CLI 2.44.7 · AWS Emulator 1.0.1367 · Java 25.0.5.1 · Python 3.12.13 · Node.js 24.24.0"
+  }
+ }
+}

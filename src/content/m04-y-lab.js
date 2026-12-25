@@ -1,0 +1,117 @@
+/* Module 4 lab: the KiranaLoop storefront behind CloudFront and AWS WAF. Files in labs/m04-edge/. */
+COURSE.extendModule('m04', {
+  lab: {
+    id: 'm04-lab',
+    title: 'Put the KiranaLoop storefront behind CloudFront and AWS WAF',
+    minutes: 60,
+    project: 'P1',
+    milestone: 'M4 edge',
+    billing: { hourly: true, warning: `kl-alb is billed from the moment \`cdk deploy\` creates it: {{price:elb.alb.hour}} per hour plus load balancer capacity units ({{price:elb.alb.lcu.hour}} per LCU-hour), and its two public IPv4 addresses cost {{price:vpc.ipv4.hour}} each per hour. The web ACL ({{price:waf.webacl.month}} a month) and its rule ({{price:waf.rule.month}} a month) are prorated by the hour, and WAF charges {{price:waf.requests.million}} per million requests it inspects, blocked ones included. On the Free plan these come out of your credits. Run \`cleanup.sh\` before you stop for the day: deleting the distribution alone leaves the load balancer running.`, timerMinutes: 50 },
+    goal: `Put a CDN and a web application firewall in front of KiranaLoop, by hand with the CLI so that every setting is one you chose. You build a CloudFront distribution with the default certificate that serves the storefront page from a private S3 bucket through origin access control and sends \`/api/*\` to the load balancer kl-alb, and the web ACL kl-edge-acl with a rate-based rule that limits each IP address. Then you prove each layer with \`curl\`: the edge cache, the closed bucket, the closed load balancer and the rate limit.`,
+    done: `The second \`curl\` for the storefront shows \`X-Cache: Hit from cloudfront\`; the bucket's own URL answers 403; a burst of 300 requests from your WSL 2 terminal gets 429 answers, and \`verify.sh\` finds them as BlockedRequests for kl-rate-per-ip in CloudWatch; after \`cleanup.sh\` the sweep is clean.`,
+    ran: `Tested on 25 December 2026 in the build sandbox, which has no AWS account. AWS Emulator 1.0.1367 runs working CloudFront, load balancer, Lambda and WAF data planes on local addresses, so these ran for real against it: \`base-emulator.sh\` (twice; the second run found kl-alb and stopped), \`starter/build-edge.sh\` (it stopped at EXERCISE 2, and with the finished JSON files at EXERCISE 1, as designed), \`solution/build-edge.sh\` (twice, to confirm that it reuses what exists), the \`curl\` checks, the 300-request burst, \`verify.sh\` (also with \`SKIP_WAF_METRICS=1\` before the burst), \`EDGE_ONLY=1 ./cleanup.sh\` followed by a fresh build, and \`cleanup.sh\` (twice). A headless Chromium opened the storefront through the emulator's distribution and showed the Pune and Bengaluru catalogues from \`/api/catalogue\` with no script errors. The outputs on this page come from the example runner. \`tools/cdk-check.sh\` passed for base-cdk: six unit tests and \`cdk synth\` with cdk-nag, with a written reason for every acknowledgement. All scripts pass \`bash -n\`; shellcheck is not installed in the sandbox. Not run, because they need a real account: \`cdk deploy\` of base-cdk, a real d….cloudfront.net distribution, and the real WAF detection delay and CloudWatch delivery time, so your burst split and timings will differ.`,
+    setup: [
+      `You need the Module 1 baseline (the \`kl-dev\` profile and the sweep) and \`jq\` and \`curl\` in WSL 2. To deploy base-cdk you also need Java 25, Maven and the AWS CDK CLI (\`npm install -g aws-cdk\`, then check \`cdk --version\`). Work in \`labs/m04-edge\`. \`starter/build-edge.sh\` and the JSON files next to it have four EXERCISE gaps; \`solution/\` is complete.
+
+**What is ready-made, and why.** \`base-cdk/\` deploys the parts that are not this lab's topic: kl-vpc with a public subnet in each of two AZs and no NAT gateway, the internet-facing load balancer kl-alb, and the private bucket kl-storefront-<suffix> with a small storefront page. The \`/api/*\` target is the Lambda function kl-catalogue-fn in the target group kl-catalogue-tg. That is the cheapest robust choice for a one-hour lab: the function costs nothing while idle, the monthly free allowance covers a few hundred calls, and there is nothing to patch. One small instance running the shared catalogue service would add instance and volume hours, plus a way to get the JAR onto it, for no gain in what this lab teaches.`,
+      { type: 'diagram', id: 'm04-lab-d1', title: 'What you build', desc: 'You, in WSL 2, send HTTPS requests to the CloudFront distribution at d….cloudfront.net, which uses the default certificate. The web ACL kl-edge-acl, created in us-east-1 for the CLOUDFRONT scope, inspects every request first; its rule kl-rate-per-ip blocks an IP address that sends more than 100 requests in 60 seconds. The default cache behaviour sends requests to the private bucket kl-storefront-… in ap-south-1, signed with SigV4 by the origin access control. The /api/* cache behaviour sends requests to kl-alb in the public subnets of kl-vpc, adding the X-KL-Origin-Verify header; kl-alb forwards them to the Lambda target kl-catalogue-fn and answers 403 to anything without the header. A direct request to the bucket URL gets 403.', w: 5, h: 3,
+        groups: [
+          { label: 'Edge locations · web ACL in us-east-1', from: [1, 0], to: [2, 1], kind: 'boundary' },
+          { label: 'ap-south-1', from: [3, 0], to: [4, 2], kind: 'region' },
+          { label: 'kl-vpc · public subnets, two AZs', from: [3, 2], to: [3, 2], kind: 'vpc' }
+        ],
+        nodes: [
+          { id: 'you', label: 'You (WSL 2)', sub: 'curl, browser, burst', icon: 'laptop', at: [0, 1] },
+          { id: 'waf', label: 'kl-edge-acl', sub: 'kl-rate-per-ip: 100 per 60 s', icon: 'shield', at: [1, 0] },
+          { id: 'cf', label: 'CloudFront', sub: 'd….cloudfront.net, default certificate', icon: 'cdn', at: [2, 1], tone: 'accent' },
+          { id: 's3', label: 'kl-storefront-…', sub: 'private, Block Public Access', icon: 'bucket', at: [4, 0] },
+          { id: 'alb', label: 'kl-alb', sub: 'HTTP 80, 403 by default', icon: 'lb', at: [3, 2] },
+          { id: 'fn', label: 'kl-catalogue-fn', sub: 'Lambda target, JSON', icon: 'function', at: [4, 2] }
+        ],
+        edges: [
+          { from: 'you', to: 'cf', label: 'HTTPS' },
+          { from: 'waf', to: 'cf', label: 'inspects first', style: 'dashed' },
+          { from: 'cf', to: 's3', label: 'default: OAC, SigV4' },
+          { from: 'cf', to: 'alb', label: '/api/* + X-KL-Origin-Verify' },
+          { from: 'alb', to: 'fn', label: 'invoke' },
+          { from: 'you', to: 's3', label: 'direct URL: 403', style: 'dotted' }
+        ] },
+      `**Two decisions to notice.** First, the listener on kl-alb answers 403 to everything except \`/api/*\` requests that carry the header X-KL-Origin-Verify with a value you choose at deploy time. CloudFront adds that header, so a caller who skips CloudFront, and with it the WAF rules, gets nothing. Production adds a second lock: a security group that admits only the managed prefix list com.amazonaws.global.cloudfront.origin-facing.
+
+Second, CloudFront talks to kl-alb over plain HTTP. With the default certificate there is no domain of your own, so there is no certificate that matches the load balancer's name, and CloudFront checks that match before it uses HTTPS to an origin. Viewers still get HTTPS to the edge. In production you give the load balancer a name in your domain with an ACM certificate ({{lesson:m04-l2}}) and set the origin to \`https-only\`.`
+    ],
+    steps: [
+      { title: 'Rehearse in AWS Emulator: create the base', md: `Rehearse first, before anything is billed. Point a terminal at the emulator (\`source ../tools/emulator-env.sh\`) and run \`base-emulator.sh\`. It creates in the emulator what base-cdk deploys in your account, with the same names, from the same function code and page, and it refuses to run against a real account. In the emulator the load balancer's DNS name is a local address and port; in AWS it looks like kl-alb-1234567890.ap-south-1.elb.amazonaws.com.`,
+        code: { lang: 'bash', code: `./base-emulator.sh`, run: { id: 'm04-lab-base', env: 'emulator', transcript: true, cwd: 'labs/m04-edge' } },
+        expect: `Four sections: kl-vpc with two subnets and kl-alb-sg, the function, kl-alb as "internet-facing active" with its DNS name, and the bucket with Block Public Access on and no bucket policy yet.` },
+      { title: 'Rehearse: build the edge with the solution', md: `Read \`solution/build-edge.sh\` and the three JSON files next to it, then run it. Section 0 checks the JSON files and reads the X-KL-Origin-Verify value from kl-alb's listener rule, so the value never sits in a file you commit. The web ACL goes to us-east-1 because a web ACL in the CLOUDFRONT scope always lives there, wherever the origins are ({{lesson:m04-l5}}). The distribution uses the managed cache policies from {{lesson:m04-l3}}: CachingOptimized for the page and CachingDisabled for the API.`,
+        code: { lang: 'bash', code: `solution/build-edge.sh`, run: { id: 'm04-lab-build', env: 'emulator', transcript: true, cwd: 'labs/m04-edge' } },
+        expect: `The origin access control ID, the web ACL with the rule line "kl-rate-per-ip IP 100 60 Block", the distribution with two origins and one \`/api/*\` behaviour, the two bucket policy statements, and "Deployed" with the storefront and API addresses.` },
+      { title: 'Rehearse: prove the cache and the two closed doors', md: `\`lab-env.sh\` finds the distribution, the bucket, the load balancer and the web ACL by name and sets shell variables for them. Before you read the output, predict each answer: the first and second X-Cache value, the bucket URL, the API through CloudFront, the API straight at kl-alb, and plain HTTP.`,
+        code: { lang: 'bash', code: String.raw`source ./lab-env.sh
+curl -s -D - -o /dev/null "https://$DOMAIN/" | grep -i '^x-cache'
+curl -s -D - -o /dev/null "https://$DOMAIN/" | grep -i '^x-cache'
+curl -s -o /dev/null -w 'bucket URL: %{http_code}\n' "$BUCKET_URL"
+curl -s "https://$DOMAIN/api/catalogue?city=pune" | jq -c '{city, skus: [.items[].sku], servedBy}'
+curl -s -D - -o /dev/null "https://$DOMAIN/api/catalogue?city=pune" | grep -i '^x-cache'
+curl -s -w ' %{http_code}\n' "http://$ALB_DNS/api/catalogue?city=pune"
+curl -s -o /dev/null -w 'plain HTTP: %{http_code} -> %{redirect_url}\n' "http://$DOMAIN/"`, run: { id: 'm04-lab-checks', env: 'emulator', transcript: true, cwd: 'labs/m04-edge' } },
+        expect: `Miss, then Hit, for \`/\`; 403 for the bucket URL; the Pune catalogue through CloudFront with X-Cache Miss, because CachingDisabled sends every API request to the origin; the load balancer's own 403 message for the direct request; and a 301 to HTTPS for plain HTTP. The Hit and the bucket's 403 are the first two parts of Done.` },
+      { title: 'Rehearse: send a burst of 300 requests from one address', md: `The rule allows 100 requests per IP address in a 60-second window. The loop starts five requests a second for a minute, three times the limit, all over IPv4 (\`curl -4\`) so that they count against one address. Rate-based rules work on an estimate, not an exact counter: WAF usually starts blocking within about 30 seconds of an address going over the limit, so expect a run of 200s before the 429s. Predict the split before you read it.`,
+        code: { lang: 'bash', code: String.raw`source ./lab-env.sh
+{ for i in $(seq 1 300); do curl -4 -s -o /dev/null -w '%{http_code}\n' "https://$DOMAIN/" & sleep 0.2; done; wait; } | sort | uniq -c
+aws wafv2 get-sampled-requests --web-acl-arn "$ACL_ARN" --rule-metric-name kl-rate-per-ip --scope CLOUDFRONT --region us-east-1 \
+  --time-window StartTime=$(date -u -d '-10 min' +%s),EndTime=$(date -u +%s) --max-items 100 --output json \
+  --query '{sampled: length(SampledRequests), action: SampledRequests[0].Action, matchedInWindow: PopulationSize}'
+aws wafv2 get-rate-based-statement-managed-keys --scope CLOUDFRONT --region us-east-1 --web-acl-name kl-edge-acl \
+  --web-acl-id "$ACL_ID" --rule-name kl-rate-per-ip --query ManagedKeysIPV4.Addresses --output text`, run: { id: 'm04-lab-burst', env: 'emulator', transcript: true, cwd: 'labs/m04-edge', timeout: 240 } },
+        expect: `A split of 200s and 429s, here about 140 and 160 (yours will differ), up to 100 sampled requests with the action BLOCK, and your own address in the list of addresses the rule is blocking right now. Blocked viewers get 429 Too Many Requests because the rule's Block action sets a custom response code.` },
+      { title: 'Complete the four exercises', md: `First clear the rehearsal edge with \`EDGE_ONLY=1 ./cleanup.sh\`, which keeps the emulator's base, so that your version builds its own distribution instead of reusing the solution's. Then fill the gaps in \`starter/\`: the origin access control (EXERCISE 1, in \`build-edge.sh\`), the statement that lets CloudFront read the bucket (EXERCISE 2, \`bucket-policy.json\`), the \`/api/*\` cache behaviour (EXERCISE 3, \`dist-config.json\`) and the rate-based rule (EXERCISE 4, \`edge-acl-rules.json\`). For each one, predict what would break without it and which line of \`verify.sh\` would fail. The starter script refuses to create anything while an exercise is missing, so each run tells you what is left.`, expect: `\`starter/build-edge.sh\` against the emulator gets past section 0 and ends with "Deployed".` },
+      { title: 'Deploy the base in your account', md: `Open a fresh terminal (not pointed at the emulator), sign in, and deploy base-cdk to the profile's Region, ap-south-1. \`cdk bootstrap\` is needed once per account and Region (it creates the CDKToolkit stack with its assets bucket); skip it if you have done it before. \`cdk deploy\` lists the IAM and security group changes and asks before it makes them: read them, then answer y. The deploy takes about five minutes. Start the lab timer when it finishes.`,
+        code: { lang: 'bash', code: `aws login --profile kl-dev --remote
+export AWS_PROFILE=kl-dev
+cd base-cdk
+cdk bootstrap "aws://$(aws sts get-caller-identity --query Account --output text)/ap-south-1"
+cdk deploy -c expires="$(date -u -d '+2 days' +%F)" --parameters OriginVerifyValue="$(openssl rand -hex 16)"
+cd ..`, illustrative: 'Needs a real AWS account; kl-alb is billed by the hour from here on.' },
+        expect: `The deploy ends with the outputs KlEdgeBase.AlbDnsName and KlEdgeBase.StorefrontBucket. The random OriginVerifyValue is a NoEcho parameter, so CloudFormation does not show it; build-edge.sh reads it from the listener rule.` },
+      { title: 'Build the edge in your account', md: `Run your starter version. CloudFront usually needs a few minutes to deploy a new distribution to its edge locations, and the script waits for it. Then open the storefront address in a browser: the page loads the Pune catalogue from \`/api/catalogue\` on the same address, so the browser needs no cross-origin rules.`,
+        code: { lang: 'bash', code: `starter/build-edge.sh`, illustrative: 'Needs a real AWS account; the distribution, the web ACL and kl-alb are billed while they exist.' },
+        expect: `The same sections as in step 2 with real IDs, ending with "Deployed" and your d….cloudfront.net address.` },
+      { title: 'Repeat the checks and the burst from WSL 2', md: `Run the commands from steps 3 and 4 in this terminal. In AWS, responses also carry an X-Amz-Cf-Pop header that names the edge location that answered; add it to the \`grep\` to see where your requests land. Expect different burst numbers from the rehearsal: real detection can take up to about half a minute, and the 429s continue for a little while after the burst stops, until the rate over the window falls below the limit.`,
+        expect: `Miss then Hit, 403 from the bucket URL and from kl-alb, and a mix of 200s and 429s for the burst. Run \`verify.sh\` next: its last check confirms the blocked requests in CloudWatch, the third part of Done.` }
+    ],
+    verify: {
+      md: `\`verify.sh\` checks the distribution (enabled and deployed, the default certificate, the bucket origin signed by kl-storefront-oac, HTTP redirected to HTTPS, \`/api/*\` to kl-alb with CachingDisabled and the origin header, kl-edge-acl attached), the rate-based rule, and the bucket (Block Public Access, the statement for this distribution's ARN, the TLS deny). Then it sends requests: a cache hit for \`/\`, 403 from the bucket URL and from kl-alb, and 200 from the API through CloudFront. Last, it reads AWS/WAFV2 BlockedRequests from CloudWatch in us-east-1, where web ACLs for CloudFront report once a minute with the dimensions WebACL and Rule and no Region. If the rule is still blocking an address after the burst, the script waits for it to clear first, because its own requests would be blocked too. Here it ran against the emulator straight after the burst in step 4; in your account, run it after step 8. \`SKIP_WAF_METRICS=1\` skips the metric check for a run before the burst.`,
+      code: { lang: 'bash', code: `./verify.sh`, run: { id: 'm04-lab-verify', env: 'emulator', cwd: 'labs/m04-edge', timeout: 420 } }
+    },
+    failures: [
+      { symptom: 'The storefront through CloudFront answers 403 with an S3 AccessDenied XML body.', cause: 'S3 refuses CloudFront\'s request: the bucket policy is missing or names the wrong source (the distribution ID instead of its ARN, or another distribution), or the S3 origin has no origin access control, so CloudFront sends unsigned requests.', fix: 'Compare `aws s3api get-bucket-policy --bucket $BUCKET` with `aws cloudfront get-distribution --id $DIST_ID --query Distribution.ARN`, and check that the S3 origin shows an OriginAccessControlId. Fix bucket-policy.json (EXERCISE 2) and run build-edge.sh again: it applies the policy on every run.' },
+      { symptom: '`/api/catalogue` through CloudFront returns `{"error":"Use the CloudFront address."}`, S3 AccessDenied XML, or 502.', cause: 'The load balancer\'s message means the X-KL-Origin-Verify header is missing or wrong; S3 XML means there is no `/api/*` behaviour, so the request went to the bucket (EXERCISE 3); 502 means CloudFront could not talk to the origin, usually because the origin protocol is HTTPS while kl-alb listens only on HTTP.', fix: 'Read the distribution with `aws cloudfront get-distribution-config --id $DIST_ID`. Fix dist-config.json, run `EDGE_ONLY=1 ./cleanup.sh` (it keeps the base stack), then run build-edge.sh again: the script never edits an existing distribution.' },
+      { symptom: 'The burst shows only 200s, or verify.sh finds no BlockedRequests.', cause: 'The web ACL is not attached (WebACLId empty, or a REGIONAL web ACL instead of one in the CLOUDFRONT scope in us-east-1), the burst stopped before WAF reacted, or you queried CloudWatch in ap-south-1 or with a Region dimension, which CloudFront web ACL metrics do not have.', fix: 'Check that `aws cloudfront get-distribution-config --id $DIST_ID --query DistributionConfig.WebACLId` shows kl-edge-acl, send the burst again (it lasts a minute), wait two minutes and run verify.sh, which queries us-east-1 with the WebACL and Rule dimensions.' }
+    ],
+    cleanup: {
+      md: `\`cleanup.sh\` finds everything by comment, name and tag, so it works even if you closed the terminal. It disables the distribution and waits for that change to deploy (CloudFront deletes only disabled distributions), deletes it, the origin access control and kl-edge-acl in us-east-1 (retrying while CloudFront releases the association), empties the bucket, deletes the base stack KlEdgeBase, removes any part of the base that still exists by name and tag, and ends with the sweep. It keeps the CDKToolkit bootstrap stack, which later CDK labs reuse. Here it ran against the emulator after \`verify.sh\`.`,
+      code: { lang: 'bash', code: `./cleanup.sh`, run: { id: 'm04-lab-cleanup', env: 'emulator', cwd: 'labs/m04-edge', timeout: 420 } }
+    },
+    cost: {
+      items: [
+        { label: 'Application Load Balancer kl-alb', price: 'elb.alb.hour', qty: 1 },
+        { label: 'Load balancer capacity units (a few hundred requests use a small fraction of one LCU)', price: 'elb.alb.lcu.hour', qty: 0.05 },
+        { label: 'Public IPv4 addresses of kl-alb, one per AZ', price: 'vpc.ipv4.hour', qty: 2 },
+        { label: 'WAF web ACL kl-edge-acl, prorated by the hour', price: 'waf.webacl.month', qty: 1, per: 'month' },
+        { label: 'WAF rule kl-rate-per-ip, prorated by the hour', price: 'waf.rule.month', qty: 1, per: 'month' },
+        { label: 'WAF requests inspected (about 500, blocked ones included)', price: 'waf.requests.million', qty: 0.0005, per: 'lab' },
+        { label: 'CloudFront HTTPS requests from India (about 500)', price: 'cloudfront.india.https.10k', qty: 0.05, per: 'lab' },
+        { label: 'CloudFront data transfer to viewers in India (about 2 MB)', price: 'cloudfront.india.gb', qty: 0.002, per: 'lab' },
+        { label: 'Lambda requests for /api/* (about 20)', price: 'lambda.requests.million', qty: 0.00002, per: 'lab' },
+        { label: 'S3 GET requests from CloudFront on cache misses', price: 's3.get.1k', qty: 0.01, per: 'lab' },
+        { label: 'VPC, subnets, internet gateway, origin access control, the distribution itself, WAF metrics', usdOnce: 0, note: 'No charge while they exist; WAF publishes its CloudWatch metrics at no cost.' }
+      ],
+      sessionHours: 1,
+      notes: `Most of the cost is kl-alb and its two public IPv4 addresses, billed by the hour whether or not traffic arrives. The WAF fees are prorated, so an hour costs a small slice of the monthly price, and the few hundred requests of this lab fall inside the monthly always-free allowances of CloudFront and Lambda on most accounts. AWS has announced new [AWS WAF pricing](https://aws.amazon.com/waf/pricing/) from 1 February 2027, with an hourly charge per protected resource in place of the web ACL and rule fees; this estimate uses the prices that apply until then. The CDKToolkit bootstrap stack that stays behind stores a few megabytes in S3. Leaving everything running for a month costs the hourly items times 730 hours.`
+    },
+    reflection: `The rule blocked you at 100 requests a minute. In production, hundreds of kirana stores in one city can reach CloudFront through the same mobile carrier's NAT address, and the KiranaLoop app retries failed calls. What would you change in kl-rate-per-ip before going live (limit, evaluation window, aggregation key, a scope-down statement, the action), and how would you choose the numbers from data rather than guess?`,
+    folder: 'labs/m04-edge'
+  }
+});

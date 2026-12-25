@@ -269,6 +269,7 @@ COURSE.addModule({
   cleanup: { md?, code: codeBlock },                                   // runs cleanup.sh then ../tools/sweep.sh
   cost: { items: [ { label, price: 'vpc.endpoint.interface.hour', qty: 6 },          // hourly while running
                    { label, price: 'vpc.nat.zonal.gb', qty: 0.2, per: 'lab' },       // usage once per lab
+                   { label, price: 'kms.key.month', qty: 1, per: 'month' },                       // monthly price, prorated over 730 hours
                    { label, usdOnce: 0 , note: 'gateway endpoints are free' } ], sessionHours: 1, notes: 'md' },
   reflection: 'md: one question',
   folder: 'labs/m03-vpc' }

@@ -1,0 +1,38 @@
+{
+ "ranAt": "2026-12-25",
+ "tools": "AWS CLI 2.44.7 · AWS Emulator 1.0.1367 · Java 25.0.5.1 · Python 3.12.13 · Node.js 24.24.0",
+ "outputs": {
+  "m04-l3-function": {
+   "out": "$ aws cloudfront create-function --name kl-normalise-catalogue --function-config 'Comment=Normalise the catalogue cache key,Runtime=cloudfront-js-2.0' --function-code fileb://kl-normalise.js --query FunctionSummary.Status --output text\nUNPUBLISHED\n$ ETAG=$(aws cloudfront describe-function --name kl-normalise-catalogue --query ETag --output text)\n$ cat > event-catalogue.json <<'EOF'\n{\"version\": \"1.0\", \"context\": {\"eventType\": \"viewer-request\"}, \"viewer\": {\"ip\": \"203.0.113.42\"},\n \"request\": {\"method\": \"GET\", \"uri\": \"/catalogue/atta\", \"headers\": {\"host\": {\"value\": \"www.kiranaloop.example\"}}, \"cookies\": {},\n  \"querystring\": {\"city\": {\"value\": \"PUNE\"}, \"utm_source\": {\"value\": \"whatsapp\"}, \"fbclid\": {\"value\": \"IwAR3x\"}}}}\nEOF\n$ aws cloudfront test-function --name kl-normalise-catalogue --if-match $ETAG --event-object fileb://event-catalogue.json --query 'TestResult.[ComputeUtilization,FunctionOutput]' --output text\n6\t{\"request\":{\"method\":\"GET\",\"uri\":\"/catalogue/atta\",\"headers\":{\"host\":{\"value\":\"www.kiranaloop.example\"}},\"cookies\":{},\"querystring\":{\"city\":{\"value\":\"pune\"}}}}\n$ cat > event-stores.json <<'EOF'\n{\"version\": \"1.0\", \"context\": {\"eventType\": \"viewer-request\"}, \"viewer\": {\"ip\": \"203.0.113.42\"},\n \"request\": {\"method\": \"GET\", \"uri\": \"/stores/\", \"headers\": {}, \"cookies\": {}, \"querystring\": {}}}\nEOF\n$ aws cloudfront test-function --name kl-normalise-catalogue --if-match $ETAG --event-object fileb://event-stores.json --query 'TestResult.[ComputeUtilization,FunctionOutput]' --output text\n5\t{\"request\":{\"method\":\"GET\",\"uri\":\"/stores/index.html\",\"headers\":{},\"cookies\":{},\"querystring\":{}}}\n$ aws cloudfront publish-function --name kl-normalise-catalogue --if-match $ETAG --query FunctionSummary.FunctionMetadata.Stage --output text\nLIVE",
+   "exit": 0,
+   "env": "emulator",
+   "ms": 2684,
+   "ranAt": "2026-12-25",
+   "tools": "AWS CLI 2.44.7 · AWS Emulator 1.0.1367 · Java 25.0.5.1 · Python 3.12.13 · Node.js 24.24.0"
+  },
+  "m04-l3-oac": {
+   "out": "$ export CURL_CA_BUNDLE=$AWS_CA_BUNDLE   # AWS Emulator only: trust its local certificate authority\n$ BUCKET=kl-storefront-a1b2c3\n$ aws s3api create-bucket --bucket $BUCKET --create-bucket-configuration LocationConstraint=ap-south-1 --query Location --output text\nhttps://127.0.0.1:9297/kl-storefront-a1b2c3/\n$ printf '<!doctype html>\\n<title>KiranaLoop</title>\\n<h1>Order atta, oil and dal for your store</h1>\\n' > index.html\n$ aws s3api put-object --bucket $BUCKET --key index.html --body index.html --content-type text/html --cache-control max-age=300 --query ETag --output text\n\"62f32b224124e75e7e9f3d1ee1d3ec6e\"\n$ OAC_ID=$(aws cloudfront create-origin-access-control --origin-access-control-config Name=kl-storefront-oac,SigningProtocol=sigv4,SigningBehavior=always,OriginAccessControlOriginType=s3 --query OriginAccessControl.Id --output text)\n$ sed -e \"s|BUCKET|$BUCKET|\" -e \"s|OAC_ID|$OAC_ID|\" dist-config.json > dist.json\n$ aws cloudfront create-distribution --distribution-config file://dist.json --query 'Distribution.[Id,DomainName,Status]' --output text | tee dist.txt\nE9PJ5V0VPDH1L3\t127.0.0.1:38713\tInProgress\n$ read DIST_ID DOMAIN STATUS < dist.txt\n$ DIST_ARN=$(aws cloudfront get-distribution --id $DIST_ID --query Distribution.ARN --output text)\n$ curl -s -o /dev/null -w '%{http_code}\\n' https://$DOMAIN/index.html\n403\n$ sed -e \"s|BUCKET|$BUCKET|\" -e \"s|DISTRIBUTION_ARN|$DIST_ARN|\" bucket-policy.json > policy.json\n$ aws s3api put-bucket-policy --bucket $BUCKET --policy file://policy.json\n$ curl -s -D - -o /dev/null https://$DOMAIN/index.html | grep -iE '^(HTTP|x-cache|cache-control)'\nHTTP/1.1 200 OK\r\nX-Cache: Miss from cloudfront\r\nCache-Control: max-age=300\r\n$ curl -s -D - -o /dev/null https://$DOMAIN/index.html | grep -iE '^(HTTP|x-cache|age)'\nHTTP/1.1 200 OK\r\nX-Cache: Hit from cloudfront\r\nAge: 0\r\n$ curl -s -D - -o /dev/null \"https://$DOMAIN/index.html?utm_source=whatsapp\" | grep -i '^x-cache'\nX-Cache: Hit from cloudfront\r\n$ curl -s -o /dev/null -w '%{http_code} -> %{redirect_url}\\n' http://$DOMAIN/index.html\n301 -> https://127.0.0.1:38713/index.html\n$ curl -s -o /dev/null -w '%{http_code}\\n' $AWS_ENDPOINT_URL/$BUCKET/index.html\n403\n$ curl -s -o /dev/null -w '%{http_code}\\n' https://$DOMAIN/api/catalogue\n502\n$ printf '<!doctype html>\\n<title>KiranaLoop</title>\\n<h1>Sankranti offers: til and jaggery</h1>\\n' > index.html\n$ aws s3api put-object --bucket $BUCKET --key index.html --body index.html --content-type text/html --cache-control max-age=300 --query ETag --output text\n\"4d25016cb3b63b68330d54d5dc43640b\"\n$ curl -s https://$DOMAIN/index.html | grep h1\n<h1>Order atta, oil and dal for your store</h1>\n$ INV_ID=$(aws cloudfront create-invalidation --distribution-id $DIST_ID --paths /index.html --query Invalidation.Id --output text)\n$ aws cloudfront wait invalidation-completed --distribution-id $DIST_ID --id $INV_ID\n$ curl -s https://$DOMAIN/index.html | grep h1\n<h1>Sankranti offers: til and jaggery</h1>",
+   "exit": 0,
+   "env": "emulator",
+   "ms": 5320,
+   "ranAt": "2026-12-25",
+   "tools": "AWS CLI 2.44.7 · AWS Emulator 1.0.1367 · Java 25.0.5.1 · Python 3.12.13 · Node.js 24.24.0"
+  },
+  "m04-l3-signed-url": {
+   "out": "Signed policy: {\"Statement\":[{\"Resource\":\"https://www.kiranaloop.example/invoices/ST-PUN-0042/ORD-2026-000187.pdf\",\"Condition\":{\"DateLessThan\":{\"AWS:EpochTime\":<now + 900>}}}]}\nSignature:     344 characters, starting gXX8tmZw4uHM...\nOther params:  Key-Pair-Id=K1KLSTOREFRONT, Hash-Algorithm=SHA256\n\n1. The URL as issued                           200: served\n2. Same signature, another order's invoice     403: the signature does not match the policy\n3. Expires pushed back by one day              403: the signature does not match the policy\n4. The URL as issued, 16 minutes later         403: the URL has expired",
+   "exit": 0,
+   "env": "java",
+   "ms": 1117,
+   "ranAt": "2026-12-25",
+   "tools": "AWS CLI 2.44.7 · AWS Emulator 1.0.1367 · Java 25.0.5.1 · Python 3.12.13 · Node.js 24.24.0"
+  },
+  "m04-l3-ttl": {
+   "out": "Object                    Cache-Control from origin     Cache policy      CloudFront keeps it    Browser\nindex.html                no-cache                      CachingOptimized  1 s                    revalidates or does not store\nassets/app.3f9c2b.js      max-age=31536000, immutable   CachingOptimized  31,536,000 s (365 d)   31,536,000 s\noffers/today.json         (none)                        CachingOptimized  86,400 s (1 d)         browser decides\noffers/today.json         (none)                        kl-catalogue-60s  60 s                   browser decides\napi/catalogue?city=pune   max-age=30                    kl-catalogue-60s  30 s                   30 s\napi/catalogue?city=pune   max-age=3600                  kl-catalogue-60s  300 s                  3,600 s\napi/catalogue?city=pune   s-maxage=120, max-age=0       kl-catalogue-60s  120 s                  0 s\napi/cart                  private                       kl-catalogue-60s  not cached             revalidates or does not store\n\nevery query string in the key   2,989 distinct keys, hit ratio 70.11%\nonly city in the key                3 distinct keys, hit ratio 99.97%",
+   "exit": 0,
+   "env": "python",
+   "ms": 33,
+   "ranAt": "2026-12-25",
+   "tools": "AWS CLI 2.44.7 · AWS Emulator 1.0.1367 · Java 25.0.5.1 · Python 3.12.13 · Node.js 24.24.0"
+  }
+ }
+}
