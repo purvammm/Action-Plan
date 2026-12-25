@@ -1,0 +1,679 @@
+id: m02-l1
+num: "2.1"
+title: Python for LLM services
+minutes: 60
+label: Core
+prereqs: []
+summary: A Java developer's refresher on the Python an LLM service needs, covering uv projects and lock files, type hints, Pydantic v2 models and settings, httpx, asyncio with semaphores, pytest with recorded responses and secret hygiene.
+simple: |
+  An LLM feature is a back-end service that makes slow HTTP calls, some of which fail, and parses text it does
+  not fully control. Python has a standard toolkit for that: uv for projects and locked dependencies, type hints
+  and Pydantic for data you can trust, httpx and asyncio for many calls at once, and pytest with recorded
+  responses so tests run without a model. This lesson maps each tool onto the Java one you already know.
+analogy:
+  text: |
+    Picture Pravah's Baner service centre. The job card lists what each scooter needs (type hints). The inspector
+    at the gate checks every incoming scooter against its card (Pydantic at the boundary). The parts store keeps an
+    exact list of part numbers and batch codes (the lock file). The workshop has three bays, so a fourth scooter
+    waits outside however many advisers book it in (a semaphore). New mechanics train on a recorded set of real
+    faults instead of waiting for breakdowns (fixtures).
+  limit: |
+    Unlike the gate inspector, Python checks nothing by itself at runtime: type hints are notes for tools, and only
+    the places where you call Pydantic actually validate data.
+how: |
+  ### From Maven to uv: projects and lock files
+
+  `pyproject.toml` does the job of `pom.xml`: project metadata, the supported Python range and the direct
+  dependencies with version ranges. `uv add httpx` edits it and resolves the whole dependency tree into `uv.lock`,
+  which pins every package, direct or transitive, to one version and records a SHA-256 hash for every file, for
+  every platform. Maven has no lock file by default; Gradle's dependency locking is the nearest equivalent.
+  `uv sync` makes the project's `.venv` match the lock exactly, and `uv run` runs a command inside it after
+  re-locking if needed. In CI, use `uv sync --locked` (or `uv lock --check`): it fails when someone edited
+  `pyproject.toml` without re-locking, instead of quietly resolving new versions on the build server. Commit
+  both files; never commit `.venv`.
+
+  The stack moves quickly, so pin the interpreter too (`requires-python` and a `.python-version` file). The
+  course targets Python {{fact:ver.python}}, with uv {{fact:ver.uv}}. Check wheels before moving to a newer Python:
+  {{fact:python.wheels}}.
+
+  ### Type hints and Pydantic: validate at the boundary
+
+  Type hints such as `def classify(ticket: Ticket) -> Classification` are checked by a type checker (mypy or
+  pyright, run in CI); the interpreter ignores them. So Python gives you Java's discipline only where you ask for
+  it, and the places to ask are the trust boundaries: configuration, provider responses and, above all, model
+  output, which is untrusted text. Pydantic v2 ({{fact:ver.pydantic}}) is the tool. A `BaseModel` is roughly a Java
+  record plus Bean Validation: `Ticket.model_validate(row)` checks every field and raises one `ValidationError`
+  that lists all failures, and `model_dump_json()` serialises. `ConfigDict(frozen=True)` makes instances
+  immutable; `extra="forbid"` rejects unknown fields (right for data you produce), while `extra="ignore"` drops
+  them (right for provider responses that gain new fields).
+
+  A `Literal[...]` of Pravah's 12 intent ids turns "the model said something odd" into a validation failure you
+  can count, instead of a stray string flowing into the booking system. Pydantic coerces by default (`"3"`
+  becomes `3` for an `int` field); use strict types where coercion would hide a bug. M3 builds structured outputs
+  on exactly this.
+
+  ### Settings and secret hygiene
+
+  `pydantic-settings` ({{fact:m02.pydantic_settings}}) reads environment variables and an optional `.env` file into
+  a typed `BaseSettings` class, the Python counterpart of Spring's `@ConfigurationProperties`. Declare keys as
+  `SecretStr`: its `repr` and `str` show only asterisks, so printing or logging the settings does not leak the key,
+  and code must call `.get_secret_value()` on purpose to use it. The rules that keep keys out of trouble:
+
+  - Keys live in the environment or a secret manager, never in code, notebooks or prompts. Commit `.env.example`
+    with empty values and list `.env` in `.gitignore`.
+  - One key per project and environment, each with a spend limit ({{fact:openai.spend_limits}}), so a leak or a
+    runaway loop has a small blast radius and you can revoke one key without breaking the others.
+  - Log model, token counts and latency, never request headers or whole prompts.
+  - If a key leaks, revoke it first and clean the history afterwards: rewriting a pushed commit does not
+    un-leak it.
+  - Free tiers may keep your prompts ({{fact:free.gemini.datause}}), so the course sends hosted models only
+    synthetic Pravah data.
+
+  ### httpx: one client, explicit timeouts
+
+  httpx offers a `requests`-style API with sync and async clients. Create one `AsyncClient` per process and reuse
+  it: it keeps a connection pool, like a shared Java `HttpClient`, whereas a client per request pays for a new TCP
+  and TLS handshake every call. Set timeouts on purpose. The course uses {{fact:m02.httpx}}. That default is too
+  short for a long generation, and the official SDKs go the other way, with {{fact:m02.sdk.defaults}}: ten minutes
+  is far too long for a chat screen. httpx separates `connect`, `read`, `write` and `pool` timeouts; when streaming,
+  `read` bounds the longest gap between chunks (lesson 2.4). The `transport=` argument is the seam for tests: pass
+  `httpx.MockTransport(handler)` and every request goes to your function instead of the network.
+
+  > [!WATCH]
+  > The official SDKs moved to a new HTTP package in 2026: {{fact:m02.httpx2}}. The code in this module works
+  > with either package, but an `httpx` mock does not intercept calls made by an SDK.
+
+  ### asyncio: many slow calls on one thread
+
+  A model call spends nearly all its time waiting. `asyncio` runs many such waits on one thread: `async def`
+  defines a coroutine, `await` hands control back while I/O is pending, and `asyncio.gather(...)` (or a
+  `TaskGroup`) runs coroutines concurrently. The nearest Java picture is many virtual threads parked on I/O. Two
+  rules matter. Never call blocking code (`time.sleep`, `requests.get`, a synchronous SDK client) inside a
+  coroutine, because it freezes every other task on the loop. And cap concurrency with an `asyncio.Semaphore`,
+  because hosted providers enforce rate limits (lesson 2.4) and a local server has a fixed number of slots
+  ({{fact:m02.ollama.parallel}}). `async with limit:` around the request is the whole pattern.
+
+  {{diagram:py-service}}
+
+  ### pytest fixtures with recorded responses
+
+  pytest discovers `test_*.py` files and runs plain functions that use `assert`. A fixture is a function marked
+  `@pytest.fixture`; a test names it as a parameter and pytest injects the value, much like JUnit 5 parameter
+  resolution combined with `@BeforeEach`. For LLM code, record a real response once (request and response as a
+  JSONL line), commit it under `fixtures/`, and replay it through `MockTransport`. Unit tests then run offline, in
+  milliseconds and for free, and they test *your* code: the request you send, parsing, validation and error paths.
+  Model quality is a separate question answered by an evaluation set (M10), because model text changes between
+  runs and versions (lesson 1.4). Keep a few live tests behind a marker and run them on a schedule, with a budget.
+diagrams:
+  - id: py-service
+    title: A small typed LLM client and its test seam
+    alt: >-
+      Configuration flows from the environment or a secret manager into a typed Settings object with the key as a
+      SecretStr. Settings configure one shared httpx AsyncClient guarded by a semaphore, which sends at most a fixed
+      number of requests to Ollama or a hosted API. Replies are validated by a Pydantic model. In tests, recorded
+      responses from fixture files replace the network through MockTransport.
+    type: flow
+    direction: lr
+    nodes:
+      - {id: env, label: ".env or secret manager", icon: lock}
+      - {id: settings, label: Settings, icon: code, sub: "BaseSettings, SecretStr"}
+      - {id: client, label: One AsyncClient, icon: api, sub: "timeouts + Semaphore"}
+      - {id: model, label: Ollama or hosted API, icon: model}
+      - {id: parse, label: Pydantic model, icon: guard, sub: validate the reply}
+      - {id: fixtures, label: Recorded responses, icon: doc, sub: "replayed by MockTransport in tests"}
+    edges:
+      - {from: env, to: settings, label: typed config}
+      - {from: settings, to: client}
+      - {from: client, to: model, label: "at most max_in_flight"}
+      - {from: model, to: parse, label: reply text}
+      - {from: fixtures, to: client, style: dotted}
+example:
+  intro: |
+    Three tabs build one small, typed client for Pravah's ticket classifier. The first creates the project with uv
+    and shows what the lock file pins and how CI catches a stale lock. The second sends six real tickets from the
+    validation set (`./data/tickets/validation.jsonl`) to {{model:local.tiny}} through Ollama's native chat API
+    with plain httpx, first one at a time and then three in flight, and validates each reply with Pydantic. Ollama's replies
+    include server-side timings, so the output can split each wait into model compute and queueing. The third tests the same client offline with pytest, replaying two responses recorded from
+    {{model:local.tiny}} on 25 December 2026. Everything needed is in the course environment: httpx, pydantic,
+    pydantic-settings and pytest.
+  tabs:
+    - id: uv-project
+      label: uv project and lock file
+      lang: bash
+      file: uv_project.sh
+      run: shell
+      deterministic: false
+      timeout: 300
+      code: |
+        mkdir pravah-client && cd pravah-client
+        uv init --lib --name pravah-client --no-readme --vcs none --author-from none --quiet
+        uv add --quiet "httpx>=0.29" "pydantic>=2.14" "pydantic-settings>=2.16"
+        uv add --quiet --dev "pytest>=9"
+        cat pyproject.toml
+        echo "--- uv.lock: $(grep -c '^\[\[package\]\]' uv.lock) packages, $(grep -c 'sha256:' uv.lock) files pinned by SHA-256"
+        uv tree --depth 1 --quiet
+        echo "--- CI step: install exactly the lock, then run"
+        uv sync --locked --quiet
+        uv run --locked --quiet python -c "import httpx, pydantic; print('httpx', httpx.__version__, '| pydantic', pydantic.VERSION)"
+        echo "--- a teammate adds a dependency by hand and forgets to re-lock"
+        sed -i 's/"pydantic-settings>=2.16",/"pydantic-settings>=2.16",\n    "tenacity>=9",/' pyproject.toml
+        uv lock --check --quiet 2>/dev/null || echo "uv lock --check failed: pyproject.toml and uv.lock disagree"
+    - id: fanout
+      label: Typed async fan-out (Ollama)
+      lang: python
+      file: fanout.py
+      run: python
+      services: [ollama]
+      deterministic: false
+      model: local.tiny
+      params: {temperature: 0, seed: 7, num_predict: 8, think: false}
+      timeout: 600
+      code: |
+        import asyncio
+        import json
+        import os
+        import time
+        from pathlib import Path
+        from typing import Literal
+
+        import httpx
+        from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError
+        from pydantic_settings import BaseSettings, SettingsConfigDict
+
+        Intent = Literal["roadside_assistance", "water_ingress", "complaint", "billing_payment", "warranty",
+                         "manage_booking", "charging_problem", "battery_range", "software_app", "vehicle_fault",
+                         "book_service", "general_enquiry"]
+
+
+        class Settings(BaseSettings):
+            """Typed configuration from PRAVAH_* environment variables or a .env file."""
+            model_config = SettingsConfigDict(env_prefix="PRAVAH_", env_file=".env", extra="ignore")
+            base_url: str = "http://127.0.0.1:11434"
+            api_key: SecretStr = SecretStr("ollama")   # Ollama ignores it; a hosted API needs a real key
+            model: str = "{{model:local.tiny}}"
+            timeout_s: float = 30.0
+            max_in_flight: int = Field(default=3, ge=1, le=32)
+
+
+        class Ticket(BaseModel):
+            model_config = ConfigDict(frozen=True, extra="ignore")   # like a record; unknown fields dropped
+            id: str
+            language: str
+            text: str
+
+
+        class Classification(BaseModel):
+            ticket_id: str
+            intent: Intent | None          # None when the reply is not one of the 12 intent ids
+            raw: str
+            latency_s: float               # what the caller waited
+            compute_s: float               # what the model server spent on this request
+
+            @classmethod
+            def from_reply(cls, ticket_id: str, reply: str, latency_s: float, compute_s: float) -> "Classification":
+                guess = reply.strip().strip(".").lower()
+                fields = dict(ticket_id=ticket_id, raw=reply, latency_s=latency_s, compute_s=compute_s)
+                try:
+                    return cls(intent=guess, **fields)
+                except ValidationError:
+                    return cls(intent=None, **fields)
+
+
+        SYSTEM = ("Classify the Pravah Electric support ticket into exactly one intent: "
+                  + ", ".join(Intent.__args__) + ". Reply with the intent id only.")
+
+
+        class IntentClient:
+            def __init__(self, settings: Settings, transport: httpx.AsyncBaseTransport | None = None) -> None:
+                self.settings = settings
+                self.http = httpx.AsyncClient(               # one client per process: it pools connections
+                    base_url=settings.base_url,
+                    headers={"Authorization": f"Bearer {settings.api_key.get_secret_value()}"},
+                    timeout=httpx.Timeout(settings.timeout_s, connect=5.0),
+                    transport=transport,
+                )
+                self.limit = asyncio.Semaphore(settings.max_in_flight)
+                self.in_flight = self.peak = 0
+
+            async def classify(self, ticket: Ticket) -> Classification:
+                async with self.limit:                       # at most max_in_flight requests at once
+                    self.in_flight += 1
+                    self.peak = max(self.peak, self.in_flight)
+                    start = time.perf_counter()
+                    try:
+                        r = await self.http.post("/api/chat", json={       # Ollama's native chat API
+                            "model": self.settings.model, "stream": False, "think": False,
+                            "options": {"temperature": 0, "seed": 7, "num_predict": 8},
+                            "messages": [{"role": "system", "content": SYSTEM},
+                                         {"role": "user", "content": ticket.text}]})
+                        r.raise_for_status()
+                    finally:
+                        self.in_flight -= 1
+                data = r.json()
+                compute = (data["prompt_eval_duration"] + data["eval_duration"]) / 1e9   # nanoseconds
+                return Classification.from_reply(ticket.id, data["message"]["content"],
+                                                 round(time.perf_counter() - start, 2), round(compute, 2))
+
+            async def classify_all(self, tickets: list[Ticket]) -> list[Classification]:
+                return await asyncio.gather(*(self.classify(t) for t in tickets))
+
+            async def aclose(self) -> None:
+                await self.http.aclose()
+
+
+        IDS = ["TK-1204", "TK-1206", "TK-1207", "TK-1208", "TK-1211", "TK-1215"]
+        rows = [json.loads(line) for line in Path("data/tickets/validation.jsonl").read_text(encoding="utf-8").splitlines()]
+        tickets = [Ticket.model_validate(r) for r in rows if r["id"] in IDS]
+        gold = {r["id"]: r["intent"] for r in rows}
+
+
+        async def main() -> None:
+            warm = IntentClient(Settings())
+            await warm.classify(tickets[0])                  # load the model so the timings compare fairly
+            await warm.aclose()
+            for limit in (1, 3):
+                client = IntentClient(Settings(max_in_flight=limit))
+                start = time.perf_counter()
+                try:
+                    results = await client.classify_all(tickets)
+                finally:
+                    await client.aclose()
+                wall = time.perf_counter() - start
+                print(f"max_in_flight={limit}: peak {client.peak} in flight, wall {wall:.1f} s, "
+                      f"model compute {sum(c.compute_s for c in results):.1f} s")
+                for c in results:
+                    print(f"  {c.ticket_id}  waited {c.latency_s:3.1f} s = compute {c.compute_s:3.1f} s"
+                          f" + queue {c.latency_s - c.compute_s:3.1f} s  {str(c.intent):<19} gold {gold[c.ticket_id]}")
+
+
+        os.environ["PRAVAH_API_KEY"] = "sk-demo-not-a-real-key"   # stands in for a .env file or a secret manager
+        print(repr(Settings()))
+        asyncio.run(main())
+    - id: replay-tests
+      label: pytest with recorded responses
+      lang: bash
+      file: run_tests.sh
+      run: shell
+      deterministic: false
+      timeout: 180
+      files:
+        - name: pravah_client.py
+          content: |
+            """Typed intent-classification client for Ollama's native chat API."""
+            import asyncio
+            import time
+            from typing import Literal
+
+            import httpx
+            from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError
+            from pydantic_settings import BaseSettings, SettingsConfigDict
+
+            Intent = Literal["roadside_assistance", "water_ingress", "complaint", "billing_payment", "warranty",
+                             "manage_booking", "charging_problem", "battery_range", "software_app", "vehicle_fault",
+                             "book_service", "general_enquiry"]
+
+
+            class Settings(BaseSettings):
+                model_config = SettingsConfigDict(env_prefix="PRAVAH_", env_file=".env", extra="ignore")
+                base_url: str = "http://127.0.0.1:11434"
+                api_key: SecretStr = SecretStr("ollama")
+                model: str = "{{model:local.tiny}}"
+                timeout_s: float = 30.0
+                max_in_flight: int = Field(default=3, ge=1, le=32)
+
+
+            class Ticket(BaseModel):
+                model_config = ConfigDict(frozen=True, extra="ignore")
+                id: str
+                language: str
+                text: str
+
+
+            class Classification(BaseModel):
+                ticket_id: str
+                intent: Intent | None
+                raw: str
+                latency_s: float
+                compute_s: float
+
+                @classmethod
+                def from_reply(cls, ticket_id: str, reply: str, latency_s: float, compute_s: float) -> "Classification":
+                    guess = reply.strip().strip(".").lower()
+                    fields = dict(ticket_id=ticket_id, raw=reply, latency_s=latency_s, compute_s=compute_s)
+                    try:
+                        return cls(intent=guess, **fields)
+                    except ValidationError:
+                        return cls(intent=None, **fields)
+
+
+            SYSTEM = ("Classify the Pravah Electric support ticket into exactly one intent: "
+                      + ", ".join(Intent.__args__) + ". Reply with the intent id only.")
+
+
+            class IntentClient:
+                def __init__(self, settings: Settings, transport: httpx.AsyncBaseTransport | None = None) -> None:
+                    self.settings = settings
+                    self.http = httpx.AsyncClient(
+                        base_url=settings.base_url,
+                        headers={"Authorization": f"Bearer {settings.api_key.get_secret_value()}"},
+                        timeout=httpx.Timeout(settings.timeout_s, connect=5.0),
+                        transport=transport,
+                    )
+                    self.limit = asyncio.Semaphore(settings.max_in_flight)
+                    self.in_flight = self.peak = 0
+
+                async def classify(self, ticket: Ticket) -> Classification:
+                    async with self.limit:
+                        self.in_flight += 1
+                        self.peak = max(self.peak, self.in_flight)
+                        start = time.perf_counter()
+                        try:
+                            r = await self.http.post("/api/chat", json={
+                                "model": self.settings.model, "stream": False, "think": False,
+                                "options": {"temperature": 0, "seed": 7, "num_predict": 8},
+                                "messages": [{"role": "system", "content": SYSTEM},
+                                             {"role": "user", "content": ticket.text}]})
+                            r.raise_for_status()
+                        finally:
+                            self.in_flight -= 1
+                    data = r.json()
+                    compute = (data["prompt_eval_duration"] + data["eval_duration"]) / 1e9
+                    return Classification.from_reply(ticket.id, data["message"]["content"],
+                                                     round(time.perf_counter() - start, 2), round(compute, 2))
+
+                async def classify_all(self, tickets: list[Ticket]) -> list[Classification]:
+                    return await asyncio.gather(*(self.classify(t) for t in tickets))
+
+                async def aclose(self) -> None:
+                    await self.http.aclose()
+        - name: conftest.py
+          content: |
+            import json
+            from pathlib import Path
+
+            import httpx
+            import pytest
+
+            from pravah_client import IntentClient, Settings
+
+            RECORDED = [json.loads(line) for line in
+                        Path("fixtures/classify.jsonl").read_text(encoding="utf-8").splitlines()]
+
+
+            @pytest.fixture
+            def sent() -> list[httpx.Request]:
+                return []                       # every request the client sends, for assertions
+
+
+            @pytest.fixture
+            def client(sent: list[httpx.Request]) -> IntentClient:
+                """An IntentClient whose HTTP layer replays recorded responses: no network, no model."""
+                replies = {r["request"]["messages"][-1]["content"]: r["response"] for r in RECORDED}
+
+                def handler(request: httpx.Request) -> httpx.Response:
+                    sent.append(request)
+                    user_text = json.loads(request.content)["messages"][-1]["content"]
+                    if user_text in replies:
+                        return httpx.Response(200, json=replies[user_text])
+                    # Hand-written edge case: a chatty reply that is not an intent id.
+                    return httpx.Response(200, json={"message": {"role": "assistant", "content": "Sure! Let me help you."},
+                                                     "prompt_eval_duration": 1_000_000, "eval_duration": 1_000_000})
+
+                return IntentClient(Settings(api_key="sk-test"), transport=httpx.MockTransport(handler))
+        - name: test_client.py
+          content: |
+            import asyncio
+            import json
+
+            from pravah_client import IntentClient, Settings, Ticket
+
+            WARRANTY = Ticket(id="TK-1206", language="en", text="my periodic service is 3 months overdue because i was abroad. is my warranty still valid? vehicle id PRV-SP25A-0005499, Sanjay")
+            WATER = Ticket(id="TK-1204", language="en", text="Dear team Water got into the charging port of my Swift Pro while it was parked in the rain No code yet but I'm scared to charge it It's quite urgent for me Ph: 9876544363\nRegards Tanvi")
+
+
+            def run(client: IntentClient, tickets: list[Ticket]):
+                async def go():
+                    try:
+                        return await client.classify_all(tickets)
+                    finally:
+                        await client.aclose()
+                return asyncio.run(go())
+
+
+            def test_parses_recorded_replies(client):
+                results = run(client, [WARRANTY, WATER])
+                assert [r.intent for r in results] == ["warranty", "water_ingress"]
+
+
+            def test_request_shape(client, sent):
+                run(client, [WARRANTY])
+                body = json.loads(sent[0].content)
+                assert body["options"]["temperature"] == 0 and body["options"]["num_predict"] == 8
+                assert body["stream"] is False and body["think"] is False
+                assert body["messages"][0]["role"] == "system"
+                assert "general_enquiry" in body["messages"][0]["content"]
+                assert sent[0].headers["authorization"] == "Bearer sk-test"
+
+
+            def test_reply_outside_the_label_set_becomes_none(client):
+                [result] = run(client, [Ticket(id="TK-9999", language="en", text="hello?")])
+                assert result.intent is None and result.raw.startswith("Sure")
+
+
+            def test_secret_is_masked():
+                assert "sk-test" not in repr(Settings(api_key="sk-test"))
+        - name: fixtures/classify.jsonl
+          content: |
+            {"ticket_id": "TK-1206", "request": {"messages": [{"role": "user", "content": "my periodic service is 3 months overdue because i was abroad. is my warranty still valid? vehicle id PRV-SP25A-0005499, Sanjay"}]}, "response": {"model": "{{model:local.tiny}}", "created_at": "2026-12-25T07:11:41.012023021Z", "message": {"role": "assistant", "content": "warranty"}, "done": true, "done_reason": "stop", "total_duration": 945648377, "load_duration": 715786, "prompt_eval_count": 113, "prompt_eval_cached_count": 0, "prompt_eval_duration": 558405000, "eval_count": 3, "eval_duration": 369127000}}
+            {"ticket_id": "TK-1204", "request": {"messages": [{"role": "user", "content": "Dear team Water got into the charging port of my Swift Pro while it was parked in the rain No code yet but I'm scared to charge it It's quite urgent for me Ph: 9876544363\nRegards Tanvi"}]}, "response": {"model": "{{model:local.tiny}}", "created_at": "2026-12-25T07:11:42.028549507Z", "message": {"role": "assistant", "content": "water_ingress"}, "done": true, "done_reason": "stop", "total_duration": 1007678259, "load_duration": 838508, "prompt_eval_count": 126, "prompt_eval_cached_count": 0, "prompt_eval_duration": 869851000, "eval_count": 4, "eval_duration": 132913000}}
+      code: |
+        wc -l fixtures/classify.jsonl
+        python -m pytest -q -p no:cacheprovider
+  after: |
+    **uv.** Three direct dependencies and one dev dependency became a lock of 20 packages with 116 file hashes:
+    that is what `uv sync --locked` reproduces on every laptop and CI runner. The last line is the CI guard doing
+    its job: once `pyproject.toml` gained a dependency that `uv.lock` does not know about, `uv lock --check`
+    failed instead of resolving something new.
+
+    **Fan-out.** The first line shows `SecretStr` at work: the key came from the environment, and printing the
+    settings reveals only asterisks. Then read the two passes against each other. With one request in flight the
+    client waited exactly as long as the model computed. With three in flight the semaphore did let three out
+    (peak 3), yet the wall time did not improve and the model's total compute stayed the same: Ollama works on one
+    request at a time by default, so the extra requests simply queued, and some tickets waited several times as
+    long as their compute. Client-side concurrency pays only when the other side has parallel capacity, which is why the
+    semaphore is sized to the server or the provider's limits, not to how many tickets you have. Accuracy is not
+    the point here (the tiny model got half of the six right); lesson 2.2 measures models properly.
+
+    **Tests.** The four tests ran in a few hundredths of a second with no model and no network: they check the
+    request the client builds, the parsing of two real recorded replies, the `None` path for a chatty reply and
+    the masked key. That is the split to keep: fast offline tests for your code, evaluation sets for the model.
+tryit:
+  - id: lock-check
+    type: command
+    prompt: |
+      Your CI pipeline must fail when a teammate edits `pyproject.toml` but forgets to re-lock. Write the uv
+      command for that step.
+    accept:
+      - "uv lock --check"
+      - "uv sync --locked"
+      - "re:^uv\\s+(sync|run)\\b.*--locked\\b"
+      - "re:^uv\\s+lock\\s+--check\\b"
+    reveal: |
+      `uv sync --locked` installs exactly what `uv.lock` pins and fails if the lock no longer matches
+      `pyproject.toml`; `uv lock --check` performs only the check. Without `--locked`, `uv sync` and `uv run` would
+      re-lock on the build server and test versions nobody reviewed.
+  - id: secret-repr
+    type: predict
+    prompt: |
+      ```python
+      class Settings(BaseSettings):
+          api_key: SecretStr
+
+      print(Settings(api_key="sk-live-123"))
+      ```
+      What does the printed line show for `api_key`?
+    options:
+      - text: "`SecretStr('**********')`"
+        why: Correct. `SecretStr` masks the value in `repr` and `str`; only `get_secret_value()` reveals it.
+      - text: "`'sk-live-123'`"
+        why: That is what a plain `str` field would print, which is how keys end up in logs.
+      - text: An error, because secrets cannot be printed
+        why: Printing works; the value is masked rather than refused.
+    answer: 0
+    reveal: |
+      Masking protects logs, tracebacks and error reports. It does not protect a value you pass somewhere yourself,
+      so still never put keys in prompts or URLs.
+  - id: queueing
+    type: numeric
+    prompt: |
+      A local Ollama server handles one request at a time, and each classification takes about 1 second of server
+      time. Your client sends 6 classifications through `asyncio.gather` with `Semaphore(3)`. Roughly how many
+      seconds of wall time does the batch take?
+    answer: 6
+    abs_tol: 1.5
+    unit: seconds
+    reveal: |
+      About **6 seconds**. The semaphore lets three requests leave the client, but the server still works through
+      them one by one, so each request waits longer while the total barely changes. Client-side concurrency helps
+      only up to the parallelism the other side really has; the worked example measures exactly this.
+  - id: blocking
+    type: fixbug
+    prompt: |
+      This coroutine classifies tickets "politely", yet the service freezes while it runs and each call is slow.
+      Which change fixes it?
+    code: |
+      async def classify_all(tickets):
+          results = []
+          for t in tickets:
+              async with httpx.AsyncClient() as http:          # a new client for every ticket
+                  r = await http.post(URL, json=payload(t))
+              time.sleep(0.5)                                  # be polite to the server
+              results.append(r.json())
+          return results
+    options:
+      - text: Share one AsyncClient, cap concurrency with a Semaphore and run the calls with asyncio.gather; if you must pace, use `await asyncio.sleep`
+        why: Correct. `time.sleep` blocks the whole event loop, and a client per call pays a new connection each time.
+      - text: Raise the client timeout to 60 seconds
+        why: Timeouts are not the problem; the loop is blocked and connections are not reused.
+      - text: Wrap the loop in a thread
+        why: That hides the blocking call instead of removing it, and still opens a connection per ticket.
+    answer: 0
+    solution: |
+      async def classify_all(tickets, http: httpx.AsyncClient, limit: asyncio.Semaphore):
+          async def one(t):
+              async with limit:
+                  r = await http.post(URL, json=payload(t))
+                  r.raise_for_status()
+                  return r.json()
+          return await asyncio.gather(*(one(t) for t in tickets))
+    reveal: |
+      Anything that blocks (sleep, a synchronous HTTP library, a synchronous SDK client) stops every coroutine on
+      the loop. Pacing belongs in a semaphore or a rate limiter, not in sleeps between calls.
+mistakes:
+  - mistake: Creating a new `httpx.AsyncClient` (or SDK client) for every request.
+    fix: Create one client per process, reuse it everywhere and close it on shutdown, for example in a FastAPI lifespan handler (M13).
+  - mistake: Relying on a default timeout, either httpx's 5 seconds or an SDK's 10 minutes.
+    fix: Set connect and read timeouts for each kind of call, plus a total deadline for anything a user is waiting on.
+  - mistake: Calling blocking code inside a coroutine (`time.sleep`, `requests`, a synchronous SDK client).
+    fix: Use async clients and `await asyncio.sleep`; push unavoidable blocking work to `asyncio.to_thread`.
+  - mistake: Running an unbounded `asyncio.gather` over hundreds of items.
+    fix: Bound it with a `Semaphore` sized to the provider's limits or the server's slots, and add a rate limiter for per-minute quotas.
+  - mistake: Committing `.env`, pasting keys into notebooks or printing settings objects with plain-string keys.
+    fix: Use `SecretStr`, keep `.env` in `.gitignore`, commit `.env.example`, and run a secret scanner in pre-commit and CI.
+  - mistake: Unit tests that call a live model or assert its exact wording.
+    fix: Replay recorded responses through `MockTransport` for unit tests and measure model quality with an evaluation set.
+production: |
+  A Python LLM service earns trust the same way a Java one does: reproducible builds, typed boundaries, bounded
+  resources and tests that run anywhere.
+
+  - **CI:** `uv sync --locked`, a type checker (pyright or mypy), a linter, and pytest against recorded fixtures,
+    with no network. A small scheduled live suite runs against Ollama and one free hosted tier with a token budget,
+    so a provider change shows up as a failing test rather than a customer complaint.
+  - **Secrets:** the same `BaseSettings` class reads keys injected by the platform's secret manager in the cloud
+    (M13) and from `.env` on a laptop. Use separate keys for development, CI and production, each with a spend
+    limit, and rotate them on a schedule as well as after any suspicion of a leak.
+  - **Clients and concurrency:** one HTTP client per provider, created at start-up and closed at shutdown; one
+    semaphore per provider sized from its limits; timeouts chosen per endpoint (a 3-second classification is not
+    a 60-second report).
+  - **Logs:** model, provider, token counts, latency and request id; never keys, never full prompts that may hold
+    customer details (M11 covers PII).
+  - **Fixtures:** store the model and date with each recording, scrub personal data, keep them small, and
+    re-record when the request shape changes. They cost nothing to replay, while every live test costs tokens.
+
+  Python versions deserve the same care as dependencies: pin `requires-python`, test the next version in a
+  separate CI job, and move only when the wheels you need exist ({{fact:python.wheels}}).
+deeper: |
+  - **Strict versus lax validation.** Pydantic coerces compatible input by default. `ConfigDict(strict=True)` or
+    `StrictInt` reject `"3"` for an integer, which is what you want for data your own code produces. For model
+    output, coercion plus explicit validators is often the pragmatic middle.
+  - **`TaskGroup` versus `gather`.** `asyncio.TaskGroup` (Python 3.11+) cancels the remaining tasks when one fails,
+    which suits all-or-nothing work. `gather(..., return_exceptions=True)` keeps going and returns the errors, which
+    suits batch classification where partial results are useful.
+  - **Semaphore versus rate limiter.** A semaphore bounds requests in flight; it says nothing about requests or
+    tokens per minute. Hosted quotas need a token bucket on top (lesson 2.4).
+  - **Free-threaded Python.** The free-threaded builds remove the GIL, which matters for CPU-bound work such as
+    local tokenisation or embedding, not for I/O-bound API calls, where asyncio is already efficient.
+interview:
+  answer: |
+    I build a Python LLM service with the same discipline as a Java one. uv manages the project, the lock file is
+    committed and CI runs `uv sync --locked`. Type hints are checked by pyright, and Pydantic validates every trust
+    boundary: configuration, provider responses and especially model output, which is untrusted text. Settings
+    come from the environment through pydantic-settings, with keys as `SecretStr` and one key per project with a
+    spend limit. All HTTP goes through one shared httpx client with explicit timeouts, and a semaphore sized to the
+    provider's limits caps the fan-out. Unit tests replay recorded responses through MockTransport, so they are
+    offline and free; model quality is measured separately with an eval set.
+  followups:
+    - q: Why asyncio rather than threads for concurrent model calls?
+      a: Model calls are I/O-bound, so one event loop can keep hundreds waiting with explicit await points, and httpx and the SDKs have native async clients. I keep threads for libraries that only block, wrapped with `asyncio.to_thread`.
+    - q: How do you stop recorded fixtures from going stale?
+      a: Each recording carries the model, date and request shape; I re-record when the request changes, and a scheduled live test fails if a real response no longer parses into the same Pydantic model.
+recall:
+  line: Lock dependencies with uv, validate at boundaries with Pydantic, share one httpx client with explicit timeouts, cap fan-out with a semaphore, and test against recorded responses.
+  cards:
+    - front: What does `uv sync --locked` do in CI?
+      back: It installs exactly what `uv.lock` pins and fails if the lock no longer matches `pyproject.toml`, instead of quietly re-locking.
+    - front: Why declare an API key as `SecretStr` in a settings class?
+      back: Its value is masked in repr, logs and tracebacks; code has to call `get_secret_value()` deliberately to use it.
+    - front: What does an `asyncio.Semaphore` limit, and what does it not limit?
+      back: It limits requests in flight at the same time. It does not limit requests or tokens per minute, which need a rate limiter.
+    - front: What should a unit test of LLM client code assert?
+      back: Your code's behaviour against recorded responses (request shape, parsing, validation, error paths), not the model's exact wording.
+quick:
+  - id: m02-l1-k1
+    type: single
+    q: Where does Pydantic validation actually run?
+    options:
+      - text: Only where you invoke it, for example `model_validate` or a model's constructor
+        why: Correct. Type hints elsewhere are not checked at runtime.
+      - text: On every function call that has type hints
+        why: The interpreter ignores type hints; only a static checker reads them.
+      - text: When the module is imported
+        why: Importing defines the classes; no data is validated until you create or validate an instance.
+    answer: 0
+  - id: m02-l1-k2
+    type: multi
+    q: Which files belong in version control for a uv project? (Choose all that apply.)
+    options:
+      - text: "`pyproject.toml`"
+        why: Correct. It declares the project and its direct dependencies.
+      - text: "`uv.lock`"
+        why: Correct. It makes every install reproducible.
+      - text: "`.env.example` with empty values"
+        why: Correct. It documents which settings exist without exposing any secret.
+      - text: "`.env`"
+        why: It holds real secrets; keep it out of git.
+      - text: "`.venv/`"
+        why: It is rebuilt from the lock by `uv sync`, and it is platform-specific.
+    answer: [0, 1, 2]
+  - id: m02-l1-k3
+    type: short
+    q: Which httpx class lets tests replace the network with your own handler function?
+    accept: [MockTransport, httpx.MockTransport, mock transport, "httpx2.MockTransport"]
+    why: "`httpx.MockTransport(handler)` routes every request to `handler`, which returns an `httpx.Response`."
+refs:
+  - title: uv documentation, Locking and syncing
+    url: https://docs.astral.sh/uv/concepts/projects/sync/
+  - title: Pydantic documentation, Settings management
+    url: https://docs.pydantic.dev/latest/concepts/pydantic_settings/
+  - title: pytest documentation, How to use fixtures
+    url: https://docs.pytest.org/en/stable/how-to/fixtures.html

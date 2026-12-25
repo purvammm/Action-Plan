@@ -1,0 +1,282 @@
+id: m02
+num: 2
+title: Model APIs and local models
+phase: 1
+tagline: "Teaches provider APIs the way an engineer uses them: behind one interface, with failure handling and a budget."
+story: |
+  Pravah Mitra makes its first API calls. Kavya Joshi asks whether she can charge her Swift Pro after E-17 appeared in
+  the rain, Arjun Rao asks what a periodic service costs, and Farhan Ali asks in Hinglish when his next service is due.
+  Each question travels through three providers' APIs and a local model, survives simulated outages and leaves a line
+  in a cost log, so that by the end of the module the assistant has a client that the rest of the course can build on.
+intro: |
+  Module 1 explained what happens inside a model. This module is about calling one from production code, which is
+  mostly ordinary back-end engineering done with care: typed data at the boundaries, HTTP calls with timeouts, retries
+  that do not make an outage worse, tests that run without a network, and a bill you can predict.
+
+  You start with the Python a Java developer needs for this work (2.1), then learn to choose models by tier, licence
+  and your own measurements rather than leaderboards (2.2). Lesson 2.3 sends the same Pravah question through OpenAI's
+  Responses API, Anthropic's Messages API and Gemini's two APIs, and shows where "OpenAI-compatible" servers quietly
+  differ. Lessons 2.4 and 2.5 make the calls robust and affordable: streaming, rate limits, backoff with jitter,
+  fallbacks, prompt caching, batch discounts and budgets. Lesson 2.6 runs open-weight models on your own laptop and
+  works out how much memory they need.
+
+  Every example that calls a model ran for real against local models through Ollama, with the official OpenAI and
+  Anthropic SDKs where they apply. Code that needs a hosted key (Gemini, OpenAI's Conversations API) is marked as not
+  run and has a runnable local twin. Model IDs, prices and limits come from the dated model matrix and facts, checked
+  on 25 December 2026, because they change every few weeks. Lab 2, "One client, four back ends", turns the lessons
+  into `llmkit`, the provider-neutral client used for the rest of the course.
+objectives:
+  - Set up a Python LLM service with the discipline of a Java team, using uv lock files, typed settings and models, one async HTTP client with timeouts, tests against recorded responses and clean secret handling.
+  - Choose a model by tier, licence and your own sliced eval, then pin the exact version and plan for its retirement.
+  - Call OpenAI Responses, Anthropic Messages and Gemini (Interactions and generateContent), and explain what the OpenAI-compatible convention does and does not guarantee.
+  - Stream answers and make calls resilient with timeouts, deadlines, retries with backoff and jitter, idempotency keys and fallback chains.
+  - Compute cost per request, lay out prompts so they cache, use batch discounts, enforce budgets and argue how to halve a feature's cost.
+  - Run and size open-weight models with Ollama and llama.cpp on an 8 GB or 16 GB laptop, and check their licences before use.
+summary: |
+  | Topic | What to remember |
+  |---|---|
+  | Python service (2.1) | `uv.lock` committed, `uv sync --locked` in CI; Pydantic at every trust boundary; `SecretStr` keys, one key per project; one httpx client with explicit timeouts; a semaphore sized to the server; unit tests replay recorded responses |
+  | Choosing (2.2) | Shortlist by tier and licence; decide with your own eval per slice; pin IDs (Ollama: digests); log the model each response reports; calendar retirement dates |
+  | APIs (2.3) | Responses: items, rules in the first developer message, `reasoning.effort`, optional server state; Messages: content blocks, required `max_tokens`, stop reasons, no `temperature`; Gemini: Interactions stored by default, `generateContent` for batch |
+  | Compatibility (2.3) | Same request shape is not the same behaviour: roles, state, status values, caching; one adapter and contract tests per back end |
+  | Streaming (2.4) | Server-sent events; track time to first token and total time; only a terminal event means complete; never restart a stream the user has seen |
+  | Resilience (2.4) | Retry only transient errors, with the server's hint or full jitter, inside a deadline; one retry layer; idempotency keys for side effects; fallback chain and circuit breakers |
+  | Cost (2.5) | Tokens × prices; stable prefix first so it caches; trim input and output; lowest effort that passes; route easy requests; batch what can wait; log tokens, enforce budgets |
+  | Local models (2.6) | Ollama defaults to a 4,096-token window; memory is weights + KV cache + buffers; WSL gets half the RAM by default; GGUF quantisation trades memory and speed for some quality; read the licence |
+
+  Measured in this module: on 12 Pravah tickets, {{model:local.tiny}} routed 6 correctly and {{model:local.small}} all
+  12, but several times slower per ticket on a laptop CPU. Ollama silently dropped a `developer` message, and the
+  ungrounded model told Kavya to charge her scooter. Moving one timestamp line below the stable rules took cached tokens from 0 to 309 per
+  request. With WSL defaults, the small model does not fit on an 8 GB laptop at an 8K window; with `memory=6GB` it
+  does.
+cheatsheets:
+  - id: cs-provider-apis
+    title: Provider API comparison
+    body: |
+      Checked on 25 December 2026; the dated facts behind each cell are on the Versions & sources page, and model IDs
+      and prices are in the model matrix.
+
+      | | OpenAI Responses | Anthropic Messages | Gemini Interactions / generateContent | OpenAI-compatible servers |
+      |---|---|---|---|---|
+      | Endpoint | `POST /v1/responses` | `POST /v1/messages` | `POST /v1beta/interactions`; `.../models/{m}:generateContent` | `/v1/chat/completions` (Ollama, vLLM, Groq, OpenRouter, Gemini); some add `/v1/responses` |
+      | Rules | first `developer` message (or `instructions`, billed uncached on new models) | top-level `system` | `system_instruction` (resend each turn) | `system` message (Ollama drops `developer`) |
+      | History | `input` items; optional `store`, `previous_response_id`, Conversations API | resend `messages` every turn | `previous_interaction_id` (stored by default) or resend `contents` | resend `messages` |
+      | Output cap | `max_output_tokens` | `max_tokens` (required) | `generation_config.max_output_tokens` | `max_completion_tokens` / `max_tokens` |
+      | Thinking | `reasoning.effort` | `output_config.effort` (no `temperature`, `top_p`, `top_k`) | `thinking_level` (sampling knobs ignored on new models) | `reasoning_effort`, mapped per server |
+      | How it ended | `status`, `incomplete_details.reason` | `stop_reason` | `status` / `finish_reason` | `finish_reason` |
+      | Streaming | typed SSE, from `response.created` through `response.output_text.delta` to `response.completed` | `message_start`, `content_block_delta`, `message_delta`, `message_stop` | `interaction.created`, `step.delta`, `interaction.completed`; `streamGenerateContent?alt=sse` | untyped chunks with `delta`; usage only with `include_usage` |
+      | Structured outputs | `text.format` JSON Schema with `strict: true`; strict function tools | `output_config.format` JSON Schema; `strict: true` tools | `response_format` / `response_json_schema` (subset enforced) | `response_format` (Ollama also `format`) |
+      | Caching | automatic from 1,024 tokens; writes billed on newer models | `cache_control` breakpoints or automatic mode; 5-minute or 1-hour lifetime | implicit, from 4,096 tokens on Gemini 4 | server-specific (Ollama: local KV reuse) |
+      | Batch | Batch API, about half price, 24-hour window; background windows | Message Batches, about half price | Batch API via `generateContent` only, not on the free tier | none on Ollama; vLLM has a batch endpoint |
+      | Rate-limit signals | `x-ratelimit-*`, `retry-after-ms`, `x-should-retry` | `anthropic-ratelimit-*`, `retry-after`; `529` overloaded | `429 RESOURCE_EXHAUSTED`, limits per project, no headers | varies: Groq uses OpenAI-style names with other windows |
+      | Count tokens | `POST /v1/responses/input_tokens` | `POST /v1/messages/count_tokens` | `count_tokens` | llama-server has `/v1/responses/input_tokens` |
+
+      **Portable habits:** one adapter per back end behind one interface; map roles and parameters per adapter; read the
+      stop reason every time; log usage in tokens (input, cached, output, reasoning) with the model each response
+      reports; contract-test every back end; keep provider state optional and your own transcript as the record.
+refs:
+  - title: OpenAI API documentation, Migrate to the Responses API
+    url: https://developers.openai.com/api/docs/guides/migrate-to-responses
+  - title: Anthropic documentation, Prompt caching
+    url: https://platform.claude.com/docs/en/build-with-claude/prompt-caching
+  - title: Gemini API documentation, Interactions API
+    url: https://aistudio.google.com/docs/interactions-overview
+  - title: Ollama documentation, OpenAI compatibility
+    url: https://docs.ollama.com/api/openai-compatibility
+quiz:
+  - id: m02-q01
+    type: single
+    q: Pravah's CI job calls a live model and fails about once a week for no code reason. What is the best fix for the unit tests?
+    options:
+      - text: Replay recorded responses through `httpx.MockTransport` and move live calls to a scheduled suite with a budget
+        why: Correct. Unit tests then check your code offline and for free; live behaviour is watched separately.
+      - text: Retry the failing tests three times
+        why: That hides real failures and still spends tokens on every run.
+      - text: Set temperature to 0 so the output never changes
+        why: Temperature 0 is mostly, not perfectly, repeatable, and some hosted models reject the parameter.
+    answer: 0
+  - id: m02-q02
+    type: multi
+    q: Which practices keep API keys out of trouble? (Choose all that apply.)
+    options:
+      - text: Declaring keys as `SecretStr` in a settings class
+        why: Correct. The value is masked in repr and logs.
+      - text: One key per project and environment, each with a spend limit
+        why: Correct. A leak or a runaway loop has a small blast radius and can be revoked alone.
+      - text: Keeping `.env` out of git and committing `.env.example`
+        why: Correct. Settings are documented without exposing secrets.
+      - text: Printing the full settings object at start-up to help debugging
+        why: With plain strings that writes the key into every log.
+    answer: [0, 1, 2]
+  - id: m02-q03
+    type: single
+    q: Which evidence should decide the model for routing Hinglish and Hindi tickets?
+    options:
+      - text: Accuracy per language slice on your own labelled tickets, next to p95 latency and cost per 1,000 requests
+        why: Correct. It measures the actual task, languages and trade-offs.
+      - text: The model's position on a public leaderboard
+        why: Useful for a shortlist; it does not test your task or languages.
+      - text: The largest context window on offer
+        why: Ticket routing uses a few hundred tokens; context size does not decide it.
+    answer: 0
+  - id: m02-q04
+    type: match
+    q: Match each API to where its reusable rules go.
+    pairs:
+      - {left: OpenAI Responses, right: "The first `developer` message (or `instructions`)"}
+      - {left: Anthropic Messages, right: "The top-level `system` field"}
+      - {left: Gemini Interactions, right: "`system_instruction`, resent on every call"}
+      - {left: Chat Completions on Ollama, right: "A `system` message (a `developer` one is dropped)"}
+    why: The same idea has four homes, which is why a provider-neutral client maps roles per back end and tests the mapping.
+  - id: m02-q05
+    type: single
+    q: What does the Gemini Interactions API do with your requests by default, and what follows for customer data?
+    options:
+      - text: It stores interactions, so send `store=false` where you do not need `previous_interaction_id`
+        why: Correct. Storage is the default to enable server-side state; opting out is per request.
+      - text: It stores nothing, so there is nothing to configure
+        why: Interactions are stored by default, for days or weeks depending on the tier.
+      - text: It stores only failed requests
+        why: Storage covers interactions in general, not only failures.
+    answer: 0
+  - id: m02-q06
+    type: order
+    q: Put the steps a resilient client takes after a call fails in order.
+    items:
+      - Classify the failure as transient or permanent
+      - Check `x-should-retry` and any `retry-after-ms` or `Retry-After` hint
+      - Choose the wait (the server's hint, or full-jitter backoff)
+      - Check the attempt budget and the total deadline
+      - Wait, then retry with the same idempotency key
+      - When the budget is spent, move down the fallback chain
+    why: Permanent errors stop at the first step; the server's own signals beat your guesses; the deadline protects the user; the fallback chain catches what retries cannot fix.
+  - id: m02-q07
+    type: single
+    q: A streamed answer's iterator ends normally, but no `response.completed` event arrived. How should Pravah Mitra treat the text?
+    options:
+      - text: As partial; log it, and show the customer that the answer was interrupted
+        why: Correct. Only a terminal event confirms completion; a dropped connection also ends the iterator.
+      - text: As complete, because no exception was raised
+        why: Streams can end without an exception when a connection drops mid-answer.
+      - text: Re-run the request and stream the new answer after the old text
+        why: The customer has seen part of an answer, and a new one may differ; offer to regenerate instead.
+    answer: 0
+  - id: m02-q08
+    type: multi
+    q: Which changes lower a feature's cost without changing the model? (Choose all that apply.)
+    options:
+      - text: Moving per-request data below the stable rules so the prefix caches
+        why: Correct. The stable prefix is then billed at the cached rate.
+      - text: Capping output with `max_output_tokens` and a concise answer format
+        why: Correct. Output tokens cost several times as much as input.
+      - text: Sending the nightly ticket summaries through a batch API
+        why: Correct. About half price for work nobody is waiting for.
+      - text: Adding the current timestamp to the first line of the system prompt
+        why: That breaks prefix caching for every request.
+    answer: [0, 1, 2]
+  - id: m02-q09
+    type: short
+    q: What is the provider feature called that bills a repeated, identical prompt prefix at a discount because its computation is reused?
+    accept: [prompt caching, prefix caching, prompt cache, context caching, implicit caching, caching]
+    why: Prompt caching (Gemini calls it context caching or implicit caching). It matches an exact token prefix.
+  - id: m02-q10
+    type: single
+    q: |
+      A request uses 1,000 input tokens, of which 400 are cached, and 200 output tokens. With illustrative prices of
+      {{usd:2}} input, {{usd:0.20}} cached input and {{usd:10}} output per million tokens, what does it cost?
+    options:
+      - text: USD 0.00328
+        why: "Correct. (600 × 2 + 400 × 0.20 + 200 × 10) ÷ 10⁶ = (1,200 + 80 + 2,000) ÷ 10⁶."
+      - text: USD 0.004
+        why: That ignores the cache and prices all 1,000 input tokens at the full rate.
+      - text: USD 0.00128
+        why: That forgets the output tokens, which are the largest part here.
+    answer: 0
+  - id: m02-q11
+    type: short
+    q: Which Modelfile `PARAMETER` sets the context window of an Ollama model?
+    accept: [num_ctx, "parameter num_ctx", "PARAMETER num_ctx", numctx]
+    why: "`PARAMETER num_ctx 8192`; the OpenAI-compatible API cannot set it, so a Modelfile variant or `OLLAMA_CONTEXT_LENGTH` does."
+  - id: m02-q12
+    type: single
+    q: With no `.wslconfig` file, how much memory does WSL 2 get on an 8 GB Windows laptop?
+    options:
+      - text: About 4 GB, half of the machine's memory
+        why: Correct. That is why the small model does not fit with defaults on an 8 GB machine.
+      - text: The full 8 GB
+        why: WSL's default is 50% of Windows memory.
+      - text: Whatever Ollama requests at load time
+        why: The VM's limit is fixed when WSL starts.
+    answer: 0
+  - id: m02-q13
+    type: multi
+    q: Before an open-weight model serves Pravah's customers, what must you check in its terms? (Choose all that apply.)
+    options:
+      - text: Acceptable-use restrictions, including regional ones
+        why: Correct. Some policies withhold rights from users or companies in certain regions.
+      - text: Attribution and notice duties
+        why: Correct. Permissive licences such as Apache 2.0 still require notices.
+      - text: Whether outputs may be used to train other models
+        why: Correct. Some terms restrict this, which matters for distillation (M12).
+      - text: The file size of the download
+        why: That is a memory question, not a licence one.
+    answer: [0, 1, 2]
+  - id: m02-q14
+    type: single
+    q: Code from a 2025 tutorial sends `temperature=0` to Claude with the current Python SDK. What happens, and what do you do?
+    options:
+      - text: The SDK rejects the argument (and the current API version would return 400); remove it and steer with prompts, structured outputs and effort
+        why: Correct. API version 2026-10-21 removed temperature, top_p and top_k.
+      - text: It works, but the value is ignored
+        why: That describes current Gemini models, not Claude.
+      - text: It works only with `temperature=1`
+        why: Any value is rejected under the current version.
+    answer: 0
+review:
+  id: m02-review
+  title: Review — model APIs and local models
+  minutes: 60
+  spoken:
+    prompt: |
+      An interviewer asks: "Design the client layer Pravah Mitra uses to call models. It must work with OpenAI,
+      Anthropic, Gemini and a local model, stream answers, survive provider failures and stay inside a budget. Then
+      tell me how you would cut its cost by half without hurting quality." Answer aloud for about ten minutes, using
+      Pravah Mitra as the example, then compare with the points below.
+    points:
+      - One canonical request and result type behind adapters per provider, with roles, parameters, stop reasons and usage normalised, and contract tests per back end
+      - Model choice by tier, licence and a sliced eval; pinned IDs or digests; the served model logged; retirement dates calendared; a fallback provider
+      - Streaming over server-sent events, time to first token and total time tracked, completion only on a terminal event, no restarts after the first token
+      - Timeouts and a total deadline; retries only for transient errors, with the server's hint or full jitter, in one layer; idempotency keys for side effects; fallback chain, circuit breakers and per-provider concurrency limits
+      - Usage logged per call in tokens with the price-table version; budgets per feature and customer; hard spend limits per project key
+      - "Halving cost: measure the breakdown, cache a stable prefix, trim input and output, lower effort, route easy traffic to a cheaper tier, batch offline work, and verify every step on the golden set"
+      - Local models for tests, development and private data, sized from weights plus KV cache, with num_ctx set and licences checked
+    model_answer: |
+      I would give the application one interface: a canonical request with rules, messages, tools, an output cap and an
+      effort level, and a canonical result with text, a normalised stop reason and normalised usage. Behind it sits one
+      adapter per back end: OpenAI Responses, Anthropic Messages, Gemini Interactions, and the Chat Completions shape
+      for Ollama and other compatible servers. Each adapter maps roles and parameters (for example, Ollama drops
+      developer messages, and Claude no longer takes temperature) and has its own contract tests.
+
+      Models come from configuration: a low-cost model for routing, a balanced one for grounded answers, chosen on our
+      own eval sliced by English, Hindi and Hinglish, pinned to exact IDs, with the served model logged and retirement
+      dates in the calendar. Answers stream over server-sent events; I track time to first token and only mark an
+      answer complete on the terminal event.
+
+      For failures, every call has a connect timeout, a read timeout and a total deadline. I retry only 429s, 5xx and
+      529s, timeouts and resets, using the server's retry-after or full-jitter backoff, in a single retry layer, and any
+      call with side effects carries an idempotency key. When retries run out, a fallback chain tries a second provider,
+      then a local model, then a polite hand-over, with circuit breakers and per-provider semaphores. Every call logs
+      tokens by type with the price-table version, so cost per feature and per customer is a query; budgets and hard
+      spend limits per project key stop runaway spending.
+
+      To halve cost I would first measure the breakdown. Then I would put tools, rules and shared reference first so
+      the prefix caches, retrieve fewer and better chunks, summarise history, cap and shorten outputs, lower reasoning
+      effort, route easy requests to the low-cost tier and batch the nightly work, checking each change on the golden
+      set before rollout. The worked example in this module showed one moved timestamp line changing cached tokens
+      from zero to hundreds per request.
+  focus: |
+    If the design was vague on API differences, redo the role-mapping comparison in [2.3](#/learn/m02/l3). If retries
+    or streaming were hand-waved, rework the retry log in [2.4](#/learn/m02/l4) and its policy task. If the cost answer
+    lacked numbers, redo the worked example and the cache-saving task in [2.5](#/learn/m02/l5), then try the cost
+    calculator. If the local-model part was weak, recompute the memory table in [2.6](#/learn/m02/l6). For model
+    choice, revisit the eval in [2.2](#/learn/m02/l2); for client structure and tests, [2.1](#/learn/m02/l1).

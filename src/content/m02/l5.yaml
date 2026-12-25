@@ -1,0 +1,457 @@
+id: m02-l5
+num: "2.5"
+title: Cost levers
+minutes: 60
+label: High priority
+prereqs: [m02-l3, m01-l1]
+summary: Input, cached-input, output and reasoning-token prices, prompt caching and prompt layout at OpenAI, Anthropic and Google, batch and background discounts, cost per request in code, and budgets, hard caps and per-project keys.
+simple: |
+  Every request is billed in tokens: the ones you send, the ones the provider already has in its cache, and the ones
+  the model writes, including its hidden thinking. You cut cost by sending less, keeping the start of every prompt
+  identical so it can be cached, asking for shorter answers, using a cheaper model for easy requests and batching
+  work that can wait. Measure cost per request in code, and set hard limits so that a bug cannot spend a month's
+  budget overnight.
+analogy:
+  text: |
+    Pravah's parts courier charges by weight. Parcels on a regular contract route get a discount because their
+    paperwork is already on file, but only if the label matches exactly; change one digit at the top and the parcel
+    is booked fresh at full price. Economy shipping, delivered within a day, costs half. And the cheapest parcel is
+    always the one you made smaller.
+  limit: |
+    A courier does not charge you for the time it spends thinking about the route; a reasoning model does, as output
+    tokens, and its cache discount lasts only minutes or hours unless traffic keeps it warm.
+how: |
+  ### What you pay for
+
+  A request's bill has up to five parts: fresh input tokens, cached input tokens (cache reads), cache writes on
+  providers that charge for them, output tokens, and reasoning tokens, which are billed as output (lesson 1.5). With
+  prices per million tokens:
+
+  `cost = [(input − cached) × input price + cached × cached price + writes × write price + (output + reasoning) × output price] ÷ 10⁶`
+
+  Current balanced and low-cost prices from the dated matrix:
+
+  | Model | Input | Cached input | Output |
+  |---|---|---|---|
+  | {{modelname:openai.balanced}} | {{price:openai.balanced:input}} | {{price:openai.balanced:cached_input}} | {{price:openai.balanced:output}} |
+  | {{modelname:anthropic.balanced}} | {{price:anthropic.balanced:input}} | {{price:anthropic.balanced:cached_input}} | {{price:anthropic.balanced:output}} |
+  | {{modelname:google.balanced}} | {{price:google.balanced:input}} | {{price:google.balanced:cached_input}} | {{price:google.balanced:output}} |
+  | {{modelname:openai.low}} | {{price:openai.low:input}} | {{price:openai.low:cached_input}} | {{price:openai.low:output}} |
+
+  Output costs about five times as much as input on each row (as checked on 25 December 2026), so answer length and
+  reasoning effort are the strongest levers per token. Very long prompts can cost more per token
+  ({{fact:m01.openai.longctx}}). For rupee budgets the course uses {{fact:fx.usd_inr}}.
+
+  ### Prompt caching and prompt layout
+
+  A provider that has just processed a prompt holds its keys and values (the KV cache from lesson 1.2). If the next
+  request starts with exactly the same tokens, the provider reuses that work: those tokens are billed at the cached
+  rate and the first token arrives sooner. The match is on the prefix, token by token, so one changed character near
+  the top invalidates everything after it. Each provider handles it differently:
+
+  - **OpenAI:** {{fact:openai.cache}}. Also note that {{fact:openai.instructions}}.
+  - **Anthropic:** cache lifetimes are {{fact:anthropic.cache.ttl}}; there is {{fact:anthropic.cache.auto}}; the
+    minimum cacheable prompt is {{fact:anthropic.cache.min}}. Writes and reads are priced as
+    {{fact:anthropic.cache.pricing}}.
+  - **Google:** Gemini offers {{fact:google.cache}}; and in the Interactions API, {{fact:m02.gemini.sysinstr_cache}}.
+    Writes start costing more in January: {{changed:gemini-cache-writes-2027}}.
+  - **Local servers** reuse their own KV cache, and {{fact:m02.ollama.cached_tokens}}; the worked example measures
+    exactly that.
+
+  The layout rule follows from the mechanism: **stable at the top, changing at the bottom.** Put tool definitions
+  first in a fixed order, then the system rules, few-shot examples and any reference text shared by many requests,
+  then the conversation history (append-only, so earlier turns stay byte-identical), and only then the per-request
+  material: chunks retrieved for this question, IDs, timestamps, the customer's name and the question itself.
+  Serialise JSON deterministically, never reorder tools between requests, and keep per-user details out of the
+  system prompt. Then check the usage fields (`cached_tokens` at OpenAI, `cache_read_input_tokens` and
+  `cache_creation_input_tokens` at Anthropic, `total_cached_tokens` at Gemini) instead of assuming.
+
+  {{diagram:prompt-layout}}
+
+  ### Batch and background processing
+
+  Work that no one is waiting for should not pay interactive prices. OpenAI's Batch API gives
+  {{fact:batch.openai}}; Anthropic's gives {{fact:batch.anthropic}}; Google's gives {{fact:batch.google}}. OpenAI
+  also offers {{fact:openai.background}}, while Flex is {{fact:openai.flex}}. Batch suits evaluation runs (M10),
+  nightly summaries of service tickets, re-embedding a corpus (M6) and backfills such as P1's 5,000-email stretch
+  goal. It never suits a customer waiting in the app.
+
+  ### Cost per request in code
+
+  Record usage on every call, in tokens, next to the model, the feature, the customer or tenant, and the version of
+  the price table you used. Tokens are facts that never change; prices do, so money is computed from tokens and can be
+  recomputed. Aggregate per feature, per tenant and per day, and track the cached share, output tokens per answer and
+  the reasoning share as first-class metrics. When you must know the size of a request before sending it, use the
+  provider's counter: {{fact:openai.token_counting}}, {{fact:anthropic.token_counting}}, or for Gemini
+  {{fact:gemini.token_counting}}. Lab 2's `llmkit` writes exactly this JSONL cost log. The calculator below turns
+  traffic, token counts, cached share, batch share and routing into daily and monthly cost in USD and rupees.
+
+  {{widget:costcalc}}
+
+  ### Budgets, hard caps and per-project keys
+
+  Provider-side limits are the last line of defence: OpenAI offers {{fact:openai.spend_limits}}; Anthropic has
+  {{fact:anthropic.tiers}}. Use one key per project and environment so a runaway loop in development cannot drain
+  production's budget, and so one key can be revoked alone. The course itself runs on a USD 10 prepaid cap with
+  auto-recharge off. Application-side limits come first: a daily token budget per feature and per customer, checked
+  before each call with an estimate and reconciled with real usage afterwards, alerts at 50%, 80% and 100%, and a
+  switch that degrades gracefully (a smaller model, then a polite refusal) instead of failing open. Unbounded spending
+  is also a security risk, which M11 treats as an attack.
+
+  ### Cutting a feature's cost in half
+
+  The interview question has a method, and every step is checked against the golden set before rollout (M10):
+
+  1. **Measure the breakdown** by feature: input, cached share, output and reasoning tokens, and the model mix.
+  2. **Cache** the stable prefix; on a long system prompt this alone can remove most of the input bill.
+  3. **Trim input:** fewer, better retrieved chunks (M5, M6), summarised history (lesson 3.5), shorter tool results.
+  4. **Trim output:** concise answer formats, structured outputs instead of prose, `max_output_tokens`, and the
+     lowest reasoning effort that passes the eval.
+  5. **Route** easy requests to the low-cost tier, keeping hard ones on a stronger model (lesson 2.2, M12).
+  6. **Batch** whatever can wait.
+
+  Worked example with illustrative prices ({{usd:2}} input, {{usd:0.20}} cached input and {{usd:10}} output per
+  million): 1,00,000 FAQ answers a day, each 3,000 input tokens (a 2,000-token stable prefix plus retrieved text) and
+  300 output tokens, costs USD 600 for input and USD 300 for output, USD 900 a day. Caching the prefix at a 90% hit
+  rate turns 180 million input tokens into cached ones: input falls to USD 276. Asking for answers that average 200
+  tokens brings output to USD 200. The total is USD 476 a day, 47% less, before any routing; at the course's exchange
+  rate that is about ₹44,190 instead of ₹83,550 a day. On a provider that bills cache writes, the 10% of misses add
+  about USD 10 back.
+diagrams:
+  - id: prompt-layout
+    title: Prompt layout for caching
+    alt: >-
+      A stack of prompt sections from top to bottom. The first three layers are stable and cache well: tool
+      definitions in a fixed order, the system rules and policies, then few-shot examples and shared reference text.
+      The conversation history comes next and grows by appending. The bottom layer changes on every request and
+      breaks the cache from that point: retrieved chunks for this question, IDs, timestamps and the question itself.
+    type: stack
+    layers:
+      - {label: Tool definitions, sub: "fixed order, deterministic JSON", tone: ok}
+      - {label: System rules and policies, sub: "versioned; no timestamps or names", tone: ok}
+      - {label: Few-shot examples and shared reference, sub: same for every request, tone: ok}
+      - {label: Conversation history, sub: "append-only, earlier turns byte-identical", tone: muted}
+      - {label: Per-request data, sub: "retrieved chunks, IDs, time, the question", tone: warn}
+example:
+  intro: |
+    Two tabs with real token counts from {{model:local.tiny}} and arithmetic you can reuse. The first sends four
+    tickets with the same 800-token block of rules and error-code reference (from `./data/error-codes.jsonl`) in two
+    layouts: a timestamp line at the very top, and the same line moved below the stable block. Ollama reports how
+    many input tokens it reused from its cache, and the script prices each request. The second wraps calls in a small
+    cost meter that writes one JSONL line per call in tokens, USD and rupees and refuses a call that would break a
+    daily token budget; the questions come from Arjun in English, Farhan in Hinglish and in Hindi, and Kavya.
+    Prices in both tabs are **illustrative** round numbers in the shape of a hosted tier; the real dated prices are in
+    the model matrix and the table above.
+  tabs:
+    - id: cache-layout
+      label: Prompt layout and cached tokens
+      lang: python
+      file: cache_layout.py
+      run: python
+      services: [ollama]
+      deterministic: false
+      model: local.tiny
+      params: {temperature: 0, max_output_tokens: 24, reasoning_effort: none}
+      timeout: 600
+      code: |
+        import json
+        from pathlib import Path
+
+        from openai import OpenAI
+
+        # Illustrative prices in USD per million tokens, shaped like a hosted tier whose cache reads cost a tenth of
+        # fresh input. Real, dated prices come from the course's model matrix; swap them in for your model.
+        PRICE = {"input": 1.00, "cached_input": 0.10, "output": 5.00}
+        USD_INR = 92.83                      # FBIL reference rate for 24 December 2026 (course fact fx.usd_inr)
+
+        client = OpenAI(base_url="http://127.0.0.1:11434/v1", api_key="ollama", max_retries=0)
+        MODEL = "{{model:local.tiny}}"
+        codes = [json.loads(l) for l in Path("data/error-codes.jsonl").read_text(encoding="utf-8").splitlines()]
+        REFERENCE = "\n".join(f"{c['code']} {c['title']}: {c['rider_action']}" for c in codes[:12])
+        RULES = ("You are Pravah Mitra, the support assistant of Pravah Electric. Answer in one sentence, using only "
+                 "the reference below.\n\nReference:\n" + REFERENCE)
+        TICKETS = [("TK-1201", "09:14", "Kavya: E-17 came on after the rain. Can I charge?"),
+                   ("TK-1202", "09:15", "Arjun: what does E-04 mean on my Swift?"),
+                   ("TK-1203", "09:16", "Farhan: E-12 dikh raha hai, kya karun?"),
+                   ("TK-1204", "09:17", "Kavya: is E-01 serious?")]
+
+
+        def cost_usd(u) -> float:
+            cached = u.input_tokens_details.cached_tokens
+            return ((u.input_tokens - cached) * PRICE["input"] + cached * PRICE["cached_input"]
+                    + u.output_tokens * PRICE["output"]) / 1e6
+
+
+        def run(layout: str) -> list:
+            usages = []
+            for ticket, hhmm, question in TICKETS:
+                stamp = f"Ticket {ticket}, received 2026-12-25 {hhmm} IST."
+                if layout == "timestamp first":    # a value that changes on every request, at the very start
+                    request = {"instructions": stamp + "\n" + RULES, "input": question}
+                else:                              # stable rules and reference first, per-request data last
+                    request = {"instructions": RULES, "input": stamp + "\n" + question}
+                r = client.responses.create(model=MODEL, max_output_tokens=24, temperature=0,
+                                            reasoning={"effort": "none"}, **request)
+                usages.append(r.usage)
+            return usages
+
+
+        client.responses.create(model=MODEL, instructions="hi", input="hi", max_output_tokens=1)   # load the model
+        for layout in ("timestamp first", "stable prefix first"):
+            usages = run(layout)
+            print(f"{layout}:")
+            for (ticket, _, _), u in zip(TICKETS, usages):
+                print(f"  {ticket}  input {u.input_tokens}  cached {u.input_tokens_details.cached_tokens:>3}  "
+                      f"output {u.output_tokens:>2}  cost USD {cost_usd(u):.6f}")
+            per_1000 = sum(cost_usd(u) for u in usages) / len(usages) * 1000
+            print(f"  per 1,000 requests: USD {per_1000:.3f} (Rs {per_1000 * USD_INR:.2f})")
+    - id: cost-log
+      label: Cost log and daily budget
+      lang: python
+      file: cost_log.py
+      run: python
+      services: [ollama]
+      deterministic: false
+      model: local.tiny
+      params: {temperature: 0, max_output_tokens: 40, reasoning_effort: none}
+      timeout: 600
+      code: |
+        import json
+        from datetime import date
+        from pathlib import Path
+
+        from openai import OpenAI
+
+        # Tokens are facts; prices change. Log tokens with every call and compute money from a dated price table.
+        PRICES = {"{{model:local.tiny}}": {"input": 1.00, "cached_input": 0.10, "output": 5.00,   # USD per 1M
+                                           "table": "illustrative, 2026-12-25"}}
+        USD_INR = 92.83                                                              # course fact fx.usd_inr
+
+
+        class BudgetExceeded(RuntimeError):
+            pass
+
+
+        class CostMeter:
+            """Writes one JSONL line per call and refuses calls that would break the daily token budget."""
+
+            def __init__(self, daily_token_budget: int, log_path: str = "cost-log.jsonl") -> None:
+                self.budget, self.log, self.used = daily_token_budget, Path(log_path), 0
+
+            def check(self, prompt: str, max_output_tokens: int) -> None:
+                estimate = len(prompt) // 3 + max_output_tokens          # deliberately pessimistic
+                if self.used + estimate > self.budget:
+                    raise BudgetExceeded(f"needs about {estimate} tokens, {self.budget - self.used} left today")
+
+            def record(self, feature: str, model: str, usage) -> dict:
+                p, cached = PRICES[model], usage.input_tokens_details.cached_tokens
+                usd = ((usage.input_tokens - cached) * p["input"] + cached * p["cached_input"]
+                       + usage.output_tokens * p["output"]) / 1e6
+                line = {"day": date.today().isoformat(), "feature": feature, "model": model,
+                        "input": usage.input_tokens, "cached": cached, "output": usage.output_tokens,
+                        "reasoning": usage.output_tokens_details.reasoning_tokens,
+                        "usd": round(usd, 7), "inr": round(usd * USD_INR, 5), "prices": p["table"]}
+                self.used += usage.input_tokens + usage.output_tokens
+                with self.log.open("a", encoding="utf-8") as f:
+                    f.write(json.dumps(line, ensure_ascii=False) + "\n")
+                return line
+
+
+        client = OpenAI(base_url="http://127.0.0.1:11434/v1", api_key="ollama", max_retries=0)
+        MODEL = "{{model:local.tiny}}"
+        meter = CostMeter(daily_token_budget=300)
+        RULES = ("You are Pravah Mitra. Answer in one sentence using these facts: the first service is free; "
+                 "a periodic service costs Rs 899 including GST.")
+        questions = [("faq-en", "Arjun: how much is a periodic service for my Swift?"),
+                     ("faq-hinglish", "Farhan: mere Swift Pro ki periodic service ka kitna kharcha aayega?"),
+                     ("faq-hi", "फ़रहान: मेरे स्विफ्ट प्रो की पीरियॉडिक सर्विस का कितना खर्च आएगा?"),
+                     ("faq-en", "Kavya: and is the first service free?")]
+        for feature, question in questions:
+            try:
+                meter.check(RULES + question, max_output_tokens=40)
+            except BudgetExceeded as err:
+                print(f"{feature:<13} refused before calling the model: {err}")
+                continue
+            r = client.responses.create(model=MODEL, instructions=RULES, input=question, max_output_tokens=40,
+                                        temperature=0, reasoning={"effort": "none"})
+            line = meter.record(feature, MODEL, r.usage)
+            print(f"{feature:<13} in {line['input']:>3} out {line['output']:>2}  USD {line['usd']:.7f}  "
+                  f"Rs {line['inr']:.5f}  | {r.output_text.strip()[:55]}")
+        print(f"tokens used today: {meter.used} of {meter.budget}; log lines: {len(meter.log.read_text().splitlines())}")
+        print("last log line:", meter.log.read_text(encoding="utf-8").splitlines()[-1])
+  after: |
+    **Layout.** With the timestamp on the first line, no request reused anything: every prefix was new from its very
+    first token. Moving the same line below the stable block let requests 2 to 4 reuse 309 tokens each, and at these
+    illustrative prices the cost per 1,000 requests fell from USD 0.938 to USD 0.729 (Rs 87.07 to Rs 67.71), about
+    22% less for moving one line. The local number understates the effect: {{fact:m02.ollama.hybrid_cache}}. A
+    hosted cache that reuses the whole 800-token block at a tenth of the price would cut these requests' input cost
+    by roughly 85%, which is why layout is the first lever to check.
+
+    **Cost log.** The same question about the ₹899 service cost 62 input tokens in English, 68 in Hinglish and 82 in
+    Hindi, and the answers grew too, so Farhan's Hindi request cost almost twice Arjun's English one (USD 0.000247
+    against 0.000132). That is lesson 1.1's token gap turning into money, and it is why budgets are tracked per
+    language. The fourth call never reached the model: the meter's pessimistic estimate (98 tokens) did not fit in
+    the 15 tokens left of the daily budget. Each log line keeps tokens, the model and the price-table label, so the
+    day can be re-priced when the matrix changes.
+tryit:
+  - id: cache-saving
+    type: numeric
+    prompt: |
+      Pravah Mitra sends 1,00,000 requests a day, each starting with the same 2,000-token prefix. 90% of requests hit
+      the cache. With fresh input at an illustrative {{usd:2}} and cached input at {{usd:0.20}} per million tokens,
+      how many USD a day does caching save on the prefix?
+    answer: 324
+    tolerance: 0.01
+    unit: USD per day
+    reveal: |
+      Prefix tokens per day: 2,000 × 1,00,000 = 200 million. Cached: 90% of that, 180 million. Each cached token
+      saves USD 2.00 − 0.20 = USD 1.80 per million, so the saving is 180 × 1.80 = **USD 324 a day** (about ₹30,000 at
+      the course's exchange rate). If the provider bills writes at 1.25×, the 20 million missed tokens cost USD 10
+      more, which barely dents the saving.
+  - id: layout-order
+    type: order
+    prompt: Put the parts of Pravah Mitra's prompt in the order that caches best, from the first token to the last.
+    items:
+      - Tool definitions, in a fixed order
+      - System rules and policies
+      - Few-shot examples and shared reference text
+      - The conversation history so far
+      - Chunks retrieved for this question
+      - The customer's latest question, with its timestamp and ticket ID
+    reveal: |
+      Everything above the first difference between two requests can be reused, so order the prompt from the most
+      stable part to the most variable one. History sits above this turn's retrieved chunks because it is
+      append-only: next turn, it still starts the same way.
+  - id: cache-breaker
+    type: fixbug
+    prompt: |
+      After a release, Pravah Mitra's cached share fell from 85% to almost 0% and input cost tripled. What is the fix?
+    code: |
+      def build_instructions(customer, tools):
+          return (
+              f"Current time: {datetime.now().isoformat()}\n"           # added in this release
+              f"You are helping {customer.name} ({customer.id}).\n"
+              + RULES
+              + json.dumps({t.name: t.schema for t in set(tools)})      # tools come from a set
+          )
+    options:
+      - text: Start with the stable RULES and tool schemas (sorted, serialised with sorted keys) and move the time and customer details to the end of the input
+        why: Correct. The timestamp changes every request and the set's order can change between processes; both sit before the stable text, so nothing after them can be reused.
+      - text: Raise the cache lifetime to one hour
+        why: A longer lifetime does not help when the prefix is different on every request.
+      - text: Switch to a model with a bigger context window
+        why: The window is irrelevant; the prefix no longer matches.
+    answer: 0
+    solution: |
+      def build_instructions(tools):
+          schemas = json.dumps({t.name: t.schema for t in sorted(tools, key=lambda t: t.name)}, sort_keys=True)
+          return RULES + "\n" + schemas                               # identical for every request
+
+      def build_input(customer, question):
+          return f"Customer {customer.name} ({customer.id}), {datetime.now():%Y-%m-%d %H:%M}.\n{question}"
+    reveal: |
+      This is one of the course's troubleshooting drills: costs tripled after a prompt change because a dynamic value
+      landed at the start. Watch the cached share on a dashboard so a release like this pages someone the same day.
+mistakes:
+  - mistake: Putting a timestamp, request ID or the customer's name at the top of the prompt.
+    fix: Keep the top of the prompt identical for every request and move per-request details below the stable block.
+  - mistake: Assuming caching is free and automatic everywhere.
+    fix: Check each provider's minimum length, lifetime and write price, and read the cached-token fields in usage; a burst of parallel first requests all miss and all pay to write.
+  - mistake: Estimating a feature's cost from input tokens only.
+    fix: Output and reasoning tokens cost several times more; log them separately and include them in every estimate.
+  - mistake: Logging only money.
+    fix: Log tokens with the model and price-table version, so cost can be recomputed when prices change and compared across providers.
+  - mistake: Discovering spend from the provider's invoice at the end of the month.
+    fix: Enforce daily budgets in the application, alert at thresholds, and set hard spend limits on every project key.
+  - mistake: Cutting cost with a cheaper model or shorter answers without measuring quality.
+    fix: Run the golden set on every cost change and roll out only what keeps quality within the agreed margin.
+production: |
+  The number a business cares about is cost per resolved conversation, not cost per token: a cheap model that needs
+  three turns and a human hand-over can cost more than a balanced model that answers once (M12 builds this view).
+  Track it next to quality and latency, per feature and per language, because Hindi and Hinglish conversations use
+  more tokens than English ones for the same content (lesson 1.1).
+
+  Make cost visible daily. A dashboard per feature shows requests, tokens by type, the cached share, output tokens per
+  answer, the reasoning share and spend in USD and rupees against budget. Alert on the cached share as well as on
+  spend: a sudden drop in cache hits is the earliest sign of a prompt change that will triple the bill. The M12 story
+  has exactly this incident during a festive advertising weekend.
+
+  Put limits at three levels. Provider hard limits per project key stop the worst case. Application budgets per
+  feature and per customer stop abuse and runaway loops long before that, and they are also a security control
+  against unbounded consumption (M11). Per-request caps (`max_output_tokens`, step budgets for agents in M7) stop a
+  single call from rambling.
+
+  Use discounts deliberately: batch every offline job, warm a cache with one request before a burst of parallel
+  calls, choose a 1-hour lifetime only where traffic is too sparse for 5 minutes, and redo the arithmetic whenever
+  prices change, as cache-write charges did in 2026.
+deeper: |
+  - **Cache break-even.** With writes at 1.25× and reads at 0.1×, a cached prefix pays for its write premium on the
+    first hit; a 1-hour write at 2× needs two hits. Low-traffic features may never get those hits, so measure before
+    paying for longer lifetimes.
+  - **Hybrid models cache less locally.** {{fact:m02.ollama.hybrid_cache}}. Hosted providers document their own
+    rules; Gemini 4, for example, always recomputes a trailing window of the prompt at full price.
+  - **Routing changes the cache.** Every model has its own cache, so a router that spreads similar requests across
+    models lowers each model's hit rate. Route by stable features (intent, tenant) rather than at random.
+  - **Token counts are per tokeniser.** The same prompt can be noticeably longer on another provider's tokeniser
+    ({{fact:m01.anthropic.tokenizer}}), so compare providers on measured tokens, not on price per token alone.
+interview:
+  answer: |
+    To halve a feature's cost I first measure where the money goes: input versus cached input, output and reasoning
+    tokens, per feature and model. Then I work through the levers in order of risk. I cache the stable prefix by
+    putting tools, rules and shared reference first and anything per-request last, and I check the cached-token
+    field. I trim input with fewer, better chunks and summarised history, and trim output with concise formats,
+    output caps and the lowest reasoning effort that passes. I route easy requests to a low-cost model and batch the
+    offline work. Every change goes through the golden set before rollout, and budgets and alerts stop regressions.
+  followups:
+    - q: Explain prompt caching. How do you lay out a prompt so that it benefits?
+      a: The provider reuses the computed keys and values for a token prefix it saw recently, billing those tokens at a discount and answering sooner. Only an exact prefix matches, so I order the prompt from most stable to most variable, tools, rules, examples and shared documents, then history, then this turn's chunks and question, and I keep timestamps and IDs out of the top.
+    - q: Costs tripled overnight after a prompt release. Where do you look first?
+      a: At the cached share and output tokens per request in the cost log. A dynamic value moved to the top of the prompt, a reordered tool list or a longer answer format shows up there immediately; I compare the prompt prefix before and after the release.
+recall:
+  line: Cost is tokens times prices; cache a stable prefix, shorten input and output, route easy traffic, batch what can wait, and enforce budgets.
+  cards:
+    - front: Why does one changed character near the top of a prompt matter for cost?
+      back: Prompt caches match an exact token prefix; a change near the top makes everything after it uncached, so it is billed at the full input price.
+    - front: In what order should a prompt be laid out for caching?
+      back: Tools, system rules, few-shot examples and shared reference, then append-only history, then per-request chunks, IDs, timestamps and the question.
+    - front: What do batch APIs offer, and what are they for?
+      back: About half price with results within 24 hours; for evals, backfills, nightly summaries and re-embedding, never for live users.
+    - front: Why log tokens rather than only money?
+      back: Tokens do not change, prices do; with tokens and the price-table version you can recompute and compare costs.
+quick:
+  - id: m02-l5-k1
+    type: single
+    q: Which change is most likely to break prompt caching?
+    options:
+      - text: Adding the current time to the first line of the system prompt
+        why: Correct. Every request then has a different prefix from the first token.
+      - text: Appending a new turn at the end of the conversation history
+        why: The earlier prefix is unchanged, so it can still be reused.
+      - text: Lowering `max_output_tokens`
+        why: That affects output length, not the input prefix.
+    answer: 0
+  - id: m02-l5-k2
+    type: multi
+    q: Which Pravah workloads suit a batch API? (Choose all that apply.)
+    options:
+      - text: Summarising the day's service tickets overnight
+        why: Correct. Nobody is waiting, and results within 24 hours are fine.
+      - text: Running the 150-item golden set before a release
+        why: Correct. Evals are the classic batch job.
+      - text: Re-embedding every manual after an embedding-model change
+        why: Correct. A large offline job with no live user.
+      - text: Answering Kavya's question in the app
+        why: A customer is waiting; batch results can take hours.
+    answer: [0, 1, 2]
+  - id: m02-l5-k3
+    type: short
+    q: In an OpenAI Responses usage object, which field under `input_tokens_details` counts the tokens read from the cache?
+    accept: [cached_tokens, input_tokens_details.cached_tokens, "cached tokens"]
+    why: "`usage.input_tokens_details.cached_tokens`; Anthropic reports `cache_read_input_tokens` and Gemini `total_cached_tokens`."
+refs:
+  - title: OpenAI API documentation, Prompt caching
+    url: https://developers.openai.com/api/docs/guides/prompt-caching
+  - title: Anthropic documentation, Prompt caching
+    url: https://platform.claude.com/docs/en/build-with-claude/prompt-caching
+  - title: OpenAI API documentation, Batch API
+    url: https://developers.openai.com/api/docs/guides/batch
