@@ -1,0 +1,1221 @@
+# Interview bank, part A: LLM fundamentals (A10 category "fundamentals", at least 24 questions).
+# Must-include questions 1-7 carry `must: N`. Frequencies follow research/notes/interview-frequency.md
+# (India label by default). Measurements quoted in answers come from the course's own runs: lessons 1.1-1.5,
+# 2.2, 2.4 and 2.6 (research/example-outputs/), lab 3 (labs/m03-extractor/prompts/CHANGELOG.md) and the GPU
+# calculator presets (research/recordings/gpucalc.json).
+questions:
+  - id: iq-fundamentals-01
+    category: fundamentals
+    type: concept
+    difficulty: 2
+    frequency: common
+    must: 1
+    modules: [m01, m02, m12]
+    q: |-
+      Walk through what happens between sending a prompt and receiving the first output token.
+    answer: |
+      I split it into four steps and say what each one costs.
+
+      1. **Assembly and tokenisation.** The provider applies the model's chat template to everything I send
+         (system rules, tool definitions, history, retrieved chunks, the question) and tokenises it. Every token
+         is billed and fills the context window; a Hindi question needs more of them than an English one.
+      2. **Queueing and cache lookup.** The request waits for a slot in a batch. If my prompt starts with a
+         prefix the server processed recently, it reuses the stored keys and values instead of recomputing them:
+         prompt caching, which is why the stable part of a prompt goes first.
+      3. **Prefill.** The remaining prompt tokens pass through every layer in parallel. In each attention layer,
+         every token's query is scored against the keys of the tokens before it, so the work grows faster than
+         the prompt, and each token's keys and values are written to the KV cache. Prefill is compute-bound and
+         dominates time to first token on long prompts.
+      4. **The first token.** The last position's logits go through softmax, the sampling settings choose a
+         token, and it is detokenised and streamed. A reasoning model first generates thinking tokens, billed as
+         output, so its first *visible* token comes later.
+
+      After that, decoding produces one token per step and reads the whole KV cache each time, so it is limited
+      by memory bandwidth. Time to first token is roughly queueing plus prefill plus thinking; output length
+      divided by decode speed sets the rest. With our 4B model on CPU, a streamed answer showed its first words
+      after about 2.5 seconds and finished after about 8. To cut the first number I shorten or cache the prompt and
+      lower reasoning effort; to cut the second I cap the output.
+    why: |
+      The interviewer is checking for a working model of inference that predicts cost and latency, not a list of
+      terms. Credit comes from separating prefill (parallel, compute-bound, grows with the prompt, fills the KV
+      cache) from decode (sequential, memory-bound), from placing prompt caching and thinking tokens on that
+      timeline, and from ending with what you would change to cut time to first token versus total time. A
+      measured split makes the answer credible.
+    followups:
+      - q: |-
+          Why is time to first token on a 6,000-token RAG prompt so much worse than on a 1,500-token one, and what would you do?
+        a: |-
+          Prefill has to process every prompt token and attention work grows faster than linearly, so time to first token rises with the prompt. I retrieve fewer, better chunks, keep the stable prefix first so it is served from cache, and measure p95 time to first token at real prompt sizes.
+      - q: |-
+          Does streaming make the model faster?
+        a: |-
+          No. It moves the first visible words from the end of generation to the end of prefill, so perceived latency drops, but total time and the bill stay the same. I keep `max_output_tokens` set either way.
+    evidence: |
+      Prefill versus decode opens the LLM-mechanism section of a widely used 2026 question bank
+      ([Landed](https://github.com/landedjobs/awesome-ai-engineer-interview)); a 2026 survey of European loops
+      reports a lifecycle question from pre-training to serving
+      ([AI Engineering Insider](https://aiengineeringinsider.substack.com/p/ai-engineering-interviews-in-europe)).
+
+  - id: iq-fundamentals-02
+    category: fundamentals
+    type: concept
+    difficulty: 1
+    frequency: sometimes
+    must: 2
+    modules: [m01, m02]
+    q: |-
+      Why does the same sentence cost more tokens in Hindi than in English, and what do you do about it?
+    answer: |
+      Tokenisers are learned from text, and their vocabularies reflect it. Byte-level BPE starts from the 256 byte
+      values and keeps merging the most frequent adjacent pairs. English and code dominate the training data, so
+      common English words earn single tokens. Devanagari is rarer and each character takes three bytes in UTF-8,
+      so Hindi and Marathi words stay split into more, shorter pieces. Hinglish reuses Latin letters, so it
+      usually lands in between.
+
+      I measured one Pravah support message: 19 tokens in English, 30 in Hindi and 29 in Hinglish with OpenAI's
+      `o200k_base`, and 20, 39 and 30 with the Qwen tokeniser. The gap depends on the tokeniser, so I never quote
+      a fixed multiplier.
+
+      It matters three ways. **Price:** more input tokens and usually longer answers; in our cost log the same
+      question about the ₹899 service cost almost twice as much in Hindi as in English. **Latency:** more
+      prefill and more decode steps. **Context:** the window fills sooner.
+
+      What I do:
+      - Log tokens per request tagged by language, and budget cost and context per language slice.
+      - Compare candidate models on tokens per message as well as price per token. A model whose tokeniser
+        handles Devanagari well can be cheaper per conversation at a higher list price.
+      - Cache the language-neutral system prompt and trim history.
+      - Truncate by tokens, never by characters, so I don't cut a Devanagari cluster in half.
+      - Keep serving customers in their own language. Translating to English first adds a call and can lose
+        meaning, so I would do it only if the eval showed a net gain.
+    why: |
+      This tests whether you connect a mechanism (frequency-driven merges, three-byte Devanagari characters) to
+      price, latency and context, and whether you measure rather than quote a rule of thumb. Measured counts on
+      two tokenisers earn the credit, as does a mitigation list that does not degrade the Hindi experience.
+      "Translate everything to English", offered without an eval, is the answer interviewers push back on.
+    followups:
+      - q: |-
+          How would you budget a Hindi-heavy campaign for Pravah Mitra?
+        a: |-
+          Sample real messages per language, count them with each candidate model's tokeniser or the provider's counting endpoint, multiply by expected volume per slice, and alert on cost per 1,000 requests by language so a shift in the mix shows up before the invoice does.
+      - q: |-
+          Is Hinglish always cheaper than Devanagari Hindi?
+        a: |-
+          Often, because it reuses Latin-script merges, but the gap varies: 29 against 30 tokens on one tokeniser and 30 against 39 on another in my measurement. Hinglish spelling also varies a lot between customers, so I measure on real traffic.
+    evidence: |
+      Comes up inside multilingual designs rather than on its own: a Hindi-and-English bank assistant in an Indian
+      2026 question set ([Weekday](https://www.weekday.works/post/gen-ai-interview-questions)) and a 24-language
+      assistant among European core questions
+      ([AI Engineering Insider](https://aiengineeringinsider.substack.com/p/ai-engineering-interviews-in-europe)).
+
+  - id: iq-fundamentals-03
+    category: fundamentals
+    type: concept
+    difficulty: 2
+    frequency: very common
+    must: 3
+    modules: [m01, m12]
+    q: |-
+      Explain self-attention with queries, keys and values. Why does its cost grow with context length?
+    answer: |
+      Each token enters a layer as a vector. Three learned matrices turn it into a **query** (what this position
+      is looking for), a **key** (what it offers) and a **value** (what it passes on if chosen). I score each
+      token's query against the keys of itself and every earlier token with a dot product divided by √d, which
+      stops the scores growing with dimension. A causal mask hides later tokens, softmax turns each row of scores
+      into weights that sum to one, and the output is the weighted sum of the value vectors. Multi-head attention
+      runs several of these with different matrices, so heads can specialise, then concatenates the results and
+      projects them back into the residual stream.
+
+      **Cost.** For n tokens, each head in each layer computes an n × n score matrix, so the work is quadratic:
+      going from 8,000 to 128,000 tokens multiplies it by 256. For short prompts the linear parts, the projections
+      and the MLP, still dominate; for a model with a hidden size around 4,096, the quadratic term overtakes them
+      in the tens of thousands of tokens. Memory is a separate cost: at inference every past key and value stays
+      in the KV cache, which grows linearly with context and is often the real limit on concurrency.
+
+      That explains the engineering responses. FlashAttention computes in tiles so the n × n matrix is never
+      written to GPU memory; it saves memory traffic, not arithmetic. Grouped-query attention shares keys and
+      values across query heads to shrink the cache. Sliding-window and linear-attention layers cap how far back
+      a token looks, or keep a fixed-size state instead.
+    why: |
+      Interviewers want the mechanism precise enough to implement (scaled dot product, causal mask, softmax over
+      keys, weighted values, several heads) followed by the cost argument. Credit comes from separating quadratic
+      compute from linear KV memory, knowing that the linear terms dominate at short lengths, and naming the
+      engineering responses with what each one actually saves.
+    followups:
+      - q: |-
+          Why divide by √d?
+        a: |-
+          The variance of a dot product between random vectors grows with their dimension. Dividing by √d keeps the scores near unit variance, so softmax does not saturate on one key and gradients do not vanish early in training.
+      - q: |-
+          What does grouped-query attention change?
+        a: |-
+          Several query heads share one key-value head. Compute barely changes, but the KV cache shrinks by the group factor, so longer contexts and more requests fit in memory. The small open model in this course has 8 query heads and 2 key-value heads: a quarter of the cache that full multi-head attention would need.
+    evidence: |
+      Asked in concept rounds at Indian services firms and in Indian 2026 question sets
+      ([Weekday](https://www.weekday.works/post/gen-ai-interview-questions)); ML-heavy European teams ask
+      candidates to implement it
+      ([AI Engineering Insider](https://aiengineeringinsider.substack.com/p/ai-engineering-interviews-in-europe)).
+
+  - id: iq-fundamentals-04
+    category: fundamentals
+    type: concept
+    difficulty: 3
+    frequency: sometimes
+    must: 4
+    modules: [m01, m02, m12]
+    q: |-
+      What is the KV cache, how large is it for a given model and context, and why does it limit concurrency?
+    answer: |
+      Every attention layer needs the keys and values of all earlier tokens to produce the next one. Recomputing
+      them at every step would make generation quadratic, so the server stores them in the KV cache. Prefill
+      fills it, and each decode step appends one entry per layer and reads the whole cache.
+
+      **Size.** Per token it is `2 (K and V) × layers × KV heads × head dimension × bytes per element`; per
+      sequence, multiply by the context length. A dense 7B model such as Qwen2.5 7B has 28 layers and 4 KV heads
+      of 128 dimensions, so in FP16 that is 2 × 28 × 4 × 128 × 2 bytes = 56 KiB per token, and one 32K-token
+      conversation holds about 1.9 GB. With 28 KV heads instead, it would be seven times as much.
+
+      **Concurrency.** Weights are paid once; the cache is paid per active sequence. On a 24 GB GPU that model's
+      BF16 weights take about 15 GB, and after runtime overhead roughly 6 GB is left for cache: about three full
+      32K conversations, or a couple of dozen at 4K. Sixteen users at 32K would need 30 GB, which is how "vLLM
+      runs out of memory at 16 users" happens. Decode is also bandwidth-bound because every step reads the cache,
+      so long contexts slow the whole batch.
+
+      **Levers.** Cap the maximum model length at what prompts really need, store the cache in FP8 or 8 bits,
+      allocate it in pages so memory follows actual rather than maximum lengths, share common prefixes, or choose
+      a hybrid architecture. The course's 4B laptop model keeps keys and values in only 8 of its 32 layers, 32 KiB
+      per token, yet its full 256K window would still need about 8.6 GB, more than three times its weights.
+    why: |
+      This separates candidates who have sized a deployment from those who have only read about one. The formula,
+      a worked number with grouped-query attention, and the point that weights are shared while the cache is per
+      sequence earn most of the credit. Naming levers that trade memory against quality or flexibility (maximum
+      length, cache precision, paging, prefix sharing) shows serving judgement.
+    followups:
+      - q: |-
+          How does PagedAttention help if the bytes per token don't change?
+        a: |-
+          It allocates the cache in fixed-size blocks on demand instead of reserving the maximum length for every request. That removes fragmentation and over-reservation, so the scheduler can admit more sequences, and requests with the same prefix can share blocks.
+      - q: |-
+          Why can cache quantisation matter more than weight quantisation at long context?
+        a: |-
+          At long context the cache, multiplied by concurrent sequences, can outgrow the weights, so halving bytes per element (FP16 to FP8 or `q8_0`) roughly doubles the tokens that fit. Some models lose quality with aggressive cache quantisation, so I check it on the eval first.
+    evidence: |
+      KV-cache memory questions are reported from an ML-heavy European lab and appear in global 2026 banks
+      ([AI Engineering Insider](https://aiengineeringinsider.substack.com/p/ai-engineering-interviews-in-europe),
+      [Landed](https://github.com/landedjobs/awesome-ai-engineer-interview)); Indian application loops seldom go
+      this deep, but AI-platform roles do.
+
+  - id: iq-fundamentals-05
+    category: fundamentals
+    type: concept
+    difficulty: 2
+    frequency: sometimes
+    must: 5
+    modules: [m01, m12]
+    q: |-
+      Pre-training, SFT, RLHF and DPO: what does each stage change?
+    answer: |
+      I describe each stage by its data, its objective and what it changes.
+
+      - **Pre-training.** Trillions of tokens of web text, books and code, trained on next-token cross-entropy.
+        It gives the model language, broad knowledge and skills up to a knowledge cut-off. The result continues
+        text: it does not reliably follow instructions and has no habit of saying "I don't know".
+      - **Supervised fine-tuning (SFT).** Curated prompt and response pairs in the chat template, still with
+        cross-entropy but only on the response tokens. It teaches the assistant format, instruction following and
+        style. It adds little knowledge, and the model imitates its demonstrations, mistakes included.
+      - **RLHF.** People compare pairs of answers, a reward model learns to predict their preferences, and the
+        policy is optimised against it, classically with PPO, under a KL penalty that keeps it close to the SFT
+        model. Behaviour moves towards what people prefer: helpful, safe, well formatted. It can also
+        over-optimise the reward model, which shows up as verbosity or flattery.
+      - **DPO.** Uses the same kind of preference pairs but drops the reward model and the RL loop. Its loss
+        directly widens the log-probability margin of chosen over rejected answers, relative to a frozen reference
+        model. It is cheaper and more stable, so it is common for open models, but it learns only from the pairs
+        you give it.
+
+      Reasoning models add RL with verifiable rewards, such as GRPO, where a program checks maths or code
+      answers. For an engineer the conclusion is practical: none of these stages teaches the model Pravah's
+      warranty rules. Post-training shapes behaviour and format; product facts come from retrieval.
+    why: |
+      Interviewers check that you can say what each stage optimises and what it cannot do, not just expand the
+      acronyms. Credit comes from data and objective per stage, the KL penalty and reward hacking in RLHF, the
+      reference model in DPO, and the practical conclusion that post-training shapes behaviour while knowledge
+      comes from pre-training or retrieval.
+    followups:
+      - q: |-
+          When would you choose DPO over RLHF for a model you tune?
+        a: |-
+          When I have, or can generate, preference pairs and want a simple, stable run without training and serving a reward model. On-policy RL earns its extra cost when a program can compute the reward or the model needs to explore.
+      - q: |-
+          What does the KL penalty do, and how does DPO get the same effect?
+        a: |-
+          It penalises drifting far from the reference model, which limits reward hacking and preserves fluency. DPO builds the same constraint into its loss through the reference model's log-probabilities and the β parameter.
+    evidence: |
+      Part of the shared core of 2026 European loops, with PPO versus GRPO reported from a frontier lab
+      ([AI Engineering Insider](https://aiengineeringinsider.substack.com/p/ai-engineering-interviews-in-europe));
+      Indian question sets more often ask fine-tuning versus RAG
+      ([Weekday](https://www.weekday.works/post/gen-ai-interview-questions)).
+
+  - id: iq-fundamentals-06
+    category: fundamentals
+    type: concept
+    difficulty: 2
+    frequency: very common
+    must: 6
+    modules: [m01, m02, m10]
+    q: |-
+      How do temperature and top-p interact? Why is output not fully deterministic even at temperature 0?
+    answer: |
+      Both reshape the next-token distribution. Temperature divides the logits by T before softmax: below 1 it
+      sharpens the distribution, above 1 it flattens it. Top-p keeps the smallest set of top tokens whose
+      probabilities add up to p, renormalises and samples from that set. They compound: in the course's recording
+      from a small open model, the top candidate had 0.187 at T = 1, 0.590 at T = 0.5 and 0.052 at T = 1.5, so
+      the same top-p admits very different numbers of tokens at different temperatures.
+
+      The order is an implementation detail worth knowing. Hugging Face `transformers` applies temperature first,
+      so a higher temperature widens the nucleus; llama.cpp's default chain applies top-k, top-p and min-p first
+      and temperature last, so there it only reweights the survivors. I tune one knob and leave the other
+      neutral, and on many hosted frontier models I can't set either any more: effort and output schemas are
+      the controls.
+
+      Temperature 0 means greedy decoding, which is deterministic only if the logits are bit-for-bit identical.
+      On a shared server they often aren't. My request is batched with other traffic, kernels choose different
+      reduction strategies for different batch sizes, so floating-point sums happen in a different order, and
+      when two candidates are nearly tied the winner can flip and the rest of the text diverges. In a 2025
+      Thinking Machines experiment, 1,000 identical temperature-0 requests produced 80 distinct completions.
+      Mixture-of-experts routing and silent snapshot updates add more.
+
+      So I treat output as non-deterministic: unit tests replay recorded responses, evals check meaning rather
+      than exact strings, and I run eval items more than once to see the spread.
+    why: |
+      The first half checks that you know where each knob acts and that they compound, ideally with numbers;
+      knowing that sampler order differs between `transformers` and llama.cpp signals hands-on work. The second
+      half is the real filter. "Floating-point noise" alone is weak; explaining batch-dependent kernels, near-ties
+      and divergence, then the consequences for testing, earns full credit.
+    followups:
+      - q: |-
+          Does a fixed seed make hosted output reproducible?
+        a: |-
+          It makes sampling choices repeatable for identical logits, but it cannot fix batch-dependent numerics or model updates, so providers describe it as best effort. I use seeds in local tests and recorded fixtures everywhere else.
+      - q: |-
+          Which settings would you use for Pravah's extractor and for its customer answers?
+        a: |-
+          For extraction, temperature 0 where the model accepts it, plus schema-constrained output and validators. For customer answers, a moderate temperature with top-p around 0.9 on open models, or the provider's fixed defaults, always grounded in retrieved text, with the variance measured on the eval set.
+    evidence: |
+      In the basics of Indian 2026 question sets ([Weekday](https://www.weekday.works/post/gen-ai-interview-questions));
+      a temperature-0 JSON failure is a scenario in a 2026 bank
+      ([Landed](https://github.com/landedjobs/awesome-ai-engineer-interview)). Source for batch invariance:
+      [Thinking Machines, 2025](https://thinkingmachines.ai/blog/defeating-nondeterminism-in-llm-inference/).
+
+  - id: iq-fundamentals-07
+    category: fundamentals
+    type: design
+    difficulty: 2
+    frequency: common
+    must: 7
+    modules: [m01, m02, m12]
+    q: |-
+      When would you choose a reasoning model, and when is it a waste of latency and money?
+    answer: |
+      A reasoning model spends output tokens thinking before it answers. Those tokens are billed at the output
+      rate, usually the most expensive, and they come before the first visible word, so time to first token grows
+      as well.
+
+      It pays when a task has several dependent steps, an error is expensive and the steps can be checked. For
+      Pravah that means applying warranty v2's water-damage clause (covered only if E-17 was reported within 48
+      hours and the scooter was not submerged above the floorboard) to a messy customer story, planning a
+      multi-step booking change, or debugging.
+
+      It is a waste for look-ups, intent classification, extraction, FAQ answers grounded in retrieved text and
+      short chat. A non-reasoning call at temperature 0, or the lowest effort setting, is as accurate there and
+      many times cheaper.
+
+      I measured the trade-off on CPU. On a booking question with a voucher, our 4B model without thinking
+      answered in 5 tokens in under a second and got it wrong; with thinking it used 463 output tokens and 45
+      seconds and got it right: about 90 times the output and 75 times the latency. The best fix was neither
+      setting, because that arithmetic belongs in code, computed from the price list.
+
+      So effort is a routing decision per intent, not a global switch. I run the golden set at a few effort
+      levels, compare accuracy with p95 latency and cost per request, and choose the cheapest setting that meets
+      the bar for each intent. I log reasoning tokens separately, because they are the line item that surprises
+      teams after a switch.
+    why: |
+      The interviewer wants a decision rule tied to cost and latency, not enthusiasm for reasoning models. Credit
+      comes from the billing mechanism (thinking is billed as output and delays the first visible token), concrete
+      good and bad fits, a measured example, and the conclusion that effort is a per-intent routing choice settled
+      by an eval. "Move the arithmetic into code" shows you look for the cheapest correct design.
+    followups:
+      - q: |-
+          You switched an assistant to a reasoning model and p95 latency tripled. What do you try first?
+        a: |-
+          Look at reasoning tokens per intent, drop effort to the lowest level that passes the eval, route simple intents back to a non-reasoning model, and show a progress state while the model thinks. Then I remeasure p95 latency and quality together.
+      - q: |-
+          Can a cheaper model plus verification beat a reasoning model?
+        a: |-
+          Often, for checkable tasks: generate with a fast model, verify with code or tests, and escalate only the failures to a reasoning model. Cost then follows the escalation rate, which I track per intent.
+    evidence: |
+      Reasoning models are part of 2026 fundamentals content
+      ([Landed](https://github.com/landedjobs/awesome-ai-engineer-interview)) and are usually asked as a cost and
+      latency follow-up inside design answers.
+
+  - id: iq-fundamentals-08
+    category: fundamentals
+    type: concept
+    difficulty: 1
+    frequency: common
+    modules: [m01]
+    q: |-
+      BPE, WordPiece and SentencePiece: how do they differ, and why does byte-level BPE never produce an unknown token?
+    answer: |
+      All three learn a subword vocabulary from a corpus, so frequent strings become single tokens and rare ones
+      split into pieces. They differ in how they choose merges and how they treat raw text.
+
+      - **Byte-level BPE** (OpenAI's `o200k_base`, Qwen and many others) starts from the 256 byte values of UTF-8
+        and repeatedly merges the most frequent adjacent pair until the vocabulary reaches its target size, about
+        100,000 to 250,000 entries today. Any string is a sequence of bytes, so anything can be encoded; the worst
+        case is one token per byte. That is why it never needs an unknown token, and why emoji or Devanagari are
+        expensive rather than impossible.
+      - **WordPiece** (BERT-style encoders) also merges pieces, but chooses the merge that most increases the
+        likelihood of the training data, and marks word continuations with `##`. Its vocabularies keep an
+        `[UNK]` token for characters they never saw.
+      - **SentencePiece** (Gemma and many multilingual models) treats input as a raw character stream with spaces
+        encoded as `▁`, so it needs no language-specific word splitting. It trains BPE or a unigram model, which
+        prunes a large candidate vocabulary by likelihood, and it can fall back to bytes.
+
+      Special tokens for turn boundaries and end of sequence sit on top of the vocabulary; the chat template
+      inserts them.
+
+      The engineering point is that token counts, and so price and context use, depend on the tokeniser. I count
+      with the right one: `tiktoken` for OpenAI encodings, `transformers` for open models, the provider's counting
+      endpoint otherwise. And I re-measure when I change model: Anthropic documents
+      {{fact:m01.anthropic.tokenizer}}.
+    why: |
+      A warm-up that checks precision. Interviewers listen for byte-level fallback as the reason there is no
+      unknown token, the likelihood criterion in WordPiece and SentencePiece's whitespace handling. Tying the
+      differences to cost, and to counting with the right tokeniser, turns trivia into engineering, which is what
+      earns the credit.
+    followups:
+      - q: |-
+          Why does the provider's token count for your request exceed what you counted locally?
+        a: |-
+          The chat template's role markers, the system prompt, tool definitions and any images or files add tokens, and the hosted tokeniser may differ from the open one. I trust the `usage` returned with each response.
+      - q: |-
+          What happens if a vocabulary is too small or too large?
+        a: |-
+          Too small and text splits into many tokens, raising cost, latency and context use. Too large and the embedding and output matrices grow while rare tokens are under-trained; multilingual models accept larger vocabularies to cover more scripts.
+    evidence: |
+      Tokens and token-based pricing open Indian 2026 question sets
+      ([Weekday](https://www.weekday.works/post/gen-ai-interview-questions)) and appear in global 2026 banks
+      ([Landed](https://github.com/landedjobs/awesome-ai-engineer-interview)).
+
+  - id: iq-fundamentals-09
+    category: fundamentals
+    type: debugging
+    difficulty: 2
+    frequency: sometimes
+    modules: [m01, m02, m12]
+    q: |-
+      You run an open-weight model yourself and its answers ramble, echo the user or never stop, while the provider's hosted version of the same model is fine. What do you check?
+    answer: |
+      My first suspect is the chat template, because those symptoms mean the model is seeing a format it was
+      not trained on.
+
+      1. **Template.** Instruct models are post-trained on conversations wrapped in specific special tokens for
+         system, user and assistant turns. Send raw text, or turns hand-formatted with the wrong markers, and the
+         model treats the conversation as a document to continue: it rambles, echoes the user or writes both
+         sides. I render with `tokenizer.apply_chat_template(messages, add_generation_prompt=True)` and print the
+         result, or let the serving engine apply the template that ships with the model.
+      2. **Stop tokens.** If generation never ends, the end-of-turn token is probably not registered as a stop
+         token, often because the template and the generation config disagree.
+      3. **Base or instruct.** A base checkpoint has no assistant behaviour; I confirm the exact repository and
+         file.
+      4. **Tokeniser mismatch.** Weights converted with another tokeniser, a GGUF built with an old template or a
+         library upgrade that changed normalisation all corrupt input silently. I compare token IDs for a test
+         string with the reference implementation.
+      5. **Runtime defaults.** Local runtimes apply their own sampling defaults. Ollama ships
+         {{fact:m03.ollama.qwen_defaults}}, far from an extraction setting at temperature 0.
+      6. **Context window.** Ollama starts every model with {{fact:m02.ollama.ctx}}; a prompt plus an answer that
+         outgrow it get cut off.
+
+      I fix the first item that fails, then rerun a small eval against the hosted version to confirm parity.
+    why: |
+      A hands-on debugging question. The interviewer wants the chat template named as the first suspect, with
+      the reason (post-training on a specific format), then a disciplined list of the next causes. Credit comes
+      from concrete checks (render and print the template, compare token IDs, check stop tokens and runtime
+      defaults) and from confirming the fix with an eval rather than with one good answer.
+    followups:
+      - q: |-
+          How would you catch template or tokeniser regressions in CI?
+        a: |-
+          Golden tests that render a fixed conversation and compare the exact token IDs with a stored copy, plus a short behavioural eval whenever the model, the runtime or the tokeniser library changes.
+      - q: |-
+          Why must customer text never contain working template markers?
+        a: |-
+          Some tokenisers parse special-token strings found in ordinary text as real special tokens by default, so a customer could forge a system turn. I render through the template and strip or escape special-token strings in untrusted input.
+    evidence: |
+      A 2026 loop map includes a specialist round on fine-tuning and serving, where self-hosting problems like
+      this come up ([Landed](https://github.com/landedjobs/awesome-ai-engineer-interview)); rarely asked as a
+      standalone question.
+
+  - id: iq-fundamentals-10
+    category: fundamentals
+    type: debugging
+    difficulty: 2
+    frequency: common
+    modules: [m01, m03]
+    q: |-
+      The service-request extractor turns "this Saturday" into the wrong date. Why are LLMs unreliable at dates, counting and arithmetic, and how do you fix it?
+    answer: |
+      Two mechanisms. First, the model never sees characters or digits as units. It sees tokens, so a date like
+      2026-07-11 or an amount like ₹18,750 is cut into chunks whose boundaries depend on the tokeniser, and
+      counting letters or carrying digits needs information the token sequence hides. Second, the model predicts
+      likely text; it does not run an algorithm. "Received on Monday, the customer wants this Saturday" needs an
+      implicit day-of-week calculation, and a 4B model gets that kind of step wrong often enough to matter.
+
+      That is what happened in our lab. With the first prompt, all three weekday dates in the first ten
+      development emails came out one day late. A sentence explaining how to count days from the received date
+      fixed none of them. What worked was removing the arithmetic: the third prompt version lists the next eight
+      days under the received date, in lines like `Sat 11 Jul 2026 = 2026-07-11`, so the model only looks a date
+      up. Dates went from 7 to 9 of 10. Three of the five date errors left on the development split were dates
+      invented where the email gave none or contradicted itself.
+
+      The general rule is deterministic code around a non-deterministic core. Whatever a program can compute
+      exactly, I compute: dates with a calendar or a library, prices from the price table, totals and counts. The
+      model extracts the phrase or judges the case, code does the maths, and a validator rejects a preferred date
+      earlier than the received date. When the model must reason over numbers in free text, a reasoning model or
+      a tool call is the fallback, and both cost more.
+    why: |
+      The interviewer checks whether you can explain a familiar failure from first principles (tokens, not
+      characters; prediction, not computation) and whether your fix is engineering rather than more wording.
+      Credit comes from the measured story, in which a clarifying sentence failed and removing the arithmetic
+      worked, and from the general rule of computing in code whatever code can compute.
+    followups:
+      - q: |-
+          Why didn't the clarifying sentence work?
+        a: |-
+          It asked the model to do the same hidden calculation more carefully: it changed the instructions, not the difficulty of the task. Measuring each version on the same emails is what exposed it.
+      - q: |-
+          How would you validate a vehicle ID the model extracted?
+        a: |-
+          In code: a regular expression for the `PRVSW25A0001234` format and a rule that the `SW` or `SP` prefix matches the scooter model. The model's job is to find the candidate string, never to count its characters.
+    evidence: |
+      Tokenisation questions open Indian 2026 question sets
+      ([Weekday](https://www.weekday.works/post/gen-ai-interview-questions)), and structured-extraction failures
+      are a common practical topic in 2026 loops
+      ([AI Engineering Insider](https://aiengineeringinsider.substack.com/p/ai-engineering-interviews-in-europe)).
+
+  - id: iq-fundamentals-11
+    category: fundamentals
+    type: coding
+    difficulty: 2
+    frequency: common
+    modules: [m01]
+    q: |-
+      Implement causal scaled dot-product attention for one head in NumPy, and explain how you would test it.
+    answer: |
+      ```python
+      import numpy as np
+
+      def causal_attention(Q, K, V):
+          """Q, K, V: arrays of shape (n, d). Returns (output, weights)."""
+          n, d = Q.shape
+          scores = Q @ K.T / np.sqrt(d)                       # (n, n)
+          mask = np.triu(np.ones((n, n), dtype=bool), k=1)    # True above the diagonal
+          scores = np.where(mask, -np.inf, scores)            # a token cannot see later tokens
+          scores -= scores.max(axis=1, keepdims=True)         # stable softmax
+          weights = np.exp(scores)
+          weights /= weights.sum(axis=1, keepdims=True)
+          return weights @ V, weights
+      ```
+
+      Choices I'd say aloud: dividing by √d keeps the score variance near one; subtracting the row maximum
+      before `exp` prevents overflow without changing the softmax; masking with minus infinity makes masked
+      weights exactly zero; the diagonal stays visible because a token attends to itself.
+
+      I'd test properties rather than one hand-computed example. Every row of `weights` sums to 1. Everything
+      above the diagonal is 0. The first row is `[1, 0, …]`, so the first output equals `V[0]`. With identical
+      keys, each row is uniform over its visible positions. And changing a later token's key or value must not
+      change any earlier output, which is the causal property written as a test.
+
+      To extend it, I'd reshape to `(heads, n, d_head)` and use batched matrix products; for grouped-query
+      attention I'd repeat each key-value head across its group of query heads. The `(n, n)` score matrix in the
+      code is the quadratic cost from the theory, made visible.
+    why: |
+      Implementing attention from memory is a filter in ML-heavy loops. The interviewer looks for the scale
+      factor, a correct causal mask that keeps the diagonal, a numerically stable softmax, and tests that state
+      properties (rows sum to one, nothing above the diagonal, earlier outputs unaffected by later tokens).
+      Extending to heads and grouped-query attention shows you know the real shapes.
+    followups:
+      - q: |-
+          How would you handle a batch of sequences with padding?
+        a: |-
+          Add a batch dimension and combine the causal mask with a padding mask so no query attends to padded keys; outputs at padded positions are ignored downstream.
+      - q: |-
+          What changes at inference time with a KV cache?
+        a: |-
+          For each new token I compute only its query, key and value, append the key and value to the cache, and score that one query against all cached keys: one row of the matrix per step instead of the whole square.
+    evidence: |
+      Reported from ML-heavy European loops in which candidates implement attention live
+      ([AI Engineering Insider](https://aiengineeringinsider.substack.com/p/ai-engineering-interviews-in-europe));
+      attention from memory is among the 2026 LLM-mechanism questions
+      ([Landed](https://github.com/landedjobs/awesome-ai-engineer-interview)). The frequency uses the European
+      label, because the coding form is mostly reported there.
+
+  - id: iq-fundamentals-12
+    category: fundamentals
+    type: concept
+    difficulty: 3
+    frequency: sometimes
+    modules: [m01]
+    q: |-
+      How does a transformer know the order of tokens? What is RoPE, and why do context-extension methods rescale it?
+    answer: |
+      Attention on its own is order-blind: shuffle the tokens and each one gets the same set of scores, only in a
+      different order. The causal mask leaks some order, but models need an explicit position signal.
+
+      Early transformers added a position vector to each token embedding, either sinusoidal or learned. Most
+      current models use **RoPE**, rotary position embeddings. Instead of adding anything, RoPE rotates each pair
+      of dimensions in the query and key vectors by an angle proportional to the token's position, with a
+      different frequency for each pair, spread geometrically from fast to slow. The dot product of two rotated
+      vectors depends only on the difference between their angles, so the score between two tokens depends on
+      their relative distance, not their absolute positions. Values are not rotated.
+
+      Context extension follows from this. In a model trained on, say, 32K positions, the slowest-rotating pairs
+      never completed a full turn during training, so positions beyond that produce angles the model has never
+      seen, and quality collapses. Position interpolation, NTK-aware scaling and YaRN rescale the frequencies so
+      that longer positions map into the range the model knows, often with a short fine-tune on long documents.
+      The price is some loss of positional resolution, which is one reason the effective context, where my task
+      still works, is often shorter than the advertised window.
+
+      I don't choose the position scheme; I choose the model. But this tells me what to test: recall at the
+      positions my prompts actually use, and behaviour when a provider or a serving flag stretches a window
+      beyond the length the model was trained on.
+    why: |
+      A depth probe used by ML-heavy teams. The credit is in three steps: attention is order-blind without
+      positions, RoPE encodes relative distance by rotating queries and keys, and extension methods rescale the
+      frequencies because unseen angles break the model. Linking that to effective context and to what you would
+      test turns theory into an engineering check.
+    followups:
+      - q: |-
+          Why does encoding relative position help a model generalise?
+        a: |-
+          Patterns such as "the word after this error code" look the same wherever they occur, so the model learns them once instead of once per absolute position, and longer inputs look less foreign.
+      - q: |-
+          A provider doubles a model's context window overnight. What do you test before relying on it?
+        a: |-
+          Recall of planted facts at the depths and lengths my prompts use, task accuracy on long real documents, and latency and cost per request, before any feature depends on the new length.
+    evidence: |
+      A depth follow-up at ML-heavy teams after attention and long-document questions
+      ([AI Engineering Insider](https://aiengineeringinsider.substack.com/p/ai-engineering-interviews-in-europe));
+      no 2026 report asks it on its own, and application-focused Indian loops rarely go this deep.
+
+  - id: iq-fundamentals-13
+    category: fundamentals
+    type: concept
+    difficulty: 2
+    frequency: sometimes
+    modules: [m01, m02, m12]
+    q: |-
+      A model card says "35B-A3B". What does that tell you about memory, speed and cost, and how do you check whether it fits your hardware?
+    answer: |
+      It is a mixture-of-experts model: 35 billion parameters in total, about 3 billion active per token. Each
+      MLP block is replaced by many expert MLPs and a router that sends every token to a few of them. Compute per
+      token is therefore that of a roughly 3B dense model, but memory must hold all 35B, because any token may
+      need any expert.
+
+      Weight memory is parameters times bytes per parameter: 4 in FP32, 2 in BF16 or FP16, about 1 in 8-bit
+      formats and about 0.5 to 0.6 in 4-bit formats, including their scales. So this model needs about 70 GB in
+      BF16 and around 20 GB at 4 bits, before the KV cache, activations and runtime buffers. A dense 4B model, by
+      contrast, needs about 8 GB in BF16 and 2.5 GB at 4 bits, which is why the course's 8 GB laptops run a
+      quantised 4B model.
+
+      **Speed.** Decoding is mostly limited by memory bandwidth, and an MoE reads only the active experts'
+      weights for a token, so once loaded it decodes close to a small dense model. Batching erodes this: tokens in
+      a large batch route to many different experts, so most expert weights move every step anyway. Prefill
+      compute scales with active parameters.
+
+      **Cost.** Hosted MoE models can be cheap per token; self-hosting one is decided by memory. I read total and
+      active parameters on the card, compute the weights at the precision I would run, add the KV cache for my
+      context and concurrency plus a margin, then measure, because runtimes add their own buffers.
+    why: |
+      Interviewers use this to see whether you separate compute from memory. Credit comes from total versus
+      active parameters, bytes-per-parameter arithmetic at a realistic precision, and the caveats experienced
+      people mention: batching erodes the decode advantage of MoE, and the KV cache still has to fit.
+    followups:
+      - q: |-
+          Why might an MoE model be slower than expected under heavy load?
+        a: |-
+          Tokens in a large batch route to many different experts, so each step reads most expert weights anyway and the bandwidth saving shrinks; uneven routing can also turn a few experts into hot spots.
+      - q: |-
+          Does a 4-bit quantised model lose quality?
+        a: |-
+          Usually a little at around 4.5 to 5 bits per weight and visibly below about 4, depending on the model and the task. I run the eval at two precisions and keep the smallest one that holds the quality bar.
+    evidence: |
+      Comes up as a model-choice and memory-budget follow-up in 2026 reports
+      ([AI Engineering Insider](https://aiengineeringinsider.substack.com/p/ai-engineering-interviews-in-europe));
+      rarely asked on its own.
+
+  - id: iq-fundamentals-14
+    category: fundamentals
+    type: concept
+    difficulty: 1
+    frequency: sometimes
+    modules: [m01]
+    q: |-
+      What does next-token cross-entropy loss optimise, and what does that imply about factual accuracy?
+    answer: |
+      Pre-training minimises `−log p(true next token)`, averaged over every position in the training text.
+      Lowering it makes the model assign more probability to whatever actually came next. Perplexity,
+      `exp(loss)`, is the effective number of choices the model hesitates between; lower is better.
+
+      Three implications follow.
+
+      1. **It rewards plausibility, not truth.** Facts that appear often in text become high-probability
+         continuations, so frequent facts are usually right. Rare facts, like a specific warranty clause or a part
+         price, are where the most plausible continuation and the true one part company. I measured this with a
+         small open model: a true sentence scored a perplexity of 14.5, a false version 26.5, and a sentence about
+         Pravah's own scooter 278, because the model has never seen our product. Ask it about the E-17 rule and it
+         has nothing stored, only fluent guesses.
+      2. **The model learns the distribution of its data**, including its mix of languages, its errors and its
+         cut-off date. Anything after the cut-off is unknown unless I put it in the prompt.
+      3. **Low loss is not calibration.** The objective does not teach the model to say "I don't know", and
+         post-training and benchmark scoring often reward a confident guess over abstaining.
+
+      So for Pravah Mitra I never rely on the model's memory for prices, policies or dates. They come from
+      retrieved documents or the booking API, the prompt allows "not in the documents", and I measure
+      groundedness on our own golden set instead of trusting a public benchmark.
+    why: |
+      This checks whether you understand the objective well enough to predict its failure modes. The credit is
+      in "plausible is not true", with rare facts as the danger zone, and in the product consequence:
+      authoritative values come from systems of record and retrieval, and hallucination is measured. The
+      perplexity numbers make the point concrete.
+    followups:
+      - q: |-
+          Why do evaluations encourage guessing?
+        a: |-
+          If a benchmark gives a point for a right answer and nothing for both wrong answers and abstentions, always guessing scores higher. A 2025 OpenAI paper argues this scoring is a main reason hallucinations persist; scoring that penalises confident errors pushes the other way.
+      - q: |-
+          Could you use token probabilities to detect hallucinations?
+        a: |-
+          Only partly. A low probability on a field value flags uncertainty, which is useful for routing to a person, but fluent false statements can be highly probable. Checking claims against the sources is more reliable.
+    evidence: |
+      Training and hallucination basics appear in Indian question sets
+      ([Weekday](https://www.weekday.works/post/gen-ai-interview-questions)) and European fundamentals rounds
+      ([AI Engineering Insider](https://aiengineeringinsider.substack.com/p/ai-engineering-interviews-in-europe)),
+      usually as a lead-in to hallucination. Paper: [Why Language Models Hallucinate](https://arxiv.org/abs/2509.04664).
+
+  - id: iq-fundamentals-15
+    category: fundamentals
+    type: concept
+    difficulty: 2
+    frequency: very common
+    modules: [m01, m03, m05, m06]
+    q: |-
+      Why do LLMs hallucinate, and what actually reduces hallucination in a product like Pravah Mitra?
+    answer: |
+      I separate two kinds. A **factuality** error is a confident claim that is false about the world, such as a
+      wrong battery warranty. A **faithfulness** error is an answer that contradicts or goes beyond the documents
+      it was given, which is the common case in RAG.
+
+      The causes: the training objective rewards the most plausible continuation, and rare facts are exactly
+      where plausible and true diverge; preference training and benchmarks often reward a confident answer over
+      "I don't know"; and at run time the model may be missing the fact, given a stale or conflicting source, or
+      pushed by a prompt that demands an answer. The superseded warranty v1 sitting next to v2 in the context is
+      the version of this we hit in the course.
+
+      What reduces it, roughly in order of effect:
+      1. **Ground** answers in retrieved, current documents with chunk-level citations, and check automatically
+         that every cited chunk exists and contains the quoted text.
+      2. **Allow and reward abstention**: an explicit "not in the documents" path, measured as the share of
+         unanswerable questions correctly declined.
+      3. **Keep critical values out of free text.** Prices, dates and booking states come from the price list or
+         the booking API, and structured outputs with validators catch impossible values.
+      4. **Measure** faithfulness on a golden set with a judge calibrated against human labels, sliced by
+         question type and language, on every release.
+      5. **Design for the residual**: show sources, hand over to a person on low confidence, and require approval
+         before anything is booked or charged.
+
+      A better prompt or a newer model helps at the margin. I wouldn't claim either as a fix without the
+      measurement.
+    why: |
+      One of the most common questions, so the bar is high. Interviewers reward the factuality-versus-faithfulness
+      distinction, causes that go beyond "the model makes things up", and mitigations ranked by effect, each with a
+      way to measure it. Ending with "design for the residual" shows you accept that hallucination is reduced,
+      not solved.
+    followups:
+      - q: |-
+          How would you measure the assistant's hallucination rate?
+        a: |-
+          A golden set with answerable and unanswerable questions; faithfulness scored claim by claim against the retrieved context by a judge calibrated on human labels; and the share of unanswerable questions correctly declined, each with a confidence interval and per-language slices.
+      - q: |-
+          Does lowering the temperature reduce hallucination?
+        a: |-
+          It reduces variance, not ignorance: at temperature 0 the model repeats its most likely guess consistently. Grounding and abstention change the outcome; temperature mainly changes how often you see different wrong answers.
+    evidence: |
+      Asked in Indian question sets and AI deep-dive rounds
+      ([Weekday](https://www.weekday.works/post/gen-ai-interview-questions),
+      [Grigorev](https://aishippinglabs.com/blog/ai-engineering-interview-process)); grounding and guardrails
+      appear in about a third of the Indian 2026 postings in the course's sample.
+
+  - id: iq-fundamentals-16
+    category: fundamentals
+    type: concept
+    difficulty: 3
+    frequency: sometimes
+    modules: [m01, m12]
+    q: |-
+      What is reinforcement learning with verifiable rewards, and how does GRPO differ from PPO?
+    answer: |
+      RL with verifiable rewards replaces a learned reward model with a program that checks the answer: the
+      unit tests pass, the maths result matches, the output parses and satisfies a schema, the tool call
+      achieves its goal. Because the reward is computed rather than predicted, it is much harder to game, and it
+      scales to huge numbers of problems without human labels. This is how current reasoning models learned long
+      chains of thought that check and correct themselves.
+
+      **PPO**, the classic RLHF algorithm, is an actor-critic method. Besides the policy it trains a value model,
+      usually about as large as the policy, to estimate the expected reward, and weights each update by the
+      advantage, how much better the outcome was than expected. Clipping keeps each step small, and a KL penalty
+      keeps the policy near the reference model.
+
+      **GRPO**, group relative policy optimisation from the DeepSeekMath work, drops the value model. For each
+      prompt it samples a group of answers, scores each one, and uses each answer's reward relative to the group
+      mean, scaled by the group's spread, as its advantage. Answers better than their siblings are reinforced and
+      worse ones suppressed. That saves the memory and compute of a second large model and suits verifiable
+      rewards, where several attempts per prompt are cheap to grade. It keeps PPO-style clipping and a KL term.
+
+      The costs: several samples per prompt, and no signal at all when every answer in a group gets the same
+      reward, all right or all wrong, so prompt difficulty has to be curated. For an application engineer this is
+      mostly model literacy, although libraries such as TRL ship a GRPO trainer, so small experiments with a
+      programmatic reward are possible on a single GPU.
+    why: |
+      A specialist-round probe of post-training literacy. Credit comes from defining verifiable rewards and why
+      they resist reward hacking, explaining PPO's critic and advantage, and stating GRPO's change precisely:
+      group-relative advantages instead of a value model. Mentioning the problem of groups with identical rewards
+      shows understanding beyond the headline.
+    followups:
+      - q: |-
+          Why is a learned reward model easier to hack than a verifier?
+        a: |-
+          It is a neural network with blind spots, so the policy can find outputs it scores highly without being better, such as length or a confident tone. A test suite or an exact-match check offers no such shortcut, although a badly written check can still be gamed.
+      - q: |-
+          Where could Pravah use a verifiable reward?
+        a: |-
+          For the extractor or the intent classifier: the reward is field accuracy against labels plus schema validity, which a program can compute for every sampled answer.
+    evidence: |
+      PPO versus GRPO is reported from a frontier-lab loop in 2026, and RLHF, DPO and GRPO sit in the specialist
+      round of a 2026 bank
+      ([AI Engineering Insider](https://aiengineeringinsider.substack.com/p/ai-engineering-interviews-in-europe),
+      [Landed](https://github.com/landedjobs/awesome-ai-engineer-interview)).
+
+  - id: iq-fundamentals-17
+    category: fundamentals
+    type: debugging
+    difficulty: 2
+    frequency: sometimes
+    modules: [m01, m10, m11]
+    q: |-
+      After a model upgrade, Pravah Mitra starts refusing legitimate questions about battery fire risk and charging in the rain. What is going on, and what do you do?
+    answer: |
+      This is over-refusal, and I treat it as a quality regression with a cost, not as the model being "safe".
+
+      **Why it happens.** Providers train refusals and safe completions into each model, guided by a written
+      model spec or policy, and a new snapshot moves the line: words like "fire", "battery" and "water" near
+      "charging" now look like hazard requests. Our own prompt can add to it; an absolute rule such as "never
+      discuss safety incidents" gets followed more literally by the new model.
+
+      **How I debug it.**
+      1. **Confirm and size it.** Run our over-refusal set, legitimate safety questions customers really ask, on
+         the old and new model with the same prompt. Count full and partial refusals, split by language, because
+         refusal rates often differ between English and Hindi.
+      2. **Find the layer.** Is it the model (a refusal stop reason or refusal text), a provider moderation
+         layer, or our own guard classifier upstream? Each has a different fix.
+      3. **Fix the cheapest layer.** Rewrite the prompt to state the legitimate purpose (owners asking about safe
+         use of their own scooter) and to answer from the manual's safety section with citations; retune our
+         guard's threshold if the guard is ours. If the model still refuses, pin the previous snapshot while it
+         is available or route these intents to a model that passes.
+      4. **Gate future upgrades on both sides**: false refusals on legitimate questions and attack success on the
+         injection suite, because loosening refusals can raise the second.
+
+      The product cost is real: a refused safety question sends the customer to the call centre, or to a worse
+      answer somewhere else.
+    why: |
+      Interviewers want refusals treated as measurable behaviour with risk on both sides. Credit comes from
+      explaining where refusals come from (safety training and model specs move between snapshots), isolating
+      the layer that refuses, fixing the cheapest one, and gating upgrades on false refusals and attack success
+      together.
+    followups:
+      - q: |-
+          How do you build the over-refusal test set?
+        a: |-
+          From real or realistic customer questions near the policy line (battery safety, water exposure, accidents, payment disputes) in all three languages, labelled by a person as "should answer", and kept out of prompts and examples.
+      - q: |-
+          The fix lowered refusals, but a red-team prompt now gets through. How do you decide?
+        a: |-
+          Against thresholds agreed before the change, for example false refusals below 5% and attack success below 10%. If no single setting meets both, I route by intent or add a narrower guard rather than accept either failure.
+    evidence: |
+      Refusals and moderation come up in consumer-facing loops and moderation design rounds
+      ([AI Engineering Insider](https://aiengineeringinsider.substack.com/p/ai-engineering-interviews-in-europe));
+      regressions after model upgrades appear in 2026 banks
+      ([Landed](https://github.com/landedjobs/awesome-ai-engineer-interview)).
+
+  - id: iq-fundamentals-18
+    category: fundamentals
+    type: coding
+    difficulty: 2
+    frequency: sometimes
+    modules: [m01]
+    q: |-
+      Write a function that samples the next token from a logits vector with temperature, top-k, top-p and min-p. In what order do you apply them?
+    answer: |
+      I'd follow the `transformers` order (temperature, then top-k, top-p and min-p, each renormalising) and say
+      so in the docstring, because llama.cpp's default chain truncates first and applies temperature last.
+
+      ```python
+      import numpy as np
+
+      def sample_next(logits, temperature=1.0, top_k=0, top_p=1.0, min_p=0.0, rng=None):
+          rng = rng or np.random.default_rng()
+          z = np.asarray(logits, dtype=np.float64)
+          if temperature == 0:
+              return int(np.argmax(z))                         # greedy
+          z = z / temperature
+          p = np.exp(z - z.max())
+          p /= p.sum()
+          if top_k > 0:                                        # keep the k most likely (ties may keep more)
+              kth = np.sort(p)[-min(top_k, p.size)]
+              p = np.where(p >= kth, p, 0.0)
+              p /= p.sum()
+          if top_p < 1.0:                                      # smallest prefix whose mass reaches top_p
+              order = np.argsort(-p)
+              cut = np.searchsorted(np.cumsum(p[order]), top_p) + 1
+              keep = np.zeros(p.size, dtype=bool)
+              keep[order[:cut]] = True
+              p = np.where(keep, p, 0.0)
+              p /= p.sum()
+          if min_p > 0:                                        # relative to the top token
+              p = np.where(p >= min_p * p.max(), p, 0.0)
+              p /= p.sum()
+          return int(rng.choice(p.size, p=p))
+      ```
+
+      Details I'd call out: subtracting the maximum before `exp` avoids overflow; the top token survives every
+      filter, so the vector is never all zeros; top-p keeps the token that crosses the threshold, otherwise a
+      confident step with p = 0.5 could keep nothing; `rng` is injected so tests are deterministic.
+
+      Tests: temperature 0 returns the argmax; `top_k=1` always returns the argmax; `top_p=0.5` on probabilities
+      `[0.6, 0.3, 0.1]` keeps one token and `top_p=0.8` keeps two; a token below `min_p × p_max` never appears in
+      a few thousand draws; and with `top_p=0.9`, a temperature of 1.5 admits more distinct tokens than 0.5.
+    why: |
+      The interviewer checks correctness at the edges (greedy at zero, the token that crosses the top-p
+      threshold, never renormalising an all-zero vector), numerical stability, and testability through an
+      injected random generator. Knowing that sampler order differs between `transformers` and llama.cpp, and
+      that it matters at high temperature, shows you have used both.
+    followups:
+      - q: |-
+          Why is min-p often preferred to top-p at higher temperatures?
+        a: |-
+          As temperature rises, the nucleus for a fixed p fills with junk tokens. Min-p ties the cut-off to the top token's probability, so confident steps keep few candidates and uncertain ones keep more.
+      - q: |-
+          How would you add a repetition penalty?
+        a: |-
+          Before softmax, lower the logits of tokens already generated: a presence penalty once per distinct token, or a frequency penalty per occurrence. Keep the values small, because strong penalties damage legitimate repeats such as booking IDs.
+    evidence: |
+      Sampling is in the basics of Indian 2026 question sets
+      ([Weekday](https://www.weekday.works/post/gen-ai-interview-questions)) and in the LLM-mechanism section of a
+      2026 bank ([Landed](https://github.com/landedjobs/awesome-ai-engineer-interview)); writing the sampler as
+      code is a rarer practical variant.
+
+  - id: iq-fundamentals-19
+    category: fundamentals
+    type: concept
+    difficulty: 2
+    frequency: sometimes
+    modules: [m01, m12]
+    q: |-
+      Greedy decoding, beam search, sampling and speculative decoding: what does each do, and why don't chat assistants use beam search?
+    answer: |
+      - **Greedy** takes the most probable token at every step. It is cheap and repeatable on one machine, and
+        good for short factual or structured outputs, but on long text it tends to loop, because locally best
+        choices compound.
+      - **Beam search** keeps the k best partial sequences by total log-probability and extends each at every
+        step. It finds higher-likelihood sequences, which suits tasks with one right output, such as translation
+        or speech recognition. For open-ended chat the most likely sequence is often short, generic and
+        repetitive, because likelihood is not quality. It also multiplies decode work by the beam width and
+        cannot commit to streamed text until the beams agree.
+      - **Sampling** draws from the distribution after temperature, top-k, top-p or min-p. It gives varied,
+        natural text, with a variance you have to measure.
+      - **Speculative decoding** is a speed technique, not a different objective. A small draft model, or extra
+        prediction heads, proposes several tokens and the large model verifies them in one forward pass. Accepted
+        tokens are kept and the first rejected one is resampled from a corrected distribution, so the output
+        follows the large model's distribution exactly. It works because decoding is memory-bound: verifying five
+        tokens costs about as much as generating one. The gain depends on the acceptance rate, so it shines on
+        predictable text such as code, JSON or boilerplate, and shrinks at high temperature or when heavy batching
+        already keeps the GPU busy.
+
+      For Pravah: greedy or temperature 0 with a schema for extraction, moderate sampling for customer answers,
+      and speculative decoding as a serving optimisation I would benchmark on our own traffic, never assume.
+    why: |
+      This tests whether you see decoding as a design choice with trade-offs. The key credit: beam search
+      maximises likelihood, which favours bland, repetitive chat; speculative decoding changes speed, not the
+      distribution, and depends on the acceptance rate and the load. Mapping each method to a Pravah use shows
+      judgement.
+    followups:
+      - q: |-
+          Where would speculative decoding help Pravah most?
+        a: |-
+          On structured outputs and templated answers, where a draft model guesses well. I'd benchmark the acceptance rate, time per output token and GPU utilisation at our real concurrency before turning it on.
+      - q: |-
+          Why does greedy decoding loop?
+        a: |-
+          Once a phrase appears, repeating it becomes the most likely continuation, and greedy decoding has no randomness to escape. Repetition penalties, sampling or stop sequences break the loop.
+    evidence: |
+      Beam search is reported from a 2026 rapid-fire round in Europe and speculative decoding appears in serving
+      content of 2026 banks
+      ([AI Engineering Insider](https://aiengineeringinsider.substack.com/p/ai-engineering-interviews-in-europe),
+      [Landed](https://github.com/landedjobs/awesome-ai-engineer-interview)).
+
+  - id: iq-fundamentals-20
+    category: fundamentals
+    type: debugging
+    difficulty: 2
+    frequency: common
+    modules: [m01, m02, m10]
+    q: |-
+      A CI test sends a fixed prompt to a hosted model at temperature 0 with a seed and compares the answer with a stored string. It fails about one run in ten. What is happening, and how do you fix the test suite?
+    answer: |
+      The test assumes something the system never promised. Temperature 0 and a seed make output mostly
+      repeatable, but on a hosted endpoint the request is batched with other traffic, kernel numerics depend on
+      the batch, and a near-tie between two tokens occasionally flips, after which the whole answer diverges.
+      Snapshot updates, and sampling parameters that reasoning models ignore or reject, add more variation. The
+      flaky test is telling the truth about the model.
+
+      I'd split the suite by what each layer tests.
+
+      1. **Our code** (prompt rendering, request building, parsing, retries, budgets) is tested offline against
+         recorded responses. Lab 2's `llmkit` suite works this way: hosted back ends are replayed from fixtures,
+         and the tests against the live local model check only properties, such as a non-empty answer, stream
+         deltas that join into the final text and a schema-valid object, never the wording.
+      2. **Contracts on live output**: it parses, validates against the schema, stays under the length cap, uses
+         an allowed label. These hold on every run and can use a cheap model.
+      3. **Quality** belongs in the eval, not in unit tests: a golden set scored with metrics that tolerate
+         wording (exact match on fields, a calibrated judge for free text), run several times when comparing
+         versions, against a threshold set beforehand.
+
+      For this test I'd replace the string comparison with field-level assertions or a semantic check, keep the
+      stored answer as a fixture for the offline layer, and add a scheduled live run that alerts on a drop in pass
+      rate instead of failing one pull request. I'd also log the model version the provider reports, so a
+      snapshot change shows up in the report.
+    why: |
+      The interviewer checks that you know why temperature 0 is not deterministic and, more importantly, that you
+      design tests around it. Credit comes from separating code tests (offline, recorded), contract checks on live
+      output and quality evals with thresholds, and from fixing the flaky test without deleting what it was
+      trying to protect.
+    followups:
+      - q: |-
+          How many times would you run each eval item when comparing two prompts?
+        a: |-
+          Enough to see the spread: three to five runs on a sample first, then more on the items whose outcome flips. I compare the versions on the same items and report a confidence interval for the difference.
+      - q: |-
+          When is an exact-string assertion on model output acceptable?
+        a: |-
+          For a single constrained token, such as a label from a closed set with schema-constrained decoding, it is fine; for any free text it tests luck.
+    evidence: |
+      Determinism at temperature 0 is in the basics of Indian 2026 question sets
+      ([Weekday](https://www.weekday.works/post/gen-ai-interview-questions)), and eval gates in CI are a common
+      2026 topic ([Landed](https://github.com/landedjobs/awesome-ai-engineer-interview)).
+
+  - id: iq-fundamentals-21
+    category: fundamentals
+    type: design
+    difficulty: 2
+    frequency: common
+    modules: [m01, m03]
+    q: |-
+      What is "lost in the middle", and how would you test the effective context length for your own use case?
+    answer: |
+      Models retrieve information placed near the start or the end of a long prompt more reliably than
+      information in the middle. The "Lost in the Middle" study showed a U-shaped accuracy curve over the
+      position of the relevant document; newer models flatten the curve without removing it. Positional signals
+      and training data favour early and nearby tokens, and long-context training covers the middle of very long
+      inputs less well. Irrelevant or conflicting passages make it worse, and the superseded warranty sitting next
+      to the current one is exactly that problem.
+
+      Effective context is the length at which my task still works at the quality I need. It is usually well
+      short of the advertised window, such as {{ctx:openai.balanced}} for {{modelname:openai.balanced}}. I test
+      it rather than assume it:
+
+      1. **Build probes from real material.** Take Pravah manuals, bulletins and transcripts and plant facts that
+         only one place states, asked the way customers ask ("Is water damage covered if E-17 was reported after
+         three days?"), not one exact-match needle string, which overstates performance.
+      2. **Sweep position and length.** Place the fact at 0, 25, 50, 75 and 100% depth at the lengths my features
+         use, say 8K, 32K and 128K tokens, with distractors such as the old warranty version.
+      3. **Score the task, not just recall**: answer correctness and citation accuracy, plus latency and cost per
+         request, because prefill time and price grow with input.
+      4. **Rerun on every model change.**
+
+      The usual outcome is a design rule: retrieve a few relevant sections, put stable instructions first and
+      the question last, and keep the window lean.
+    why: |
+      Interviewers want you to know the effect and, more importantly, to distrust the advertised number. Credit
+      comes from a test plan with realistic probes, position and length sweeps, distractors and task-level
+      scoring, and from turning the result into a design rule: retrieve, order and measure instead of relying on
+      the window size.
+    followups:
+      - q: |-
+          Why does the question go after the documents in a long prompt?
+        a: |-
+          It keeps the question close to where generation starts, and stable instructions first maximise prompt caching. Anthropic's prompting guide recommends {{fact:m03.anthropic.prompting}}.
+      - q: |-
+          How does prompt caching change the long-context trade-off?
+        a: |-
+          It cuts the price and prefill time of a repeated prefix, so a long, stable reference document becomes affordable across many questions. It does nothing for recall in the middle, or for content that changes on every request.
+    evidence: |
+      A "middle documents ignored" question appears in a 2026 bank and long-document handling in a European report
+      ([Landed](https://github.com/landedjobs/awesome-ai-engineer-interview),
+      [AI Engineering Insider](https://aiengineeringinsider.substack.com/p/ai-engineering-interviews-in-europe)).
+
+  - id: iq-fundamentals-22
+    category: fundamentals
+    type: concept
+    difficulty: 2
+    frequency: sometimes
+    modules: [m01, m11]
+    q: |-
+      A customer sends a photo of the dashboard showing E-17 and a voice note in Hindi. How do images and audio become tokens, and what does that mean for cost, latency and privacy?
+    answer: |
+      Multimodal models turn every input into vectors in the same sequence as the text tokens. An image is
+      resized and cut into fixed-size patches, and a vision encoder turns each patch, or a merged group of
+      patches, into a token, so the count grows with resolution; providers document their own formulas and caps.
+      A PDF is usually processed as page images plus extracted text. Audio is encoded into tokens per second of
+      sound, so a two-minute voice note can cost as much as a long message. Real-time voice models stream audio in
+      and out over a persistent connection.
+
+      For this customer:
+      - **Cost and context.** Resize the photo to the smallest resolution at which the code is legible and crop it
+        to the dashboard, which can cut image tokens several-fold; send only the PDF pages that matter.
+      - **Latency.** Image and audio tokens go through prefill like text, so a large image adds time to first
+        token, and uploading it adds network time on a weak mobile connection.
+      - **Accuracy.** Reading "E-17" from a photo with glare is a vision task that can fail. I extract the code
+        into a structured field, validate it against `E-01` to `E-40`, ask the customer to confirm it, then answer
+        from the manual through retrieval, not from the image.
+      - **Privacy.** Photos carry EXIF location and sometimes faces or number plates, and a voice is personal
+        data. I strip metadata before sending, check the provider's retention terms and keep a text fallback.
+
+      Before shipping, I'd measure code-reading accuracy on realistic photos in good and bad light.
+    why: |
+      This checks whether you treat images and audio as tokens with a price, not as magic. Credit comes from the
+      patch and per-second mechanisms, concrete levers (resize, crop, fewer pages), a validation step for the
+      extracted code, and the privacy points interviewers increasingly expect, such as EXIF location and
+      retention.
+    followups:
+      - q: |-
+          Would you use the vision model or OCR to read the error code?
+        a: |-
+          I'd test both on the same photos. OCR is cheap and deterministic on clean images, a vision model copes better with glare and angles; a cheap OCR pass with a model fallback on low confidence often wins on cost.
+      - q: |-
+          What changes if the booking assistant uses a real-time voice model?
+        a: |-
+          Latency budgets per turn, interruptions and turn-taking, recognition errors in names and numbers, and confirmation before any write: I'd read the booking details back and require an explicit yes.
+    evidence: |
+      Document AI, image understanding and voice agents appear in Indian 2026 postings in the course's sample;
+      rarely asked as theory, more often inside multimodal or voice designs.
+
+  - id: iq-fundamentals-23
+    category: fundamentals
+    type: concept
+    difficulty: 1
+    frequency: sometimes
+    modules: [m01, m04, m06]
+    q: |-
+      Encoder-only, decoder-only and encoder-decoder transformers: what is the difference, and where does each appear in a RAG system?
+    answer: |
+      The difference is which tokens can see which.
+
+      - **Encoder-only** models, BERT-style, attend bidirectionally: every token sees the whole input. They are
+        trained to fill in masked tokens, or contrastively for embeddings, and they produce vectors rather than
+        generated text. They are cheap and fast for understanding tasks.
+      - **Decoder-only** models, the GPT family and almost every current chat model, use causal attention: each
+        token sees only earlier tokens, trained on next-token prediction. That makes them natural generators and
+        lets them cache keys and values while decoding.
+      - **Encoder-decoder** models, T5-style, encode the input bidirectionally and generate the output with a
+        decoder that cross-attends to it. They suit transforming an input, such as translation or summarisation,
+        and are less common for chat now.
+
+      In Pravah Mitra's RAG pipeline:
+      1. The **embedding model** maps each chunk and each query to one vector for cosine search, using
+         bidirectional attention; many are BERT-style encoders, and some are decoders adapted and trained
+         contrastively.
+      2. The **reranker**, {{modelname:hf.rerank}} in the course, is a cross-encoder: query and chunk go in
+         together, so every query token can attend to every chunk token. That is why it is more accurate than
+         comparing two separate embeddings, and why it is slower: nothing can be precomputed.
+      3. The **generator** is decoder-only and writes the grounded answer token by token.
+
+      I choose each component by measured quality on our own data, such as recall@k for the embedding model, not
+      by architecture.
+    why: |
+      A warm-up that shows whether you know why architectures fit tasks. Credit comes from the attention pattern
+      as the core difference, the training objective of each, and mapping them onto a real pipeline, especially
+      explaining why a cross-encoder reranker is accurate but slow.
+    followups:
+      - q: |-
+          Why can't you precompute cross-encoder scores?
+        a: |-
+          The score depends on the query and the chunk together, so it must be computed for each pair at query time. That is why a cross-encoder reranks a shortlist of tens of chunks, not the whole index.
+      - q: |-
+          Could you use a chat model's hidden states as embeddings?
+        a: |-
+          You can, but without contrastive training they are poor at similarity. Dedicated embedding models, including fine-tuned decoders, are trained for it and usually win on recall@k.
+    evidence: |
+      Encoder versus decoder questions are reported from a European intern loop and Indian concept rounds
+      ([AI Engineering Insider](https://aiengineeringinsider.substack.com/p/ai-engineering-interviews-in-europe));
+      the Indian evidence is from Glassdoor excerpts and is weak.
+
+  - id: iq-fundamentals-24
+    category: fundamentals
+    type: design
+    difficulty: 2
+    frequency: common
+    modules: [m02, m10]
+    q: |-
+      A new model tops a public leaderboard. How do you decide whether Pravah Mitra should switch to it?
+    answer: |
+      A leaderboard builds my shortlist; it doesn't make the decision. Public benchmarks measure someone else's
+      tasks, can be contaminated by training data, and say nothing about our languages, our documents or our
+      latency budget.
+
+      1. **Write the requirements down first**: quality bars per feature (field accuracy for the extractor,
+         faithfulness and decline rate for answers), p95 latency, cost per 1,000 requests, languages, data rules,
+         and the licence for open weights.
+      2. **Run our golden set on both models**, first with the current prompts and then with a model-specific
+         variant, because prompts tuned on one model rarely transfer perfectly. I compare item by item, not only
+         averages, sliced by language, intent and risk. When we compared two local models on Pravah's ticket
+         router, the small one routed all 12 tickets correctly and the tiny one 6, with only 1 of the 4 Hindi
+         tickets right, but the small one took about 17 seconds a ticket against under 3. Both numbers go into
+         the decision.
+      3. **Check the operational side**: token counts on our traffic (tokenisers differ, so price per token alone
+         misleads), rate limits on our tier, structured-output and caching support, data retention and the
+         deprecation date.
+      4. **Shadow, then canary**: run the candidate on mirrored traffic and read the disagreements, then serve a
+         small hashed share of customers with rollback as a configuration flag.
+      5. **Pin the exact version** and put its retirement date in the calendar.
+
+      A switch is justified when the candidate meets every bar, not when it wins one benchmark. With small golden
+      sets I also check that the gain is larger than run-to-run noise.
+    why: |
+      A judgement question about evidence. Credit comes from treating the leaderboard as a shortlist, running your
+      own golden set sliced by language and risk with model-specific prompts, weighing cost and latency next to
+      quality, and rolling out through shadow and canary with a pinned version. Mentioning noise on small sets
+      shows statistical maturity.
+    followups:
+      - q: |-
+          How big must the improvement be before you switch?
+        a: |-
+          Bigger than the confidence interval of the paired difference. With a few hundred items a two-point gain can be noise, so I bootstrap the difference and also require that no slice gets worse beyond the agreed margin.
+      - q: |-
+          The provider retires your model in three months. What is your plan?
+        a: |-
+          Start evaluating the successor now with our prompts, budget time for a model-specific variant, run shadow traffic, and keep a fallback chain so a forced cut-over cannot leave a feature without a model.
+    evidence: |
+      Whether a new model can replace the production one is reported from a European loop, and public benchmarks
+      versus your own evals is a 2026 bank topic
+      ([AI Engineering Insider](https://aiengineeringinsider.substack.com/p/ai-engineering-interviews-in-europe),
+      [Landed](https://github.com/landedjobs/awesome-ai-engineer-interview)).

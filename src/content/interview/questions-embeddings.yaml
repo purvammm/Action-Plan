@@ -1,0 +1,898 @@
+# Interview bank, part B (1 of 2): embeddings and vector search (A10 category "embeddings").
+# Must-include questions 12-15. Measurements come from M4 (lessons 4.1-4.5 and Lab 4,
+# labs/m04-search-error-codes/expected-output.txt) and M6 where noted.
+questions:
+  - id: iq-embeddings-01
+    category: embeddings
+    type: concept
+    difficulty: 1
+    frequency: common
+    modules: [m04]
+    q: >-
+      What does a text embedding capture, and why can't you just use the hidden states of the chat
+      model you already run?
+    answer: |
+      An embedding model maps a whole text to one fixed-size vector so that texts with related meaning
+      land close together. It runs one forward pass, pools the per-token states (usually their mean, or
+      a special token), projects the result and normalises it. There is no decoding loop, so one text
+      costs one pass of a small model.
+
+      What it captures depends on how it was trained. Embedding models learn **contrastively** from
+      pairs that should match: a question and the passage that answers it, a sentence and its
+      translation. For each query, its own passage must outscore every other passage in the batch
+      (InfoNCE), and hard negatives teach finer distinctions. So the vectors encode topic, intent,
+      paraphrase and translation, and they blur whatever the pairs never needed. Few pairs ever
+      separate `E-28` from `E-29` or part `BRK-03` from `BRK-05`, which is why identifiers need their
+      own path.
+
+      A chat model's hidden states are tuned for next-token prediction, not for question-to-answer
+      geometry. I measured it on Pravah's FAQ: mean-pooled states of a 0.8B chat model ranked the right
+      answer first for 20% of the questions (MRR 0.285), while the 300M embedding model did it for 42.7%
+      (MRR 0.536), at less than half the size. The chat model's states carry topic, but not the geometry
+      retrieval needs.
+
+      Two consequences I design for. Scores are model-specific, not probabilities: unrelated Pravah
+      texts scored about 0.1, not 0. And vectors from two models live in unrelated spaces, so they are
+      never mixed in one index.
+    why: |
+      The interviewer is checking that you know embeddings come from a different training objective,
+      not just "a vector of the text". The credit is for naming contrastive training and its
+      consequence (what gets blurred), and for evidence that a decoder's hidden states are a poor
+      substitute. Noting that scores are not probabilities and that model spaces cannot be mixed shows
+      production experience.
+    followups:
+      - q: >-
+          What is a hard negative, and why does it matter for a support corpus?
+        a: >-
+          A passage that looks relevant but is not, such as the `E-20` section for an `E-02` question.
+          Training with them forces fine distinctions that random in-batch negatives never do; without
+          them, near-identical codes and model variants collapse together.
+      - q: >-
+          Would fine-tuning the embedding model fix the error-code problem?
+        a: >-
+          Partly, with hard-negative pairs of neighbouring codes, but it costs labelled pairs, a full
+          re-embed and a model to maintain. An exact-match route for identifiers is cheaper and certain;
+          I would tune embeddings only if paraphrase recall is the measured gap.
+    evidence: >-
+      Indian GenAI question sets ask what embeddings are and how to choose them
+      ([Weekday, Nov 2026](https://www.weekday.works/post/gen-ai-interview-questions)); encoder
+      versus decoder questions appear in a Mistral intern round and in Indian concept rounds
+      ([AI Engineering Insider, Nov 2026](https://aiengineeringinsider.substack.com/p/ai-engineering-interviews-in-europe)).
+
+  - id: iq-embeddings-02
+    category: embeddings
+    type: concept
+    difficulty: 1
+    frequency: common
+    must: 12
+    modules: [m04]
+    q: >-
+      Cosine similarity, dot product and L2 distance: when do they give the same ranking?
+    answer: |
+      Start from the squared distance: `‖q − d‖² = ‖q‖² + ‖d‖² − 2 q·d`. When you rank documents for
+      one query, `‖q‖` is the same for every document, so it never changes the order. What matters is
+      the length of the document vectors.
+
+      - If every document vector has the same length, all three agree exactly: the largest dot
+        product is the largest cosine and the smallest distance. For unit vectors the link is
+        `‖q − d‖² = 2 − 2 cos(q, d)`.
+      - If document lengths vary, they diverge. The dot product rewards long vectors, cosine ignores
+        length, and L2 adds a length penalty, so long vectors drop and shorter ones move up.
+
+      In practice most embedding endpoints return unit vectors; Ollama's `/api/embed` and OpenAI's
+      embeddings API both do. On Pravah's real vectors the identity held to about 10⁻⁶ and all three
+      measures returned the same top three. When I deliberately scaled some document vectors, cosine
+      kept its order, the dot product promoted the vectors I had lengthened, and L2 promoted the ones I
+      had shrunk, returning weaker matches about pressure washing and Rain mode.
+
+      My rule: use the measure the model was trained with (the model card says), normalise both sides
+      once and test the norms in CI, then use inner product in the index because it is the cheapest and
+      gives the cosine order. In pgvector that means one operator everywhere, for example `<#>` with
+      `vector_ip_ops`; an index built for one operator class is not used by a query that orders by
+      another.
+    why: |
+      This tests whether you can derive the relationship instead of reciting "cosine is better". The
+      credit is in expanding the squared distance, seeing that only document length matters, and the
+      practical step that follows: confirm the vectors are normalised, then use the cheapest measure
+      consistently in the index, the query and the evaluation.
+    followups:
+      - q: >-
+          A teammate truncates 768-dimension vectors to 256 but keeps the inner-product index. Problem?
+        a: >-
+          Yes. Truncated vectors are no longer unit length, so inner product stops giving the cosine
+          order; cosine distance would cope because it divides by the norms. Re-normalise after
+          truncating, and only truncate models trained with Matryoshka learning.
+      - q: >-
+          Why does pgvector's `<#>` return a negative number?
+        a: >-
+          Index scans serve `ORDER BY ... LIMIT` in ascending distance order, so pgvector returns the
+          negative inner product to make "smallest first" mean "most similar first". Negate it again
+          before you show a score.
+    evidence: >-
+      Cosine similarity in NumPy is reported in Amazon GenAI phone screens
+      ([AI Engineering Field Guide, Sep 2026](https://aishippinglabs.com/blog/ai-engineering-interview-process)),
+      and "implement a dot product, then make it fast" in Adyen's practical round
+      ([AI Engineering Insider, Nov 2026](https://aiengineeringinsider.substack.com/p/ai-engineering-interviews-in-europe)).
+
+  - id: iq-embeddings-03
+    category: embeddings
+    type: coding
+    difficulty: 2
+    frequency: common
+    modules: [m04]
+    q: >-
+      Write `top_k(queries, docs, k)` in NumPy that returns the indexes of the k most cosine-similar
+      documents for each query, best first. Then tell me what makes it fast.
+    answer: |
+      I normalise the documents once at load time, so cosine becomes a matrix product, and I avoid a
+      full sort.
+
+      ```python
+      import numpy as np
+
+      def normalise(m: np.ndarray) -> np.ndarray:
+          norms = np.linalg.norm(m, axis=-1, keepdims=True)
+          if np.any(norms == 0):
+              raise ValueError("zero vector: an empty text reached the embedder")
+          return m / norms
+
+      def top_k(queries: np.ndarray, docs_unit: np.ndarray, k: int) -> np.ndarray:
+          """Indexes of the k most cosine-similar documents per query, best first."""
+          q = normalise(np.atleast_2d(queries)).astype(np.float32)
+          scores = q @ docs_unit.T                                # (n_queries, n_docs) cosines
+          k = min(k, scores.shape[1])
+          part = np.argpartition(-scores, k - 1, axis=1)[:, :k]   # unordered top k, linear time
+          order = np.argsort(-np.take_along_axis(scores, part, axis=1), axis=1)
+          return np.take_along_axis(part, order, axis=1)          # sort only those k
+      ```
+
+      Four things make it fast. Normalising the documents once turns each query into one
+      matrix–vector product of `n × d` multiply-adds. Batching queries turns many of those into one
+      matrix–matrix multiply, which BLAS runs far better than a Python loop. `argpartition` selects the
+      top k in linear time and only those k get sorted. And float32 halves memory and bandwidth against
+      float64. The zero-vector check matters too: a zero vector usually means an empty string reached
+      the embedding call, and it cannot be normalised.
+
+      At Pravah's 440 documents this exact search had a p95 under a tenth of a millisecond in Lab 4,
+      faster than any database round trip. At 10 million 768-dimension vectors it is about 7.7 billion
+      multiply-adds per query, which is when I move to an approximate index and keep this function as
+      the ground truth for measuring its recall.
+    why: |
+      Coding screens use this to see whether you think in vectors rather than loops and whether you
+      know the cost model. Credit goes for normalising once, batching into a matrix product, a partial
+      sort, guarding against zero vectors, and knowing when exact search stops being enough. Saying how
+      you would test it against a brute-force sort is the professional touch.
+    followups:
+      - q: >-
+          How do you test it?
+        a: >-
+          Against a slow reference that computes every cosine and sorts fully, on seeded random data,
+          plus edge cases: a single query, k larger than the corpus, a zero vector and ties. For an ANN
+          index, the same function becomes the ground truth for recall@k.
+      - q: >-
+          The matrix no longer fits in RAM. What now?
+        a: >-
+          Store float16 or memory-map the matrix and scan it in blocks, merging each block's top k.
+          Beyond that, use an approximate index such as HNSW, or IVF with quantisation, and measure its
+          recall against this exact search on a sample of real queries.
+    evidence: >-
+      Amazon GenAI phone screens pair a coding problem with cosine similarity in NumPy
+      ([AI Engineering Field Guide, Sep 2026](https://aishippinglabs.com/blog/ai-engineering-interview-process));
+      Adyen's practical round asks for a dot product, then a fast one
+      ([AI Engineering Insider, Nov 2026](https://aiengineeringinsider.substack.com/p/ai-engineering-interviews-in-europe)).
+
+  - id: iq-embeddings-04
+    category: embeddings
+    type: design
+    difficulty: 2
+    frequency: common
+    modules: [m04]
+    q: >-
+      How do you choose an embedding model for a new retrieval product?
+    answer: |
+      I use the MTEB leaderboard only to shortlist three or four models, and I read the retrieval
+      scores for our languages rather than the headline mean, which mixes classification, clustering and
+      other task types. Then come the constraints no benchmark sees: input length, dimensions and
+      Matryoshka support, licence, speed on our hardware, price, where customer text goes, and the
+      provider's deprecation policy, because a retired hosted model forces a re-embed on someone else's
+      timetable.
+
+      The decision happens on our own data. For Pravah I took 400 FAQ questions in English, Hindi and
+      Hinglish, each labelled with the section that answers it, and measured recall@5 per language.
+      Candidates are configurations, not just names. The local model with its query and document
+      prompts reached 0.787; the same model without the prompts, 0.690; at 256 dimensions, 0.760; BM25
+      as a baseline, 0.583 overall and only 0.312 on Hindi. Hindi and Hinglish (both 0.762) were within
+      five points of English (0.804), so one multilingual model could serve all three languages.
+
+      I pick the cheapest candidate that is within noise of the best on every slice I serve. With 80
+      questions in a slice, one question is 1.25 points, so a two-point gap is a tie.
+
+      Then I treat the choice as a contract: model ID and digest, runtime, dimensions, prompts and
+      normalisation are stored with every vector; a nightly job re-embeds a few fixed sentences and
+      compares them with stored vectors to catch silent changes; and any change to the contract is a
+      re-embedding migration with two indexes side by side.
+    why: |
+      Interviewers want to hear that public benchmarks shortlist and your own labelled queries decide.
+      The credit is for measuring per language, treating prompts and dimensions as separate candidates,
+      including a lexical baseline, being honest about noise on small slices, and the operational
+      contract that makes a later model change safe.
+    followups:
+      - q: >-
+          A new model is 1.5 points higher on the MTEB mean. Do you switch?
+        a: >-
+          Not on that evidence. I run it on our labelled set per slice; if it is within noise, switching
+          buys a full re-embed, a migration and new failure modes for no measured gain.
+      - q: >-
+          How large does the labelled set need to be?
+        a: >-
+          Large enough that the gap you care about is several questions in every slice. At 80 questions
+          a slice moves 1.25 points per question, so I want a few hundred overall and a paired comparison
+          with a bootstrap interval before calling a winner.
+    evidence: >-
+      Embedding-model choice is in Indian GenAI question sets
+      ([Weekday, Nov 2026](https://www.weekday.works/post/gen-ai-interview-questions)) and named models
+      (GTE, BGE) appear in Indian postings; RAG banks frame it as domain fit before size
+      ([Landed, 2026](https://github.com/landedjobs/rag-engineer-interview-questions)).
+
+  - id: iq-embeddings-05
+    category: embeddings
+    type: concept
+    difficulty: 2
+    frequency: sometimes
+    modules: [m04, m06]
+    q: >-
+      What are Matryoshka dimensions and query and document prompts, and how do you decide whether to
+      use them?
+    answer: |
+      Both are cheap levers that teams often leave on the table, and both belong to the model's
+      contract.
+
+      **Matryoshka representation learning** trains a model so that the first 512, 256 or 128 numbers
+      of its 768 are themselves a usable embedding. You keep the first k numbers and re-normalise.
+      Storage and scan cost fall in proportion and quality falls gently, but only for models trained
+      this way; truncating any other model can wreck it, so I check the card first. On Pravah's
+      400-question FAQ bake-off, 256 dimensions cost under three points of recall@5 (0.787 to 0.760)
+      and 128 cost more than seven. On the 70-question RAG set, 256 dimensions stored as `halfvec` took
+      a sixth of the memory of 768 in float32 and lost less than one point. I store the full vector and
+      derive the short one, so I can change my mind without re-embedding.
+
+      **Query and document prompts** exist because retrieval is asymmetric: a short question on one
+      side, a long passage on the other. Models such as {{model:local.embed}} are trained with a prefix
+      that says which side is being embedded, and the runtime does not add it for you. Forgetting it
+      raises no error; on Pravah it cost almost ten points of recall@5, and Hinglish suffered most. So
+      one function applies the prompts at index time and at query time, its version is stored with the
+      vectors, and a CI test embeds a fixed sentence and compares it with the stored vector.
+    why: |
+      This separates people who have read a model card from people who have shipped one. Credit for
+      knowing truncation only works for models trained for it and needs re-normalising, quoting a
+      measured cost rather than the vendor's, and treating prompts as part of a versioned contract with
+      a test, because the failure is silent.
+    followups:
+      - q: >-
+          Do the query and the document get the same prompt?
+        a: >-
+          No. Each side gets the prompt the card specifies: a query prompt for questions and a document
+          prompt, with the title, for passages. One prompt on both sides, or the query prompt on
+          documents, is the same silent recall loss.
+      - q: >-
+          Memory is tight. Matryoshka 256, `halfvec` or binary quantisation first?
+        a: >-
+          `halfvec` first: it halves storage at a recall cost that is usually too small to measure. Then
+          256 dimensions if the measured loss is acceptable. Binary quantisation with re-ranking is for
+          far larger collections, and every step is checked against exact-search recall on our queries.
+    evidence: >-
+      RAG banks treat "dimension is a RAM bill" as an interview point
+      ([Landed, 2026](https://github.com/landedjobs/rag-engineer-interview-questions)); dimension and
+      cost trade-offs come up inside Indian embedding questions
+      ([Weekday, Nov 2026](https://www.weekday.works/post/gen-ai-interview-questions)).
+
+  - id: iq-embeddings-06
+    category: embeddings
+    type: debugging
+    difficulty: 2
+    frequency: sometimes
+    modules: [m04, m05, m06]
+    q: >-
+      After launch, Hindi questions retrieve nothing useful while English ones work. How do you debug
+      it?
+    answer: |
+      First I confirm it is a slice problem: recall@k by language on the labelled set and on a labelled
+      sample of real Hindi traffic, with the retrieved IDs for a few failing questions. Then I walk the
+      likely causes, cheapest to check first.
+
+      1. **The embedding model.** If it was trained mostly on English, Hindi questions land nowhere
+         near the English sections. The model card's language list and a Hindi slice in the bake-off
+         settle it. Cross-lingual retrieval needs a multilingual model; with one, Pravah's Hindi code
+         lookups ranked the right document first 90% of the time in Lab 4.
+      2. **The query prompt or preprocessing.** A missing query prompt, or a Unicode difference
+         between index and query (NFC form, the zero-width spaces our Hindi PDFs extract with), costs
+         recall without an error.
+      3. **A language filter.** "Hindi question, so search Hindi documents" sounds helpful and is
+         wrong: 13 of Pravah's 15 Hindi and Hinglish questions can only be answered from English
+         sections.
+      4. **The lexical leg.** BM25 cannot match Devanagari against English text, and a tokeniser built
+         on `\w` cuts Devanagari words apart because vowel signs are combining marks. In Lab 4, BM25 had
+         the right document in its top ten for only 35% of Hindi code lookups, against 100% for vectors.
+         If fusion gives BM25 an equal vote, its misses drag the Hindi slice down.
+
+      The fixes follow the cause: a multilingual model measured per slice; language as a hint for the
+      reply, never a filter; a Devanagari-aware tokeniser; and an English translation sent to BM25 and
+      added as a second vector query, with entities checked in code. Then the Hindi slice joins the
+      regression suite so it cannot silently regress again.
+    why: |
+      This is a real launch bug and one of the course's drills. Interviewers look for a slice-first
+      diagnosis and a ranked list of causes across the model, preprocessing, filters and the lexical
+      leg, rather than "switch to a better model". Measured slice numbers and knowing that a language
+      filter breaks cross-lingual retrieval earn the credit.
+    followups:
+      - q: >-
+          Why is Hinglish usually weaker than Devanagari Hindi?
+        a: >-
+          Romanised Hindi with free spelling (`karun`, `karoon`, `karu`) is rare in training data. In
+          lesson 4.1 a Hinglish question sat at 0.766 cosine from its English twin against 0.937 for the
+          Hindi one; lexically, the spelling variants need normalisation or character n-grams.
+      - q: >-
+          Why not translate every question into English and drop the multilingual model?
+        a: >-
+          Translation is a model call on the critical path with its own errors: a prompt that listed
+          model names added "Swift Pro" to three of twelve Pravah translations. Keeping the original for
+          the vectors and the translation for BM25 means a bad translation cannot sink both legs.
+    evidence: >-
+      One of the course's scenario drills; Hindi-and-English assistant designs appear in Indian
+      question sets ([Weekday, Nov 2026](https://www.weekday.works/post/gen-ai-interview-questions))
+      and multilingual evaluation in European loops
+      ([AI Engineering Insider, Nov 2026](https://aiengineeringinsider.substack.com/p/ai-engineering-interviews-in-europe)).
+
+  - id: iq-embeddings-07
+    category: embeddings
+    type: concept
+    difficulty: 2
+    frequency: sometimes
+    must: 13
+    modules: [m04]
+    q: >-
+      How does HNSW work, and what do `M` and `ef_search` trade off?
+    answer: |
+      HNSW, hierarchical navigable small world, is a proximity graph. Every vector is linked to some of
+      its near neighbours, and a random few are promoted to sparser upper layers that work like express
+      roads. A search enters at the top layer, greedily hops to whichever neighbour is closer to the
+      query, drops a layer when it cannot improve, and on the bottom layer explores a candidate list
+      before returning the best k.
+
+      The knobs split by when they apply:
+
+      - **`M`**, links per node, is set at build time. More links give better recall for the same
+        search effort and cost memory (roughly `2 × M` neighbour IDs per vector on the bottom layer)
+        and build time. Changing it means a rebuild.
+      - **`ef_construction`** is the candidate list while building: a better graph for a slower build.
+      - **`ef_search`** is the candidate list at query time: higher recall for higher latency,
+        changeable per query with no rebuild. It is the knob I tune first.
+
+      In Lab 4, on Pravah's 440 real embeddings, pgvector's HNSW reached recall@10 against exact search
+      of 0.995 at `ef_search` 10 and 1.000 at 20 and 40, while p95 rose from 0.26 to 0.38 ms. On 20,000
+      random vectors in lesson 4.4, the default of 40 reached only 0.945. Recall depends on the data, so
+      I measure it on our own vectors and on filtered queries, and pick the smallest setting that meets
+      the target inside the latency budget.
+
+      Operationally the graph wants to live in RAM, builds over millions of rows need time and generous
+      `maintenance_work_mem`, and heavy deletes leave tombstones that hurt recall until a reindex. So I
+      re-check recall against exact search on a sample of queries every week.
+    why: |
+      Interviewers check that you know the algorithm well enough to reason about its knobs: build time
+      against query time, what each costs, and which you can change without a rebuild. Real recall and
+      latency figures measured against exact search, and the point that recall depends on the data,
+      separate experience from a memorised definition.
+    followups:
+      - q: >-
+          Recall dropped a month after launch with no configuration change. Why?
+        a: >-
+          Probably updates and deletes: tombstones and a degraded graph. Confirm with recall against
+          exact search on a sample, rebuild the index (concurrently on a live table), then vacuum, and
+          keep the weekly recall check as a monitor.
+      - q: >-
+          At 440 rows PostgreSQL ignored the HNSW index. Is that a bug?
+        a: >-
+          No. The planner estimated a sequential scan and sort as cheaper at that size. In Lab 4 the
+          forced HNSW scan was a little faster (about 0.2 against 0.4 ms at p50), but both were far below
+          the cost of embedding the query, so it does not matter until the table grows; `EXPLAIN` shows
+          which plan you got.
+    evidence: >-
+      HNSW parameters and IVF-PQ memory appear in RAG interview banks
+      ([Landed, 2026](https://github.com/landedjobs/rag-engineer-interview-questions)); postings rarely
+      name ANN internals, so expect it as a depth follow-up after the vector-store question.
+
+  - id: iq-embeddings-08
+    category: embeddings
+    type: concept
+    difficulty: 3
+    frequency: sometimes
+    modules: [m04]
+    q: >-
+      Compare IVF with HNSW and say where quantisation fits. Then estimate the memory for 10 million
+      768-dimension vectors.
+    answer: |
+      **IVF**, an inverted file index, runs k-means over a sample to make `lists` centroids and files
+      each vector under its nearest one. A query compares itself with the centroids and scans only the
+      `probes` nearest lists. The knob behaves like HNSW's `ef_search`: in the lesson 4.3 run, one probe
+      scanned about 1% of the vectors and found 79% of the true top 10, four probes 92%, sixteen probes
+      98.6%, each step buying less. IVF builds faster and uses less memory than HNSW, but it learns its
+      centroids from the rows present at build time, so I build it after loading representative data
+      and rebuild when the data drifts. HNSW has the better recall–latency curve and needs no training,
+      at the price of a graph in RAM and slower builds.
+
+      **Quantisation** shrinks the vectors themselves:
+
+      - scalar (float16 or int8): two or four times smaller, a small recall loss;
+      - binary: one bit per dimension, 32 times smaller, compared by Hamming distance, then the top few
+        hundred candidates are re-ranked with full-precision vectors to recover most of the recall;
+      - product quantisation: a short code per sub-vector, very compact, a larger recall loss, used in
+        IVF-PQ at very large scale.
+
+      **The estimate.** float32 is 4 bytes × 768 ≈ 3 KB per vector, so 10 million vectors are about
+      31 GB. `halfvec` halves that to about 15 GB; binary codes are about 1 GB. HNSW adds roughly `2 × M`
+      neighbour IDs per vector on the bottom layer, so with `M` = 16 another 1.3 to 2.6 GB at 4 to 8
+      bytes per ID. Float32 plus HNSW is therefore a 32 GB-plus machine before PostgreSQL's own memory,
+      which is where I would test `halfvec`, quantisation with re-ranking, or a dedicated engine, each
+      measured against exact-search recall.
+    why: |
+      This combines mechanism with a whiteboard estimate, which RAG interviewers like because dimension
+      is a RAM bill. Credit for the probes trade-off, knowing that IVF needs representative training
+      data, the three quantisation families with re-ranking to recover recall, and doing the arithmetic
+      aloud with the graph overhead included.
+    followups:
+      - q: >-
+          When would you choose IVF over HNSW?
+        a: >-
+          When memory or build time is the constraint and the data is stable, such as a large archive
+          rebuilt monthly, or as IVF-PQ when even float16 vectors do not fit. For a frequently updated
+          support corpus HNSW is the easier default.
+      - q: >-
+          pgvector 1.0 changed an IVFFlat default. Which one, and why does it matter?
+        a: >-
+          {{fact:pgvector.defaults}}. A runbook written for one probe now gets higher recall at a higher
+          cost per query, so re-measure latency and recall after the upgrade instead of carrying old
+          numbers forward.
+    evidence: >-
+      IVF-PQ against HNSW memory and "dimension is a RAM bill" are RAG-bank interview points
+      ([Landed, 2026](https://github.com/landedjobs/rag-engineer-interview-questions)); sizing on a
+      whiteboard is expected inside AI system designs
+      ([Landed, awesome-ai-engineer-interview, 2026](https://github.com/landedjobs/awesome-ai-engineer-interview)).
+
+  - id: iq-embeddings-09
+    category: embeddings
+    type: debugging
+    difficulty: 3
+    frequency: sometimes
+    modules: [m04]
+    q: >-
+      A colleague benchmarked 440 vectors and concluded that Qdrant is four times slower than pgvector,
+      so the team should never use it. What do you say?
+    answer: |
+      I would say the measurement is real and the conclusion does not follow. We ran exactly this in
+      Lab 4: pgvector's HNSW answered in about 0.3 ms at p95, Qdrant in about 1.3 ms over gRPC and 2.9 ms
+      over REST. Now look at the rest of the table. Qdrant's exact full scan had the same p95 as its graph
+      search, and NumPy's exact search took 0.06 ms. At 440 vectors nobody is measuring an index; we are
+      measuring the client library, serialisation and the network round trip, which is also why gRPC beat
+      REST by more than a millisecond. Qdrant does not even build a graph for a segment that small unless
+      you lower its indexing thresholds, so an untuned small benchmark times a full scan.
+
+      A fair comparison needs:
+
+      - a corpus at the size we will run, with our real embeddings, because recall depends on the data
+        (random vectors reached 0.945 at pgvector's default `ef_search` where Pravah's reached 1.000);
+      - recall@k against exact search at every setting, so we compare equal quality, not equal knobs;
+      - p50 and p95 under concurrent load, after a warm-up, with settings rotated across rounds, on the
+        serving hardware;
+      - filtered queries, because filters change both engines' behaviour;
+      - the whole request, where embedding the query on a CPU costs tens of milliseconds, far more than
+        either search.
+
+      And at this scale the decision is rarely latency. It is operations, transactions, permissions and
+      growth. I would keep pgvector for Pravah today for those reasons, not because of a one-millisecond
+      gap, and I would re-run the fair benchmark if volume heads towards tens of millions.
+    why: |
+      This tests benchmarking judgement, a common gap. Credit for spotting that a small benchmark
+      measures overhead rather than the index, insisting on equal recall rather than equal parameters,
+      load and tail latency on real data, and putting the number in the context of the whole request and
+      the operational decision.
+    followups:
+      - q: >-
+          Recall at `hnsw_ef` 10 differed between two Qdrant builds. Bug?
+        a: >-
+          No. HNSW builds are randomised, so recall varies a little from build to build; in Lab 4 Qdrant
+          ranged from about 0.96 to 0.98 at `hnsw_ef` 10 across runs. Report the range over several
+          builds and choose settings that meet the target with a margin.
+      - q: >-
+          Why did the lab exclude query embedding from the search timing?
+        a: >-
+          To isolate the engines. It is reported separately because it dominates an interactive request:
+          the search is a fraction of a millisecond, while embedding a question on a CPU takes tens of
+          milliseconds.
+    evidence: >-
+      Vector-store choice is the most frequent embeddings topic in Indian loops and sizing and latency
+      reasoning is a RAG-bank staple
+      ([Landed, 2026](https://github.com/landedjobs/rag-engineer-interview-questions)); this version
+      probes benchmarking judgement, which project deep-dive rounds reward.
+
+  - id: iq-embeddings-10
+    category: embeddings
+    type: debugging
+    difficulty: 2
+    frequency: common
+    modules: [m04, m05]
+    q: >-
+      A filtered vector search, such as "Swift Pro documents in Hindi", returns three results when you
+      asked for ten, or misses chunks you know are there. What is going on?
+    answer: |
+      That is the post-filtering trap. An approximate index returns a fixed candidate list, `ef_search`
+      in HNSW, and the `WHERE` clause runs on those candidates. If the filter matches 5% of rows, a list of
+      40 leaves about two survivors, so the query comes back short, and the matching chunks the search
+      never reached are simply missing.
+
+      I confirm it with `EXPLAIN (ANALYZE)`: an index scan with a `Filter:` line, a large "Rows Removed by
+      Filter" count and fewer rows than the `LIMIT`. Then I pick the fix by selectivity:
+
+      - **Let the engine keep searching.** In pgvector 1.0, {{fact:pgvector.defaults}}, so an HNSW scan
+        that runs out of matching rows keeps walking the graph until the `LIMIT` is met or
+        `hnsw.max_scan_tuples` is reached. In lesson 4.4 a filter matching 10% of rows returned 5 of 10
+        rows with iterative scans off and all 10 with the 1.0 default. Qdrant filters during graph
+        traversal through payload indexes, which should exist before the graph is built, or the
+        filter-aware links are missing until a rebuild.
+      - **Very selective filters**, such as one customer's documents: a B-tree on the filter column and
+        an exact scan over the few matching rows beats the graph.
+      - **A handful of fixed values**: a partial HNSW index per value. **Many tenants**: partitioning,
+        which also stops one tenant's vectors from affecting another's recall and speed.
+
+      Whatever the fix, filtered queries go into the evaluation set, and I monitor result counts per
+      filter combination, because this bug never raises an error.
+    why: |
+      It tests whether you understand how filters interact with approximate search, a classic production
+      bug. Credit for naming post-filtering as the cause, proving it from the plan, knowing what pgvector
+      1.0 and Qdrant do about it, and choosing the fix by filter selectivity and tenancy.
+    followups:
+      - q: >-
+          Why not always pre-filter?
+        a: >-
+          Pure pre-filtering means an exact scan over the matching rows, which is fast only when few rows
+          match; for a filter that matches half the corpus it is a full scan. Engines blend the two by
+          filtering during traversal, so you keep approximate speed with the filter applied.
+      - q: >-
+          Can row-level security cause the same problem?
+        a: >-
+          Yes, because the policy is applied as a filter on the index scan. With iterative scans on,
+          pgvector keeps fetching until the limit is met and the plan shows the policy as a `Filter:`
+          line, so test result counts per role as well as per filter.
+    evidence: >-
+      Retrieval-time filters and pre- against post-filtering are standard RAG-bank questions
+      ([Landed, 2026](https://github.com/landedjobs/rag-engineer-interview-questions)), often reached
+      through the superseded-document or multi-tenant follow-ups.
+
+  - id: iq-embeddings-11
+    category: embeddings
+    type: design
+    difficulty: 2
+    frequency: very common
+    must: 14
+    modules: [m04]
+    q: >-
+      pgvector or a dedicated vector database: how do you decide?
+    answer: |
+      I decide on the data, the queries and the team, in that order.
+
+      **pgvector wins** when vectors number up to the low millions and fit in RAM, when filters are
+      relational (permissions, effective dates, joins to products), when a vector must change in the same
+      transaction as its row, and when the team already runs, backs up and monitors PostgreSQL. You also
+      get row-level security: a customer role cannot retrieve a staff-only bulletin whatever the prompt
+      says, because the database never returns the row. Since pgvector 1.0, HNSW iterative scans are on by
+      default, so filtered queries keep their k results.
+
+      **A dedicated engine** such as Qdrant, Milvus or a managed service earns its place at tens of
+      millions of vectors and beyond, where you need sharding and replication built for search; when
+      many payload filters must combine with high-recall search at high query rates; when search must
+      scale separately from the transactional database; or when you want native sparse-plus-dense fusion,
+      multivectors or tiered quantised storage.
+
+      Latency is rarely the decider at small scale. In Lab 4, on 440 Pravah vectors, pgvector's HNSW
+      answered in about 0.3 ms at p95 and Qdrant in about 1.3 ms over gRPC, almost all of it round-trip
+      overhead, and both were dwarfed by embedding the query.
+
+      The second system has real costs: another service to secure, back up, upgrade and be on call for,
+      and a sync pipeline from the source of truth, an outbox or change-data capture, never two
+      independent writes from the API. It also knows nothing about your users, so permissions become
+      filters your service must never forget. For Pravah I chose PostgreSQL with `halfvec` columns and
+      RLS, with Qdrant documented as the plan if volume or hybrid needs outgrow it.
+    why: |
+      This is the most common vector-store question in Indian loops. Interviewers want criteria, not
+      brand loyalty: scale, filter shape, transactions, permissions and operating cost, and what you give
+      up with a second system. A measured latency number in context and a concrete decision with a
+      trigger for revisiting it earn the top score.
+    followups:
+      - q: >-
+          The team already uses FAISS in a notebook. Why not ship that?
+        a: >-
+          FAISS is a library of index algorithms, not a database: it has no persistence, filters,
+          transactions, access control or replication of its own. It is fine for offline experiments; in
+          production you would end up rebuilding those pieces around it.
+      - q: >-
+          What would make you revisit pgvector a year from now?
+        a: >-
+          Measured triggers, written down when the decision is made: an index that no longer fits in RAM,
+          p95 or filtered recall missing the target at real load, or a need for server-side hybrid fusion
+          or multivectors.
+    evidence: >-
+      Named vector stores (FAISS, Chroma, Pinecone, pgvector) appear across Indian services-firm
+      postings in the course's 2026 sample, and managed against self-hosted stores is a RAG-bank staple
+      ([Landed, 2026](https://github.com/landedjobs/rag-engineer-interview-questions)).
+
+  - id: iq-embeddings-12
+    category: embeddings
+    type: concept
+    difficulty: 2
+    frequency: common
+    must: 15
+    modules: [m04, m06]
+    q: >-
+      Why does vector search fail on error codes and product IDs, and how does hybrid search fix it?
+    answer: |
+      An embedding model learns meaning from training pairs, and almost none of those pairs ever needed
+      to separate `E-28` from `E-29` or part `BRK-03` from `BRK-05`. Each code is a few sub-word tokens,
+      so neighbouring codes get nearly identical vectors and the other words in the query decide the
+      ranking. On Pravah's price list, vector search answered "How much does BRK-03 cost?" with BRK-05.
+
+      Lab 4 measured 160 code lookups written the way customers type them, and the picture is more
+      interesting than "BM25 for codes". For a plain English question, "What does E-01 mean?", vectors
+      ranked the right code first 97.5% of the time and BM25 62.5%. For the short form "E-01 on my Swift,
+      what now?", vectors fell to 45% while BM25 reached 75%, because "Swift" pulled the vector towards
+      other documents. In Hindi, BM25 managed 10% and vectors 90%, because BM25 cannot cross scripts.
+      Across all 160 lookups, vectors missed and BM25 found the code 15 times; the reverse happened 73
+      times.
+
+      So the fix has three parts:
+
+      1. **An identifier router** in front of retrieval: patterns generated from the catalogue
+         (`E-\d{2}`, part numbers, booking IDs), spellings normalised (`E17` and `e 17` become `E-17`),
+         an exact lookup, and the matching document pinned first.
+      2. **Hybrid retrieval** for the rest of the question: BM25 for rare tokens and item names, vectors
+         for paraphrase and other languages.
+      3. **Fusion tuned on labelled questions.** On Pravah, equal-weight RRF lowered recall@5 to 0.850
+         from 0.879 for vectors alone, while weighting vectors at 0.7 raised it to 0.907.
+
+      Then I measure every slice, language by language, because hybrid helps some slices and hurts
+      others.
+    why: |
+      The interviewer wants the mechanism, why embeddings blur identifiers, not just "use hybrid". The
+      top answer adds evidence that BM25 is not a complete fix either, puts an exact path in front for
+      identifiers, and treats fusion weights as something tuned and measured per slice.
+    followups:
+      - q: >-
+          Isn't an exact match on a booking ID a security risk?
+        a: >-
+          Only if you treat it as authorisation. The lookup finds the record; the tool or SQL query must
+          still check that it belongs to the logged-in customer, and the router logs unknown or foreign
+          IDs as possible probing.
+      - q: >-
+          PostgreSQL full-text search finds nothing for "E17". Why?
+        a: >-
+          Its default parser splits `E-17` into `e` and `-17` but keeps `E17` as one token, so three
+          spellings of one code index three different ways. Apply one canonical form before both
+          `to_tsvector` and the query, or keep codes in their own column with a B-tree index.
+    evidence: >-
+      Keyword against vector retrieval is in Indian question sets
+      ([Weekday, Nov 2026](https://www.weekday.works/post/gen-ai-interview-questions)); exact-token
+      gotchas and RRF fusion are a standard RAG-bank section
+      ([Landed, 2026](https://github.com/landedjobs/rag-engineer-interview-questions)).
+
+  - id: iq-embeddings-13
+    category: embeddings
+    type: concept
+    difficulty: 2
+    frequency: common
+    modules: [m04]
+    q: >-
+      Explain BM25. What do `k1` and `b` do, and when does BM25 beat embeddings?
+    answer: |
+      BM25 sums, over the query's terms, IDF times a saturating function of term frequency, with a
+      length correction:
+
+      `score = Σ IDF(t) · tf · (k1 + 1) / (tf + k1 · (1 − b + b · |d| / avgdl))`
+
+      - **IDF** rewards rare terms. In the lesson 4.5 example, the code "e-17" appeared in two of six
+        documents and got an IDF of 1.03, while "charging", in four, got 0.44: the code is worth more
+        than twice as much per occurrence.
+      - **`k1`** controls saturation: the fifth "charging" adds far less than the first. Near 0, BM25 is
+        binary, present or absent; large values make it almost linear in term frequency. A document
+        repeating "charging" five times still lost to a short one with both terms.
+      - **`b`** controls length normalisation. At 0.75 a long document needs more occurrences for the
+        same score, because long documents mention everything a little; at 0 it is off.
+
+      It needs no training: an inverted index maps each term to the documents that contain it, so a query
+      touches only those documents, well under a millisecond for a few thousand chunks. It beats
+      embeddings on exact tokens (codes, part numbers, rare product names) and on vocabulary the
+      embedding model never saw, and the BEIR benchmark found it a strong zero-shot baseline outside the
+      domains dense models were trained on. It loses on paraphrase and across scripts: on Pravah's 400
+      FAQ questions it reached recall@5 of 0.583 overall and 0.312 on Hindi.
+
+      Two cautions. Scores have no fixed scale, so never threshold them across queries. And libraries
+      differ: Lucene's IDF never goes negative, while `rank-bm25` floors negative IDF, so rankings can
+      differ on the same corpus.
+    why: |
+      Practical rounds like it because it shows whether you understand lexical retrieval or only call a
+      library. Credit for explaining IDF, saturation and length normalisation with what each parameter
+      does at its extremes, and for knowing where BM25 beats dense retrieval and where it fails, with
+      numbers.
+    followups:
+      - q: >-
+          Your BM25 scores differ from Elasticsearch's on the same documents. Bug?
+        a: >-
+          Probably not. Lucene uses `k1` 1.2 and an IDF that never goes negative; `rank-bm25` defaults to
+          `k1` 1.5 and replaces negative IDF with a fraction of the average. Tokenisers differ too, so
+          compare rankings on labelled queries, not raw scores.
+      - q: >-
+          How would you add BM25 to a pgvector stack?
+        a: >-
+          `ts_rank` has no IDF, so PostgreSQL full-text search is not BM25. Use an extension or a
+          separate search engine, or compute BM25 term weights in the service, store them as
+          `sparsevec` with IDF on the query side, and fuse that list with the vector list.
+    evidence: >-
+      Keyword search and hybrid retrieval are in Indian question sets
+      ([Weekday, Nov 2026](https://www.weekday.works/post/gen-ai-interview-questions)) and RAG banks
+      ([Landed, 2026](https://github.com/landedjobs/rag-engineer-interview-questions)); practical rounds
+      sometimes ask you to implement it.
+
+  - id: iq-embeddings-14
+    category: embeddings
+    type: concept
+    difficulty: 2
+    frequency: sometimes
+    modules: [m04]
+    q: >-
+      You are building the lexical index for an assistant whose customers write English, Hindi and
+      Hinglish, with codes such as `E-17`. What goes wrong with an off-the-shelf tokeniser or PostgreSQL
+      full-text search?
+    answer: |
+      Lexical search is only as good as its tokeniser, and the same tokeniser must run on documents and
+      queries. Four traps bit us on Pravah.
+
+      1. **Devanagari gets cut into pieces.** Vowel signs such as `ै` and `ी` are combining marks, and
+         Python's `\w` does not match marks, so a regex tokeniser returns fragments of `बैटरी`. I add the
+         Devanagari block to the character class (stopping before the danda), normalise to NFC, and strip
+         the zero-width characters that PDF extraction leaves behind.
+      2. **Codes split.** PostgreSQL's default parser turns `E-17` into `e` and `-17`, keeps `E17` as one
+         token and splits `E 17` in two, so three spellings of one code index three ways, and a booking
+         ID ends in a negative number. I apply one canonical form for codes on both sides, or keep codes
+         in their own column with a B-tree for exact lookup.
+      3. **Stemming and spelling.** The `hindi` Snowball configuration stems पानी (water) to पान (a
+         betel leaf); the `simple` configuration is often safer for short questions. Hinglish has no
+         standard spelling (`nahi`, `nahin`, `nhi`), so I add character n-grams (`pg_trgm`) or a small
+         variant dictionary, and stop-word lists do not know `hai` or `kya`.
+      4. **Matching and ranking.** `websearch_to_tsquery` joins words with AND, so "E-17 water problem"
+         matches nothing if no document says "problem", and `ts_rank` has no IDF, so a filler word counts
+         as much as the code.
+
+      None of these raises an error; each shows up only as a recall drop on one slice. So I unit-test
+      the tokeniser with real spellings from logs and report lexical recall per language.
+    why: |
+      Indian product teams ask this because their traffic looks like this. Credit for concrete failure
+      mechanisms (combining marks, the parser splitting codes, over-stemming, AND semantics, no IDF), a
+      fix for each, and the habit of testing tokenisers on real spellings and per-language recall.
+    followups:
+      - q: >-
+          Would you stem Hindi?
+        a: >-
+          I would measure both. The `hindi` stemmer merges unrelated words such as पानी and पान, while
+          `simple` keeps words whole; for short support questions whole words often do better, and the
+          multilingual vectors carry most of the Hindi recall anyway.
+      - q: >-
+          How do you catch tokeniser regressions?
+        a: >-
+          Unit tests with real spellings from logs (`E17`, `e 17`, `E-17`, a letter l typed for a one),
+          Devanagari words with vowel signs and zero-width characters, asserting exact token lists, plus
+          per-language lexical recall in the regression suite.
+    evidence: >-
+      Comes up inside Indian multilingual designs, such as the Hindi-and-English assistant in
+      [Weekday, Nov 2026](https://www.weekday.works/post/gen-ai-interview-questions), and as the
+      exact-token gotcha in RAG banks' hybrid-search sections; rarely asked on its own.
+
+  - id: iq-embeddings-15
+    category: embeddings
+    type: concept
+    difficulty: 3
+    frequency: rare
+    modules: [m04]
+    q: >-
+      What is a sparse vector in retrieval, how do BM25 and SPLADE fit that idea, and when would you add
+      learned sparse retrieval?
+    answer: |
+      A sparse vector has one dimension per vocabulary term and non-zero weights only for the terms that
+      matter, so it is stored as (term ID, weight) pairs and searched through an inverted index. BM25 is
+      the classic case: a document's vector holds each term's saturated, length-normalised frequency, the
+      query side supplies IDF, and their dot product is the BM25 score. Qdrant implements exactly this.
+      It keeps {{fact:m04.qdrant.sparse}}, so a client that sends term-frequency weights gets BM25 scores
+      back. pgvector's `sparsevec` type can hold the same weights.
+
+      **SPLADE** learns the weights instead. A transformer assigns weights to vocabulary terms, including
+      expansion terms that never appear in the text, and a regulariser keeps the vector sparse. A
+      water-ingress section can get weight on "rain" or "leak" without using either word, while exact
+      terms such as codes keep their own weight. It narrows the vocabulary gap that makes BM25 miss
+      paraphrases, and it still runs on an inverted index.
+
+      The costs: a transformer pass for every document and every query, a vocabulary tied to the model's
+      tokeniser, another model to version and re-index for, and weaker behaviour in languages it saw
+      little of, which matters for Hindi and Hinglish. So for Pravah the order is the identifier router,
+      BM25 with a shared tokeniser and dense vectors, fused and measured. I would try SPLADE only if a
+      measured slice still misses on vocabulary after that, compared with BM25 on the same labelled
+      questions.
+    why: |
+      A depth follow-up to hybrid search. Credit for explaining BM25 as a sparse dot product, which shows
+      you know what the engines actually store, and for a costed, measured view of SPLADE instead of
+      adopting it because it is newer.
+    followups:
+      - q: >-
+          Do SPLADE vectors need Qdrant's IDF modifier?
+        a: >-
+          No. Their weights are learned and already encode term importance, so IDF on top would count it
+          twice. The modifier is for term-frequency vectors such as BM25.
+      - q: >-
+          Dense, sparse or hybrid for a 50,000-document English legal archive?
+        a: >-
+          Start with BM25 plus dense vectors, fused, and measure: legal text has precise terms that BM25
+          handles and paraphrases that vectors handle. Add a reranker or SPLADE only where labelled slices
+          show misses, since each adds a model to every query.
+    evidence: >-
+      No 2026 source the course reviewed asks it directly; treat it as depth behind the hybrid-search
+      questions that RAG banks do ask
+      ([Landed, 2026](https://github.com/landedjobs/rag-engineer-interview-questions)).
+
+  - id: iq-embeddings-16
+    category: embeddings
+    type: design
+    difficulty: 2
+    frequency: sometimes
+    modules: [m04, m05]
+    q: >-
+      A colleague says embeddings are anonymised, so customer messages can be embedded and stored in a
+      hosted vector database without the usual data controls. Do you agree?
+    answer: |
+      No. An embedding is personal data in derived form. Research on embedding inversion reports
+      {{fact:m04.inversion}}, and even without inversion, a similarity search over the vectors finds the
+      original messages' near neighbours. So I protect a vector store like the text it came from.
+
+      - **Minimise first.** Pravah's retrieval index holds documents, not customer messages. Message
+        embeddings exist only where there is a purpose, such as a cache or analytics, and PII is redacted
+        before embedding.
+      - **Same controls as the source.** Access control in the database (row-level security for
+        customer-owned chunks such as service records), encryption, retention limits, and logs that store
+        chunk IDs rather than text.
+      - **Erasure must reach every copy.** A deletion request under the DPDP Act or GDPR has to remove
+        the message, its chunks, its vectors in every index version (including a shadow index during a
+        migration), cache entries, and copies in logs and evaluation sets. That only works if every
+        vector carries its source ID.
+      - **Hosted means a processor.** Sending text or vectors to a hosted service is processing by a
+        third party: check the data-processing terms, region and retention. For customer text Pravah
+        embeds locally, which keeps it in-house and costs nothing per token.
+
+      Hosting can still be the right call; it simply gets the same review as hosting the text itself.
+    why: |
+      Privacy comes up inside RAG designs, often in European loops and increasingly in Indian ones under
+      the DPDP Act. Credit for knowing that inversion is real, for minimising before adding controls, and
+      for the erasure path across indexes, caches, migrations and logs, which most candidates forget.
+    followups:
+      - q: >-
+          How do you make erasure practical across index versions?
+        a: >-
+          Store the source document or customer ID with every vector and cache entry, delete by that ID
+          in every live and shadow index in one job, and verify that a search by the ID returns nothing;
+          backups follow their own documented retention.
+      - q: >-
+          Is the vector of a manual section personal data?
+        a: >-
+          Usually not, because its source is not personal. The risk sits with vectors of customer messages,
+          service records and anything else whose source is, so classify by source and keep the two in
+          separate tables or collections with separate controls.
+    evidence: >-
+      GDPR erasure across a RAG index, logs and a fine-tuned model is one of the core questions in
+      European loops
+      ([AI Engineering Insider, Nov 2026](https://aiengineeringinsider.substack.com/p/ai-engineering-interviews-in-europe));
+      PII handling and the DPDP Act come up in Indian sets
+      ([Weekday, Nov 2026](https://www.weekday.works/post/gen-ai-interview-questions)). India label shown;
+      expect it more often in Europe.
