@@ -4,6 +4,9 @@
 //   node tools/build.mjs --dev      build even with content errors (printed as warnings); COURSE.meta.dev = true
 //   node tools/build.mjs --minify   minify scripts with terser (dev dependency) if it is installed
 //   node tools/build.mjs --out <file>
+//   node tools/build.mjs --root <dir>  take the content (src/content, examples/, labs/, generated/, research/) from another
+//                                      project root, for example tests/fixtures/content; the app, styles and shared
+//                                      scripts still come from this repository. Needs --out (the course file is kept).
 import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
@@ -16,6 +19,18 @@ const dev = args.includes('--dev');
 const minify = args.includes('--minify');
 const outIdx = args.indexOf('--out');
 const OUT = path.resolve(ROOT, outIdx >= 0 ? args[outIdx + 1] : 'system-design-course.html');
+const rootArg = args.find((a) => a.startsWith('--root='));
+const rootIdx = args.indexOf('--root');
+// Relative to the working directory, as --root is in validate.mjs, run-examples.mjs and gen-lab-docs.mjs.
+const CONTENT_ROOT = rootArg ? path.resolve(rootArg.slice(7)) : rootIdx >= 0 ? path.resolve(args[rootIdx + 1] || '.') : ROOT;
+if (!fs.existsSync(path.join(CONTENT_ROOT, 'src', 'content'))) {
+  console.error(`--root ${path.relative(process.cwd(), CONTENT_ROOT) || '.'} has no src/content folder`);
+  process.exit(2);
+}
+if (CONTENT_ROOT !== ROOT && outIdx < 0) {
+  console.error('--root needs --out <file>, so that system-design-course.html is not replaced by another course');
+  process.exit(2);
+}
 const t0 = Date.now();
 
 function walk(dir, ext) {
@@ -32,7 +47,7 @@ function walk(dir, ext) {
   return out;
 }
 
-const loaded = loadContent({ dev });
+const loaded = loadContent({ dev, root: CONTENT_ROOT });
 const { course, issues } = loaded;
 
 // Validation (tools/validate.mjs exports validate(loaded, { dev }) → issues; it does not modify `loaded`)
@@ -117,7 +132,7 @@ let html = template
 fs.writeFileSync(OUT, html);
 const kb = (n) => `${(n / 1024).toFixed(0)} KB`;
 const total = Buffer.byteLength(html);
-console.log(`Wrote ${path.relative(ROOT, OUT)}: ${(total / 1024 / 1024).toFixed(2)} MB ` +
+console.log(`Wrote ${path.relative(ROOT, OUT)}${CONTENT_ROOT !== ROOT ? ` (content from ${path.relative(ROOT, CONTENT_ROOT) || '.'})` : ''}: ${(total / 1024 / 1024).toFixed(2)} MB ` +
   `(scripts ${kb(Buffer.byteLength(script))} from ${jsFiles.length} files, styles ${kb(Buffer.byteLength(styles))}, ` +
   `data ${kb(dataBytes)} from ${kb(Buffer.byteLength(json))} JSON) in ${Date.now() - t0} ms` +
   (errors.length ? ` with ${errors.length} validation error(s)` : ''));
