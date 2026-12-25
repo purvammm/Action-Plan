@@ -1,0 +1,394 @@
+id: m06
+num: 6
+title: Advanced retrieval and RAG evaluation
+phase: 2
+tagline: Adds the techniques that move a demo to production quality, and the measurements that prove it.
+story: |
+  Pravah Mitra's first fortnight in the app goes well, until a service adviser at Hadapsar forwards a customer's
+  screenshot. A nightly re-index had failed to load warranty v2, the validity dates were computed from the documents
+  that did load, and the superseded 2025 policy became "current": the assistant told customers, with verified
+  quotes, that faults must be reported within 15 days. Nothing in the answers looked wrong and faithfulness stayed at
+  1.00. This module adds the retrieval techniques and the generation metrics and monitors that would have caught it,
+  and closes with the Phase 2 checkpoint, in which you fix a planted version of the same failure.
+intro: |
+  M5 built Pravah Mitra v0: structure-aware chunks, filters in the database, grounded prompts with checked
+  citations, and recall@5 of 0.879 on 70 answerable questions. Its error analysis left a list: follow-ups, multi-hop
+  questions, table rows, Hindi wording and the stale-source risk. This module works through that list and, more
+  importantly, through the measurements that decide whether each fix stays.
+
+  You fuse BM25 and vectors and measure whether a cross-encoder or an LLM reranker earns its latency (6.1). You
+  condense follow-ups, translate for the lexical leg, decompose multi-part questions and try HyDE, checking every
+  rewrite for invented facts (6.2). You implement faithfulness, answer relevance, context precision and recall and
+  reference-based correctness in a few lines each, and run them on a replay of the superseded-warranty incident
+  (6.3). You meet the shapes flat RAG cannot answer: text-to-SQL under a read-only role, retrieval as a tool, and
+  GraphRAG with its indexing bill (6.4). And you run the system like a service: caches with complete keys, validated
+  refreshes, dual-index migrations, cost per query and monitors that need no labels (6.5).
+
+  Every number comes from a real run on a laptop-class CPU with {{model:local.embed}}, {{model:hf.rerank}},
+  {{model:local.small}} and PostgreSQL. Several of them contradict common advice, which is the point: on this corpus
+  equal-weight RRF and the cross-encoder both lowered recall, and only measurement shows that. Lab 6, "Pravah Mitra
+  v1", assembles the improvements and their before-and-after report.
+objectives:
+  - Combine BM25 and vector retrieval with reciprocal rank fusion or weighted fusion, and decide from measured headroom, recall and p95 latency whether a cross-encoder or LLM reranker pays.
+  - Transform queries only where a trigger says they help (condensing follow-ups, translating Hindi and Hinglish for the lexical leg, decomposing multi-part questions, HyDE) and check every rewrite for added or dropped entities.
+  - Implement and interpret faithfulness, answer relevance, context precision and recall, reference-based correctness and key-fact checks with a pinned LLM judge, a human review rubric and slices, knowing where each is blind.
+  - Choose text-to-SQL with a read-only role, agentic retrieval or GraphRAG for the question shapes that flat RAG cannot answer, and estimate their cost and risk.
+  - Run RAG in production with safe cache keys, validated index refreshes, dual-index embedding migrations, cost per query and label-free monitors such as the stale-source rate.
+  - Debug a wrong answer stage by stage and fix a planted RAG failure with before-and-after metrics.
+summary: |
+  | Decision | What Pravah Mitra v1 does | Evidence from this module |
+  |---|---|---|
+  | Fusion | 0.7 × vectors + 0.3 × BM25 after min-max, identifier router in front | recall@5 0.907 against 0.879 for vectors and 0.850 for equal-weight RRF; the weight held on held-out halves (0.914, 0.900) |
+  | Reranking | behind a flag, re-tested in the lab | headroom only 5 points (0.957 within the top 20); the cross-encoder lowered recall@5 to 0.864 at 3.2 s p50 on CPU; an LLM reranker took 30 to 49 s per question |
+  | Follow-ups | condense when history exists | must-cite found for 4 of 5 follow-ups instead of 2, at 3 to 4 s per rewrite on CPU |
+  | Hindi and Hinglish | detect in code; English to BM25, both queries to vectors | detection 80 of 80; a prompt that listed model names added "Swift Pro" to 3 of 12 translations |
+  | Multi-hop | slots per sub-question; iterative retrieval for sequential questions | RRF over sub-queries lowered recall (0.67 against 0.78); the agent loop invented a price that an amount check caught |
+  | Generation metrics | faithfulness, correctness, context recall and precision, key facts, by slice | in the incident replay faithfulness stayed 1.00 while correctness and context recall exposed v1; a same-model judge approved a contradicted claim |
+  | Table questions | text-to-SQL on a view, read-only role | execution accuracy 1 of 6 with a vague prompt, 4 of 6 with the item codes listed; every write was refused by the grant |
+  | Caches | embedding and retrieval caches with versioned keys; no similarity-only answer cache | at 0.80 an answer cache served 92 wrong answers while serving 6 of 11 paraphrases, and preferred the stale v1 entry |
+  | Monitors | stale-source rate, canaries, refresh validation | on the incident index the stale-source rate rose from 0% to 17.5% and canary recall fell from 0.83 to 0.08; similarity monitors did not move |
+
+  Rules you can defend in an interview:
+
+  - Measure every retrieval change on labelled questions with an interval, and read the questions that got worse.
+  - A reranker can only reorder what the first stage found: check headroom and p95 before paying for it.
+  - Rewrites are generated text on the critical path: trigger them, check entities, keep the customer's words for
+    generation.
+  - Retrieval metrics check the context; generation metrics check the answer; high faithfulness with low correctness
+    means the context was wrong.
+  - For model-written SQL, the role's privileges are the boundary, never the prompt.
+  - Cache only with complete keys, refresh like a deployment, migrate beside the old index, and monitor staleness
+    without waiting for labels.
+cheatsheets:
+  - id: cs-rag-debugging
+    title: RAG debugging checklist
+    body: |
+      **0. Reproduce from the trace, not from memory.** Log per request: question and history, session role and
+      filters, every rewrite, retrieved IDs with scores per stage (BM25, vectors, fused, reranked), index and prompt
+      versions, model and parameters, raw output, citation checks.
+
+      **1. Walk the stages in order; stop at the first one that fails**
+
+      | Stage | Check | Typical cause | Fix |
+      |---|---|---|---|
+      | Index | expected documents loaded; no document with `superseded_by` is current; chunk counts | failed or partial refresh; validity computed from what loaded | refresh validation; validity from the manifest; stale-source monitor |
+      | Filters | session role, customer ID, effective date applied in SQL | filter lost in a migration; filter read from the question | filters from the session, enforced in the database (5.4) |
+      | Query | the text actually searched (rewrite, translation, condensed follow-up) | follow-up without history; rewrite added or dropped an entity | trigger rewrites; entity check; log original and rewrite |
+      | Candidates | must-cite section within the top 20 to 50 | vocabulary mismatch; codes; long tables diluting rows | hybrid search; identifier router; smaller row groups; SQL for tables |
+      | Ranking | rank of the must-cite section in the top k | fusion weight; reranker preferences; truncation at `max_length` | tune fusion on held-out questions; measure the reranker; check chunk lengths |
+      | Assembly | chunks complete, headers with table rows, token budget not cutting | budget truncation; table split from its header | structure-aware chunks; whole chunks to the model |
+      | Generation | quotes verify; each claim follows from its quote; numbers | right context, wrong claim (RQ-015); arithmetic in the model | faithfulness and correctness checks; arithmetic in code or SQL |
+      | Decline | unanswerable questions declined, answerable ones answered | weak decline rule; thresholds on scores | status decided in code (5.5); measure decline and false-refusal rates |
+
+      **2. Read the metrics together**
+
+      | Pattern | Most likely | Look at |
+      |---|---|---|
+      | recall@k low | retrieval or index | candidates, filters, query text |
+      | recall fine, correctness low, faithfulness low | generation | claims against quotes, prompt version |
+      | faithfulness high, correctness low, context recall low | **stale or wrong context** | index version, `superseded_by`, validity dates |
+      | answer relevance low, correctness fine | style (padding, evasive answers) | prompt; usually low priority |
+      | one slice fails, average fine | language, document type, trap slice | slice sizes, intervals, examples |
+
+      **3. Metric map**
+
+      | Retrieval (against labels) | Generation (against context or reference) |
+      |---|---|
+      | hit rate, recall@k, precision@k, MRR, nDCG | faithfulness, answer relevance, correctness, key facts |
+      | ID-based context recall | LLM context recall and precision (with the reference) |
+      | candidate recall@50 (reranker headroom) | citation validity, decline and false-refusal rates |
+
+      **4. Measured on Pravah (M6)**
+
+      | Change | Result |
+      |---|---|
+      | RRF k = 60 / weighted 0.7 | recall@5 0.850 / 0.907 (vectors 0.879) |
+      | cross-encoder, top 20, CPU bf16 | recall@5 0.864; p50 3.2 s, p95 7.9 s |
+      | condense follow-ups | 2 → 4 of 5 must-cite found |
+      | 256 instead of 768 dimensions | recall@5 −0.007; a sixth of the memory (halfvec) |
+      | half the chunks from another model | recall@5 0.879 → 0.536, no error |
+      | incident index | stale-source rate 0% → 17.5%; canary recall 0.83 → 0.08 |
+
+      **5. Before you close the ticket**
+
+      - Add the failing question to the labelled set and the canaries.
+      - Re-run the labelled set; compare with a paired bootstrap; check every slice, not only the target.
+      - Correct the answers customers received; purge caches keyed on the bad index version.
+      - Add the monitor or validation that would have caught it earlier, and record the decision.
+refs:
+  - title: "Es et al., Ragas: Automated Evaluation of Retrieval Augmented Generation"
+    url: https://arxiv.org/abs/2309.15217
+  - title: Qdrant documentation, Hybrid and multi-stage queries
+    url: https://qdrant.tech/documentation/concepts/hybrid-queries/
+  - title: "Gao et al., Precise Zero-Shot Dense Retrieval without Relevance Labels (HyDE)"
+    url: https://arxiv.org/abs/2212.10496
+  - title: "Edge et al., From Local to Global: A Graph RAG Approach to Query-Focused Summarization"
+    url: https://arxiv.org/abs/2404.16130
+quiz:
+  - id: m06-q01
+    type: single
+    q: On Pravah's 70 labelled questions, equal-weight RRF of BM25 and vectors gave recall@5 of 0.850, below vectors alone (0.879). What is the most likely reason?
+    options:
+      - text: BM25 is much weaker on this set, and RRF gives its misses the same vote as the vectors' hits
+        why: Correct. Comparison questions fell from 1.00 to 0.70; weighted fusion that trusted vectors more reached 0.907.
+      - text: RRF needs the scores to be calibrated first
+        why: RRF uses only ranks, which is its main attraction; calibration is a problem of weighted fusion.
+      - text: k = 60 is a bug; RRF should always use k = 1
+        why: k shifts the balance between top ranks and agreement; k = 10 recovered 0.879 here but did not beat vectors.
+      - text: Hybrid search never helps on small corpora
+        why: Weighted hybrid fusion did help, by recovering two questions through distinctive words.
+    answer: 0
+  - id: m06-q02
+    type: multi
+    q: Which measurements should you have before deciding that a reranker pays? (Choose all that apply.)
+    options:
+      - text: The headroom, recall within the candidate list minus recall at the k you send
+        why: Correct. It is the most any reranker can add.
+      - text: The change in recall@k and nDCG@k on your labelled questions, with an interval
+        why: Correct. The reranker is a model change and is judged on your data.
+      - text: p95 latency per question on the serving hardware under load
+        why: Correct. On Pravah's CPU it was 7.9 s at depth 20.
+      - text: The reranker's rank on a public leaderboard
+        why: A benchmark rank says nothing about your corpus, labels or latency.
+    answer: [0, 1, 2]
+  - id: m06-q03
+    type: single
+    q: Pravah's cross-encoder lowered recall@5 from 0.907 to 0.864 at 3.2 s p50 on CPU, mostly by preferring summary sections over the authoritative clauses the labels require. What is the most defensible decision for v1?
+    options:
+      - text: Ship weighted hybrid fusion, keep the reranker behind a flag, and re-test it on the full set and on a GPU or hosted endpoint
+        why: Correct. The measurements do not support it today; the flag keeps the option open as the corpus grows.
+      - text: Ship the reranker, because cross-encoders are more accurate than embeddings
+        why: In principle yes; on these questions and labels it measured worse and slower.
+      - text: Relabel the questions so that summary sections count as must-cite
+        why: Labels should encode what the answer must cite; changing them to fit a model hides the disagreement.
+      - text: Raise the reranker's depth to 50 candidates
+        why: Headroom was five points at 20 candidates, and latency would rise by about two and a half times.
+    answer: 0
+  - id: m06-q04
+    type: match
+    q: Match each query transformation to the problem it targets.
+    pairs:
+      - {left: Condensing with the history, right: "\"How do I report it?\" after an E-17 message"}
+      - {left: English translation for BM25, right: A Hindi question about an English price table}
+      - {left: Decomposition with slots per sub-question, right: "Compare the tyre pressures of the Swift and the Swift Pro"}
+      - {left: Iterative retrieval (agentic RAG), right: A second hop that only the first result can name}
+      - {left: Text-to-SQL, right: "How much more is a rear tyre for the Swift Pro than for the Swift?"}
+    why: Each fix has a trigger and a target slice; applying one everywhere adds latency and new failure modes.
+  - id: m06-q05
+    type: single
+    q: A decomposed question's sub-queries were merged with RRF, and recall fell from 0.78 to 0.67. Why?
+    options:
+      - text: RRF rewards chunks that rank well for several queries, but each hop's best chunk matches only its own sub-question
+        why: Correct. Agreement is the wrong signal; reserve result slots per sub-question.
+      - text: The sub-questions were too short
+        why: Length was not the issue; the merge discarded each hop's winner.
+      - text: RRF cannot merge more than two lists
+        why: RRF merges any number of lists.
+      - text: The embedding model cannot handle sub-questions
+        why: Each sub-question retrieved its own section well; the merge lost them.
+    answer: 0
+  - id: m06-q06
+    type: multi
+    q: Which of these evaluate generation rather than retrieval? (Choose all that apply.)
+    options:
+      - text: Faithfulness
+        why: Correct. It checks the answer's claims against the retrieved context.
+      - text: Correctness against a reference answer
+        why: Correct. It checks the answer's facts against an expert's answer.
+      - text: Answer relevance
+        why: Correct. It checks whether the answer addresses the question.
+      - text: nDCG@5
+        why: A ranking metric over retrieved sections.
+      - text: recall@5 against labelled sections
+        why: It says whether the right sections reached the prompt, not whether the answer is right.
+    answer: [0, 1, 2]
+  - id: m06-q07
+    type: single
+    q: In the incident replay, RQ-013 ("how soon must I report a fault?") scored faithfulness 1.00, correctness "incorrect" and context recall 0.50, citing warranty-v1. What should you investigate first?
+    options:
+      - text: The index and its versions, because the model faithfully answered from a superseded document
+        why: Correct. High faithfulness with low correctness and context recall points at the context.
+      - text: The generator's temperature
+        why: The model did what it was told with the context it was given.
+      - text: The judge, because faithfulness and correctness cannot disagree
+        why: They measure different things and disagree exactly in this situation.
+      - text: The answer-relevance metric
+        why: Relevance does not explain a wrong reporting window.
+    answer: 0
+  - id: m06-q08
+    type: single
+    q: The same local model generated "front brake pads for the Swift Pro are not listed" and, as faithfulness judge, marked that claim as supported by a chunk that lists them. What does this show?
+    options:
+      - text: LLM judges make errors, including on their own model's output, so they need calibration against people and deterministic checks beside them
+        why: Correct. The correctness judge and the key-fact check caught what the faithfulness judge missed.
+      - text: Faithfulness is a useless metric
+        why: It is useful and fallible; it needs calibration and companions.
+      - text: The chunk was not retrieved
+        why: It was retrieved and cited; the claim contradicts it.
+      - text: Temperature 0 makes judges unreliable
+        why: Temperature 0 makes them repeatable; it does not make them right.
+    answer: 0
+  - id: m06-q09
+    type: order
+    q: Put the steps of a safe index refresh in order.
+    items:
+      - Diff the sources against the manifest by content hash
+      - Embed and write the changed chunks with versions and validity dates
+      - Validate document counts, supersession, chunk counts and canary recall
+      - Switch the alias to the new index version atomically
+      - Purge caches keyed on the old index version
+      - Keep the previous version available for rollback
+    why: The launch-week incident skipped the validation step; nothing after a broken build can fix it.
+  - id: m06-q10
+    type: single
+    q: For a text-to-SQL path over the price list, which layer is the real security control?
+    options:
+      - text: A role that can only SELECT from one view
+        why: Correct. Whatever SQL the model writes, the database refuses everything else.
+      - text: "`default_transaction_read_only = on` for the session"
+        why: The session can switch it off with one SET statement, as the worked example showed.
+      - text: A rule in the prompt that says "only SELECT"
+        why: The model obeyed an injected instruction and wrote an UPDATE.
+      - text: A regular expression that rejects UPDATE and DELETE
+        why: Useful for error messages, but parsers can be fooled; it is not the boundary.
+    answer: 0
+  - id: m06-q11
+    type: short
+    q: What is text-to-SQL quality called when you run the gold query and the generated query and compare their results?
+    accept: [execution accuracy, execution-based accuracy, execution match]
+    why: Execution accuracy accepts every formulation that returns the right result.
+  - id: m06-q12
+    type: short
+    q: Name the label-free production monitor that rose from 0% to 17.5% on the incident index because retrieved chunks came from a document marked as superseded.
+    accept: [stale-source rate, stale source rate, superseded-source rate, superseded source rate, stale citation rate, stale-citation rate]
+    why: The stale-source rate needs no labels, only the documents' own supersession metadata, and should be zero.
+  - id: m06-q13
+    type: multi
+    q: Which make a semantic answer cache for Pravah Mitra safer? (Choose all that apply.)
+    options:
+      - text: Partitioning by scooter model and dashboard code, with similarity only within a partition
+        why: Correct. "Swift" and "Swift Pro" questions were 96% similar and have different answers.
+      - text: Storing source documents and versions with each entry and purging on change
+        why: Correct. The stale v1 entry otherwise outranked the current one.
+      - text: Never caching personal answers, or keying them by customer ID and scope
+        why: Correct. At a 0.80 threshold an unscoped cache served Kavya's booking ID to Arjun.
+      - text: A time-to-live of 24 hours instead of purging
+        why: A policy can change an hour after an entry is written.
+    answer: [0, 1, 2]
+  - id: m06-q14
+    type: single
+    q: When does a GraphRAG index most clearly repay its indexing cost?
+    options:
+      - text: Global or relational questions over a large, entity-rich corpus, such as themes across thousands of incident reports
+        why: Correct. No top-k set of passages answers those, and the corpus is too large to read per question.
+      - text: FAQ-style questions over 17 support documents
+        why: Flat RAG, entity links and text-to-SQL cover these for a fraction of the cost.
+      - text: Any corpus with multi-hop questions
+        why: Many multi-hop questions are served by decomposition, iterative retrieval or deterministic entity links.
+      - text: Whenever the vector index exceeds one million chunks
+        why: Size alone is not the criterion; the question shape is.
+    answer: 0
+  - id: m06-q15
+    type: match
+    q: Match each metric to what it compares.
+    pairs:
+      - {left: Faithfulness, right: The answer's claims against the retrieved context}
+      - {left: Context recall, right: The reference answer's claims against the retrieved context}
+      - {left: Correctness, right: The answer against the reference answer}
+      - {left: Answer relevance, right: Questions written back from the answer against the real question}
+      - {left: Citation validity, right: Each quote against the chunk it cites}
+    why: Knowing what each metric compares tells you what it cannot see; read them together.
+checkpoint:
+  id: m06-checkpoint
+  title: Phase 2 checkpoint - Retrieval and RAG
+  minutes: 60
+  test_minutes: 15
+  practical:
+    title: Fix a planted RAG failure with before-and-after metrics
+    minutes: 45
+    lab_dir: labs/m06-checkpoint
+    brief: |
+      Monday morning at Pravah's support operations desk. Over the weekend a colleague "simplified" the Pravah Mitra
+      ingestion job: chunking switched to fixed-size windows to speed up re-indexing, and an archive folder was
+      merged back into the source list. Since then the Hadapsar and Kondapur advisers have flagged two kinds of wrong
+      answers: price questions that quote the wrong column or say an item is "not listed", and warranty answers that
+      follow the 2025 policy. The checkpoint starter in `labs/m06-checkpoint/` reproduces that index.
+
+      What you have:
+
+      - The Pravah corpus in `labs/data/pravah/docs/`, including `warranty-v1` (front-matter `superseded_by:
+        warranty-v2`) and the 58-row price table in `price-list-2026#price-table`.
+      - The 80 labelled questions in `labs/data/pravah/rag-questions.jsonl`, with the slices `price-table` (6) and
+        `superseded-trap` (6) and reference answers.
+      - Your Pravah Mitra code from Labs 5 and 6: structure-aware chunking, hybrid retrieval, the grounded prompt with
+        checked citations, and the retrieval and generation metrics from this module.
+
+      Work with local models through Ollama. Change one thing at a time and keep every run's numbers. Keep a timer:
+      about 10 minutes to measure and diagnose, 20 to fix both failures, 15 to re-measure and write the note.
+    tasks:
+      - Run the labelled set against the planted index and record recall@5 overall and for the `price-table` and `superseded-trap` slices, plus faithfulness, correctness and the stale-source rate for those twelve questions.
+      - Diagnose from evidence, not guesses. For each failing question, list the retrieved chunk IDs and read the chunks, then show where the price table loses its header and which warranty-v1 chunks are treated as current.
+      - Fix the chunker so that sections stay whole and long tables are split by rows with the header repeated in every piece, and re-embed.
+      - Fix the index so that validity comes from the manifest and front-matter, superseded documents never enter the customer index, and the build fails if a superseded document would be current or an expected document is missing.
+      - Re-run the same questions with the same k and models, and report before and after per slice with sample sizes and a paired bootstrap interval for the overall recall@5 difference; check that no other slice got worse.
+      - Add the stale-source monitor and the twelve trap questions as canaries, and write a five-sentence incident note with the root causes, the evidence, the fix and the prevention.
+    success:
+      - A before-and-after table covers overall recall@5 and the two trap slices, on the same questions, k and models, with N for every number.
+      - After the fix, every price-table piece carries its header and the price questions retrieve it, and no answer to a superseded-trap question cites warranty-v1.
+      - Correctness on the superseded-trap slice improves, and faithfulness is reported beside it rather than as proof of the fix.
+      - The index build has a test that fails when a document with `superseded_by` would be current or an expected document is missing.
+      - Overall recall@5 does not fall outside its interval, and the stale-source rate is 0 on the final run.
+      - The incident note names both root causes with chunk IDs as evidence and one prevention for each.
+    model_answer: |
+      **1. Measure first.** Run the labelled set and keep the output. Expect the trap slices to fail far more than the
+      average shows. In this module's replay of the same failure, canary recall on the six superseded traps was 0.08
+      against 0.83 on a healthy index, the stale-source rate was 17.5% of all questions, and faithfulness stayed at
+      1.00 throughout (6.3, 6.5). In M5's bake-off, fixed windows kept the header with a price row for 0 of 6 table
+      questions. Your planted index will give its own numbers; what matters is that both slices are clearly worse than
+      the overall figure.
+
+      **2. Diagnose.** For each price question, list the retrieved chunks and read them: a fixed window that starts
+      mid-table has rows like `| TYR-02 | ... | 1,650 | 2,050 | 250 |` with no column names, so the model cannot tell
+      the Swift column from the Swift Pro column or from labour. For RQ-013, the retrieved IDs include
+      `warranty-v1#claims`, and the index's validity table shows v1 as current because v2's chunks are missing or v1's
+      `valid_to` was never set. Write down both causes with the chunk IDs.
+
+      **3. Fix the chunker** (5.3): one chunk per section; a section with a long table is split into groups of rows
+      with the header and separator repeated:
+
+      ```python
+      def split_table(section_text, rows_per_piece=20):
+          lines = section_text.strip().splitlines()
+          start = next(i for i, ln in enumerate(lines) if ln.startswith("|"))
+          head, rows = lines[start:start + 2], lines[start + 2:]
+          intro = lines[:start]
+          return ["\n".join(intro + head + rows[:rows_per_piece])] + \
+                 ["\n".join(head + rows[i:i + rows_per_piece]) for i in range(rows_per_piece, len(rows), rows_per_piece)]
+      ```
+
+      **4. Fix the index and make the failure impossible to ship.** Compute validity from every document's
+      front-matter, not from what happened to load, and validate before publishing:
+
+      ```python
+      def validate(index_docs, manifest):
+          missing = set(manifest) - {d["doc_id"] for d in index_docs}
+          stale = [d["doc_id"] for d in index_docs if d["superseded_by"] != "null" and d["current"]]
+          assert not missing, f"expected documents missing: {sorted(missing)}"
+          assert not stale, f"superseded documents marked current: {stale}"
+      ```
+
+      Customer queries also keep the effective-date filter from 5.4, so a broken build is caught twice.
+
+      **5. Re-measure** on the same 80 questions with the same k and models. Report recall@5 overall and per slice with
+      N (6 per trap slice: one question is 17 points), the paired bootstrap interval for the overall difference, and
+      correctness and faithfulness for the twelve trap questions. Expect the trap slices to return to healthy levels
+      while the other slices stay within noise; if any slice drops, read its questions before accepting the fix.
+
+      **6. Prevent and record.** Add the stale-source monitor (any answer that retrieved a chunk from a document with
+      `superseded_by` set), the twelve trap questions as hourly canaries, and the build validation as a test. A good
+      note: "On Saturday the ingestion job switched to fixed-size windows and re-added the archive. Price rows lost
+      their table header (RQ-015 retrieved a window without column names) and warranty v1 became current (RQ-013 cited
+      warranty-v1#claims). We restored structure-aware chunking with repeated headers and made the build fail when a
+      superseded document is current or an expected document is missing. Trap-slice correctness returned to its
+      previous level and the stale-source rate is 0. The trap questions now run hourly as canaries, and the job's
+      chunker and source list are versioned with the index."

@@ -1,0 +1,189 @@
+# Module 6 facts (owner: M6 module writer). Checked on 25 December 2026.
+# status: verified = official page; sandbox = run in the build sandbox (Ollama 0.40.25 with qwen3.5 and
+# embeddinggemma, sentence-transformers 6.3.0 on torch 2.16 CPU, PostgreSQL 17.12 with pgvector 1.0.0,
+# rank-bm25 0.2.2, Python 3.13.13, an 8-core Xeon shared with other jobs).
+# Values are read inline through {{fact:key}}: no trailing full stop, no model IDs, no retired names.
+# Central and earlier-module facts used as they are: ver.ragas, ver.sentence_transformers, ver.qdrant,
+# pgvector.defaults, m04.rank_bm25, m04.beir, m04.qdrant.named_vectors, m04.qdrant.add_vector,
+# m04.embeddinggemma.prompts, m04.ollama.truncation, m05.contextual_retrieval, ollama.structured, fx.usd_inr.
+
+# ------------------------------------------------------------------ Hybrid search and fusion (6.1)
+- key: m06.rrf.elastic
+  value: >-
+    a score of Σ 1 / (k + rank) over the result lists, with every child retriever weighted equally, the ranking
+    constant `rank_constant` defaulting to 60 and `rank_window_size` setting how many results each list contributes
+  source: https://www.elastic.co/docs/reference/elasticsearch/rest-apis/reciprocal-rank-fusion
+  checked: "2026-12-25"
+  status: verified
+  note: >-
+    Elasticsearch's RRF retriever page, which links the original paper (Cormack, Clarke and Büttcher, SIGIR 2009). The
+    page claims that RRF needs no tuning; the worked example in 6.1 measures where that holds.
+
+- key: m06.rrf.qdrant
+  value: >-
+    a Query API in which `prefetch` runs each sub-search and `rrf` or `dbsf` fuses them, with zero-based ranks, a
+    default constant k of 2 (settable since 1.16) and optional per-list weights
+  source: https://qdrant.tech/documentation/concepts/hybrid-queries/
+  checked: "2026-12-25"
+  status: verified
+  note: >-
+    DBSF (distribution-based score fusion) normalises each list's scores before adding them. Qdrant's default
+    constant differs from Elasticsearch's 60, so the same "RRF" can rank differently across engines.
+
+- key: m06.pgvector.hybrid
+  value: >-
+    hybrid search by running PostgreSQL full-text search beside the vector query and combining the two result
+    lists with reciprocal rank fusion or a cross-encoder
+  source: https://github.com/pgvector/pgvector
+  checked: "2026-12-25"
+  status: verified
+  note: README section "Hybrid Search"; pgvector itself does no fusion, so the SQL or the application does it.
+
+# ------------------------------------------------------------------ Rerankers (6.1)
+- key: m06.bge_reranker
+  value: >-
+    a multilingual cross-encoder built on BGE-M3 that reads the question and the passage together and returns one
+    relevance score, which a sigmoid maps to 0 to 1; its card shows inputs truncated at 512 tokens and offers fp16
+    "with a slight performance degradation"
+  source: https://huggingface.co/BAAI/bge-reranker-v2-m3
+  checked: "2026-12-25"
+  status: verified
+  note: >-
+    The matrix entry hf.rerank lists 568M parameters and Apache 2.0. The card's own model list recommends larger
+    LLM-based rerankers from the same family when quality matters more than speed.
+
+- key: m06.st.crossencoder
+  value: >-
+    `CrossEncoder(model, max_length=...)` with `predict(pairs, batch_size=32)` for scores and `rank(query,
+    documents, top_k)` for a sorted list, a sigmoid applied by default for single-score models, inputs longer
+    than `max_length` truncated, and `torch`, `onnx` or `openvino` back ends
+  source: https://sbert.net/docs/package_reference/cross_encoder/cross_encoder.html
+  checked: "2026-12-25"
+  status: verified
+  note: >-
+    sentence-transformers 6.3.0 in the course venv. Passing model_kwargs={"dtype": torch.bfloat16} loads the weights
+    in bf16.
+
+- key: m06.cohere.rerank_unit
+  value: >-
+    billing per search unit, one query with up to 100 documents, where any document longer than 500 tokens
+    (including the query) is split into chunks that each count as a document
+  source: https://cohere.com/pricing
+  checked: "2026-12-25"
+  status: verified
+  note: FAQ "How is a search defined for Rerank pricing?" on Cohere's pricing page. The per-search price is not recorded here.
+
+# ------------------------------------------------------------------ Query transformation (6.2)
+- key: m06.hyde
+  value: >-
+    a hypothetical answer document written by an instruction-following model, which "may contain false details",
+    is embedded instead of the question, on the argument that the encoder's dense bottleneck filters out the
+    wrong details and lands near real documents
+  source: https://arxiv.org/abs/2212.10496
+  checked: "2026-12-25"
+  status: verified
+  note: Gao, Ma, Lin and Callan, "Precise Zero-Shot Dense Retrieval without Relevance Labels" (HyDE), December 2022 (abstract).
+
+# ------------------------------------------------------------------ Evaluating generation (6.3)
+- key: m06.ragas.faithfulness
+  value: >-
+    the share of the response's claims that can be inferred from the retrieved context, found by splitting the
+    response into statements and checking each one against the context with an LLM
+  source: https://docs.ragas.io/en/stable/concepts/metrics/available_metrics/faithfulness/
+  checked: "2026-12-25"
+  status: verified
+  note: >-
+    Page updated 13 November 2026. Ragas also offers a variant that checks claims with Vectara's HHEM-2.1-Open
+    classifier instead of an LLM. The collections API (`ragas.metrics.collections`) replaces the legacy API, which
+    the docs say will be removed in version 1.0.
+
+- key: m06.ragas.answer_relevancy
+  value: >-
+    the mean cosine similarity between the user's question and (by default three) questions that an LLM writes
+    back from the response, so that incomplete or padded answers score lower; it does not judge factual accuracy
+  source: https://docs.ragas.io/en/stable/concepts/metrics/available_metrics/answer_relevance/
+  checked: "2026-12-25"
+  status: verified
+  note: The page is titled "Response Relevancy"; the number of generated questions is the `strictness` parameter.
+
+- key: m06.ragas.context_precision
+  value: >-
+    the mean of precision@k over the ranks k that hold a relevant chunk, where an LLM decides whether each
+    retrieved chunk is useful for reaching the reference answer (or, without a reference, the response)
+  source: https://docs.ragas.io/en/stable/concepts/metrics/available_metrics/context_precision/
+  checked: "2026-12-25"
+  status: verified
+  note: Non-LLM variants compare chunks with reference contexts by string distance or by ID.
+
+- key: m06.ragas.context_recall
+  value: >-
+    the share of the reference answer's claims that an LLM can attribute to the retrieved context, used as a
+    proxy for labelled reference contexts
+  source: https://docs.ragas.io/en/stable/concepts/metrics/available_metrics/context_recall/
+  checked: "2026-12-25"
+  status: verified
+  note: An ID-based variant computes ordinary recall from retrieved and reference context IDs, as M5's labels do.
+
+# ------------------------------------------------------------------ Beyond flat RAG (6.4)
+- key: m06.graphrag.method
+  value: >-
+    an index built by splitting the corpus into text units, extracting entities, relationships and claims from
+    each with an LLM, clustering the entity graph hierarchically (Leiden) and writing a summary for every
+    community, then global, local, DRIFT and basic search modes at query time
+  source: https://microsoft.github.io/graphrag/
+  checked: "2026-12-25"
+  status: verified
+  note: Microsoft's GraphRAG documentation, "The GraphRAG Process".
+
+- key: m06.graphrag.status
+  value: >-
+    a research project that its README now describes as largely in maintenance mode, with bug fixes and dependency
+    updates only, and warns that indexing "can be an expensive operation"; the latest release is 3.3.0 (8 October
+    2026)
+  source: https://github.com/microsoft/graphrag
+  checked: "2026-12-25"
+  status: verified
+  note: Release date from https://pypi.org/pypi/graphrag/json (Python 3.11 to 3.13).
+
+- key: m06.graphrag.paper
+  value: >-
+    better comprehensiveness and diversity than a vector-search baseline on global sense-making questions ("What
+    are the main themes?") over datasets of about one million tokens, a task that is query-focused summarisation
+    rather than retrieval
+  source: https://arxiv.org/abs/2404.16130
+  checked: "2026-12-25"
+  status: verified
+  note: >-
+    Edge et al., "From Local to Global, A Graph RAG Approach to Query-Focused Summarization" (v2, February 2025).
+
+- key: m06.pg.read_only
+  value: >-
+    `default_transaction_read_only`, off by default, under which a transaction cannot alter non-temporary tables;
+    the session itself can switch it back, so it is a guard rail, while the role's privileges are the control
+  source: https://www.postgresql.org/docs/current/runtime-config-client.html
+  checked: "2026-12-25"
+  status: verified
+  note: >-
+    The same page documents `statement_timeout` (milliseconds, 0 disables it), used in 6.4 to bound generated
+    queries. The 6.4 worked example shows a generated `SET` turning read-only off and the privileges still blocking
+    the write.
+
+- key: m06.colpali
+  value: >-
+    a vision-language model that embeds images of whole document pages as multi-vector representations and matches
+    them with late interaction, skipping text extraction, and that outperformed text-extraction pipelines on the
+    authors' visually rich ViDoRe benchmark
+  source: https://arxiv.org/abs/2407.01449
+  checked: "2026-12-25"
+  status: verified
+  note: Faysse et al., "ColPali, Efficient Document Retrieval with Vision Language Models", ICLR 2025 (abstract, v6).
+
+- key: m06.sandbox.pg_role
+  value: >-
+    a role with `default_transaction_read_only = on` refused a DELETE as a read-only transaction, was then switched
+    back by a plain `SET default_transaction_read_only = off`, and the same DELETE failed only because the role had
+    no DELETE privilege
+  source: https://www.postgresql.org/docs/current/runtime-config-client.html
+  checked: "2026-12-25"
+  status: sandbox
+  note: PostgreSQL 17.12 in the build sandbox (with-pg), role created by a superuser with GRANT SELECT on one table.

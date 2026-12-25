@@ -1,0 +1,779 @@
+id: m06-l1
+num: "6.1"
+title: Hybrid search and reranking
+minutes: 60
+label: Core
+prereqs: [m05-l6, m04-l5]
+summary: BM25 and vectors fused with reciprocal rank fusion or weighted scores, then a cross-encoder or an LLM reranking the top 20, each measured for recall and for its latency on a CPU.
+simple: |
+  Keyword search finds exact words such as "E-28" or "floor mat"; vector search finds questions that mean the same
+  thing in other words. Hybrid search runs both and merges their lists, so each covers the other's blind spots. A
+  reranker then reads the question next to each of the top few results and reorders them more carefully, which
+  costs time on every question. Whether either step helps is something you measure, not assume.
+analogy:
+  text: |
+    Two people sort the post at the Baner service centre. One reads the reference number on every envelope and
+    never mistakes `PRV-PNQ-2027-004512` for another booking; the other reads the letter and knows that "my scooter
+    died in the rain" belongs with the water-ingress cases. A supervisor merges their two piles, then the senior
+    adviser opens only the top twenty letters and reorders them by reading each one against the customer's actual
+    problem. The adviser is the most accurate person in the room and also the slowest, so you give them twenty
+    letters, never the whole sack.
+  limit: |
+    A senior adviser rarely makes things worse, but a reranker can: it has its own idea of relevance, which may not
+    match what your labels call the right section, as the worked example shows.
+how: |
+  ### Two retrievers that fail differently
+
+  Pravah Mitra v0 (lesson [5.6](#/learn/m05/l6)) has two retrievers over the same 173 chunks. **BM25** scores
+  shared tokens, weighted by rarity (lesson [4.5](#/learn/m04/l5)): it nails codes, part numbers and item names deep
+  in the price table, and it is blind to paraphrase and to a Hindi question about an English section. **Vectors**
+  score meaning: they handle paraphrase and cross-lingual questions, and they blur exact identifiers and long tables,
+  where one vector stands for twenty rows. On the 70 answerable labelled questions, vectors reached recall@5 of 0.879
+  and BM25 0.779. Hybrid search is worth trying because their misses are different, not because either is weak.
+
+  ### Fusing two ranked lists
+
+  The retrievers return scores on unrelated scales: cosine similarity sits between about 0.3 and 0.8, BM25 scores
+  are unbounded and depend on query length. Two families of fusion deal with that.
+
+  **Reciprocal rank fusion (RRF)** ignores the scores and uses only ranks. Each list gives a document
+  `1 / (k + rank)`, and the document's fused score is the sum over the lists. With the common `k = 60`, rank 1 is
+  worth 1/61 ≈ 0.0164 and rank 10 is worth 1/70 ≈ 0.0143, so a chunk ranked tenth by both retrievers (0.0286)
+  beats one ranked first by one retriever and absent from the other (0.0164). RRF rewards agreement. A smaller `k`
+  makes the top ranks count more. Engines implement it with different defaults: Elasticsearch uses
+  {{fact:m06.rrf.elastic}}; Qdrant offers {{fact:m06.rrf.qdrant}}; pgvector documents
+  {{fact:m06.pgvector.hybrid}}, so in PostgreSQL the fusion lives in your SQL or your code.
+
+  **Weighted fusion** normalises each list's scores, for example min-max to the range 0 to 1 over the candidates it
+  returned, and combines them as `α × dense + (1 − α) × lexical`. It uses how confident each retriever is, not only
+  the order, but it has a weight to tune and it is sensitive to outliers: one huge BM25 score squashes every other
+  BM25 score towards zero.
+
+  Equal-weight RRF quietly assumes that both retrievers are about equally good. When one is clearly weaker, its
+  mistakes get the same vote as the other's hits. Pravah is that case, and the worked example shows what it costs.
+
+  {{diagram:hybrid-pipeline}}
+
+  Three engineering details matter more than the formula. Each retriever returns a fixed window, say its top 50, so
+  a chunk missing from one list gets nothing from it. Fusion runs on chunk IDs, so the same chunk found twice is
+  counted once. And the identifier router from lesson 4.5 stays in front: a dashboard code such as `E-35` is looked
+  up exactly and pinned, whatever fusion does.
+
+  ### Rerankers read the question and the passage together
+
+  An embedding model is a **bi-encoder**: it encodes the question and each chunk separately, so chunk vectors are
+  computed once at indexing time and a search is one matrix product. A **cross-encoder** feeds the question and one
+  passage through the transformer together, so attention compares every question token with every passage token,
+  and a small head outputs one relevance score. That is more precise, and nothing can be precomputed: every
+  question costs one full forward pass per candidate. Hence the two-stage design, a cheap first stage tuned for
+  recall (top 20 to 50) and an expensive second stage tuned for precision (the best 5 go to the prompt).
+
+  {{diagram:bi-vs-cross}}
+
+  The course uses {{model:hf.rerank}}, {{fact:m06.bge_reranker}}. In Python, sentence-transformers provides
+  {{fact:m06.st.crossencoder}}. Two consequences follow. Latency grows linearly with the number of candidates and
+  with their length. And `max_length` is a silent cut: a 20-row price-table piece is longer than 512 reranker
+  tokens, so the rows at its end are never read.
+
+  **Hosted rerankers** run the same kind of model behind an API on GPUs. They are fast for 100 documents and charge
+  per call; Cohere, for example, uses {{fact:m06.cohere.rerank_unit}}. The query and the candidate chunks leave your
+  boundary, so staff-only bulletins and customer data need the same contractual and permission checks as any hosted
+  model call. A **local** cross-encoder costs nothing per call and keeps the data in the building, but on a CPU it is
+  slow enough to dominate the request.
+
+  **LLM reranking** sends the question and numbered candidates to a chat model and asks for an order (listwise) or
+  a yes-or-no relevance judgement per passage (pointwise, using the probability of "yes"). It can follow
+  instructions a cross-encoder cannot, such as "prefer the section that states the exact number", but the prompt
+  grows with every candidate, the model can drop or repeat IDs (validate and backfill), and long lists suffer from
+  position bias. It is the most flexible and the slowest option.
+
+  ### When the latency pays
+
+  A reranker can only reorder what the first stage found. So the first number to look at is the **headroom**: the
+  share of must-cite sections inside the candidate list (recall@20 or recall@50) minus recall at the k you send. If
+  recall@20 is 0.96 and recall@5 is already 0.91, the most any reranker can add is 0.05. The second number is the
+  measured effect on your labelled questions at your k, with an interval. The third is p95 latency on your serving
+  hardware.
+
+  {{widget:ragstep}}
+
+  Rerankers tend to pay on large corpora with many near-duplicate or partly relevant chunks, on queries worded far
+  from the documents, when the final k is small (a small model with three chunks of context), and when a GPU or a
+  hosted endpoint keeps the cost to tens or hundreds of milliseconds. They tend not to pay on a small, clean corpus
+  with a strong first stage, on CPU-only serving with a tight p95, or when your labels reward a specific
+  authoritative section that the reranker does not prefer. The step-through above lets you switch the reranker off
+  and watch recall, faithfulness and latency change on one recorded question.
+
+  > [!WATCH]
+  > A reranker is a model with its own idea of relevance. Treat adding one like any other model change: run the
+  > labelled set before and after, read the questions that got worse, and keep it behind a flag.
+diagrams:
+  - id: hybrid-pipeline
+    title: Hybrid retrieval with an optional reranker
+    alt: >-
+      The customer's question goes three ways: a code router that finds exact dashboard codes such as E-35, BM25 over
+      chunk text, and vector search over chunk embeddings. BM25 and vector search each return their top 50 chunk IDs.
+      A fusion step combines them with reciprocal rank fusion or weighted scores into the top 20, with any pinned code
+      section placed first. An optional cross-encoder reranker scores those 20 against the question and keeps the best
+      5, which go to the prompt.
+    type: flow
+    direction: lr
+    nodes:
+      - {id: q, label: Question, icon: user, sub: "E-35 while charging?"}
+      - {id: route, label: Code router, icon: code, sub: "pins E-35 (4.5)"}
+      - {id: bm25, label: BM25, icon: doc, sub: top 50}
+      - {id: vec, label: Vectors, icon: db, sub: top 50}
+      - {id: fuse, label: Fuse, icon: chart, sub: "RRF or weighted, pinned first"}
+      - {id: rr, label: Reranker, icon: model, sub: "optional, keeps 5 of 20"}
+      - {id: prompt, label: Prompt, icon: doc, sub: 5 chunks}
+    edges:
+      - {from: q, to: route}
+      - {from: q, to: bm25}
+      - {from: q, to: vec}
+      - {from: bm25, to: fuse, label: ranks}
+      - {from: vec, to: fuse, label: ranks}
+      - {from: fuse, to: rr, label: top 20}
+      - {from: rr, to: prompt, label: top 5}
+      - {from: route, to: fuse, label: pinned, style: dotted}
+  - id: bi-vs-cross
+    title: Bi-encoder and cross-encoder
+    alt: >-
+      Two layers of cost. The top layer is the bi-encoder used for first-stage search: the question and each chunk
+      are encoded separately, chunk vectors are computed once at indexing time, and a search is one dot product per
+      chunk. The bottom layer is the cross-encoder used for reranking: the question and one passage go through the
+      model together, nothing can be precomputed, and each candidate costs a full forward pass at query time.
+    type: stack
+    layers:
+      - {label: "Bi-encoder (first stage)", sub: "encode question and chunk separately · chunk vectors precomputed · one dot product per chunk", tone: accent}
+      - {label: "Cross-encoder (reranker)", sub: "question + passage through the model together · nothing precomputed · one forward pass per candidate", tone: warn}
+example:
+  intro: |
+    All three tabs use Pravah Mitra v0's index from lesson 5.6 and its 70 answerable labelled questions, scored at
+    section level as in M5.
+
+    The first tab fuses BM25 and {{model:local.embed}} vectors with RRF and with weighted fusion, puts bootstrap
+    intervals on the differences, checks the chosen weight on held-out halves and prints the candidate recall that
+    caps any reranker (about a minute). The second reranks the best first stage's top 20 with {{model:hf.rerank}} on
+    the CPU, after timing fp32 against bf16, lists the questions whose recall changed, and tests the score as a
+    decline signal on the 10 unanswerable questions (five to ten minutes; the model downloads once, about 2.3 GB).
+    The third asks {{model:local.small}} to rerank the top 10 for the four questions the cross-encoder damaged: a
+    diagnostic, not a benchmark (about four minutes).
+  tabs:
+    - id: fusion
+      label: BM25 + vectors, fused
+      lang: python
+      file: hybrid_fusion.py
+      run: python
+      services: [ollama]
+      deterministic: false
+      model: local.embed
+      params: {endpoint: /api/embed, dimensions: 768, rrf_k: [60, 10], alpha: [0.3, 0.5, 0.7, 0.9], bootstrap: 2000}
+      timeout: 900
+      code: |
+        import collections
+        import glob
+        import json
+        import math
+        import re
+
+        import httpx
+        import numpy as np
+        from rank_bm25 import BM25Okapi
+
+        OLLAMA, MODEL = "http://127.0.0.1:11434", "{{model:local.embed}}"
+        TODAY = "2026-12-25"
+
+
+        def embed(texts):
+            out = []
+            for i in range(0, len(texts), 16):
+                r = httpx.post(f"{OLLAMA}/api/embed", timeout=600, json={"model": MODEL, "input": texts[i:i + 16]})
+                r.raise_for_status()
+                out += r.json()["embeddings"]
+            return np.array(out, dtype=np.float32)
+
+
+        # Pravah Mitra v0's index (5.6): current documents, one chunk per section, long tables in groups of 20 rows.
+        docs = []
+        for path in sorted(glob.glob("data/docs/*.md") + glob.glob("data/docs/bulletins/*.md")):
+            front, body = open(path, encoding="utf-8").read().split("\n---\n", 1)
+            docs.append((dict(re.findall(r"^(\w+): (.+)$", front, re.M)), body))
+        valid_to = {m["supersedes"]: m["effective_date"] for m, _ in docs if m["supersedes"] != "null"}
+        chunks = []
+        for m, body in docs:
+            if not m["effective_date"] <= TODAY < valid_to.get(m["doc_id"], "9999"):
+                continue
+            for title, sid, text in re.findall(r"^## (.+?) \{#([\w-]+)\}\n(.*?)(?=^## |\Z)", body, re.M | re.S):
+                lines, text = text.strip().splitlines(), text.strip()
+                pieces = [text]
+                if text.count("\n|") > 30:
+                    start = next(i for i, ln in enumerate(lines) if ln.startswith("|"))
+                    head, rows = lines[start:start + 2], lines[start + 2:]
+                    pieces = ["\n".join(lines[:start] + head + rows[:20])] + ["\n".join(head + rows[i:i + 20]) for i in range(20, len(rows), 20)]
+                for piece in pieces:
+                    chunks.append({"section": f"{m['doc_id'].replace('.hi', '')}#{sid}", "title": title,
+                                   "text": f"{m['title'].strip(chr(34))} > {title}\n{piece}"})
+
+        questions = [q for q in map(json.loads, open("data/rag-questions.jsonl", encoding="utf-8")) if q["must_cite"]]
+        key = lambda c: f"{c['doc_id'].replace('.hi', '')}#{c['section_id']}"
+        MUST = [{key(c) for c in q["must_cite"]} for q in questions]
+        GRADE = [{**{key(c): 1 for c in q["relevant"]}, **{key(c): 2 for c in q["must_cite"]}} for q in questions]
+
+
+        def sections(order, n=10):
+            """Chunk IDs in score order, collapsed to unique sections (the unit the labels use)."""
+            out = []
+            for j in order:
+                if chunks[j]["section"] not in out:
+                    out.append(chunks[j]["section"])
+                if len(out) == n:
+                    break
+            return out
+
+
+        def metrics(ranking, must, grade, k):
+            top = ranking[:k]
+            first = next((i for i, s in enumerate(ranking, 1) if s in must), None)
+            dcg = sum(grade.get(s, 0) / math.log2(i + 1) for i, s in enumerate(top, 1))
+            ideal = sum(g / math.log2(i + 1) for i, g in enumerate(sorted(grade.values(), reverse=True)[:k], 1))
+            return {"recall": len(must & set(top)) / len(must), "mrr": 1 / first if first and first <= k else 0.0,
+                    "ndcg": dcg / ideal}
+
+
+        V = embed([f"title: {c['title']} | text: {c['text']}" for c in chunks])
+        Q = embed([f"task: search result | query: {q['question']}" for q in questions])
+        TOKEN = re.compile(r"[a-z]+-\d+|[\w\u0900-\u0963]+")             # keeps E-17 and Devanagari words whole (M4)
+        bm25 = BM25Okapi([TOKEN.findall(c["text"].lower()) for c in chunks])
+        dense = Q @ V.T                                                     # cosine: one row of 173 scores per question
+        lexical = np.array([bm25.get_scores(TOKEN.findall(q["question"].lower())) for q in questions])
+
+
+        def rrf(*rows, k=60):
+            """Reciprocal rank fusion: each list adds 1 / (k + rank), ranks starting at 1."""
+            fused = np.zeros(rows[0].shape)
+            for s in rows:
+                rank = np.empty(len(s))
+                rank[np.argsort(-s)] = np.arange(1, len(s) + 1)
+                fused += 1 / (k + rank)
+            return fused
+
+
+        minmax = lambda s: (s - s.min()) / (s.max() - s.min())
+        weighted = lambda i, a: a * minmax(dense[i]) + (1 - a) * minmax(lexical[i])
+        runs = {"vectors": lambda i: dense[i], "BM25": lambda i: lexical[i],
+                "RRF k=60": lambda i: rrf(dense[i], lexical[i]), "RRF k=10": lambda i: rrf(dense[i], lexical[i], k=10),
+                **{f"weighted a={a}": (lambda i, a=a: weighted(i, a)) for a in (0.3, 0.5, 0.7, 0.9)}}
+        rank = {name: [sections(np.argsort(-f(i))) for i in range(len(questions))] for name, f in runs.items()}
+        per_q = lambda name, k=5, f="recall": np.array([metrics(r, mu, g, k)[f] for r, mu, g in zip(rank[name], MUST, GRADE)])
+
+        print(f"{len(questions)} answerable questions, {len(chunks)} chunks; a = weight on vectors after min-max")
+        print(f"{'retriever':<16}{'R@5':>7}{'R@10':>7}{'MRR@10':>8}{'nDCG@5':>8}")
+        for name in runs:
+            print(f"{name:<16}{per_q(name).mean():7.3f}{per_q(name, 10).mean():7.3f}"
+                  f"{per_q(name, 10, 'mrr').mean():8.3f}{per_q(name, 5, 'ndcg').mean():8.3f}")
+
+        rng = np.random.default_rng(0)
+        for a, b in (("RRF k=60", "vectors"), ("weighted a=0.7", "vectors")):
+            d = per_q(a) - per_q(b)
+            boot = [d[rng.integers(0, len(d), len(d))].mean() for _ in range(2000)]
+            print(f"R@5 {a} minus {b}: {d.mean():+.3f}, 95% interval {np.percentile(boot, 2.5):+.3f} to "
+                  f"{np.percentile(boot, 97.5):+.3f}; better on {(d > 0).sum()}, worse on {(d < 0).sum()} questions")
+
+        # Is a = 0.7 tuned to these 70 questions? Choose a on one half, measure it on the other half.
+        grid = [round(a, 1) for a in np.arange(0, 1.01, 0.1)]
+        r5 = {a: np.array([metrics(sections(np.argsort(-weighted(i, a))), MUST[i], GRADE[i], 5)["recall"]
+                           for i in range(len(questions))]) for a in grid}
+        half = np.arange(len(questions)) % 2 == 0
+        for name, train, test in (("even", half, ~half), ("odd", ~half, half)):
+            best = max(grid, key=lambda a: r5[a][train].mean())
+            print(f"a chosen on the {name} half: {best}; held-out R@5 {r5[best][test].mean():.3f} against "
+                  f"{r5[1.0][test].mean():.3f} for vectors alone")
+
+        print("R@5 by type (vectors | BM25 | RRF k=60 | weighted 0.7):")
+        groups = collections.defaultdict(list)
+        for i, q in enumerate(questions):
+            groups[q["type"]].append(i)
+        for t, ix in sorted(groups.items(), key=lambda kv: -len(kv[1])):
+            print(f"   {t:<12}({len(ix):>2}) " + " | ".join(f"{per_q(n)[ix].mean():.2f}"
+                  for n in ("vectors", "BM25", "RRF k=60", "weighted a=0.7")))
+
+        # The ceiling for any reranker: how many must-cite sections are among the first stage's candidates at all?
+        for n in (10, 20, 50):
+            cand = [sections(np.argsort(-weighted(i, 0.7)), n) for i in range(len(questions))]
+            print(f"weighted 0.7, must-cite sections within the top {n} sections: "
+                  f"{np.mean([len(mu & set(c)) / len(mu) for c, mu in zip(cand, MUST)]):.3f}")
+    - id: rerank
+      label: Cross-encoder reranking
+      lang: python
+      file: rerank.py
+      run: python
+      services: [ollama]
+      deterministic: false
+      model: hf.rerank
+      params: {first_stage: "weighted fusion a=0.7", candidates: [10, 20], max_length: 512, dtype: bfloat16, batch_size: 16, device: cpu, embeddings: local.embed}
+      timeout: 1500
+      code: |
+        import glob
+        import json
+        import math
+        import re
+        import time
+
+        import httpx
+        import numpy as np
+        import torch
+        from rank_bm25 import BM25Okapi
+        from sentence_transformers import CrossEncoder
+
+        OLLAMA, MODEL, RERANKER = "http://127.0.0.1:11434", "{{model:local.embed}}", "{{model:hf.rerank}}"
+        TODAY = "2026-12-25"
+
+
+        def embed(texts):
+            out = []
+            for i in range(0, len(texts), 16):
+                r = httpx.post(f"{OLLAMA}/api/embed", timeout=600, json={"model": MODEL, "input": texts[i:i + 16]})
+                r.raise_for_status()
+                out += r.json()["embeddings"]
+            return np.array(out, dtype=np.float32)
+
+
+        # Pravah Mitra v0's index (5.6), as in the first tab.
+        docs = []
+        for path in sorted(glob.glob("data/docs/*.md") + glob.glob("data/docs/bulletins/*.md")):
+            front, body = open(path, encoding="utf-8").read().split("\n---\n", 1)
+            docs.append((dict(re.findall(r"^(\w+): (.+)$", front, re.M)), body))
+        valid_to = {m["supersedes"]: m["effective_date"] for m, _ in docs if m["supersedes"] != "null"}
+        chunks = []
+        for m, body in docs:
+            if not m["effective_date"] <= TODAY < valid_to.get(m["doc_id"], "9999"):
+                continue
+            for title, sid, text in re.findall(r"^## (.+?) \{#([\w-]+)\}\n(.*?)(?=^## |\Z)", body, re.M | re.S):
+                lines, text = text.strip().splitlines(), text.strip()
+                pieces = [text]
+                if text.count("\n|") > 30:
+                    start = next(i for i, ln in enumerate(lines) if ln.startswith("|"))
+                    head, rows = lines[start:start + 2], lines[start + 2:]
+                    pieces = ["\n".join(lines[:start] + head + rows[:20])] + ["\n".join(head + rows[i:i + 20]) for i in range(20, len(rows), 20)]
+                for piece in pieces:
+                    chunks.append({"section": f"{m['doc_id'].replace('.hi', '')}#{sid}", "title": title,
+                                   "text": f"{m['title'].strip(chr(34))} > {title}\n{piece}"})
+
+        every = list(map(json.loads, open("data/rag-questions.jsonl", encoding="utf-8")))
+        questions = [q for q in every if q["must_cite"]]
+        unanswerable = [q for q in every if not q["must_cite"]]
+        key = lambda c: f"{c['doc_id'].replace('.hi', '')}#{c['section_id']}"
+        MUST = [{key(c) for c in q["must_cite"]} for q in questions]
+        GRADE = [{**{key(c): 1 for c in q["relevant"]}, **{key(c): 2 for c in q["must_cite"]}} for q in questions]
+
+
+        def sections(order, n=10):
+            out = []
+            for j in order:
+                if chunks[j]["section"] not in out:
+                    out.append(chunks[j]["section"])
+                if len(out) == n:
+                    break
+            return out
+
+
+        def metrics(ranking, must, grade, k):
+            top = ranking[:k]
+            first = next((i for i, s in enumerate(ranking, 1) if s in must), None)
+            dcg = sum(grade.get(s, 0) / math.log2(i + 1) for i, s in enumerate(top, 1))
+            ideal = sum(g / math.log2(i + 1) for i, g in enumerate(sorted(grade.values(), reverse=True)[:k], 1))
+            return {"recall": len(must & set(top)) / len(must), "mrr": 1 / first if first and first <= k else 0.0,
+                    "ndcg": dcg / ideal, "hit1": float(bool(must & set(ranking[:1])))}
+
+
+        V = embed([f"title: {c['title']} | text: {c['text']}" for c in chunks])
+        TOKEN = re.compile(r"[a-z]+-\d+|[\w\u0900-\u0963]+")
+        bm25 = BM25Okapi([TOKEN.findall(c["text"].lower()) for c in chunks])
+        minmax = lambda s: (s - s.min()) / (s.max() - s.min())
+
+
+        def first_stage(qs):
+            """The best fusion from the first tab: 0.7 x min-max(cosine) + 0.3 x min-max(BM25)."""
+            Q = embed([f"task: search result | query: {q['question']}" for q in qs])
+            return [0.7 * minmax(V @ Q[i]) + 0.3 * minmax(bm25.get_scores(TOKEN.findall(q["question"].lower())))
+                    for i, q in enumerate(qs)]
+
+
+        fused = first_stage(questions)
+        cands = [np.argsort(-f)[:20] for f in fused]
+
+        # Precision is a latency knob: time fp32 against bf16 on the first five questions and compare the orderings.
+        fp32 = CrossEncoder(RERANKER, device="cpu", max_length=512)
+        bf16 = CrossEncoder(RERANKER, device="cpu", max_length=512, model_kwargs={"dtype": torch.bfloat16})
+        long = sum(len(fp32.tokenizer(c["text"])["input_ids"]) > 512 for c in chunks)
+        print(f"chunks longer than the reranker's 512-token window: {long} of {len(chunks)}")
+        for name, ce in (("fp32", fp32), ("bf16", bf16)):
+            ce.predict([("warm-up", "warm-up")])
+            start = time.perf_counter()
+            s = [ce.predict([(q["question"], chunks[j]["text"]) for j in c], batch_size=16) for q, c in zip(questions[:5], cands[:5])]
+            print(f"{name}: {(time.perf_counter() - start) / 100 * 1000:.0f} ms per pair (5 questions x 20 candidates)")
+            if name == "fp32":
+                ref = s
+            else:
+                same = sum(list(np.argsort(-a)[:5]) == list(np.argsort(-b)[:5]) for a, b in zip(ref, s))
+                print(f"bf16 keeps the fp32 top-5 order for {same} of 5 questions")
+        del fp32
+
+        # Rerank every question: score candidates 1-10, then 11-20, timing each call.
+        scores, t10, t20 = [], [], []
+        for q, c in zip(questions, cands):
+            start = time.perf_counter()
+            a = bf16.predict([(q["question"], chunks[j]["text"]) for j in c[:10]], batch_size=16)
+            t10.append(time.perf_counter() - start)
+            b = bf16.predict([(q["question"], chunks[j]["text"]) for j in c[10:]], batch_size=16)
+            t20.append(time.perf_counter() - start)
+            scores.append(np.concatenate([a, b]))
+
+        variants = {"first stage (no reranker)": lambda i: sections(np.argsort(-fused[i])),
+                    "rerank top 10": lambda i: sections(list(cands[i][:10][np.argsort(-scores[i][:10])]) + list(cands[i][10:])),
+                    "rerank top 20": lambda i: sections(cands[i][np.argsort(-scores[i])]),
+                    "blend 0.5 / 0.5, top 20": lambda i: sections(cands[i][np.argsort(-(0.5 * minmax(scores[i]) + 0.5 * minmax(fused[i][cands[i]])))])}
+        print(f"{'variant':<26}{'R@5':>6}{'MRR':>7}{'nDCG@5':>8}{'hit@1':>7}   rerank time per question")
+        result = {}
+        for name, f in variants.items():
+            result[name] = [f(i) for i in range(len(questions))]
+            m = [metrics(r, mu, g, 5) for r, mu, g in zip(result[name], MUST, GRADE)]
+            lat = {"rerank top 10": t10, "rerank top 20": t20, "blend 0.5 / 0.5, top 20": t20}.get(name)
+            timing = f"p50 {np.percentile(lat, 50):.1f} s, p95 {np.percentile(lat, 95):.1f} s" if lat else "-"
+            print(f"{name:<26}" + "".join(f"{np.mean([x[f] for x in m]):{w}.3f}" for f, w in
+                  (("recall", 6), ("mrr", 7), ("ndcg", 8), ("hit1", 7))) + f"   {timing}")
+
+        print("questions whose R@5 changed with 'rerank top 20' (reranker's first three sections):")
+        for i, q in enumerate(questions):
+            before = metrics(result["first stage (no reranker)"][i], MUST[i], GRADE[i], 5)["recall"]
+            after = metrics(result["rerank top 20"][i], MUST[i], GRADE[i], 5)["recall"]
+            if before != after:
+                print(f"   {q['id']} {q['type']:<11} {before:.1f} -> {after:.1f}  {', '.join(result['rerank top 20'][i][:3])}")
+
+        # Can a low top score flag a question the documents cannot answer?
+        top = np.array([s.max() for s in scores])
+        un = [bf16.predict([(q["question"], chunks[j]["text"]) for j in np.argsort(-f)[:20]], batch_size=16).max()
+              for q, f in zip(unanswerable, first_stage(unanswerable))]
+        print(f"top reranker score, answerable: median {np.median(top):.2f}, 10th percentile {np.percentile(top, 10):.2f}")
+        print(f"top reranker score, unanswerable: {', '.join(f'{x:.2f}' for x in sorted(un))}")
+        for th in (0.1, 0.3):
+            print(f"   decline below {th}: catches {sum(x < th for x in un)} of 10 unanswerable, "
+                  f"wrongly declines {int((top < th).sum())} of 70 answerable")
+    - id: llm-rerank
+      label: LLM reranking (diagnostic)
+      lang: python
+      file: llm_rerank.py
+      run: python
+      services: [ollama]
+      deterministic: false
+      model: local.small
+      params: {temperature: 0, seed: 7, think: false, num_predict: 80, num_ctx: 8192, format: json-schema, candidates: 10, cross_encoder: hf.rerank}
+      timeout: 1500
+      code: |
+        import glob
+        import json
+        import re
+        import time
+
+        import httpx
+        import numpy as np
+        import torch
+        from rank_bm25 import BM25Okapi
+        from sentence_transformers import CrossEncoder
+
+        OLLAMA, EMBED, CHAT = "http://127.0.0.1:11434", "{{model:local.embed}}", "{{model:local.small}}"
+        TODAY = "2026-12-25"
+
+
+        def embed(texts):
+            out = []
+            for i in range(0, len(texts), 16):
+                r = httpx.post(f"{OLLAMA}/api/embed", timeout=600, json={"model": EMBED, "input": texts[i:i + 16]})
+                r.raise_for_status()
+                out += r.json()["embeddings"]
+            return np.array(out, dtype=np.float32)
+
+
+        docs = []
+        for path in sorted(glob.glob("data/docs/*.md") + glob.glob("data/docs/bulletins/*.md")):
+            front, body = open(path, encoding="utf-8").read().split("\n---\n", 1)
+            docs.append((dict(re.findall(r"^(\w+): (.+)$", front, re.M)), body))
+        valid_to = {m["supersedes"]: m["effective_date"] for m, _ in docs if m["supersedes"] != "null"}
+        chunks = []
+        for m, body in docs:
+            if not m["effective_date"] <= TODAY < valid_to.get(m["doc_id"], "9999"):
+                continue
+            for title, sid, text in re.findall(r"^## (.+?) \{#([\w-]+)\}\n(.*?)(?=^## |\Z)", body, re.M | re.S):
+                lines, text = text.strip().splitlines(), text.strip()
+                pieces = [text]
+                if text.count("\n|") > 30:
+                    start = next(i for i, ln in enumerate(lines) if ln.startswith("|"))
+                    head, rows = lines[start:start + 2], lines[start + 2:]
+                    pieces = ["\n".join(lines[:start] + head + rows[:20])] + ["\n".join(head + rows[i:i + 20]) for i in range(20, len(rows), 20)]
+                for piece in pieces:
+                    chunks.append({"section": f"{m['doc_id'].replace('.hi', '')}#{sid}", "title": title,
+                                   "text": f"{m['title'].strip(chr(34))} > {title}\n{piece}"})
+
+        # The four questions on which the cross-encoder lost a must-cite section in the previous tab.
+        picked = {q["id"]: q for q in map(json.loads, open("data/rag-questions.jsonl", encoding="utf-8"))
+                  if q["id"] in ("RQ-011", "RQ-012", "RQ-050", "RQ-051")}
+        V = embed([f"title: {c['title']} | text: {c['text']}" for c in chunks])
+        TOKEN = re.compile(r"[a-z]+-\d+|[\w\u0900-\u0963]+")
+        bm25 = BM25Okapi([TOKEN.findall(c["text"].lower()) for c in chunks])
+        minmax = lambda s: (s - s.min()) / (s.max() - s.min())
+        cross = CrossEncoder("{{model:hf.rerank}}", device="cpu", max_length=512, model_kwargs={"dtype": torch.bfloat16})
+
+        SYSTEM = ("You rank passages for a scooter maker's support search. Order the passages from the one that best "
+                  "answers the customer's question to the least useful. Prefer the passage that states the exact rule "
+                  "or number asked about.")
+        SCHEMA = {"type": "object", "required": ["ranking"],
+                  "properties": {"ranking": {"type": "array", "items": {"type": "integer", "enum": list(range(1, 11))}}}}
+
+
+        def llm_rank(question, cand):
+            listing = "\n\n".join(f"[{n}] {chunks[j]['text'][:900]}" for n, j in enumerate(cand, 1))   # cap each passage
+            start = time.perf_counter()
+            r = httpx.post(f"{OLLAMA}/api/chat", timeout=900, json={
+                "model": CHAT, "stream": False, "think": False, "format": SCHEMA,
+                "messages": [{"role": "system", "content": SYSTEM},
+                             {"role": "user", "content": f"Question: {question}\n\nPassages:\n{listing}\n\nReturn the passage numbers, best first."}],
+                "options": {"temperature": 0, "seed": 7, "num_predict": 80, "num_ctx": 8192}})
+            r.raise_for_status()
+            raw = json.loads(r.json()["message"]["content"])["ranking"]
+            order = list(dict.fromkeys(n for n in raw if 1 <= n <= 10))            # drop repeats, keep the first mention
+            missing = [n for n in range(1, 11) if n not in order]                   # backfill what the model left out
+            return [cand[n - 1] for n in order + missing], raw, len(missing), time.perf_counter() - start, r.json()["prompt_eval_count"]
+
+
+        def first_sections(order, n=5):
+            out = []
+            for j in order:
+                if chunks[j]["section"] not in out:
+                    out.append(chunks[j]["section"])
+            return out[:n]
+
+
+        print("question  must-cite in top 5: first stage | cross-encoder | LLM    LLM time, prompt tokens, IDs backfilled")
+        for qid, q in picked.items():
+            qv = embed([f"task: search result | query: {q['question']}"])[0]
+            fused = 0.7 * minmax(V @ qv) + 0.3 * minmax(bm25.get_scores(TOKEN.findall(q["question"].lower())))
+            cand = list(np.argsort(-fused)[:10])
+            must = {f"{c['doc_id'].replace('.hi', '')}#{c['section_id']}" for c in q["must_cite"]}
+            start = time.perf_counter()
+            ce = cross.predict([(q["question"], chunks[j]["text"]) for j in cand], batch_size=16)
+            ce_secs = time.perf_counter() - start
+            by_ce = [cand[k] for k in np.argsort(-ce)]
+            by_llm, raw, backfilled, secs, tokens = llm_rank(q["question"], cand)
+            hits = [len(must & set(first_sections(o))) for o in (cand, by_ce, by_llm)]
+            print(f"{qid}    {hits[0]}/{len(must)} | {hits[1]}/{len(must)} | {hits[2]}/{len(must)}"
+                  f"    {secs:.0f} s, {tokens} tokens, {backfilled} backfilled (cross-encoder {ce_secs:.1f} s)")
+            print(f"   LLM order {raw}; its top section: {chunks[by_llm[0]]['section']}")
+  after: |
+    **Fusion.** Equal-weight RRF *lowers* recall@5, from 0.879 for vectors alone to 0.850 at k = 60. BM25 manages
+    0.65 on comparisons, RRF gives its misses the same vote as the vectors' hits, and comparison recall falls from
+    1.00 to 0.70. Weighted fusion with 0.7 on vectors reaches 0.907: better on two questions, worse on none, both
+    times because BM25 matched a distinctive word ("call-outs" lifts `warranty-v2#roadside` from rank 8 to 5 for
+    RQ-011; "pillion" lifts the tyre-pressure section from 8 to 3 for RQ-022). The interval, +0.000 to +0.071, touches
+    zero, so 70 questions cannot prove a gain this small. The held-out check is what makes the weight credible: chosen
+    on one half, it still beats vectors on the other (0.914 against 0.886, and 0.900 against 0.871). The last lines
+    give any reranker its ceiling: 0.957 of the must-cite sections are within the top 20 sections, against 0.907 in
+    the top 5.
+
+    **Cross-encoder.** 14 of 173 chunks exceed the 512-token window. On this shared machine fp32 took about 1.1 s per
+    pair and bf16 about 0.3 s, with the same top-5 order for four of five questions. Reranking the top 20 then
+    *lowers* recall@5 from 0.907 to 0.864 and MRR from 0.834 to 0.772, at 3.2 s per question at p50 and 7.9 s at
+    p95; the top 10 costs half as much and loses less (0.886). The changed questions explain it. For RQ-011 and
+    RQ-012 the reranker prefers the roadside guide's charges, the price list's warranty note and the warranty
+    summaries, which state the same rule in fewer words, over the authoritative clauses the labels ask for. For
+    RQ-050 ("which model is heavier?") it ranks the price list's reading guide above the specification tables, where
+    the kerb-weight row sits halfway down. Its idea of relevance differs from the labels, and it had five points of
+    headroom. Nor is its score a decline detector: a threshold of 0.3 catches six of ten unanswerable questions and
+    wrongly declines 11 of 70 answerable ones.
+
+    **LLM reranking.** On the four questions the cross-encoder damaged, {{model:local.small}} kept every must-cite
+    section in the top five and put `warranty-v2#roadside` and `#transfer` first, so the instruction "prefer the
+    passage that states the exact rule" did real work. (At depth 10 the cross-encoder also kept RQ-050 and RQ-051;
+    they were lost only when candidates 11 to 20 entered.) The price: 30 to 49 seconds per question for about 2,200
+    to 2,900 prompt tokens, against 1.4 to 2.2 seconds for the cross-encoder, and one malformed output (nine of ten
+    IDs for RQ-051, backfilled in code). Four hand-picked questions say nothing about average quality. For Pravah
+    Mitra v1 the evidence supports weighted hybrid fusion, with the reranker behind a flag for the lab to re-test on
+    the full set.
+tryit:
+  - id: rrf-code
+    type: python
+    prompt: |
+      Write `rrf(rankings, k=60)`. `rankings` is a list of ranked lists of chunk IDs (best first, ranks start at 1).
+      Return all IDs ordered by fused score, highest first; an ID missing from a list gets nothing from that list.
+      Break ties by ID so the result is deterministic.
+    file: rrf_task.py
+    starter: |
+      def rrf(rankings, k=60):
+          """Fuse ranked lists of IDs with reciprocal rank fusion."""
+          scores = {}
+          # for each list, add 1 / (k + rank) to every ID in it
+          ...
+          return sorted(scores, key=lambda d: (-scores[d], d))
+    solution: |
+      def rrf(rankings, k=60):
+          """Fuse ranked lists of IDs with reciprocal rank fusion."""
+          scores = {}
+          for ranking in rankings:
+              for rank, doc in enumerate(ranking, start=1):
+                  scores[doc] = scores.get(doc, 0.0) + 1.0 / (k + rank)
+          return sorted(scores, key=lambda d: (-scores[d], d))
+    tests: |
+      bm25 = ["e-28", "tyre-pressures", "price-table", "specifications"]
+      vectors = ["specifications", "e-28", "charging"]
+      fused = rrf([bm25, vectors])
+      assert fused[0] == "e-28"                       # ranked 1st and 2nd: the strongest agreement
+      assert fused[1] == "specifications"             # 4th and 1st beats a single 2nd place
+      assert set(fused) == {"e-28", "tyre-pressures", "price-table", "specifications", "charging"}
+      assert rrf([["a", "b"], ["b", "a"]]) == ["a", "b"]   # equal scores: tie broken by ID
+      assert rrf([["x"]], k=1) == ["x"]
+      assert abs(sum(1 / (60 + r) for r in (1, 2)) - (1 / 61 + 1 / 62)) < 1e-12
+    reveal: |
+      Enumerate each list from rank 1 and add `1 / (k + rank)`. The tests check the consensus property: `e-28`, ranked
+      first by BM25 and second by vectors, beats `specifications`, which one list put first and the other fourth.
+  - id: budget
+    type: numeric
+    prompt: |
+      Pravah's latency budget gives retrieval 1.5 s at p95, and fusion already uses 0.2 s. The cross-encoder on the
+      production CPU measures 60 ms per candidate pair at p95 (batching included). How many candidates can you
+      rerank per question?
+    answer: 21
+    abs_tol: 0.5
+    unit: candidates
+    reveal: |
+      (1.5 − 0.2) s ÷ 0.06 s = 21.7, so **21** candidates (round down: 22 would take 1.32 s and break the budget).
+      In practice you would choose 20 and keep the margin, or move the reranker to a GPU or a hosted endpoint if the
+      measured headroom says that a deeper list is worth it.
+  - id: decide
+    type: choose
+    prompt: |
+      A team measures its first stage on 300 labelled questions: recall@5 is 0.71 and the must-cite section is inside
+      the top 50 for 0.95 of the questions. Generation uses five chunks. The service runs on a GPU with 400 ms of
+      latency headroom. What should they try next?
+    options:
+      - text: Add a cross-encoder over the top 50 and measure recall@5, nDCG@5 and p95 on the labelled set
+        why: Correct. There are 24 points of headroom between recall@50 and recall@5, the hardware can afford it, and the change is measured before it ships.
+      - text: Raise k from 5 to 50 so that the must-cite section is always in the prompt
+        why: That sends ten times the tokens, adds distractors and cost, and pushes the answer into the middle of a long context.
+      - text: Skip reranking, because rerankers did not help on Pravah's corpus
+        why: Pravah had 5 points of headroom; this team has 24. The decision depends on your own measurements.
+      - text: Switch the first stage from hybrid to vectors only
+        why: That changes the candidates without addressing the ranking problem the numbers point to.
+    answer: 0
+    reveal: |
+      Headroom is the first number to read. A large gap between candidate recall and recall at the k you send is
+      exactly what a reranker can close, and with a GPU its latency fits the budget. Measure it like any model change.
+mistakes:
+  - mistake: Adding a reranker because "rerankers always help" and never measuring it on the labelled set.
+    fix: Run recall@k, nDCG@k and p95 latency before and after on your own questions, read the questions that got worse, and keep the reranker behind a flag.
+  - mistake: Using equal-weight RRF when one retriever is much weaker than the other.
+    fix: Compare fusion methods on labelled questions; give the stronger retriever more weight (weighted fusion, or RRF with per-list weights where the engine supports them), and check the weight on held-out questions.
+  - mistake: Reranking 100 candidates on a CPU inside an interactive request.
+    fix: Measure milliseconds per pair on the serving hardware, size the candidate list to the latency budget, and use bf16, a smaller reranker, a GPU or a hosted endpoint if a deeper list pays.
+  - mistake: Letting `max_length` truncate long chunks without noticing.
+    fix: Count how many chunks exceed the reranker's window; split long tables into smaller row groups or raise `max_length` and pay for it in latency.
+  - mistake: Using a reranker score threshold as the "not in the documents" detector.
+    fix: Relevance to the topic is not answerability. Decide declines from the grounded generation step and verified citations (lesson 5.5), and use thresholds only to prune obvious noise after measuring what they cost in recall.
+  - mistake: Normalising weighted-fusion scores over the whole corpus offline and over the returned top 50 in production.
+    fix: Use the same normalisation in evaluation and serving, over the candidate window each retriever returns.
+production: |
+  Hybrid retrieval is cheap to run: BM25 over a few thousand chunks takes milliseconds, and PostgreSQL can serve both
+  lists from one database (full-text search beside pgvector) with the fusion done in SQL or in the service. Qdrant
+  can do it in one Query API call with prefetches. Store the fusion method and its weight with the index version,
+  because changing either changes every ranking.
+
+  A reranker is a separate model service with its own capacity plan. On a CPU, latency grows linearly with
+  candidates and their length; measure milliseconds per pair at p95 under concurrent load, not one warm call on an
+  idle machine. bf16 weights cut the time per pair by about 3.5 times on the build machine, whose CPU has native
+  bf16 instructions, and kept the fp32 top-5 order for four of five questions; laptop CPUs without them may gain
+  little. A small batch on a GPU, or a hosted reranker, moves the cost into tens or hundreds of
+  milliseconds plus a network hop and a per-search price. Hosted reranking also sends every candidate chunk outside
+  your boundary, so permission filtering must happen before the reranker, never after it.
+
+  Rerankers fail in quiet ways. A model update changes rankings without any code change, so pin the model revision.
+  A truncation limit hides the end of long chunks. A threshold on reranker scores that "removes noise" also removes
+  answers: on Pravah, any threshold that caught unanswerable questions declined answerable ones as well. Log the
+  first-stage and reranked IDs and scores for every request, so that a regression can be traced to the stage that
+  caused it.
+
+  For hosted generation, every chunk you do not send saves its tokens, so a reranker that lets you send three
+  chunks instead of five pays only if recall at three holds up.
+deeper: |
+  - **Why RRF's k is 60.** Cormack, Clarke and Büttcher chose it empirically on TREC runs; it damps the advantage of
+    the very top ranks so that agreement between systems dominates. Engines expose it because the best value depends
+    on how many lists you fuse and how deep they are.
+  - **Score-based fusion variants.** Z-score normalisation and Qdrant's distribution-based score fusion (DBSF) are
+    less sensitive to one outlier than min-max. Learning-to-rank goes further: a small model trained on features such
+    as BM25 score, cosine, section type and document age, which needs far more labels than 70 questions.
+  - **Late interaction (ColBERT).** A middle ground between bi- and cross-encoders: store one vector per token and
+    score with the sum of maximum similarities. Precomputable like a bi-encoder, finer-grained like a cross-encoder,
+    at the cost of many more vectors per chunk (Qdrant multivectors support it).
+  - **Rerankers and contextual retrieval.** Anthropic's experiment reported that {{fact:m05.contextual_retrieval}}.
+    Gains of that size need a first stage with real headroom; measure yours.
+  - **Fine-tuning a reranker.** With a few thousand labelled (question, chunk) pairs from your own logs, a
+    cross-encoder can learn your notion of the authoritative section. M12 covers when tuning pays.
+interview:
+  answer: |
+    A reranker is a cross-encoder: it reads the question and each candidate together, so it judges relevance more
+    precisely than embeddings, but it costs one forward pass per candidate and nothing can be precomputed. So I use
+    it as a second stage: hybrid BM25 and vectors fetch twenty to fifty candidates, the reranker keeps the best five.
+    Whether it pays is a measurement. First the headroom, recall at fifty minus recall at five; then the change in
+    recall and nDCG on labelled questions; then p95 on the serving hardware. On our support corpus the headroom was
+    five points, and the reranker cost three seconds per question on CPU and lowered recall@5, so we kept tuned
+    hybrid fusion and left the reranker behind a flag.
+  followups:
+    - q: Why not just raise k instead of reranking?
+      a: A larger k sends more tokens, which costs money and prefill time, and adds distractors that the model may follow. Reranking keeps the prompt small while bringing the right chunk into it; if k = 8 meets the target within the budget and a reranker does not, raising k is the honest choice.
+    - q: RRF or weighted fusion?
+      a: RRF needs no score calibration and is a safe default when both retrievers are comparable. When one is clearly stronger, equal votes drag it down, so I compare both on labelled questions and check any tuned weight on held-out questions.
+recall:
+  line: Hybrid search fuses two retrievers that fail differently; a reranker can only reorder what they found, so measure headroom, recall and p95 before paying for it.
+  cards:
+    - front: What does reciprocal rank fusion add for a document at rank r in one list?
+      back: 1 / (k + r), usually with k = 60. Scores are ignored, so lists on different scales combine without calibration, and documents ranked well by several lists win.
+    - front: Why can a cross-encoder not be precomputed like an embedding?
+      back: It reads the question and the passage together in one forward pass, so every (question, candidate) pair must be scored at query time.
+    - front: What is a reranker's headroom, and how do you measure it?
+      back: Recall within the candidate list (say recall@50) minus recall at the k you send (say recall@5). It is the most any reranker can add.
+    - front: Name two silent ways a reranker can hurt.
+      back: Truncating long chunks at its `max_length`, and preferring sections (such as summaries) that your labels do not count as the authoritative source; model updates can also shift rankings without a code change.
+quick:
+  - id: m06-l1-k1
+    type: single
+    q: In RRF with k = 60, chunk A is ranked 1st by BM25 and missing from the vector list; chunk B is ranked 10th by both. Which ranks higher?
+    options:
+      - text: B, because 2/70 ≈ 0.0286 is more than 1/61 ≈ 0.0164
+        why: Correct. RRF rewards agreement between lists.
+      - text: A, because a first place always wins
+        why: A first place is worth only 1/61; two tenth places add up to more.
+      - text: They tie
+        why: The sums differ, 0.0286 against 0.0164.
+    answer: 0
+  - id: m06-l1-k2
+    type: multi
+    q: Which statements about cross-encoder rerankers are true? (Choose all that apply.)
+    options:
+      - text: Their cost grows with the number of candidates and their length.
+        why: Correct. One forward pass per pair, longer pairs cost more.
+      - text: They can only reorder what the first stage returned.
+        why: Correct. Recall within the candidate list caps any reranker.
+      - text: Their scores reliably tell answerable from unanswerable questions.
+        why: On Pravah, unanswerable questions about a covered topic scored as high as answerable ones.
+      - text: Their chunk scores can be computed at indexing time.
+        why: That is a bi-encoder; a cross-encoder needs the question.
+    answer: [0, 1]
+  - id: m06-l1-k3
+    type: short
+    q: What do you call fusing ranked lists by summing 1 / (k + rank)?
+    accept: [reciprocal rank fusion, rrf, reciprocal-rank fusion]
+    why: Reciprocal rank fusion (RRF), the default fusion in Elasticsearch and Qdrant hybrid queries.
+refs:
+  - title: sentence-transformers documentation, CrossEncoder
+    url: https://sbert.net/docs/package_reference/cross_encoder/cross_encoder.html
+  - title: Qdrant documentation, Hybrid and multi-stage queries
+    url: https://qdrant.tech/documentation/concepts/hybrid-queries/
+  - title: Elasticsearch documentation, Reciprocal rank fusion
+    url: https://www.elastic.co/docs/reference/elasticsearch/rest-apis/reciprocal-rank-fusion

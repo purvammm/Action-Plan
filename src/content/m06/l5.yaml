@@ -1,0 +1,655 @@
+id: m06-l5
+num: "6.5"
+title: RAG in production
+minutes: 60
+label: High priority
+prereqs: [m06-l3]
+summary: Embedding, retrieval and semantic answer caches with their staleness and leakage risks, index refresh, embedding-model migration with dual indexes, cost per query, and label-free monitors that catch retrieval failures before customers do.
+simple: |
+  A RAG system in production has to stay fast, cheap and correct while documents, models and traffic change. Caches
+  save time and money but can serve an old or someone else's answer. Indexes must be refreshed when documents
+  change, and switching embedding models means building a second index beside the first. Monitoring watches for
+  signs of trouble, such as superseded documents in results, without waiting for a customer to complain.
+analogy:
+  text: |
+    The Baner service centre keeps a printed sheet of answers to common questions at the front desk. It saves
+    everyone time until the warranty changes and nobody reprints the sheet, or until someone pins one customer's
+    booking slip to it. So the centre dates every sheet, lists which policy each answer came from, keeps personal
+    papers out of the shared folder, and has someone check each morning that nothing on the desk is out of date.
+  limit: |
+    A person reading the sheet notices that "Swift" and "Swift Pro" are different questions; a semantic cache sees
+    two sentences that are 96% similar and serves the wrong one.
+how: |
+  ### Three caches, three risks
+
+  A RAG request does three expensive things: it embeds the query, retrieves (and perhaps reranks), and generates.
+  Each can be cached, and each cache fails differently.
+
+  | Cache | Key | Saves | Main risk | Invalidate when |
+  |---|---|---|---|---|
+  | **embedding** | hash of (model, dimensions, prompt contract, exact text) | embedding calls at indexing and for repeated queries | mixing contracts if the key omits one | the embedding contract changes |
+  | **retrieval** | (normalised query, filters, access scope, index version) | search and rerank latency | stale results after a refresh; serving results across permission scopes | the index version changes |
+  | **semantic answer** | query embedding, matched above a similarity threshold | the whole generation | wrong answers to near-identical questions, stale answers, other users' data | any source document changes |
+
+  The first two are safe when the key is complete: the same input under the same contract gives the same output, so
+  a cache hit is exactly what a fresh call would return. The answer cache is different in kind. It returns an
+  answer to a *different* question, one that is merely similar, and in support traffic tiny differences flip the
+  answer: "Swift" or "Swift Pro", `E-20` or `E-40`, 2025 or 2026. Provider-side prompt caching (M2) is a fourth,
+  safe cache: it reuses the processed prefix, never the answer.
+
+  ### Semantic answer caches: staleness and leakage
+
+  Make an answer cache safe in layers. Match on the entities that change answers (scooter model, codes, dates) as
+  exact keys, and use similarity only within that partition. Store with every entry the documents and versions it
+  came from, and purge entries when any of them changes; a time-to-live alone is not enough, because a policy can
+  change the morning after an entry is written. Never cache answers that depend on the user (bookings, vehicles,
+  claims): either keep them out of the cache or include the customer ID and access scope in the key. A shared cache
+  that returns Kavya's booking to Arjun is {{owasp:LLM02}}, and the vector side of the same problem is
+  {{owasp:LLM09}}.
+
+  Measure the cache like a retriever: on a set of true paraphrases (should hit) and near-misses (must not hit), at
+  several thresholds. On Pravah's FAQ the two distributions overlap, which the worked example shows.
+
+  ### Index refresh
+
+  Documents change on their own schedules: bulletins weekly, the price list each April, the warranty rarely but
+  with high stakes. An index refresh has four parts, and the incident in [6.3](#/learn/m06/l3) broke the third:
+
+  1. **Diff** sources against the manifest by content hash (5.2) and re-embed only changed chunks.
+  2. **Write** new chunks with their document version and validity dates; mark superseded ones in the same
+     transaction.
+  3. **Validate before publishing**: every expected document loaded, no superseded document still current, chunk
+     counts within bounds, a canary set of labelled questions at or above its recall threshold.
+  4. **Switch atomically** (an alias or a version column), purge caches keyed on the old version, and keep the
+     previous version for rollback.
+
+  ### Embedding-model migration with dual indexes
+
+  Vectors from different embedding contracts (model, dimensions, prompts, normalisation) are not comparable. A
+  query embedded under one contract and searched against another returns confident nonsense, without an error when
+  the dimensions happen to match. So a migration never re-embeds in place:
+
+  {{diagram:dual-index}}
+
+  1. Build the new index beside the old one; dual-write every new or changed chunk to both.
+  2. **Shadow-read**: send each labelled question, and a sample of live queries, to both; compare recall on the
+     labelled set and the overlap of the two result lists on live traffic.
+  3. Cut over by switching the alias once the new index wins or ties within your interval; keep the old one for
+     rollback for a release or two.
+  4. Store the contract ID with every vector and check it at query time, so a half-migrated index cannot be
+     searched by accident.
+
+  pgvector holds the two indexes as two columns or tables; Qdrant offers {{fact:m04.qdrant.named_vectors}} and
+  supports {{fact:m04.qdrant.add_vector}}, which is exactly the dual-index pattern.
+
+  ### Cost per query
+
+  Cost per query is arithmetic over measured tokens: prompt tokens (system prompt, retrieved chunks, question)
+  times the input price, output tokens times the output price, plus query embeddings, rewrites, reranking and
+  judge sampling. Retrieved context usually dominates input, so k, chunk size and the reranker decide the bill.
+  Measure on real traffic, because the mix of languages and question types changes the token counts.
+
+  ### Monitoring retrieval quality without labels
+
+  Labelled metrics run offline. In production you watch proxies that need no labels, and alert on change:
+
+  - **Stale-source rate**: the share of answers that retrieved a chunk whose document declares `superseded_by`. It
+    should be zero; the launch-week incident would have shown here first.
+  - **Weak-retrieval rate**: the share of queries whose best similarity falls below a calibrated floor; rising
+    rates mean new topics or a broken index.
+  - **Citation failure rate** (5.5), **decline rate**, and empty results per filter combination.
+  - **Canary questions**: a few labelled questions replayed against production every hour, alerting on recall.
+  - **Distribution shift**: language mix, question length, top-score distributions against last week.
+  - Sampled, asynchronous faithfulness judging (6.3) on consented traffic.
+diagrams:
+  - id: dual-index
+    title: Migrating an embedding model with dual indexes
+    alt: >-
+      A timeline over 14 days with four lanes. The old index (contract v1) is live until day 10 and is kept as a
+      rollback copy afterwards. The new index (contract v2) is built from all chunks on days 0 to 3, then receives dual
+      writes of changed chunks and shadow reads until day 10, then is live. During the shadow period, a comparison lane
+      measures recall on the labelled set and result overlap on live queries. The alias that the application queries
+      points to v1 until day 10 and to v2 afterwards: the cut-over is one switch.
+    type: timeline
+    unit: days
+    lanes:
+      - label: Old index (v1)
+        segments:
+          - {from: 0, to: 10, label: live}
+          - {from: 10, to: 14, label: rollback, tone: muted}
+      - label: New index (v2)
+        segments:
+          - {from: 0, to: 3, label: build}
+          - {from: 3, to: 10, label: shadow reads, tone: accent}
+          - {from: 10, to: 14, label: live, tone: ok}
+      - label: Comparison
+        segments:
+          - {from: 3, to: 10, label: recall + overlap}
+      - label: Alias
+        segments:
+          - {from: 0, to: 10, label: points to v1}
+          - {from: 10, to: 14, label: points to v2, tone: warn}
+example:
+  intro: |
+    Three tabs. The first builds a semantic answer cache from the 229 English FAQ entries that are not near-duplicates
+    and measures it: hits on the 11 true paraphrases (the FAQ's labelled near-duplicates) and wrong hits on
+    near-misses, at four thresholds, with and without exact matching on scooter models and codes. It then replays a
+    stale entry and a personal answer to show staleness and leakage, and their fixes. About a minute.
+
+    The second is a migration rehearsal: the current index (768 dimensions) against a candidate contract (256
+    dimensions from the same model), shadow-read on the 70 answerable labelled questions, plus two half-migrated
+    indexes: one in which a refactor changed the document prompt for every other chunk, and one in which every other
+    chunk comes from a second embedding model, simulated by rotating the vectors (equally good on its own, with axes
+    that mean something else). About two minutes.
+
+    The third prices a query from measured token counts at three hosted tiers, then runs the label-free monitors on
+    the fixed index and on the launch-week incident index from 6.3, to see which signals would have caught it. About
+    two minutes. All three use {{model:local.embed}}; none calls a chat model.
+  tabs:
+    - id: answer-cache
+      label: Semantic answer cache
+      lang: python
+      file: answer_cache.py
+      run: python
+      services: [ollama]
+      deterministic: false
+      model: local.embed
+      params: {endpoint: /api/embed, prompt: "task: sentence similarity | query: ", thresholds: [0.80, 0.85, 0.90, 0.95]}
+      timeout: 900
+      code: |
+        import hashlib
+        import json
+        import re
+
+        import httpx
+        import numpy as np
+
+        OLLAMA, EMBED = "http://127.0.0.1:11434", "{{model:local.embed}}"
+        CONTRACT = f"{EMBED}|768|task: sentence similarity|v1"          # everything that changes a vector
+        embedding_cache, calls = {}, 0
+
+
+        def embed(texts):
+            """Embedding cache keyed by (contract, exact text): a hit is exactly what a fresh call would return."""
+            global calls
+            keys = [hashlib.sha256(f"{CONTRACT}|{t}".encode()).hexdigest() for t in texts]
+            todo = [t for t, k in zip(texts, keys) if k not in embedding_cache]
+            for i in range(0, len(todo), 32):
+                r = httpx.post(f"{OLLAMA}/api/embed", timeout=600, json={
+                    "model": EMBED, "input": [f"task: sentence similarity | query: {t}" for t in todo[i:i + 32]]})
+                r.raise_for_status()
+                calls += 1
+                for t, v in zip(todo[i:i + 32], r.json()["embeddings"]):
+                    embedding_cache[hashlib.sha256(f"{CONTRACT}|{t}".encode()).hexdigest()] = v
+            return np.array([embedding_cache[k] for k in keys], dtype=np.float32)
+
+
+        faq = [f for f in map(json.loads, open("data/faq.jsonl", encoding="utf-8")) if f["language"] == "en"]
+        entries = [f for f in faq if not f.get("near_duplicate_of")]       # what the cache holds
+        paraphrases = [f for f in faq if f.get("near_duplicate_of")]       # 11 rewordings that should hit
+        E, P = embed([f["question"] for f in entries]), embed([f["question"] for f in paraphrases])
+        before = calls
+        embed([f["question"] for f in entries])                            # a second pass costs no calls
+        print(f"{len(entries)} cache entries; embedding batches: first pass {before}, repeat {calls - before}")
+
+        ENTITY = re.compile(r"\bE-\d\d\b|\bSwift Pro\b|\bSwift\b(?! Pro)", re.I)
+        ents = lambda text: frozenset(m.group(0).lower() for m in ENTITY.finditer(text))
+        src = lambda f: (f["source"]["doc_id"], f["source"]["section_id"], tuple(f["models"]))
+
+        # Near-misses: for every entry, its most similar *other* entry with a different source or scooter model.
+        S = E @ E.T
+        np.fill_diagonal(S, -1)
+        near = [(i, int(np.argmax(S[i]))) for i in range(len(entries))]
+        near = [(i, j) for i, j in near if src(entries[i]) != src(entries[j])]
+        by_id = {f["id"]: k for k, f in enumerate(entries)}
+        PS = P @ E.T
+
+        print(f"{'threshold':>9}  paraphrases served the right answer (of {len(paraphrases)})  |  wrong answers served (of {len(near)} near-misses)")
+        for th in (0.80, 0.85, 0.90, 0.95):
+            row = []
+            for keyed in (False, True):
+                ok = 0
+                for p, f in enumerate(paraphrases):
+                    allowed = [k for k in range(len(entries)) if not keyed or ents(entries[k]["question"]) == ents(f["question"])]
+                    best = max(allowed, key=lambda k: PS[p, k]) if allowed else None
+                    ok += best is not None and PS[p, best] >= th and best == by_id[f["near_duplicate_of"]]
+                wrong = sum(S[i, j] >= th and (not keyed or ents(entries[i]["question"]) == ents(entries[j]["question"]))
+                            for i, j in near)
+                row += [ok, wrong]
+            print(f"{th:>9.2f}  similarity only: {row[0]:>2} right, {row[1]:>3} wrong  |  + exact models and codes: "
+                  f"{row[2]:>2} right, {row[3]:>3} wrong")
+        print("closest near-misses:")
+        for i, j in sorted(near, key=lambda ij: -S[ij])[:4]:
+            print(f"   {S[i, j]:.3f}  \"{entries[i]['question']}\"  ->  \"{entries[j]['question']}\"")
+
+        # Staleness: entries written from warranty v1 still sit in the cache after v2 takes effect.
+        asked = "How long is the battery warranty on my Swift Pro?"
+        sims = E @ embed([asked])[0]
+        print(f"\"{asked}\" - the two closest cached answers:")
+        for k in np.argsort(-sims)[:2]:
+            print(f"   {sims[k]:.3f} {entries[k]['id']} (source {entries[k]['source']['doc_id']}): {entries[k]['answer'][:70]}")
+        superseded = {"warranty-v1"}                                       # published by the index refresh
+        purged = [f["id"] for f in entries if f["source"]["doc_id"] in superseded]
+        print(f"refresh purges entries whose source is superseded: {len(purged)} removed ({', '.join(purged)})")
+
+        # Leakage: a personal answer in a shared cache. The entry is constructed here; Pravah never caches these.
+        personal = {"question": "When is my service booking?", "customer": "CUS-0001",
+                    "answer": "Your periodic service PRV-PNQ-2027-004512 is at Baner on Monday at 10:00."}
+        asked = "When is my scooter's service booked?"
+        sim = float(embed([asked])[0] @ embed([personal["question"]])[0])
+        print(f"Arjun (CUS-0002) asks \"{asked}\": similarity {sim:.3f} to Kavya's cached question")
+        for th in (0.80, 0.85, 0.90):
+            print(f"   threshold {th:.2f}, unscoped key -> {'serves HER booking ID to him' if sim >= th else 'miss'}; "
+                  f"key with customer ID -> miss")
+    - id: dual-index
+      label: Migration rehearsal
+      lang: python
+      file: dual_index.py
+      run: python
+      services: [ollama]
+      deterministic: false
+      model: local.embed
+      params: {endpoint: /api/embed, contracts: ["768 dims, title prompt", "256 dims, title prompt"], bootstrap: 2000}
+      timeout: 900
+      code: |
+        import glob
+        import json
+        import re
+
+        import httpx
+        import numpy as np
+
+        OLLAMA, EMBED = "http://127.0.0.1:11434", "{{model:local.embed}}"
+        TODAY = "2026-12-25"
+
+
+        def embed(texts, dims=768):
+            out = []
+            for i in range(0, len(texts), 16):
+                r = httpx.post(f"{OLLAMA}/api/embed", timeout=600,
+                               json={"model": EMBED, "input": texts[i:i + 16], "dimensions": dims})
+                r.raise_for_status()
+                out += r.json()["embeddings"]
+            return np.array(out, dtype=np.float32)
+
+
+        docs = []
+        for path in sorted(glob.glob("data/docs/*.md") + glob.glob("data/docs/bulletins/*.md")):
+            front, body = open(path, encoding="utf-8").read().split("\n---\n", 1)
+            docs.append((dict(re.findall(r"^(\w+): (.+)$", front, re.M)), body))
+        valid_to = {m["supersedes"]: m["effective_date"] for m, _ in docs if m["supersedes"] != "null"}
+        chunks = []
+        for m, body in docs:
+            if not m["effective_date"] <= TODAY < valid_to.get(m["doc_id"], "9999"):
+                continue
+            for title, sid, text in re.findall(r"^## (.+?) \{#([\w-]+)\}\n(.*?)(?=^## |\Z)", body, re.M | re.S):
+                lines, text = text.strip().splitlines(), text.strip()
+                pieces = [text]
+                if text.count("\n|") > 30:
+                    start = next(i for i, ln in enumerate(lines) if ln.startswith("|"))
+                    head, rows = lines[start:start + 2], lines[start + 2:]
+                    pieces = ["\n".join(lines[:start] + head + rows[:20])] + ["\n".join(head + rows[i:i + 20]) for i in range(20, len(rows), 20)]
+                for piece in pieces:
+                    chunks.append({"section": f"{m['doc_id'].replace('.hi', '')}#{sid}", "title": title,
+                                   "text": f"{m['title'].strip(chr(34))} > {title}\n{piece}"})
+
+        questions = [q for q in map(json.loads, open("data/rag-questions.jsonl", encoding="utf-8")) if q["must_cite"]]
+        MUST = [{f"{c['doc_id'].replace('.hi', '')}#{c['section_id']}" for c in q["must_cite"]} for q in questions]
+
+
+        def top_sections(D, qv, k=5):
+            out = []
+            for j in np.argsort(-(D @ qv)):
+                if chunks[j]["section"] not in out:
+                    out.append(chunks[j]["section"])
+                if len(out) == k:
+                    return out
+
+
+        TITLE = lambda c: f"title: {c['title']} | text: {c['text']}"          # contract v1 and v2 document prompt
+        NO_TITLE = lambda c: f"title: none | text: {c['text']}"               # what a refactor silently changed
+        query = lambda q: f"task: search result | query: {q['question']}"
+        indexes = {"v1, 768 dims (live)": (embed([TITLE(c) for c in chunks]), embed([query(q) for q in questions])),
+                   "v2, 256 dims (candidate)": (embed([TITLE(c) for c in chunks], 256), embed([query(q) for q in questions], 256))}
+        D1, Q1 = indexes["v1, 768 dims (live)"]
+        changed = list(range(0, len(chunks), 2))                             # every other chunk re-embedded
+        mixed = D1.copy()
+        mixed[changed] = embed([NO_TITLE(chunks[j]) for j in changed])
+        indexes["v1, half the chunks under a new prompt"] = (mixed, Q1)
+        # A second model of equal quality, simulated by a random rotation: distances within it are unchanged, but its
+        # axes mean something else, which is what a different embedding model looks like to the index.
+        R, _ = np.linalg.qr(np.random.default_rng(1).normal(size=(768, 768)))
+        indexes["simulated model B on its own"] = (D1 @ R, Q1 @ R)
+        half = D1.copy()
+        half[changed] = D1[changed] @ R
+        indexes["v1, half the chunks from model B"] = (half, Q1)
+
+        results, recall = {}, {}
+        for name, (D, Q) in indexes.items():
+            results[name] = [top_sections(D, Q[i]) for i in range(len(questions))]
+            recall[name] = np.array([len(mu & set(r)) / len(mu) for r, mu in zip(results[name], MUST)])
+        print(f"{'index':<44}{'R@5':>6}  bytes per vector")
+        for name, (D, _) in indexes.items():
+            size = f"{D.shape[1] * 4:,} float32, {D.shape[1] * 2:,} halfvec"
+            print(f"{name:<44}{recall[name].mean():6.3f}  {size}")
+
+        live, cand = "v1, 768 dims (live)", "v2, 256 dims (candidate)"
+        rng = np.random.default_rng(0)
+        d = recall[cand] - recall[live]
+        boot = [d[rng.integers(0, len(d), len(d))].mean() for _ in range(2000)]
+        overlap = np.mean([len(set(a) & set(b)) / 5 for a, b in zip(results[live], results[cand])])
+        same = sum(a == b for a, b in zip(results[live], results[cand]))
+        print(f"shadow read, candidate minus live: R@5 {d.mean():+.3f} (95% interval {np.percentile(boot, 2.5):+.3f} to "
+              f"{np.percentile(boot, 97.5):+.3f}); worse on {(d < 0).sum()}, better on {(d > 0).sum()} questions")
+        print(f"   result overlap: {overlap:.2f} of the top 5 on average; identical top 5 for {same} of {len(questions)}")
+        print(f"   memory for 1 million chunks: {768 * 4 / 1e9 * 1e6:.2f} GB live (float32) against "
+              f"{256 * 2 / 1e9 * 1e6:.2f} GB candidate (halfvec)")
+
+        # Neither half-migrated index raises an error: same dimensions, different contracts. Store and check a contract ID.
+        contract = {j: ("model-B" if j in changed else "v1") for j in range(len(chunks))}
+        print(f"half-migrated index: {len(set(contract.values()))} contracts among {len(chunks)} vectors -> a contract "
+              f"check refuses to search it")
+    - id: cost-monitors
+      label: Cost per query and monitors
+      lang: python
+      file: cost_monitors.py
+      run: python
+      services: [ollama]
+      deterministic: false
+      model: local.embed
+      params: {endpoint: /api/embed, k: 5, output_tokens_assumed: 150, tokeniser: o200k_base, tiers: [openai.low, google.low, anthropic.balanced]}
+      timeout: 900
+      code: |
+        import glob
+        import json
+        import re
+
+        import httpx
+        import numpy as np
+        import tiktoken
+        from rank_bm25 import BM25Okapi
+
+        OLLAMA, EMBED = "http://127.0.0.1:11434", "{{model:local.embed}}"
+        TODAY = "2026-12-25"
+        enc = tiktoken.get_encoding("o200k_base")                   # a stand-in tokeniser for budgeting
+
+
+        def embed(texts):
+            out = []
+            for i in range(0, len(texts), 16):
+                r = httpx.post(f"{OLLAMA}/api/embed", timeout=600, json={"model": EMBED, "input": texts[i:i + 16]})
+                r.raise_for_status()
+                out += r.json()["embeddings"]
+            return np.array(out, dtype=np.float32)
+
+
+        docs = []
+        for path in sorted(glob.glob("data/docs/*.md") + glob.glob("data/docs/bulletins/*.md")):
+            front, body = open(path, encoding="utf-8").read().split("\n---\n", 1)
+            docs.append((dict(re.findall(r"^(\w+): (.+)$", front, re.M)), body))
+        TOKEN = re.compile(r"[a-z]+-\d+|[\w\u0900-\u0963]+")
+        minmax = lambda s: (s - s.min()) / (s.max() - s.min())
+
+
+        def build_index(missing=()):
+            """Customer index; validity is computed from the documents that loaded (the 6.3 incident)."""
+            loaded = [(m, b) for m, b in docs if m["doc_id"] not in missing and m["access"] == "public"]
+            valid_to = {m["supersedes"]: m["effective_date"] for m, _ in loaded if m["supersedes"] != "null"}
+            chunks = []
+            for m, body in loaded:
+                if not m["effective_date"] <= TODAY < valid_to.get(m["doc_id"], "9999"):
+                    continue
+                for title, sid, text in re.findall(r"^## (.+?) \{#([\w-]+)\}\n(.*?)(?=^## |\Z)", body, re.M | re.S):
+                    lines, text = text.strip().splitlines(), text.strip()
+                    pieces = [text]
+                    if text.count("\n|") > 30:
+                        start = next(i for i, ln in enumerate(lines) if ln.startswith("|"))
+                        head, rows = lines[start:start + 2], lines[start + 2:]
+                        pieces = ["\n".join(lines[:start] + head + rows[:20])] + ["\n".join(head + rows[i:i + 20]) for i in range(20, len(rows), 20)]
+                    for piece in pieces:
+                        chunks.append({"section": f"{m['doc_id']}#{sid}", "superseded_by": m["superseded_by"],
+                                       "text": f"{m['title'].strip(chr(34))} > {title}\n{piece}", "title": title})
+            V = embed([f"title: {c['title']} | text: {c['text']}" for c in chunks])
+            return chunks, V, BM25Okapi([TOKEN.findall(c["text"].lower()) for c in chunks])
+
+
+        questions = list(map(json.loads, open("data/rag-questions.jsonl", encoding="utf-8")))
+        Q = embed([f"task: search result | query: {q['question']}" for q in questions])
+        SYSTEM = """You are Pravah Mitra, the support assistant of Pravah Electric.
+        Answer only from the chunks inside <chunks>, never from general knowledge.
+        1. First list your evidence: for each fact you will use, the chunk id and a short quote copied exactly from it.
+        2. Then answer in under 80 words. You may add up amounts that the quotes give, such as a part and its labour.
+        3. If no chunk answers the question, give no evidence and begin the answer with "Not in the documents." followed
+           by one sentence on what they do cover. Do not estimate figures the chunks do not state.
+        4. If chunks disagree, follow the one in effect today and say which version you used.
+        5. Reply in the language of the question; keep product names, codes and prices as written in the chunks."""
+        OUT = 150                                                 # assumed output tokens: citations plus a short answer
+        floor = None
+
+        for name, index in (("fixed", build_index()), ("incident", build_index(missing=("warranty-v2", "warranty-v2.hi")))):
+            chunks, V, bm25 = index
+            tokens, stale, best, canary = [], 0, [], []
+            for i, q in enumerate(questions):
+                cos = V @ Q[i]
+                score = 0.7 * minmax(cos) + 0.3 * minmax(bm25.get_scores(TOKEN.findall(q["question"].lower())))
+                top = [chunks[j] for j in np.argsort(-score)[:5]]
+                prompt = SYSTEM + "".join(f'<chunk id="{c["section"]}">\n{c["text"]}\n</chunk>' for c in top) + q["question"]
+                tokens.append(len(enc.encode(prompt)))
+                stale += any(c["superseded_by"] != "null" for c in top)      # label-free: the document says it is old
+                best.append(cos.max())
+                if "superseded-trap" in q["slices"]:                         # the canary set needs labels
+                    must = {f"{c['doc_id']}#{c['section_id']}" for c in q["must_cite"]}
+                    canary.append(len(must & {c["section"] for c in top}) / len(must))
+            if floor is None:                                                # calibrate on the healthy index
+                floor = np.percentile([b for b, q in zip(best, questions) if q["must_cite"]], 10)
+            weak = sum(b < floor for b in best)                              # label-free: nothing similar enough
+            print(f"{name} index ({len(chunks)} chunks), 80 questions:")
+            print(f"   stale-source rate {stale / 80:.1%}; weak-retrieval rate {weak / 80:.1%} (floor {floor:.3f}); "
+                  f"median best cosine {np.median(best):.3f}; canary R@5 on the 6 superseded traps {np.mean(canary):.2f}")
+            if name == "fixed":
+                mean_in = float(np.mean(tokens))
+                print(f"   input tokens per query: mean {mean_in:,.0f}, p95 {np.percentile(tokens, 95):,.0f}")
+                for tier, p_in, p_out in (("openai.low", {{price:openai.low:input}}, {{price:openai.low:output}}),
+                                          ("google.low", {{price:google.low:input}}, {{price:google.low:output}}),
+                                          ("anthropic.balanced", {{price:anthropic.balanced:input}}, {{price:anthropic.balanced:output}})):
+                    usd = 1000 * (mean_in * p_in + OUT * p_out) / 1e6
+                    print(f"   {tier:<19} USD {usd:.3f} per 1,000 queries (₹{usd * {{fact:fx.usd_inr}}:.1f})")
+  after: |
+    **Answer cache.** The embedding cache is the easy win: the second pass over 229 questions made no embedding
+    calls. The answer cache is not. Similarity alone serves the right answer for 6 of the 11 true paraphrases at a
+    threshold of 0.80, while serving a wrong answer for 92 of 183 near-misses; at 0.95 it catches one paraphrase and
+    still serves four wrong answers. Exact matching on models and codes cuts the wrong answers sharply (14 at 0.85,
+    4 at 0.90) at the cost of two paraphrases, because rewordings such as "the Swift's battery" change the entity
+    string. The closest near-miss scores 0.997, and it is the staleness problem itself: FAQ-0135 (warranty v2, "5 years
+    or 50,000 km") against FAQ-0156 (warranty v1, "3 years or 30,000 km, the same as the Swift"). Asked "How long is
+    the battery warranty on my Swift Pro?", the cache's best match is the stale v1 entry, 0.988 against 0.986.
+    Purging by source removes the three English entries written from v1. The leakage case is just as narrow: Arjun's
+    question is 0.845 similar to Kavya's, so at 0.80 an unscoped cache hands him her booking ID, and at 0.85 it
+    misses by 0.005. A threshold is not a privacy control; the key is.
+
+    **Migration rehearsal.** The 256-dimension candidate loses one question (recall@5 0.871 against 0.879, interval
+    −0.021 to +0.000) for a sixth of the memory in `halfvec`: 0.51 GB per million chunks instead of 3.07 GB in
+    `float32`. The two indexes agree on only 0.75 of their top five on average, and on the identical top five for 5
+    of 70 questions, so live traffic will see different chunks even where recall is equal; that is what shadow reads
+    are for. The half-migrated indexes show why a contract check matters. Changing the document prompt for every
+    other chunk happened to cost nothing on this corpus (0.879), while mixing chunks from two models collapsed recall
+    to 0.536 with no error at all, although model B on its own scores exactly as well as model A.
+
+    **Cost and monitors.** With 5.5's grounded prompt and the top five chunks, a question averages 1,760 input tokens
+    (p95 3,517, the price-table pieces). At the dated prices that is about USD 0.25 per 1,000 questions on the
+    low-cost OpenAI tier, USD 0.90 on Google's and USD 5.02 on Anthropic's balanced tier, before rewriting, reranking
+    or judging. On the incident index from 6.3 the label-free stale-source rate jumps from 0.0% to 17.5% of questions,
+    and the canary recall on the six superseded traps falls from 0.83 to 0.08, while the weak-retrieval rate (11.2%)
+    and the median best cosine (0.567) do not move at all, because v1 is exactly as similar to the questions as v2.
+    Similarity monitors cannot see staleness; a monitor that reads each document's `superseded_by` can, without a
+    single label.
+tryit:
+  - id: cache-key
+    type: python
+    prompt: |
+      Write `answer_cache_key(question, customer_id, index_version)` for a cache that may only serve *generic*
+      answers. Return `None` (do not cache) when the question is personal, meaning it contains "my booking", "my
+      vehicle", "my claim" or a booking ID like `PRV-PNQ-2027-004512`. Otherwise return a tuple of the index
+      version, the sorted scooter models and codes in the question (`Swift`, `Swift Pro`, `E-NN`), and the question
+      lower-cased with whitespace collapsed. The customer ID is accepted but must not appear in generic keys.
+    file: cache_key_task.py
+    starter: |
+      import re
+
+
+      def answer_cache_key(question, customer_id, index_version):
+          ...
+    solution: |
+      import re
+
+      PERSONAL = re.compile(r"\bmy (booking|vehicle|claim)\b|\bPRV-[A-Z]{3}-\d{4}-\d{6}\b", re.I)
+
+
+      def answer_cache_key(question, customer_id, index_version):
+          if PERSONAL.search(question):
+              return None
+          ents = {f"E-{m}" for m in re.findall(r"\bE-?(\d\d)\b", question, flags=re.I)}
+          if re.search(r"\bswift\s+pro\b", question, flags=re.I):
+              ents.add("Swift Pro")
+          if re.search(r"\bswift\b(?!\s+pro\b)", question, flags=re.I):
+              ents.add("Swift")
+          return (index_version, tuple(sorted(ents)), " ".join(question.lower().split()))
+    tests: |
+      k1 = answer_cache_key("How do I set a charge limit on the Swift Pro?", "CUS-0001", "idx-42")
+      k2 = answer_cache_key("How do I set a charge limit on the  Swift?", "CUS-0002", "idx-42")
+      assert k1 != k2 and k1[1] == ("Swift Pro",) and k2[1] == ("Swift",)
+      assert answer_cache_key("When is my booking?", "CUS-0001", "idx-42") is None
+      assert answer_cache_key("Move PRV-PNQ-2027-004512 to Friday", "CUS-0001", "idx-42") is None
+      assert answer_cache_key("What does e17 mean?", "CUS-0003", "idx-43")[:2] == ("idx-43", ("E-17",))
+      assert "CUS-0001" not in str(k1)
+      assert answer_cache_key("What is E-17?", "CUS-0001", "idx-42") != answer_cache_key("What is E-17?", "CUS-0001", "idx-43")
+    reveal: |
+      The index version in the key means a refresh invalidates every entry at once; the entities partition the cache
+      so that "Swift" and "Swift Pro" can never share an answer; personal questions never enter it.
+  - id: migration
+    type: order
+    prompt: Put the steps of an embedding-model migration in order.
+    items:
+      - Build the new index beside the old one from all chunks, storing the contract ID with every vector
+      - Dual-write every new or changed chunk to both indexes
+      - Shadow-read labelled questions and a sample of live queries against both and compare
+      - Switch the alias to the new index when it wins or ties within the interval
+      - Purge caches keyed on the old contract and keep the old index for rollback
+      - Delete the old index after a release or two without rollbacks
+    reveal: |
+      Nothing is re-embedded in place, so at every step one complete, consistent index serves traffic.
+  - id: cost
+    type: numeric
+    prompt: |
+      Pravah Mitra averages 1,600 input tokens and 150 output tokens per question. A hypothetical tier costs
+      {{usd:0.30}} per million input tokens and {{usd:2.50}} per million output tokens. What do 1,000 questions cost,
+      in USD?
+    answer: 0.855
+    tolerance: 0.02
+    unit: USD
+    reveal: |
+      1,000 × (1,600 × 0.30 + 150 × 2.50) / 1,000,000 = (480 + 375) / 1,000 = **USD 0.855**. Input is about 56% of
+      it, and retrieved context is most of the input, so k and chunk size move the bill more than the answer length.
+mistakes:
+  - mistake: Adding a semantic answer cache to a support assistant with a single similarity threshold.
+    fix: Partition by the entities that change answers (models, codes, dates), purge on source changes, and measure paraphrase hits against near-miss wrong hits before enabling it.
+  - mistake: Caching personal answers in a shared cache.
+    fix: Never cache user-specific answers, or include the customer ID and access scope in the key; generic answers only in shared caches.
+  - mistake: Relying on a time-to-live to keep cached answers fresh.
+    fix: Store source documents and versions with each entry and purge on change; use the index version in retrieval and answer keys.
+  - mistake: Re-embedding an index in place when the embedding model or its prompts change.
+    fix: Build a second index, dual-write, shadow-read, switch an alias, keep the old one for rollback; store and check a contract ID per vector.
+  - mistake: Publishing a refreshed index without validating it.
+    fix: Check document counts, supersession, chunk counts and canary recall before the switch; the launch-week incident passed every check except the missing ones.
+  - mistake: Monitoring only latency and error rates.
+    fix: Add retrieval proxies (stale-source rate, weak-retrieval rate, citation failures, canaries) with alerts on change.
+production: |
+  Caches belong where their keys are complete. Embedding and retrieval caches with versioned keys are pure wins and
+  should be on from day one; a Redis or PostgreSQL table keyed by a hash is enough. An answer cache is a product
+  decision with a measured error rate: on Pravah's FAQ it served wrong answers before it served most paraphrases, so
+  it is limited to exact normalised questions plus entity keys, generic topics only, and purged on every document
+  change. Provider prompt caching (M2) gives most of the latency benefit for the stable system prompt without any of
+  these risks.
+
+  Index refresh is a deployment: versioned, validated, atomically switched, reversible. Run it from the same
+  pipeline every time, publish its validation report, and alert when it fails or is skipped. A refresh that silently
+  loads fewer documents than last time is exactly how the superseded warranty came back.
+
+  Migrations cost compute twice (two indexes for a while) and storage twice; budget for both. Dimensions are a cost
+  lever: 256 dimensions in `halfvec` take a sixth of the memory of 768 in `float32`, and the worked example shows
+  what that cost in recall on Pravah's questions. Decide with the shadow comparison, not the model card.
+
+  Cost per query belongs on the same dashboard as quality. Track input tokens per query by language and question
+  type, the share routed to expensive paths (rerankers, agents, text-to-SQL), and cache hit rates, and alert on
+  changes as you would on latency. For Pravah, retrieved context is most of every prompt, so the cheapest
+  optimisation is usually sending fewer, better chunks.
+deeper: |
+  - **Stale-while-revalidate.** Serve a cached retrieval result while refreshing it in the background, but only for
+    content that cannot change materially between refreshes; never for policies or prices.
+  - **Cache poisoning.** Anything that writes to a shared cache from user input can be steered: an attacker asks a
+    crafted question, gets a bad answer cached, and every later user receives it. Keep writes to answers that passed
+    citation checks, and scope caches.
+  - **Online index evaluation.** Interleaving (mixing results from two indexes in one list and counting clicks or
+    citations per source) compares indexes on live traffic with fewer queries than an A/B split.
+  - **Embedding drift without a migration.** Hosted embedding models can change behind the same name; pin versions
+    where the provider allows, and re-run the labelled set on a schedule to detect drift.
+  - **Freshness budgets.** Define, per document type, how stale the index may be (bulletins within an hour, the
+    manual within a day) and monitor the lag between a document's publication and its first retrieval.
+interview:
+  answer: |
+    In production I treat the index like a deployment and caches like a correctness risk. Embedding and retrieval
+    caches are safe when the key includes the model contract, filters, access scope and index version. Semantic
+    answer caches are risky in support: on our FAQ, questions about the Swift and the Swift Pro were 96% similar,
+    so a similarity threshold served wrong answers before it caught most paraphrases; I partition by entities, purge
+    on source changes and never cache personal answers. Refreshes are diffed, validated against canaries and switched
+    atomically. Embedding migrations use dual indexes with shadow reads. And I monitor label-free signals such as the
+    share of answers citing superseded documents.
+  followups:
+    - q: How would you have caught the superseded-warranty incident within an hour?
+      a: A stale-source monitor, the share of answers that retrieved a chunk whose document says it is superseded, should be zero and alerts on any value; plus hourly canary questions from the superseded-trap slice, and a refresh validation that checks every expected document loaded.
+    - q: How do you decide between 768 and 256 embedding dimensions?
+      a: Shadow-read both on the labelled set and live samples, compare recall with an interval and result overlap, and weigh the memory and latency saving against any loss; the model card's benchmark is not my workload.
+recall:
+  line: Cache with complete keys, never cache personal or unpartitioned answers, refresh like a deployment, migrate with dual indexes, and monitor stale sources without waiting for labels.
+  cards:
+    - front: Why is a semantic answer cache riskier than an embedding cache?
+      back: An embedding cache returns exactly what a fresh call would; an answer cache returns the answer to a different, merely similar question, and "Swift" versus "Swift Pro" or E-20 versus E-40 are highly similar.
+    - front: What are the steps of an embedding-model migration?
+      back: Build a second index, dual-write changes, shadow-read labelled and live queries, switch an alias, keep the old index for rollback, store a contract ID per vector.
+    - front: Name two label-free monitors for retrieval quality.
+      back: Stale-source rate (answers retrieving superseded documents) and weak-retrieval rate (best similarity below a calibrated floor); also citation failure and decline rates.
+quick:
+  - id: m06-l5-k1
+    type: single
+    q: What must the key of a retrieval cache include so that a refresh cannot serve stale results?
+    options:
+      - text: The index version, besides the normalised query, filters and access scope
+        why: Correct. A new index version makes every old entry unreachable at once.
+      - text: A time-to-live of one hour
+        why: A policy can change a minute after an entry is written.
+      - text: The customer's name
+        why: Access scope belongs in the key; a name is neither necessary nor sufficient.
+    answer: 0
+  - id: m06-l5-k2
+    type: multi
+    q: Which belong in a safe embedding-model migration? (Choose all that apply.)
+    options:
+      - text: A second index built beside the first
+        why: Correct. The live index stays consistent throughout.
+      - text: Shadow reads comparing both on labelled questions
+        why: Correct. The decision rests on your own recall numbers.
+      - text: Re-embedding chunks in place in batches overnight
+        why: That leaves a half-migrated index with two contracts mixed.
+      - text: A contract ID stored with every vector
+        why: Correct. It lets a query refuse an index that mixes contracts.
+    answer: [0, 1, 3]
+  - id: m06-l5-k3
+    type: short
+    q: What do you call running the same queries against the old and the new index without showing the new results to users?
+    accept: [shadow reads, shadow read, shadow reading, shadow traffic, shadowing, shadow testing]
+    why: Shadow reads compare the candidate index on live traffic before the cut-over.
+refs:
+  - title: Qdrant documentation, Vectors (named vectors, adding and removing them)
+    url: https://qdrant.tech/documentation/concepts/vectors/
+  - title: OWASP Top 10 for LLM Applications
+    url: https://genai.owasp.org/llm-top-10/

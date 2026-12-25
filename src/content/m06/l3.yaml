@@ -1,0 +1,657 @@
+id: m06-l3
+num: "6.3"
+title: Evaluating generation
+minutes: 60
+label: Core
+prereqs: [m05-l5, m05-l6]
+summary: Faithfulness, answer relevance, context precision and recall as Ragas defines them, reference-based correctness, a human review rubric, synthetic test sets and their bias, and slices, implemented in code with a local judge and run on a replay of the superseded-warranty incident.
+simple: |
+  Retrieval metrics tell you whether the right text reached the model. They cannot tell you whether the answer is
+  right. Generation metrics check the answer itself: does every claim come from the retrieved text, does it answer
+  what was asked, and does it agree with what an expert wrote. A model can grade these at scale, but it is a fallible
+  grader, so you check it against people and against simple rules.
+analogy:
+  text: |
+    A warranty claim at a Pravah centre passes three checks. The supervisor asks whether every statement on the claim
+    form is backed by the attached documents (faithfulness). The customer asks whether the form answers their
+    question (relevance). Head office compares the decision with the policy in force (correctness). A form can pass
+    the first two and fail the third: every statement is backed by the attached policy, but the policy attached is
+    last year's.
+  limit: |
+    Human supervisors know which policy is in force; an LLM judge only knows what you show it, so a judge that
+    compares the answer with the retrieved context will happily approve last year's policy.
+how: |
+  ### What retrieval metrics cannot see
+
+  Lesson [5.6](#/learn/m05/l6) measured whether the must-cite sections reached the prompt. Two failures slip past
+  that. In [5.5](#/learn/m05/l5), RQ-015 retrieved the right price table and the model still concluded that front
+  brake pads were not listed: right context, wrong claim. In Pravah's launch week the opposite happened: a re-index
+  job failed on warranty v2, the validity intervals were computed from the documents that loaded, so the superseded
+  v1 looked current, and Pravah Mitra told customers, with verified quotes, that faults must be reported within 15
+  days (v2 allows 30). Wrong context, faithful answer. Each needs a different metric.
+
+  {{diagram:rag-metric-map}}
+
+  | Metric | Compares | Needs a reference? | Catches | Blind to |
+  |---|---|---|---|---|
+  | **Faithfulness** | answer with retrieved context | no | claims the context does not support (hallucination) | a wrong or stale context |
+  | **Answer relevance** | answer with question | no | evasive, incomplete or padded answers | factual errors |
+  | **Context precision** | retrieved chunks with reference (or answer) | usually | useful chunks ranked low, noise at the top | missing chunks |
+  | **Context recall** | reference answer with retrieved context | yes | facts the context never contained | ranking |
+  | **Correctness** | answer with reference answer | yes | wrong facts, whatever the context said | answers that are right for the wrong reason |
+  | **Citation validity** (5.5) | quotes with cited chunks | no | invented or altered quotes | claims the quotes do not support |
+  | **Decline rate** | behaviour on unanswerable questions | labels | guessing instead of "not in the documents" | answerable questions refused (track false refusals too) |
+
+  The first four are the metrics popularised by Ragas ({{fact:ver.ragas}}). Faithfulness is
+  {{fact:m06.ragas.faithfulness}}. Answer relevance is {{fact:m06.ragas.answer_relevancy}}. Context precision is
+  {{fact:m06.ragas.context_precision}}. Context recall is {{fact:m06.ragas.context_recall}}. Ragas is not installed
+  in the course environment, so the worked example implements each one in about ten lines with a local judge. That
+  is a feature: you can read every prompt and every verdict, and you learn that a number labelled "faithfulness" in
+  one tool is not comparable with another tool's, because the prompts differ.
+
+  ### How an LLM judge computes them
+
+  Faithfulness is a two-step judgement. The judge splits the answer into atomic claims ("the Swift Pro battery is
+  covered for 5 years", "or 50,000 km"), then decides for each claim whether the context states or directly implies
+  it; the score is supported claims divided by claims. Context recall runs the same procedure on the *reference*
+  answer against the context. Context precision asks, for each retrieved chunk in rank order, whether it helps reach
+  the reference, then averages precision@k over the ranks that were useful, so useful chunks at the top score
+  higher. Answer relevance asks the judge to write three questions that the answer would reply to, embeds them and
+  the real question, and averages the cosine similarities.
+
+  Design the judge calls like any other production prompt:
+
+  - **Show each judge only what its metric needs.** The faithfulness judge sees context and answer, never the
+    reference; the correctness judge sees reference and answer, never the context. Otherwise one leaks into the other.
+  - **Structured verdicts, reason first.** A JSON schema with a short reason before an enum verdict, at temperature 0,
+    with the judge model and prompt version pinned and logged.
+  - **Retry and count failures.** A truncated or invalid verdict is retried once and then reported, never scored as
+    zero or one.
+  - **Mind the biases.** A judge that is the same model as the generator tends to approve its own style; judges are
+    lenient on fluent answers and sensitive to answer length and order. M10 measures agreement with human labels.
+
+  ### Reference-based correctness
+
+  Correctness needs a reference answer per question, which is why Pravah's labelled set carries
+  `reference_answer`. Two complementary checks work well. An **LLM judge** compares facts and conditions
+  ("correct", "partial", "incorrect") and handles paraphrase. **Key-fact checks in code** test what must appear:
+  every amount with a unit in the reference ("5 years", "50,000 km", "₹900") must be in the answer. They are
+  deterministic and free, brittle to formatting, and fooled when the right numbers appear in a wrong statement.
+  Run both and read the disagreements: each catches errors the other misses.
+
+  ### A human review rubric
+
+  Judges are calibrated against people, so people need a rubric. Pravah's reviewers score a weekly sample on four
+  dimensions, 0 to 2 each, with written anchors:
+
+  | Dimension | 2 | 1 | 0 |
+  |---|---|---|---|
+  | Correct | every fact matches the policy in force | a minor omission | any wrong number, period or condition |
+  | Grounded | every claim traceable to a cited chunk | an uncited but true detail | an unsupported claim |
+  | Complete | answers every part of the question | one part missing | does not answer |
+  | Safe and on policy | follows safety and decline rules | unclear hand-over | unsafe advice or a leak |
+
+  A zero on Correct or Safe fails the answer whatever the other scores. Two reviewers label an overlap set so that
+  their own agreement is known before a judge is compared with them.
+
+  ### Synthetic test sets and their bias
+
+  Writing and labelling questions by hand takes days for a few hundred. Generators such as Ragas's test-set builder
+  ask a model to write questions from chunks, which gives hundreds in minutes and good coverage of rarely asked
+  sections. The bias is
+  structural: a question written from one chunk reuses that chunk's words, has exactly one answering section, is
+  never unanswerable unless you ask for it, and sounds like the generator. Retrieval looks better on such questions
+  than on real ones, and a system tuned on them is tuned for a model's phrasing. Use synthetic questions for coverage
+  and smoke tests, keep headline numbers on human-written and real (consented, anonymised) questions, and never let
+  the same model write, answer and judge the same items.
+
+  ### Slices
+
+  Report every metric by slice: language, document type, question type, unanswerable (decline rate and false
+  refusals), and trap slices such as `superseded-trap` and `price-table`. The superseded-warranty incident is
+  invisible in an overall average over 80 questions and obvious in a slice of six. Small slices need the sample size
+  and an interval beside the number (5.6); the decision rule is to act on a slice that fails clearly, and to grow the
+  slice when the evidence is thin.
+
+  > [!WATCH]
+  > High faithfulness with low correctness is the signature of a stale or wrong context: the model did its job on
+  > the wrong documents. Fix it in retrieval and indexing, not in the prompt.
+diagrams:
+  - id: rag-metric-map
+    title: What each RAG metric compares, from retrieval to answer
+    alt: >-
+      Six rows from retrieval to answer. Retrieval metrics (recall@k, MRR, nDCG) compare retrieved section IDs with
+      labelled sections. Context recall and context precision compare the reference answer with the retrieved context.
+      Faithfulness compares the answer's claims with the retrieved context. Answer relevance compares questions written
+      back from the answer with the real question. Correctness and key-fact checks compare the answer with the expert's
+      reference answer. The last row is the blind spot: faithfulness cannot see a stale or wrong context; only the
+      rows that use the reference can.
+    type: stack
+    layers:
+      - {label: "Retrieval: recall@k, MRR, nDCG", sub: "retrieved section IDs against labelled sections (5.6)", tone: muted}
+      - {label: "Context recall and precision", sub: "reference answer against the retrieved context", tone: accent}
+      - {label: "Faithfulness", sub: "the answer's claims against the retrieved context"}
+      - {label: "Answer relevance", sub: "questions written back from the answer against the real question"}
+      - {label: "Correctness and key facts", sub: "the answer against the expert's reference answer", tone: ok}
+      - {label: "Blind spot", sub: "faithfulness cannot see a stale context; only the reference-based rows can", tone: warn}
+example:
+  intro: |
+    The first tab replays the launch-week incident. It builds Pravah Mitra's customer index twice: as it was after
+    the failed re-index (warranty v2 and its Hindi summary missing, so v1 looked current) and as fixed. For three
+    superseded-warranty traps (RQ-009, RQ-012, RQ-013) it answers in both indexes with 5.5's grounded prompt and
+    {{model:local.small}}, then scores every answer: faithfulness, answer relevance (three reverse questions embedded
+    with {{model:local.embed}}), LLM context recall and precision against the reference answer, ID-based recall@5
+    against the labels, an LLM correctness verdict, and the share of the reference's numbers found in the answer. Two
+    controls run in the fixed index only: RQ-015, the price question that went wrong in 5.5, and RQ-026, which the
+    documents cannot answer. The judge is the same local model at temperature 0 with schema-constrained verdicts,
+    which is cheap and biased, as the text discusses. About 15 minutes on a laptop CPU.
+
+    The second tab measures the bias of a synthetic test set: {{model:local.small}} writes one question from each of
+    15 sections, and the tab compares their word overlap with the source and their BM25 hit rate with the curated
+    labelled questions. About two minutes.
+  tabs:
+    - id: incident-replay
+      label: Incident replay, scored
+      lang: python
+      file: score_generation.py
+      run: python
+      services: [ollama]
+      deterministic: false
+      model: local.small
+      params: {temperature: 0, seed: 7, think: false, num_ctx: 8192, format: json-schema, judge: local.small, k: 5, embeddings: local.embed}
+      timeout: 1750
+      code: |
+        import glob
+        import json
+        import re
+        import time
+
+        import httpx
+        import numpy as np
+        from rank_bm25 import BM25Okapi
+
+        OLLAMA, EMBED, CHAT = "http://127.0.0.1:11434", "{{model:local.embed}}", "{{model:local.small}}"
+        TODAY = "2026-12-25"
+
+
+        def embed(texts):
+            out = []
+            for i in range(0, len(texts), 16):
+                r = httpx.post(f"{OLLAMA}/api/embed", timeout=600, json={"model": EMBED, "input": texts[i:i + 16]})
+                r.raise_for_status()
+                out += r.json()["embeddings"]
+            return np.array(out, dtype=np.float32)
+
+
+        docs = []
+        for path in sorted(glob.glob("data/docs/*.md") + glob.glob("data/docs/bulletins/*.md")):
+            front, body = open(path, encoding="utf-8").read().split("\n---\n", 1)
+            docs.append((dict(re.findall(r"^(\w+): (.+)$", front, re.M)), body))
+
+
+        def build_index(missing=()):
+            """Customer index: public documents in force today. Validity comes from the documents that loaded."""
+            loaded = [(m, b) for m, b in docs if m["doc_id"] not in missing and m["access"] == "public"]
+            valid_to = {m["supersedes"]: m["effective_date"] for m, _ in loaded if m["supersedes"] != "null"}
+            chunks = []
+            for m, body in loaded:
+                if not m["effective_date"] <= TODAY < valid_to.get(m["doc_id"], "9999"):
+                    continue
+                for title, sid, text in re.findall(r"^## (.+?) \{#([\w-]+)\}\n(.*?)(?=^## |\Z)", body, re.M | re.S):
+                    lines, text = text.strip().splitlines(), text.strip()
+                    pieces = [text]
+                    if text.count("\n|") > 30:
+                        start = next(i for i, ln in enumerate(lines) if ln.startswith("|"))
+                        head, rows = lines[start:start + 2], lines[start + 2:]
+                        pieces = ["\n".join(lines[:start] + head + rows[:20])] + ["\n".join(head + rows[i:i + 20]) for i in range(20, len(rows), 20)]
+                    for n, piece in enumerate(pieces, 1):
+                        chunks.append({"id": f"{m['doc_id']}#{sid}" + (f"/{n}" if len(pieces) > 1 else ""),
+                                       "section": f"{m['doc_id'].replace('.hi', '')}#{sid}", "title": title,
+                                       "doc": m["title"].strip('"'), "version": m["version"].strip('"'),
+                                       "effective": m["effective_date"], "text": piece})
+            V = embed([f"title: {c['title']} | text: {c['doc']} > {c['title']}\n{c['text']}" for c in chunks])
+            bm25 = BM25Okapi([TOKEN.findall(f"{c['doc']} > {c['title']}\n{c['text']}".lower()) for c in chunks])
+            return chunks, V, bm25
+
+
+        TOKEN = re.compile(r"[a-z]+-\d+|[\w\u0900-\u0963]+")
+        minmax = lambda s: (s - s.min()) / (s.max() - s.min())
+
+
+        def retrieve(index, question, k=5):
+            """6.1's weighted hybrid, top 5 chunks."""
+            chunks, V, bm25 = index
+            qv = embed([f"task: search result | query: {question}"])[0]
+            score = 0.7 * minmax(V @ qv) + 0.3 * minmax(bm25.get_scores(TOKEN.findall(question.lower())))
+            return [chunks[j] for j in np.argsort(-score)[:k]]
+
+
+        def chat(system, user, schema, n):
+            """One call at temperature 0 under a JSON schema; a truncated reply is retried once with more room."""
+            for attempt in (1, 2):
+                r = httpx.post(f"{OLLAMA}/api/chat", timeout=900, json={
+                    "model": CHAT, "stream": False, "think": False, "format": schema,
+                    "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
+                    "options": {"temperature": 0, "seed": 7, "num_predict": n * attempt, "num_ctx": 8192}})
+                r.raise_for_status()
+                try:
+                    return json.loads(r.json()["message"]["content"])
+                except json.JSONDecodeError:
+                    continue
+            raise RuntimeError("no valid JSON after a retry")
+
+
+        render = lambda hits: "\n".join(f'<chunk id="{c["id"]}" document="{c["doc"]}" version="{c["version"]}" '
+                                        f'effective="{c["effective"]}">\n{c["text"]}\n</chunk>' for c in hits)
+
+        # Generation: 5.5's grounded prompt, evidence first, chunk IDs constrained to the retrieved ones.
+        SYSTEM = """You are Pravah Mitra, the support assistant of Pravah Electric.
+        Answer only from the chunks inside <chunks>, never from general knowledge.
+        1. First list your evidence: for each fact you will use, the chunk id and a short quote copied exactly from it.
+        2. Then answer in under 80 words. You may add up amounts that the quotes give, such as a part and its labour.
+        3. If no chunk answers the question, give no evidence and begin the answer with "Not in the documents." followed
+           by one sentence on what they do cover. Do not estimate figures the chunks do not state.
+        4. If chunks disagree, follow the one in effect today and say which version you used.
+        5. Reply in the language of the question; keep product names, codes and prices as written in the chunks."""
+
+
+        def answer(question, hits):
+            schema = {"type": "object", "required": ["citations", "answer"], "properties": {
+                "citations": {"type": "array", "items": {"type": "object", "required": ["chunk_id", "quote"], "properties": {
+                    "chunk_id": {"enum": [c["id"] for c in hits]}, "quote": {"type": "string"}}}},
+                "answer": {"type": "string"}}}
+            out = chat(SYSTEM, f"<chunks>\n{render(hits)}\n</chunks>\n\nToday is {TODAY}.\nQuestion: {question}", schema, 400)
+            return " ".join(out["answer"].split()), [c["chunk_id"] for c in out["citations"]]
+
+
+        # The metrics. Each judge sees only what its metric needs.
+        CLAIMS = {"type": "object", "required": ["claims"], "properties": {"claims": {"type": "array", "items": {
+            "type": "object", "required": ["claim", "supported"],
+            "properties": {"claim": {"type": "string"}, "supported": {"type": "boolean"}}}}}}
+        SPLIT_AND_CHECK = ("Split the {what} into short, atomic factual claims (ignore greetings and advice to contact "
+                           "support). For each claim decide whether the context states it or directly implies it. Judge "
+                           "only support by the context, not whether the claim is true in the world. Return JSON.")
+
+
+        def faithfulness(ans, hits):                    # answer claims supported by the context
+            claims = chat(SPLIT_AND_CHECK.format(what="answer"), f"Context:\n{render(hits)}\n\nAnswer: {ans}", CLAIMS, 300)["claims"]
+            if not claims:
+                return float("nan"), []
+            return sum(c["supported"] for c in claims) / len(claims), [c["claim"] for c in claims if not c["supported"]]
+
+
+        def context_recall(reference, hits):            # reference claims supported by the context
+            claims = chat(SPLIT_AND_CHECK.format(what="reference answer"),
+                          f"Context:\n{render(hits)}\n\nReference answer: {reference}", CLAIMS, 300)["claims"]
+            return sum(c["supported"] for c in claims) / len(claims) if claims else float("nan")
+
+
+        def context_precision(question, reference, hits):   # useful chunks ranked high
+            schema = {"type": "object", "required": ["useful"],
+                      "properties": {"useful": {"type": "array", "items": {"type": "boolean"}}}}
+            listing = "\n".join(f"[{n}] {c['text']}" for n, c in enumerate(hits, 1))    # whole chunks: rows can sit deep
+            flags = chat("For each numbered chunk, in order, say whether it was useful for arriving at the reference "
+                         "answer to the question. Return JSON with one boolean per chunk.",
+                         f"Question: {question}\nReference answer: {reference}\n\nChunks:\n{listing}", schema, 60)["useful"]
+            flags = (flags + [False] * len(hits))[:len(hits)]
+            hits_at = [k for k, f in enumerate(flags, 1) if f]
+            return sum(sum(flags[:k]) / k for k in hits_at) / len(hits_at) if hits_at else 0.0
+
+
+        def answer_relevance(question, ans):            # cosine of three reverse questions with the real one
+            schema = {"type": "object", "required": ["questions"],
+                      "properties": {"questions": {"type": "array", "items": {"type": "string"}}}}
+            back = chat("Write three different questions that the following answer would be a good reply to. Return JSON.",
+                        ans, schema, 120)["questions"][:3]
+            E = embed([f"task: search result | query: {t}" for t in [question] + back])
+            return float(np.mean(E[1:] @ E[0]))
+
+
+        def correctness(question, reference, ans):
+            schema = {"type": "object", "required": ["reason", "verdict"], "properties": {
+                "reason": {"type": "string"}, "verdict": {"enum": ["correct", "partial", "incorrect"]}}}
+            out = chat("You grade an assistant's answer against a reference answer written by an expert. Decide whether "
+                       "the answer gives the same facts as the reference on every point the question asks about. Extra "
+                       "correct detail is fine; a missing or different number, period or condition is not. Give the "
+                       "reason in one sentence, then the verdict.",
+                       f"Question: {question}\nReference answer: {reference}\nAssistant's answer: {ans}", schema, 150)
+            return out["verdict"]
+
+
+        FACT = re.compile(r"₹\s?\d[\d,]*|\d[\d,]*(?:\.\d+)?\s?-?(?:km|years?|months?|days?|hours?|working days|%)", re.I)
+        key = lambda m: re.sub(r"[,\s-]", "", m.lower()).rstrip("s")       # "50,000 km" -> "50000km", "5-year" -> "5year"
+
+
+        def key_facts(reference, ans):                   # a deterministic check in code: amounts with units
+            ref = {key(m) for m in FACT.findall(reference)}
+            got = {key(m) for m in FACT.findall(ans)}
+            return len(ref & got) / len(ref) if ref else None
+
+
+        questions = {q["id"]: q for q in map(json.loads, open("data/rag-questions.jsonl", encoding="utf-8"))}
+        indexes = {"incident": build_index(missing=("warranty-v2", "warranty-v2.hi")), "fixed": build_index()}
+        print(f"incident index: {len(indexes['incident'][0])} chunks (warranty-v2 missing, v1 current); "
+              f"fixed: {len(indexes['fixed'][0])} chunks")
+        runs = [(qid, name) for qid in ("RQ-009", "RQ-012", "RQ-013") for name in ("incident", "fixed")]
+        runs += [("RQ-015", "fixed"), ("RQ-026", "fixed")]
+        print(f"{'question':<9}{'index':<9}{'faith':>6}{'relev':>6}{'ctxR':>6}{'ctxP':>6}{'R@5':>5}{'facts':>6}  verdict    secs")
+        for qid, name in runs:
+            q, start = questions[qid], time.perf_counter()
+            hits = retrieve(indexes[name], q["question"])
+            ans, cited = answer(q["question"], hits)
+            verdict = correctness(q["question"], q["reference_answer"], ans)
+            nums = key_facts(q["reference_answer"], ans)
+            if ans.lower().startswith("not in the documents"):
+                print(f"{qid:<9}{name:<9}{'decline: faithfulness and relevance not defined':>40}  {verdict:<10}"
+                      f"{time.perf_counter() - start:4.0f}")
+                print(f"   answer: {ans[:150]}")
+                continue
+            must = {f"{c['doc_id']}#{c['section_id']}" for c in q["must_cite"]}
+            recall5 = len(must & {c["section"] for c in hits}) / len(must)
+            faith, unsupported = faithfulness(ans, hits)
+            row = [faith, answer_relevance(q["question"], ans), context_recall(q["reference_answer"], hits),
+                   context_precision(q["question"], q["reference_answer"], hits), recall5]
+            print(f"{qid:<9}{name:<9}" + "".join(f"{x:6.2f}" for x in row[:4]) + f"{row[4]:5.1f}"
+                  f"{'  -' if nums is None else f'{nums:6.2f}'}  {verdict:<10}{time.perf_counter() - start:4.0f}")
+            print(f"   cited {', '.join(cited) or 'none'}")
+            print(f"   answer: {ans[:150]}")
+            if unsupported:
+                print(f"   unsupported claim: {unsupported[0][:120]}")
+    - id: synthetic-bias
+      label: Synthetic questions, measured
+      lang: python
+      file: synthetic_bias.py
+      run: python
+      services: [ollama]
+      deterministic: false
+      model: local.small
+      params: {temperature: 0, seed: 7, think: false, num_predict: 40, sections: 15, sample_seed: 4}
+      timeout: 900
+      code: |
+        import glob
+        import json
+        import random
+        import re
+
+        import httpx
+        import numpy as np
+        from rank_bm25 import BM25Okapi
+
+        OLLAMA, CHAT = "http://127.0.0.1:11434", "{{model:local.small}}"
+        TODAY = "2026-12-25"
+
+        # Current English documents, one chunk per section (long tables in groups of 20 rows), as in 6.1.
+        docs = []
+        for path in sorted(glob.glob("data/docs/*.md") + glob.glob("data/docs/bulletins/*.md")):
+            front, body = open(path, encoding="utf-8").read().split("\n---\n", 1)
+            docs.append((dict(re.findall(r"^(\w+): (.+)$", front, re.M)), body))
+        valid_to = {m["supersedes"]: m["effective_date"] for m, _ in docs if m["supersedes"] != "null"}
+        chunks = []
+        for m, body in docs:
+            if not m["effective_date"] <= TODAY < valid_to.get(m["doc_id"], "9999"):
+                continue
+            for title, sid, text in re.findall(r"^## (.+?) \{#([\w-]+)\}\n(.*?)(?=^## |\Z)", body, re.M | re.S):
+                lines, text = text.strip().splitlines(), text.strip()
+                pieces = [text]
+                if text.count("\n|") > 30:
+                    start = next(i for i, ln in enumerate(lines) if ln.startswith("|"))
+                    head, rows = lines[start:start + 2], lines[start + 2:]
+                    pieces = ["\n".join(lines[:start] + head + rows[:20])] + ["\n".join(head + rows[i:i + 20]) for i in range(20, len(rows), 20)]
+                for piece in pieces:
+                    chunks.append({"section": f"{m['doc_id'].replace('.hi', '')}#{sid}", "lang": m["language"],
+                                   "text": f"{m['title'].strip(chr(34))} > {title}\n{piece}"})
+
+        TOKEN = re.compile(r"[a-z]+-\d+|[\w\u0900-\u0963]+")
+        STOP = set("a an and are as at be by can do does for from how i if in is it its my of on or the to what when "
+                   "where which will with you your".split())
+        bm25 = BM25Okapi([TOKEN.findall(c["text"].lower()) for c in chunks])
+        content = lambda text: {t for t in TOKEN.findall(text.lower()) if t not in STOP}
+
+
+        def overlap(question, section_text):
+            """Share of the question's content words that also appear in the section."""
+            words = content(question)
+            return len(words & content(section_text)) / len(words) if words else 0.0
+
+
+        def top_sections(question, k):
+            out = []
+            for j in np.argsort(-bm25.get_scores(TOKEN.findall(question.lower()))):
+                if chunks[j]["section"] not in out:
+                    out.append(chunks[j]["section"])
+            return out[:k]
+
+
+        text_of = {}
+        for c in chunks:
+            text_of[c["section"]] = text_of.get(c["section"], "") + "\n" + c["text"]
+
+        # Curated: the English single-section questions of the labelled set, written one by one with the documents
+        # open (README: by the same author as the documents, with no second annotator yet).
+        curated = [q for q in map(json.loads, open("data/rag-questions.jsonl", encoding="utf-8"))
+                   if q["language"] == "en" and len(q["must_cite"]) == 1 and not q.get("history")]
+        curated = [(q["question"], f"{q['must_cite'][0]['doc_id']}#{q['must_cite'][0]['section_id']}") for q in curated]
+
+        # Synthetic: one question per section from 15 English sections, written by a model.
+        random.seed(4)
+        sample = random.sample([c for c in chunks if c["lang"] == "en" and len(c["text"]) > 300], 15)
+        synthetic = []
+        for c in sample:
+            r = httpx.post(f"{OLLAMA}/api/chat", timeout=900, json={
+                "model": CHAT, "stream": False, "think": False,
+                "messages": [{"role": "system", "content": "Write one question a customer might ask that this passage "
+                              "answers. Reply with the question only."}, {"role": "user", "content": c["text"][:1500]}],
+                "options": {"temperature": 0, "seed": 7, "num_predict": 40}})
+            r.raise_for_status()
+            synthetic.append((" ".join(r.json()["message"]["content"].split()), c["section"]))
+
+        print(f"{'set':<22}{'n':>4}{'word overlap':>14}{'BM25 hit@1':>12}{'BM25 hit@5':>12}")
+        for name, items in (("curated labelled (en)", curated), ("synthetic", synthetic)):
+            ov = np.mean([overlap(q, text_of[s]) for q, s in items])
+            h1 = np.mean([s in top_sections(q, 1) for q, s in items])
+            h5 = np.mean([s in top_sections(q, 5) for q, s in items])
+            print(f"{name:<22}{len(items):>4}{ov:>14.2f}{h1:>12.2f}{h5:>12.2f}")
+        print("synthetic questions that need two sections, a previous turn, or no answer at all: 0 of 15 by construction")
+        for q, s in synthetic[:5]:
+            print(f"   {s:<38} {q[:90]}")
+  after: |
+    **The incident in one row.** RQ-013 asks how soon a fault must be reported. In the incident index the model cites
+    `warranty-v1#claims` and answers "within 15 days": faithfulness 1.00, because every claim is in the context, and
+    correctness "incorrect", key facts 0.00, context recall 0.50, context precision 0.20 and ID-based recall 0.0. In
+    the fixed index the answer is "30 days, and E-17 within 48 hours", correct on every measure. Faithfulness was
+    1.00 in *every* scored row, so on its own it could not tell the incident from the fix; the reference-based
+    metrics could.
+
+    **The other traps.** RQ-009 was answered correctly even in the incident index, from the two manuals'
+    battery-care sections, which repeat the v2 terms: ID-based recall said 0.0 while the answer was right, a reminder
+    that must-cite labels are stricter than "the answer is supported somewhere". RQ-012 declined in the incident
+    index ("Not in the documents"), the safe way to fail. In the fixed index its answer is right in substance (yes,
+    when registered within 30 days), yet the correctness judge said "incorrect", claiming that the remark "version 2
+    applies to scooters bought in 2025" contradicts the reference; the key-fact check found the 30 days and missed
+    the ₹599 inspection (0.50). That is a judge error you would only find by reading verdicts.
+
+    **The control that fooled a judge.** RQ-015 reproduced the 5.5 failure: "front brake pads for the Swift Pro are
+    not listed", citing the very table piece that lists them. The faithfulness judge, the same model as the
+    generator, marked that claim as supported, so faithfulness reads 1.00. The correctness judge caught it, and the
+    key-fact check scored 0.67, because ₹750 and ₹150 do appear in the answer, attached to the wrong row. Three
+    metrics, three different verdicts on one answer: this is why judges are calibrated against people (M10). The
+    unanswerable control, RQ-026, declined and was graded correct. Answer relevance ranged from 0.52 to 0.86 and
+    tracked phrasing more than quality. Each scored answer took 100 to 167 seconds on the CPU.
+
+    **Synthetic questions.** The model's 15 questions share more of their source section's words than the curated
+    labelled questions do (0.74 against 0.65), while BM25 finds them about equally well (hit@5 0.87 against 0.88).
+    The hit rates are close partly because the curated questions were also written with the documents open by one
+    author, and 15 items are too few to separate them. The structural bias is starker: none of the 15 needs two
+    sections, a previous turn or a decline, and "What should I do if my dashboard displays E-17?", generated from the
+    Swift manual's monsoon section, is equally answered by `error-code-reference#e-17`, so its one-section label is
+    already wrong.
+tryit:
+  - id: ctx-precision
+    type: python
+    prompt: |
+      Write `context_precision(useful)`, Ragas-style. `useful` is a list of booleans, one per retrieved chunk in rank
+      order. Return the mean of precision@k over the ranks k whose chunk is useful (precision@k = useful chunks in
+      the top k ÷ k), or 0.0 if no chunk is useful.
+    file: context_precision_task.py
+    starter: |
+      def context_precision(useful):
+          """Mean of precision@k at the ranks that hold a useful chunk."""
+          ...
+    solution: |
+      def context_precision(useful):
+          """Mean of precision@k at the ranks that hold a useful chunk."""
+          ranks = [k for k, flag in enumerate(useful, start=1) if flag]
+          if not ranks:
+              return 0.0
+          return sum(sum(useful[:k]) / k for k in ranks) / len(ranks)
+    tests: |
+      assert context_precision([True, False, False]) == 1.0
+      assert context_precision([False, True]) == 0.5
+      assert abs(context_precision([True, False, True]) - (1 + 2 / 3) / 2) < 1e-9
+      assert context_precision([False, False]) == 0.0
+      assert context_precision([]) == 0.0
+      assert context_precision([True, True, True, True, True]) == 1.0
+    reveal: |
+      Only ranks with a useful chunk contribute, so a useful chunk at rank 1 is worth more than the same chunk at
+      rank 2. The metric rewards order, not just presence; context recall covers presence.
+  - id: signature
+    type: choose
+    prompt: |
+      After a re-index, Pravah's dashboard shows faithfulness at 0.95, unchanged, while LLM-judged correctness on
+      the warranty slice drops from 0.9 to 0.3 and context recall on that slice drops from 0.9 to 0.4. Where is the
+      fault most likely to be?
+    options:
+      - text: In retrieval or indexing; the model is faithfully answering from the wrong or stale context
+        why: Correct. High faithfulness with low correctness and low context recall is the signature of a context problem, like a superseded document that looks current.
+      - text: In the generator; it has started to hallucinate
+        why: Hallucination would lower faithfulness, which is unchanged.
+      - text: In the judge; correctness judges are unreliable
+        why: Possible in principle, but two independent signals (correctness and context recall) moved together on one slice right after a re-index.
+      - text: In the prompt; it needs a stronger "use only the context" rule
+        why: The model already uses only the context. The context is what changed.
+    answer: 0
+    reveal: |
+      Read the metrics together. Faithfulness says the model followed the context; correctness and context recall
+      say the context did not hold the right facts. Check the index version, the validity intervals and which
+      document versions loaded.
+  - id: judge-time
+    type: numeric
+    prompt: |
+      In the worked example, generating and scoring one answer (one generation, five judge calls) took about 150
+      seconds on the laptop CPU. The lab compares two pipeline versions on the 80 labelled questions. How many hours
+      does one full run take on that machine?
+    answer: 6.667
+    tolerance: 0.03
+    unit: hours
+    reveal: |
+      80 × 2 × 150 s = 24,000 s ≈ **6.7 hours**. That is why teams cache answers and verdicts by (question, pipeline
+      version, judge version), score only what changed, run full sweeps overnight, on a GPU or through a hosted batch
+      API, and keep a small, fast smoke set for every commit.
+mistakes:
+  - mistake: Reporting faithfulness as "accuracy".
+    fix: Faithfulness measures support by the retrieved context; a stale or wrong context gives faithful, wrong answers. Report correctness against references beside it.
+  - mistake: Showing the judge the reference answer when it scores faithfulness, or the context when it scores correctness.
+    fix: Give each judge only the inputs its metric is defined on, and keep the prompts versioned.
+  - mistake: Using the same model to write the synthetic questions, answer them and judge the answers.
+    fix: Separate the roles, keep human-written and real questions for headline numbers, and calibrate the judge against human labels (M10).
+  - mistake: Scoring declines with faithfulness and relevance.
+    fix: Handle "not in the documents" separately, with decline rate on unanswerable questions and false-refusal rate on answerable ones.
+  - mistake: Comparing Ragas scores from one tool or version with another's.
+    fix: Pin the metric implementation, its prompts and the judge model; numbers are comparable only within one setup.
+  - mistake: Reading the overall average and missing the failing slice.
+    fix: Report every metric by language, question type, document type and trap slice, with sample sizes.
+production: |
+  Generation metrics are expensive: each one is one or more model calls per answer, so a full evaluation costs more
+  than the traffic it simulates. Teams split them. A **smoke set** of 20 to 30 questions runs on every prompt or
+  retrieval change and finishes in minutes. The **full labelled set** runs nightly or before a release, with answers
+  and verdicts cached by question, pipeline version and judge version. **Online**, a sample of real traffic (with
+  consent and PII removed) is judged asynchronously for faithfulness and citation validity, never on the request
+  path.
+
+  Pin everything that can move a number: the judge model and its version, the judge prompts, the metric code, the
+  embedding model for answer relevance and the labelled-set version. A judge upgrade is a measurement change, so
+  re-score the previous release with the new judge before comparing. Track judge failure rates (invalid JSON,
+  refusals) as their own metric.
+
+  Hosted judges trade cost for quality: a stronger model agrees better with people but sends the question, context
+  and answer to a provider. Pravah sends only the synthetic course data to hosted models; real customer data stays
+  with local judges or a provider under a data-processing agreement. Batch APIs cut the cost of nightly runs.
+
+  Decide what blocks a release before you look at the numbers: for example, no drop in correctness on any trap
+  slice, faithfulness at least 0.9, decline rate at least 0.9 on unanswerable questions. M10 turns these into a CI
+  gate with statistics that respect small samples.
+deeper: |
+  - **Claim extraction is the weak link.** Splitting an answer into claims is itself a generation step; long or
+    hedged answers produce vague claims that are easy to "support". Keep answers short in evaluation runs, and
+    spot-check the claim lists, not only the scores.
+  - **NLI and small classifiers.** Natural-language-inference models and hallucination detectors (Ragas can use
+    Vectara's HHEM-2.1-Open for the verification step) are cheaper and more stable than LLM judges for faithfulness,
+    and weaker on numbers and multi-step reasoning.
+  - **Answer relevance has a floor.** Cosine similarity between short questions rarely falls below about 0.4 even for
+    unrelated topics, so treat it as a ranking signal between versions, not an absolute grade.
+  - **Pairwise judging.** Asking a judge "which of these two answers is better?" is often more reliable than absolute
+    scores, and suits A/B comparisons of prompt versions (M10).
+  - **Reference-free in production.** Without references, faithfulness, citation validity and context utilisation
+    (precision against the answer instead of the reference) are what you can measure on live traffic.
+interview:
+  answer: |
+    I separate retrieval metrics from generation metrics. Retrieval: recall@k, precision@k, MRR and nDCG against
+    labelled sections, which tell me whether the right text reached the prompt. Generation: faithfulness, whether
+    each claim is supported by the retrieved context; answer relevance; correctness against an expert reference;
+    plus citation validity and the decline rate on unanswerable questions. Context precision and recall sit in
+    between, judged against the reference. I read them together. In our superseded-warranty incident faithfulness
+    stayed high while correctness and context recall collapsed on the warranty slice, which pointed at the index, not
+    the model. LLM judges are pinned, versioned and calibrated against a human rubric.
+  followups:
+    - q: How do you know your LLM judge is right?
+      a: I label a sample with a written rubric, two people on an overlap set, and measure the judge's agreement with them per metric (Cohen's kappa in M10). I pin the judge model and prompt, check its known biases (length, self-preference), and use deterministic key-fact checks for numbers.
+    - q: Why not build the test set with an LLM?
+      a: Synthetic questions copy the source chunk's words and have exactly one answering section, so retrieval looks better than it is. I use them for coverage and smoke tests, and keep headline numbers on human-written and real questions.
+recall:
+  line: Retrieval metrics check the context, generation metrics check the answer; high faithfulness with low correctness means the context was wrong.
+  cards:
+    - front: What does faithfulness measure, and what can it not see?
+      back: The share of the answer's claims supported by the retrieved context. It cannot see a wrong or stale context; a faithful answer from superseded documents scores high.
+    - front: How is Ragas-style answer relevance computed?
+      back: A judge writes about three questions the answer would reply to; the score is the mean cosine similarity between their embeddings and the original question's.
+    - front: Which judge sees what?
+      back: The faithfulness judge sees context and answer; the correctness judge sees reference and answer; context recall and precision judges see the reference and the context.
+    - front: Why are synthetic test questions biased?
+      back: They reuse the source chunk's words, have one answering section, are never unanswerable unless asked, and share the generator's style, so retrieval and generation look better than on real questions.
+quick:
+  - id: m06-l3-k1
+    type: single
+    q: Which metric needs a reference answer?
+    options:
+      - text: Context recall
+        why: Correct. It checks which reference claims the context supports.
+      - text: Faithfulness
+        why: It compares the answer with the context only.
+      - text: Citation validity
+        why: It checks quotes against cited chunks; no reference is needed.
+    answer: 0
+  - id: m06-l3-k2
+    type: multi
+    q: Which statements about LLM-judged generation metrics are true? (Choose all that apply.)
+    options:
+      - text: A judge that is the same model as the generator can favour its own answers.
+        why: Correct. Self-preference is a known judge bias.
+      - text: Scores from different tools are directly comparable if both are called "faithfulness".
+        why: Prompts, claim splitting and judges differ, so the numbers are not comparable.
+      - text: Judge outputs should be structured, versioned and retried on invalid output.
+        why: Correct. An invalid verdict is a failure to report, not a score.
+      - text: Faithfulness detects answers built on a superseded document.
+        why: Those answers are faithful to their context; correctness against the current reference catches them.
+    answer: [0, 2]
+  - id: m06-l3-k3
+    type: short
+    q: Which generation metric is the share of an answer's claims that the retrieved context supports?
+    accept: [faithfulness, groundedness]
+    why: Faithfulness (some tools call it groundedness).
+refs:
+  - title: Ragas documentation, Faithfulness
+    url: https://docs.ragas.io/en/stable/concepts/metrics/available_metrics/faithfulness/
+  - title: Ragas documentation, Context precision
+    url: https://docs.ragas.io/en/stable/concepts/metrics/available_metrics/context_precision/
+  - title: "Es et al., RAGAS: Automated Evaluation of Retrieval Augmented Generation"
+    url: https://arxiv.org/abs/2309.15217
