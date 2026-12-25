@@ -30,8 +30,8 @@ On Linux, macOS and WSL 2, **SDKMAN!** installs and switches JDKs, Maven and Gra
 
 | Tool | What it is for |
 |---|---|
-| \`sdk install java 25.0.5-tem\` | Install Temurin 25 (pick the exact identifier from \`sdk list java\`) |
-| \`sdk use java 27.0.1-tem\` | Switch the current shell only |
+| \`sdk install java 25.0.5.1+2-tem\` | Install Temurin 25 (pick the exact identifier from \`sdk list java\`) |
+| \`sdk use java 27.0.1.1+4-tem\` | Switch the current shell only |
 | \`jshell\` | An interactive Java prompt (REPL) for trying an API in seconds |
 | \`java Main.java\` | Source-file launch: compile in memory and run, no \`javac\`, no build tool |
 | \`--enable-preview\` | Unlock preview language and API features of exactly this release |
@@ -107,7 +107,7 @@ PS> wsl --shutdown
 
 # inside Ubuntu (WSL)
 $ curl -s "https://get.sdkman.io" | bash
-$ sdk install java 25.0.5-tem
+$ sdk install java 25.0.5.1+2-tem
 $ mkdir -p ~/rasoi-rush && cd ~/rasoi-rush
 $ docker run --rm hello-world`,
         },

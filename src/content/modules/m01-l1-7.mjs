@@ -86,7 +86,7 @@ Until it is final, production code uses an \`ExecutorService\` from \`Executors.
       { label: 'Structured fan-out (Preview in JDK 27)', example: 'm01/l1-7/structured' },
     ],
     after:
-      'The first run is the headline: about 10 seconds versus about a quarter of a second for the same blocking code. The pinning run shows why JDK 24 mattered: the same `synchronized` code was serialised four at a time on JDK 21 and fully concurrent on JDK 25. In the structured run, the second check failed after about 100 ms because Kothrud went offline at 60 ms; the scope cancelled the slow 900 ms Wakad lookup instead of waiting for it.',
+      'The first run is the headline: about 10 seconds versus about a quarter of a second for the same blocking code. The pinning run shows why JDK 24 mattered: the same `synchronized` code was serialised four at a time on JDK 21 and fully concurrent on JDK 25. In the structured run, the second check failed after about 100 ms because Kothrud went offline at 60 ms; the scope cancelled the slow 900 ms HSR Layout lookup instead of waiting for it.',
   },
   tryIt: [
     {

@@ -23,7 +23,7 @@ public class Fanout {
         try (var scope = StructuredTaskScope.open()) {
             Subtask<Stock> baner = scope.fork(() -> ask("PNQ-BANER", 120, 14));
             Subtask<Stock> kothrud = scope.fork(() -> ask("PNQ-KOTHRUD", 60, kothrudDown ? -1 : 3));
-            Subtask<Stock> slow = scope.fork(() -> ask("PNQ-WAKAD", 900, 8));
+            Subtask<Stock> slow = scope.fork(() -> ask("BLR-HSR", 900, 8));
             scope.join();                                    // throws if any subtask failed
             System.out.println("all answered: " + baner.get() + " " + kothrud.get() + " " + slow.get());
         } catch (ExecutionException e) {

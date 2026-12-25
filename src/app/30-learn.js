@@ -99,7 +99,8 @@ function sectionEl(id, num, title, ...content) {
 
 function terminalBlock(cmd, output, label) {
   const lines = [];
-  if (cmd) for (const c of String(cmd).split('\n')) lines.push(`<span class="t-line t-cmd"><span class="t-prompt" aria-hidden="true">$</span> <span class="t-c">${U.esc(c)}</span></span>`);
+  // displayCmd separates several commands with "\n$ "; strip a leading prompt so it is not shown twice
+  if (cmd) for (const c of String(cmd).split('\n').map((x) => x.replace(/^\$\s+/, ''))) lines.push(`<span class="t-line t-cmd"><span class="t-prompt" aria-hidden="true">$</span> <span class="t-c">${U.esc(c)}</span></span>`);
   for (const l of String(output || '').split('\n')) lines.push(`<span class="t-line t-out">${U.esc(l)}</span>`);
   return h('div', { class: 'terminal', html: `<div class="code-head"><span class="code-title">${U.esc(label || 'Terminal')}</span><button type="button" class="copy-btn" data-copy aria-label="Copy command">Copy</button></div><pre tabindex="0"><code>${lines.join('\n')}</code></pre>` });
 }
