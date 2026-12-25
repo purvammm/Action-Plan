@@ -9,7 +9,7 @@ COURSE.addCheatsheet({
       ['Subnet IPv4 CIDR', '/16 to /28, inside the VPC range, one AZ per subnet'],
       ['Reserved in every subnet', 'Five: network address, +1 VPC router, +2 DNS (Route 53 Resolver), +3 reserved, last (broadcast)'],
       ['Usable in a /24', '251; /26 → 59; /28 → 11'],
-      ['IPv6', 'VPC /56 (Amazon-provided), subnets /64; no NAT, no reserved-address puzzle'],
+      ['IPv6', 'Amazon-provided VPC block /56; subnets /44 to /64 in steps of /4 (usually /64); five addresses reserved per subnet too; no NAT'],
       ['Private ranges', 'RFC 1918: 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16; plan non-overlapping blocks per VPC and site']
     ] },
     { type: 'table', caption: 'What makes a subnet public, private or isolated', head: ['Tier', 'Route table', 'Typical use'], rows: [
@@ -83,7 +83,7 @@ COURSE.extendModule('m03', {
       { text: 'The VPN needs a NAT gateway in kl-vpc', correct: false, why: 'A NAT gateway does not make overlapping networks routable for a VPN attached to a virtual private gateway.' },
       { text: 'Nothing: AWS translates the addresses automatically', correct: false, why: 'There is no automatic translation; private NAT is a deliberate, extra design.' }
     ] },
-    { id: 'm03-q03', type: 'single', difficulty: 2, lesson: 'm03-l2', stem: 'A route table has 10.20.0.0/16 → local, 0.0.0.0/0 → nat-…, and pl-1658e706 (S3) → vpce-…. An instance calls an S3 address that is in the prefix list. Which route carries it?', options: [
+    { id: 'm03-q03', type: 'single', difficulty: 2, lesson: 'm03-l2', stem: 'A route table has 10.20.0.0/16 → local, 0.0.0.0/0 → nat-…, and the S3 prefix list (pl-…) → vpce-…. An instance calls an S3 address that is in the prefix list. Which route carries it?', options: [
       { text: 'The prefix-list route to the gateway endpoint', correct: true, why: 'Longest-prefix match: the prefix list\'s specific ranges beat 0.0.0.0/0.' },
       { text: 'The default route to the NAT gateway, because it was added first', correct: false, why: 'Order of creation does not matter; specificity does.' },
       { text: 'The local route', correct: false, why: 'S3 addresses are not inside 10.20.0.0/16.' },

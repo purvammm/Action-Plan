@@ -70,13 +70,13 @@ aws ec2 describe-route-tables --route-table-ids "$RTB_PUB" \\
     },
     {
       title: 'Longest-prefix match, step by step',
-      intro: `The VPC router's decision, reproduced in a few lines of Python with KiranaLoop's private route table plus a VPN route to a distributor.`,
+      intro: `The VPC router's decision, reproduced in a few lines of Python with KiranaLoop's private route table plus a VPN route to the Pune warehouse.`,
       tabs: [
         { label: 'Python', lang: 'python', code: `import ipaddress as ip
 
 routes = [                          # destination -> target (private app subnet's table)
     ("10.20.0.0/16", "local"),
-    ("192.168.40.0/22", "vgw (VPN to distributor DS-HYD-0007)"),
+    ("192.168.40.0/22", "vgw (VPN to the Pune warehouse)"),
     ("0.0.0.0/0", "nat-gateway"),
 ]
 

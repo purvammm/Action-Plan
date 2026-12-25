@@ -42,7 +42,7 @@ KiranaLoop's plan from the course conventions: \`kl-vpc\` = \`10.20.0.0/16\` in 
 Since 2024 AWS charges for **every public IPv4 address**, attached or idle: {{price:vpc.ipv4.hour}}, which is {{cost:vpc.ipv4.hour * 730}} a month per address. That includes the public IPs of EC2 instances, Elastic IP addresses, NAT gateways and internet-facing load balancers (one per AZ). The cheapest IPv4 address is the one you never allocate: keep application servers in private subnets, put one load balancer in front, and reach AWS services through VPC endpoints (lesson 3.5).
 
 ### IPv6: plenty of addresses, different defaults
-A VPC can also have an **IPv6** block: Amazon provides a /56, and each subnet gets a /64 (2^64 addresses, so you never run out). IPv6 addresses are globally unique and there is no NAT: whether an instance can be reached from the internet is controlled by routes, security groups and NACLs, not by "private" ranges. Options:
+A VPC can also have an **IPv6** block: Amazon provides a /56, and each subnet usually gets a /64 (2^64 addresses, so you never run out; sizes from /44 to /64 in steps of four bits are allowed). IPv6 addresses are globally unique and there is no NAT: whether an instance can be reached from the internet is controlled by routes, security groups and NACLs, not by "private" ranges. Options:
 
 - **Dual-stack** subnets have both IPv4 and IPv6 (the common choice today).
 - **IPv6-only** subnets have no IPv4 at all; reaching IPv4-only services needs DNS64 and NAT64 through a NAT gateway.
@@ -134,7 +134,7 @@ An Amazon-provided IPv6 /56 contains 256 /64 subnets. Each /64 has 2^64 (about 1
       { front: 'Usable addresses in an AWS /24 subnet', back: '251 (256 minus 5 reserved: network, router, DNS, future, broadcast).' },
       { front: 'Allowed IPv4 sizes for VPCs and subnets', back: 'Between /16 (largest) and /28 (smallest).' },
       { front: 'The three RFC 1918 private ranges', back: '10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16.' },
-      { front: 'IPv6 sizes in a VPC', back: 'The VPC gets a /56 (256 subnets); each subnet is a /64.' }
+      { front: 'IPv6 sizes in a VPC', back: 'An Amazon-provided /56 for the VPC (256 subnets of /64); subnets are usually /64.' }
     ]
   },
   quick: [
