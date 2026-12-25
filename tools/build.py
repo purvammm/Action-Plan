@@ -95,10 +95,11 @@ def fmt_ctx(n):
     except (TypeError, ValueError):
         return str(n)
     if n >= 1_000_000:
-        v = n / 1_000_000
-        return f"{v:g}M tokens"
+        v = n / 1_048_576 if n % 1_048_576 == 0 else n / 1_000_000
+        return f"{round(v, 1):g}M tokens"
     if n >= 1000:
-        return f"{round(n / 1024) if n % 1024 == 0 else round(n / 1000)}K tokens"
+        k = n // 1000 if n % 1000 == 0 else (n // 1024 if n % 1024 == 0 else round(n / 1000))
+        return f"{k}K tokens"
     return f"{n} tokens"
 
 
@@ -222,7 +223,7 @@ def render_md(ctx: Ctx, text: str, *, scope: str = "", toc: list | None = None, 
 
     def ph(htmlfrag):
         placeholders.append(htmlfrag)
-        return f"\u0002{len(placeholders) - 1}\u0003"
+        return f"\ue000{len(placeholders) - 1}\ue001"
 
     # 1. block embeds
     def block(m):
@@ -288,8 +289,8 @@ def render_md(ctx: Ctx, text: str, *, scope: str = "", toc: list | None = None, 
 
     out_html = re.sub(r"<h([2-5])>(.*?)</h\1>", heading, out_html)
     # 6. placeholders (block ones may be wrapped in <p>)
-    out_html = re.sub(r"<p>\s*(\u0002\d+\u0003)\s*</p>", r"\1", out_html)
-    out_html = re.sub(r"\u0002(\d+)\u0003", lambda m: placeholders[int(m.group(1))], out_html)
+    out_html = re.sub(r"<p>\s*(\ue000\d+\ue001)\s*</p>", r"\1", out_html)
+    out_html = re.sub(r"\ue000(\d+)\ue001", lambda m: placeholders[int(m.group(1))], out_html)
     if inline:
         out_html = out_html.strip()
         if out_html.startswith("<p>") and out_html.endswith("</p>") and out_html.count("<p>") == 1:
