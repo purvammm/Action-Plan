@@ -108,6 +108,7 @@ export function labCost(C, lab) {
       const p = C.facts.prices[it.price];
       if (!p) { rows.push({ label: it.label, basis: `unknown price ${it.price}`, hourly: 0, fixed: 0, note: it.note || '' }); continue; }
       if (it.per === 'lab') { fixed = p.usd * it.qty; basis = `${it.qty} × ${Tokens.formatUsd(p.usd)} ${p.unit}`; }
+      else if (it.per === 'month') { hourly = p.usd * it.qty / 730; basis = `${it.qty} × ${Tokens.formatUsd(p.usd)} ${p.unit}, prorated over 730 hours`; }
       else { hourly = p.usd * it.qty; basis = `${it.qty} × ${Tokens.formatUsd(p.usd)} ${p.unit}`; }
       basis += ` ([price](${p.url}), checked ${p.checked})`;
     } else if (typeof it.usdPerHour === 'number') { hourly = it.usdPerHour; basis = `${Tokens.formatUsd(it.usdPerHour)} per hour`; }
