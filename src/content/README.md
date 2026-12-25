@@ -97,7 +97,7 @@ and say so in your report.
 | Resilience4j | 2.4.0 (`resilience4j-spring-boot4`) | |
 | WireMock | `org.wiremock.integrations:wiremock-spring-boot` 4.4.5 | |
 | PIT | `pitest-maven` 1.31.1 with `pitest-junit5-plugin` 1.2.3 | |
-| JaCoCo / CycloneDX Maven plugin / Enforcer | 0.8.16 / 2.9.3 / 3.6.3 (Boot-managed) | |
+| JaCoCo / CycloneDX Maven plugin / Enforcer | 0.8.16 (not managed by Boot: declare the version) / 2.9.3 / 3.6.3 (Boot-managed) | |
 | ArchUnit | 1.5.1 | |
 | datasource-proxy | `net.ttddyy:datasource-proxy` 1.11.2 | for query-count assertions |
 | Maven | 3.10.3 via wrapper 3.3.4 (`./mvnw`); Maven 4 is 4.0.0-rc-7, not GA | |
