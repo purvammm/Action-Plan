@@ -435,7 +435,7 @@ def lab_out(ctx, mid, lab, matrix):
             continue
         if k in ("goal", "done_when", "cost", "setup", "expected_output", "verify", "cleanup"):
             if k == "expected_output":
-                r[k] = str(v)
+                r[k] = token_plain(ctx, str(v))   # real captured output; tokens stand in for model IDs
             else:
                 r[k + "_html"] = render_md(ctx, v, scope=lab["id"] + "-" + k)
         elif k == "steps":
@@ -508,6 +508,8 @@ def rich_any(ctx, obj, scope=""):
             out[k + "_html"] = render_md(ctx, v, inline=(k in ("q", "a", "text", "theme", "what")), scope=scope)
             if k in ("q", "term", "title"):
                 out[k] = token_plain(ctx, v)
+        elif isinstance(v, str) and k == "tests" and scope == "prompt":
+            out["tests_html"] = render_md(ctx, v, scope=scope)     # prompt tests are prose, not code
         elif isinstance(v, str) and k in ("code", "starter", "solution", "tests", "template"):
             out[k] = substitute_code_tokens(v, ctx.data["matrix"] or {"models": []}, ctx.facts)
         elif isinstance(v, str) and k not in PLAIN_KEYS:
