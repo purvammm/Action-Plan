@@ -1,0 +1,418 @@
+id: m02-l7
+num: "2.7"
+kind: concept
+title: "Processes, threads and virtual threads"
+minutes: 60
+label: Core
+prereqs: [m01-l3, m01-l6]
+topics: [concurrency, os, capacity]
+notesPrompt: "List every pool in a service you know (request threads, database connections, HTTP clients). For each, write its size and the Little's law load it carries at peak."
+
+simple: |
+  A process is a running program with its own memory; a thread is one path of execution inside it, sharing that memory with the others. Servers run many threads so that while one request waits for a database or a bank, others keep working. Operating-system threads are expensive, so servers keep a fixed number of them in pools; Java's virtual threads are cheap enough to give every request its own. Sizing pools with Little's law is what stops one slow dependency from taking a whole service down.
+
+analogy:
+  text: |
+    A railway reservation office in Pune is a process: its own building, ledgers and counters. The clerks are threads sharing the ledgers. A clerk who phones the head office and waits on hold still blocks a counter, like a platform thread waiting for I/O. A virtual thread is the clerk who notes the call, serves the next person and picks the call up again when head office rings back. If the head office line turns slow, every clerk ends up on hold and the queue reaches the street, which is pool exhaustion.
+  limit: |
+    Clerks switch customers in minutes; a CPU switches threads in microseconds, and what really limits a server is memory and switching cost per thread, which the analogy hides.
+
+how: |
+  ### Processes and threads
+
+  A **process** is a program the operating system is running: its own virtual address space, its own open files and sockets, and at least one thread. Processes are isolated: one that crashes or corrupts its memory cannot damage another. They talk through the kernel, with pipes, sockets or shared memory. A **thread** is a path of execution inside a process. Threads share the heap and the open files, and each has its own stack, registers and thread-local data. The kernel schedules threads, not processes, onto CPU cores.
+
+  Both shapes appear in systems you will design around. PostgreSQL starts one operating-system process per client connection, which is why a few thousand direct connections hurt it and why services reach it through a small connection pool. Nginx is usually configured with one worker process per core. A JVM is one process with dozens of threads of its own (JIT compiler, garbage collector) plus yours, and a Java **platform thread** is exactly one OS thread.
+
+  | | Process | Platform thread | Virtual thread (Java 21+) |
+  |---|---|---|---|
+  | Memory | its own address space | a stack, 1 MB reserved by default on Linux x64 | a stack on the Java heap, under 1 KB when parked with a shallow stack (measured) |
+  | Start cost | a fork: memory shared copy-on-write, heavier than a thread | about 100 µs here (measured) | about 0.3 to 1 µs (measured) |
+  | Scheduled by | the kernel | the kernel | the JDK, on a few carrier threads |
+  | Isolation | strong | none: shared heap | none: shared heap |
+
+  ### Context switches and what they cost
+
+  A **context switch** happens when the kernel stops one thread on a core and runs another: it saves registers, switches stacks and, between processes, the address space. A thread switches voluntarily when it blocks (a socket read, a lock, `sleep`) and involuntarily when its time slice ends. The worked example measures a handoff between two platform threads at about 5 to 7 µs for a round trip, which is two switches through the kernel's scheduler. The indirect cost is often larger: the next thread's data is not in the L1 and L2 caches, so it runs slower for a while.
+
+  At a few hundred threads this is noise. At thousands of runnable threads on 8 cores, the kernel spends a visible share of CPU scheduling and the caches never warm up, which is the C10K problem of lesson 2.8. Linux counts them in `/proc/<pid>/status` (`voluntary_ctxt_switches`, `nonvoluntary_ctxt_switches`; per thread under `/proc/<pid>/task/`) and system-wide in the `cs` column of `vmstat 1`.
+
+  ### Thread pools and their queues
+
+  Because platform threads are expensive to create and each one reserves memory, servers keep a fixed set in a **pool** and feed it from a queue. Java's `ThreadPoolExecutor` has a core size, a maximum size, a work queue and a rejection policy, and its rule surprises people: below the core size it starts a thread; at the core size it queues; only when the queue is full does it grow towards the maximum; when both are full it rejects.
+
+  - `Executors.newFixedThreadPool(n)` uses an unbounded `LinkedBlockingQueue`. Under overload the queue grows without limit: memory climbs, every request waits behind all the others, and callers time out while the server still works through tasks nobody is waiting for.
+  - `Executors.newCachedThreadPool()` hands tasks directly to threads (a `SynchronousQueue`) and has no maximum, so a burst creates thousands of OS threads.
+  - A bounded `ArrayBlockingQueue` with `AbortPolicy` rejects work when full. The server answers `503` at once, which is back-pressure the client can act on. `CallerRunsPolicy` makes the submitting thread run the task itself, which slows the producer down.
+
+  A queue absorbs bursts; it adds no capacity. A queue of 100 in front of 40 threads that each take 10 ms adds up to 25 ms of waiting. Know the pools hidden in a typical Java service: Tomcat 11's connector defaults to `maxThreads` 200 with an `acceptCount` of 100, and HikariCP's database pool to `maximumPoolSize` 10, with callers waiting up to 30 seconds (`connectionTimeout`) for a connection.
+
+  ### CPU-bound and I/O-bound work
+
+  A **CPU-bound** task computes: parsing large JSON, compressing, encrypting, resizing images. More threads than cores do not help it, because there are only so many cores to run on; extra threads only add switching. An **I/O-bound** task mostly waits: for a database, a cache, a bank. While it waits it uses no CPU, so one core can serve many such threads.
+
+  {{diagram:m02-l7-io-bound}}
+
+  *Java Concurrency in Practice* (§8.2) gives the sizing rule: threads = cores × target CPU utilisation × (1 + wait time ÷ compute time). With 8 cores, a target of 80% and requests that compute for 2 ms and wait for 18 ms, that is 8 × 0.8 × (1 + 9) = 64 threads. For CPU-bound work, wait time is near zero and the answer is the number of cores.
+
+  ### Sizing a pool with Little's law
+
+  Lesson 1.3's Little's law, L = λ × W, sizes any pool directly: the number of threads (or connections) busy on average equals the arrival rate times how long each request holds one. A SangamPay API server takes 1,000 requests a second; 80% read a merchant profile in 10 ms and 20% check a payment's status at BharatSwitch in 20 ms:
+
+  ```text
+  L = 800/s × 0.010 s + 200/s × 0.020 s = 8 + 4 = 12 threads busy on average
+  ```
+
+  A pool of 40 leaves room for bursts and for the slow end of the latency distribution. Little's law works with averages, so plan with a W near the p99 rather than the mean, and keep the pool's utilisation near the 60% planning target from lesson 1.6. The same arithmetic sizes the database pool: 1,500 queries a second at 4 ms each keep 6 connections busy.
+
+  ### Why one slow dependency exhausts a pool
+
+  Now BharatSwitch slows from 20 ms to 1 second. Nothing about the traffic changed, but W did:
+
+  ```text
+  L = 800/s × 0.010 s + 200/s × 1.000 s = 8 + 200 = 208 threads needed, and the pool has 40
+  ```
+
+  {{diagram:m02-l7-pool}}
+
+  Within a fraction of a second all 40 threads hold status calls, the queue of 100 fills, and the pool rejects new work. The profile reads, which never touch BharatSwitch, are rejected too, or wait in the queue behind status calls. In the worked example, 1,677 of 2,400 profile reads were rejected and the p99 of the rest rose from 11 ms to 888 ms. This is how a slow bank takes down a payments API: the failure spreads through the shared pool, not through the dependency itself. The fixes all cap or separate W:
+
+  - **Time-outs on every call.** A 300 ms time-out caps the status calls' share at 200 × 0.3 = 60 threads instead of 200.
+  - **Bulkheads.** Give each dependency its own small pool, or a semaphore when using virtual threads, so it can only use its share. In the example, a bulkhead of 10 threads for BharatSwitch brought the profile p99 back to 11 ms with no rejections; only status calls failed, and they failed fast.
+  - **Circuit breakers and load shedding** stop calling a dependency that is failing and reject excess work early (lesson 6.7).
+
+  {{diagram:m02-l7-bulkhead}}
+
+  ### Java virtual threads
+
+  A **virtual thread** (JEP 444, final in Java 21) is a `java.lang.Thread` that the JDK schedules, not the kernel. The JDK runs virtual threads on a small set of platform **carrier** threads: a `ForkJoinPool` whose parallelism defaults to the number of cores. When a virtual thread blocks in the JDK (a socket read, `Thread.sleep`, `BlockingQueue.take`, a `java.util.concurrent` lock), the JDK **unmounts** it: its stack frames move to the heap and the carrier runs another virtual thread. When the I/O completes, the virtual thread is **mounted** again, perhaps on another carrier.
+
+  {{diagram:m02-l7-carriers}}
+
+  The worked example shows what that buys for I/O-bound work. Ten thousand tasks that each block for 100 ms take 5.03 seconds on a pool of 200 platform threads, exactly as Little's law predicts (200 ÷ 0.1 s = 2,000 tasks a second). One new platform thread per task takes 1.22 seconds, limited by the 100 µs each OS thread takes to start. One virtual thread per task takes 0.14 seconds with 16 OS threads in the whole JVM. For CPU-bound tasks the gain vanishes: 2.02 against 1.93 seconds, because the cores were the limit all along.
+
+  Use them like this. Create them with `Executors.newVirtualThreadPerTaskExecutor()` (or Tomcat 11's `useVirtualThreads="true"`, or `spring.threads.virtual.enabled=true` in Spring Boot). Never pool them: they are cheap, and a pool only adds a queue. To limit concurrency towards a dependency, use a `Semaphore`, as JEP 444 recommends. Virtual threads remove the thread limit, not the others: 10,000 virtual threads that need a database still share HikariCP's 10 connections and wait in its queue.
+
+  ### Pinning, and what changed in JDK 24
+
+  A virtual thread is **pinned** when it blocks but cannot unmount, so it holds its carrier. With 8 carriers, 8 pinned virtual threads stop every other virtual thread in the JVM, which can starve or even deadlock a server. In Java 21 to 23, blocking inside a `synchronized` block or method pinned, and many libraries (JDBC drivers among them) replaced `synchronized` around I/O with `ReentrantLock` for that reason.
+
+  JDK 24 removed that case (JEP 491, "Synchronize Virtual Threads without Pinning"): a virtual thread can now acquire, hold and release a monitor independently of its carrier, and `Object.wait()` unmounts too. The system property `jdk.tracePinnedThreads` was removed; the JDK Flight Recorder event `jdk.VirtualThreadPinned` remains and reports the reason. In Java 25 a virtual thread still pins when it blocks with a **native frame** on its stack (native code, through JNI or the FFM API, that calls back into Java), while blocking inside a class initialiser, and while waiting for another thread to initialise a class. The worked example shows both sides: 32 virtual threads sleeping inside `synchronized` finish in 50 ms on 8 carriers, while the same sleep inside a callback from C's `qsort` takes about 220 ms, eight at a time, and JFR records 32 pinned events.
+
+  ### Amdahl's law
+
+  More threads and more cores speed up only the part of the work that can run in parallel. If a fraction p of a task parallelises perfectly and the rest is serial, the best speed-up on N cores is:
+
+  ```text
+  speed-up(N) = 1 / ((1 − p) + p / N)
+  p = 0.95: 5.9× on 8 cores, 12.5× on 32, 17.4× on 128, and never more than 1 / 0.05 = 20×
+  ```
+
+  {{diagram:m02-l7-amdahl}}
+
+  In a design, the serial fraction is whatever every request must pass through one at a time: a global lock, a single-threaded aggregator, one hot database row, one Kafka partition, one primary for writes. Find it before you promise that ten times the servers gives ten times the throughput.
+
+diagrams:
+  - id: m02-l7-io-bound
+    kind: timeline
+    title: Four I/O-bound threads keep one core busy
+    alt: >-
+      Four threads on one core. Each computes for 2 ms, then waits 6 ms for the database. Thread 1 computes from 0
+      to 2 ms, thread 2 from 2 to 4, thread 3 from 4 to 6 and thread 4 from 6 to 8, and then thread 1 computes
+      again, so the core is never idle. With a 2 ms compute and a 6 ms wait, 1 + 6 / 2 = 4 threads fill one core.
+    caption: "Threads per core = 1 + wait ÷ compute. With 2 ms of CPU and 6 ms of waiting per request, four threads keep one core 100% busy."
+    unit: ms
+    rows:
+      - label: "Thread 1"
+        segments:
+          - { start: 0, end: 2, label: "CPU", tone: accent }
+          - { start: 2, end: 8, label: "waits for the database", tone: muted }
+          - { start: 8, end: 10, label: "CPU", tone: accent }
+          - { start: 10, end: 16, tone: muted }
+      - label: "Thread 2"
+        segments:
+          - { start: 2, end: 4, label: "CPU", tone: accent }
+          - { start: 4, end: 10, label: "waits", tone: muted }
+          - { start: 10, end: 12, label: "CPU", tone: accent }
+          - { start: 12, end: 16, tone: muted }
+      - label: "Thread 3"
+        segments:
+          - { start: 4, end: 6, label: "CPU", tone: accent }
+          - { start: 6, end: 12, label: "waits", tone: muted }
+          - { start: 12, end: 14, label: "CPU", tone: accent }
+      - label: "Thread 4"
+        segments:
+          - { start: 6, end: 8, label: "CPU", tone: accent }
+          - { start: 8, end: 14, label: "waits", tone: muted }
+          - { start: 14, end: 16, label: "CPU", tone: accent }
+  - id: m02-l7-pool
+    kind: arch
+    title: One slow dependency empties a shared pool
+    alt: >-
+      Merchants' apps send 1,000 requests a second through a queue of 100 slots to one shared pool of 40 threads.
+      Profile reads (800 a second at 10 ms) need 8 threads; status checks at BharatSwitch, slowed from 20 ms to 1
+      second, need 200. The pool needs 208 threads and has 40, so it rejects requests, including profile reads.
+    caption: "L = λ × W per dependency: 800 × 0.01 + 200 × 1.0 = 208 threads needed. The profile reads fail although their own dependency is healthy."
+    nodes:
+      - { id: apps, type: client, label: "Merchants' apps", sub: "1,000 requests/s", at: [0, 1] }
+      - { id: queue, type: queue, label: "Queue", sub: "100 slots, full", tone: warn, at: [1, 1] }
+      - { id: pool, type: service, label: "Shared pool", sub: "40 threads, all busy", tone: hot, badge: "needs 208", at: [2, 1] }
+      - { id: profiles, type: db, label: "Merchant profiles", sub: "10 ms", tone: ok, at: [3, 0] }
+      - { id: switch, type: external, label: "BharatSwitch", sub: "20 ms → 1 s", tone: hot, at: [3, 2] }
+    edges:
+      - { from: apps, to: queue, label: "1,000/s" }
+      - { from: queue, to: pool, label: "503 when full", tone: hot }
+      - { from: pool, to: profiles, label: "needs 8" }
+      - { from: pool, to: switch, label: "needs 200", tone: hot }
+    legend:
+      - { tone: hot, label: "exhausted or slow" }
+      - { tone: warn, label: "full" }
+      - { tone: ok, label: "healthy" }
+  - id: m02-l7-bulkhead
+    kind: arch
+    title: A bulkhead keeps the slow dependency in its own pool
+    alt: >-
+      The same 1,000 requests a second are split by endpoint. Profile reads go to a pool of 40 threads and stay
+      fast. Status checks go to a separate pool of 10 threads with a 300 ms time-out in front of BharatSwitch; when
+      that pool is full, only status checks are rejected, quickly.
+    caption: "When the switch pool is full, status checks get a fast 503; profile reads never wait for BharatSwitch."
+    nodes:
+      - { id: apps, type: client, label: "Merchants' apps", sub: "1,000 requests/s", at: [0, 1] }
+      - { id: ppool, type: service, label: "Profile pool", sub: "40 threads", tone: ok, at: [1, 0] }
+      - { id: spool, type: service, label: "Switch pool", sub: "10 threads", tone: warn, at: [1, 2] }
+      - { id: profiles, type: db, label: "Merchant profiles", sub: "10 ms", tone: ok, at: [2, 0] }
+      - { id: switch, type: external, label: "BharatSwitch", sub: "1 s, slow", tone: hot, at: [2, 2] }
+    edges:
+      - { from: apps, to: ppool, label: "800/s" }
+      - { from: apps, to: spool, label: "200/s" }
+      - { from: ppool, to: profiles, label: "p99 11 ms", tone: ok }
+      - { from: spool, to: switch, label: "time-out 300 ms", tone: warn }
+  - id: m02-l7-carriers
+    kind: stack
+    title: Who schedules what (Java 25, 8 cores)
+    alt: >-
+      Four layers. At the top, 100,000 virtual threads, the parked ones stored on the Java heap at under 1 KB each.
+      Below, the JDK's ForkJoinPool scheduler with 8 carrier threads mounts and unmounts virtual threads in a
+      fraction of a microsecond. Below that, the kernel schedules all OS threads, with a context switch costing a
+      few microseconds. At the bottom, the 8 CPU cores.
+    layers:
+      - { label: "100,000 virtual threads", sub: "parked ones live on the heap, under 1 KB each" }
+      - { label: "JDK scheduler (ForkJoinPool)", sub: "8 carrier threads, one per core", tone: accent }
+      - { label: "Kernel scheduler", sub: "every OS thread: carriers, GC, JIT, platform pools" }
+      - { label: "8 CPU cores", tone: ok }
+    side:
+      - { from: 0, to: 1, label: "mount and unmount: well under 1 µs", tone: accent }
+      - { from: 1, to: 2, label: "one carrier = one OS thread" }
+      - { from: 2, to: 3, label: "context switch: a few µs" }
+  - id: m02-l7-amdahl
+    kind: bars
+    title: "Amdahl's law: the speed-up when 5% of the work is serial"
+    alt: >-
+      Bars of the best possible speed-up when 95% of the work runs in parallel: 1 times on 1 core, 5.9 times on 8,
+      12.5 times on 32, 17.4 times on 128, and a ceiling of 20 times however many cores are added.
+    caption: "speed-up(N) = 1 / (0.05 + 0.95 / N). The serial 5% sets the ceiling at 1 / 0.05 = 20."
+    scale: linear
+    unit: "×"
+    bars:
+      - { label: "1 core", value: 1, display: "1.0×" }
+      - { label: "8 cores", value: 5.93, display: "5.9×" }
+      - { label: "32 cores", value: 12.55, display: "12.5×" }
+      - { label: "128 cores", value: 17.41, display: "17.4×" }
+      - { label: "unlimited cores", value: 20, display: "20× ceiling", tone: hot }
+
+example:
+  intro: |
+    Four programs measure what the lesson claims. `BlockingTasks` runs 10,000 tasks that block for 100 ms on a pool of 200 platform threads, on one new platform thread each and on one virtual thread each, then repeats with CPU-bound tasks. `ThreadCosts` measures the start cost of a thread, a handoff between two threads and the heap a parked virtual thread uses. `SlowDependency` is the SangamPay pool from "How it works": 1,000 requests a second, a shared pool of 40 threads, and BharatSwitch slowing to 1 second, with and without a bulkhead. `Pinning` shows that `synchronized` no longer pins a virtual thread on Java 25 while a callback from native code still does. Numbers differ between machines and runs; compare the shape.
+  tabs:
+    - id: blocking
+      label: "10,000 blocking tasks"
+      lang: java
+      source: examples/m02/l7/blocking-tasks/BlockingTasks.java
+      run: { cmd: "java BlockingTasks.java", compare: digits, timeout: 120 }
+    - id: costs
+      label: "Thread costs"
+      lang: java
+      source: examples/m02/l7/thread-costs/ThreadCosts.java
+      run: { cmd: "java ThreadCosts.java", compare: digits, timeout: 120 }
+    - id: slow
+      label: "A slow dependency"
+      lang: java
+      source: examples/m02/l7/slow-dependency/SlowDependency.java
+      run: { cmd: "java SlowDependency.java", compare: digits, timeout: 120 }
+    - id: pinning
+      label: "Pinning in Java 25"
+      lang: java
+      source: examples/m02/l7/pinning/Pinning.java
+      run: { cmd: "java --enable-native-access=ALL-UNNAMED Pinning.java", compare: digits, timeout: 60 }
+      note: |
+        `--enable-native-access=ALL-UNNAMED` allows the FFM API to call C's `qsort` without a warning. On a JDK 21 to 23, the `synchronized` line takes about four times as long, because the monitor pinned the virtual thread.
+  after: |
+    `BlockingTasks` is Little's law in action: the fixed pool of 200 cannot finish 10,000 waits of 100 ms faster than 10,000 ÷ 2,000 = 5 seconds. Thread-per-task with platform threads is bounded by thread creation instead (about 100 µs each in `ThreadCosts`), and only about 1,150 threads were alive at once. Virtual threads ran all 10,000 waits at the same time on 16 OS threads. The CPU-bound runs take the same time either way: virtual threads make waiting cheap, not computing fast.
+
+    `ThreadCosts` gives the numbers behind the table in "How it works": a platform thread starts in about 100 µs, a virtual thread in under a microsecond; a handoff between platform threads costs several microseconds through the kernel, between virtual threads well under one; and 100,000 parked virtual threads cost about 850 bytes of heap each, on 8 OS threads.
+
+    `SlowDependency` prints Little's law for both cases, then shows the damage: with one shared pool, most profile reads are rejected although their own dependency never slowed down. The bulkhead run moves the failure to where it belongs: profile reads are back to an 11 ms p99, and only status checks are rejected, fast.
+
+tryit:
+  - id: t1
+    type: number
+    q: "At the Diwali sale peak, the SangamEats menu service receives 3,000 requests a second, and each request holds a thread for 40 ms, 30 of them waiting for the database. How many threads are busy on average?"
+    answer: 120
+    tolerance: { rel: 0.05 }
+    unit: "threads"
+    why: |
+      Little's law: L = λ × W = 3,000 × 0.040 = 120 threads. Tomcat's default of 200 threads leaves headroom, but only while the database stays at 30 ms: if its p99 grows to 100 ms, the same traffic needs 3,000 × 0.110 = 330 threads.
+  - id: t2
+    type: single
+    task: predict
+    q: "Before you run `BlockingTasks`: how long will the fixed pool of 200 platform threads take for 10,000 tasks that each block for 100 ms?"
+    options:
+      - text: "About 5 seconds"
+        correct: true
+        why: "200 threads finish 200 tasks every 0.1 s, so 2,000 tasks a second; 10,000 tasks need 5 seconds. The recorded run takes 5.03 s."
+      - text: "About 0.1 seconds"
+        why: "That would need all 10,000 tasks to wait at the same time, which only one thread per task gives you."
+      - text: "About 1,000 seconds"
+        why: "That is 10,000 × 100 ms done one at a time. The pool runs 200 at once."
+      - text: "It depends on the number of cores"
+        why: "The tasks only sleep, so they use almost no CPU; the pool size and the wait time decide the result."
+  - id: t3
+    type: number
+    q: "SangamPay's ledger writer spends 10% of each request inside a section guarded by one global lock; the rest parallelises perfectly. What is the best speed-up you can get on 16 cores, compared with one?"
+    answer: 6.4
+    tolerance: { rel: 0.05 }
+    unit: "times"
+    why: |
+      Amdahl's law: 1 / (0.1 + 0.9 / 16) = 1 / (0.1 + 0.05625) = 1 / 0.15625 = 6.4. With unlimited cores the ceiling is 1 / 0.1 = 10. Shrinking the locked section (or sharding the lock by account) moves the ceiling; adding servers does not.
+  - id: t4
+    type: open
+    q: |
+      A SangamPay service runs on Tomcat with 200 threads. 20% of its 1,500 requests a second call BharatSwitch, whose p99 has just jumped from 50 ms to 5 seconds, and the whole service is returning 503s. Write the changes you would make, with the number for each, and say whether moving to virtual threads alone would fix it.
+    model: |
+      **Why it fails.** Status calls alone now need L = 300/s × 5 s = 1,500 threads, against 200 for the whole service, so every other endpoint starves.
+
+      **Changes.**
+
+      1. **A time-out on the BharatSwitch call** close to its normal p99 plus margin: 300 ms. That caps the status calls at 300 × 0.3 = 90 threads even when the switch hangs.
+      2. **A bulkhead**: a separate pool of 40 threads (or a semaphore of 40 permits with virtual threads) for switch calls, with a small queue. When it is full, status checks get a fast `503` with `Retry-After`; profile and payment-creation endpoints keep their threads.
+      3. **A circuit breaker**: after, say, 50% failures over 10 seconds, stop calling the switch for 30 seconds and answer "status pending" from the last known state, then probe with a few calls.
+      4. **Measure**: pool occupancy, queue depth and rejections per dependency, and the switch's latency percentiles, with an alert when occupancy passes 70%.
+
+      **Virtual threads alone?** No. They remove the 200-thread ceiling, so the service keeps accepting requests, but 1,500 calls stay in flight towards a switch that is already struggling, memory grows with every waiting request, and the HTTP client's connection pool becomes the next limit. Virtual threads still need the time-out and the semaphore.
+    checklist:
+      - "Uses Little's law to show how many threads the slow calls need"
+      - "Adds a time-out with a number, and computes the threads it caps"
+      - "Separates the dependency with a bulkhead (pool or semaphore)"
+      - "Fails fast with 503 and Retry-After instead of queueing"
+      - "Explains why virtual threads alone do not fix it"
+
+mistakes:
+  - mistake: "Handling requests with `Executors.newFixedThreadPool(n)`"
+    fix: |
+      Its queue is unbounded, so overload turns into an ever-growing backlog: memory climbs and every request waits behind thousands of others that their callers have abandoned. Use a `ThreadPoolExecutor` with a bounded queue and a rejection policy, and return `503` when it is full.
+  - mistake: "Sizing pools by feel ('200 threads should be plenty')"
+    fix: |
+      Use L = λ × W with the peak rate and the p99 of W, then add headroom to about 60% utilisation. Do it for every pool: request threads, database connections, HTTP client connections (Apache HttpClient 5 allows only 5 connections per route by default).
+  - mistake: "Expecting virtual threads to speed up CPU-bound work"
+    fix: |
+      They make waiting cheap, not computing faster. CPU-bound work still needs about one thread per core; the worked example takes the same time on a core-sized pool and on 10,000 virtual threads.
+  - mistake: "Pooling virtual threads, or using a pool to limit calls to a dependency"
+    fix: |
+      Create a virtual thread per task. To limit concurrency towards a database or a bank, use a `Semaphore` with as many permits as the dependency can take, and a time-out on acquiring it.
+  - mistake: "One shared pool and no time-outs for every dependency"
+    fix: |
+      One slow dependency then takes every thread. Give each remote call a time-out and each dependency a bulkhead, so a slow bank costs only the requests that need that bank.
+  - mistake: "Assuming nothing pins on Java 25, or that `synchronized` still does"
+    fix: |
+      Since JDK 24 `synchronized` does not pin. Blocking inside native callbacks and class initialisers still does. Record `jdk.VirtualThreadPinned` with JFR in a load test; on Java 21, replace `synchronized` around blocking I/O with `ReentrantLock`, or upgrade.
+
+production: |
+  **Know your hidden pools.** A typical Java service has at least three: the server's request threads (Tomcat 11: 200), the database pool (HikariCP: 10, so 10 queries at a time per instance no matter how many threads you have) and each HTTP client's connection pool. Size them together: with 40 instances, a HikariCP pool of 10 means 400 connections to one PostgreSQL primary, each a backend process, which is usually where the database's limit is reached first.
+
+  **Watch the right signals.** Per pool: active threads, queue depth, rejections and wait time (HikariCP exports pending threads and acquisition time). Alert at about 70% occupancy, because by the time a pool is full, latency has already grown. A thread dump shows which dependency holds the threads; for virtual threads use `jcmd <pid> Thread.dump_to_file -format=json <file>`, since the classic dump lists only platform threads.
+
+  **Containers.** The JVM reads the container's CPU limit: in a container limited to 2 CPUs, `availableProcessors()` returns 2, so the virtual-thread scheduler, the common pool and the GC size themselves for 2 cores. A pool tuned on an 8-core laptop needs re-checking in production.
+
+  **Migrating to virtual threads.** Check libraries for pinning with JFR, replace thread-local caches of expensive objects (a virtual thread per request means a cache per request), keep the connection pools and add semaphores where a pool used to limit concurrency. The benefit is largest for I/O-bound services with many slow calls; a CPU-bound service gains nothing.
+
+deeper: |
+  ### How a virtual thread unmounts
+
+  A virtual thread runs a continuation. When it blocks in a JDK method that supports virtual threads, the JDK yields the continuation: the frames on the carrier's stack are copied into stack-chunk objects on the heap, and the carrier returns to the scheduler. When the operation completes (for sockets, the JDK's poller sees the descriptor ready through epoll, kqueue or Windows' wepoll), the virtual thread is submitted to the scheduler and its frames are copied back lazily. Some file-system operations cannot unmount; the scheduler compensates by temporarily adding carriers, up to `jdk.virtualThreadScheduler.maxPoolSize` (256 by default).
+
+  ### Structured concurrency and scoped values
+
+  Fan-out inside one request (call three services, wait for all, cancel the others if one fails) is easy to leak with plain executors. `StructuredTaskScope` ties sub-tasks to a scope that waits for them and cancels them together. It is a preview API in Java 25 and JDK 27 and becomes final in JDK 28 (JEP 543), due on 9 March 2027 (OpenJDK's JDK 28 schedule, checked 25 December 2026). Scoped values (JEP 506, final in Java 25) pass request context such as the caller's identity to sub-tasks without the cost of a `ThreadLocal` per virtual thread.
+
+  ### Beyond Amdahl: the Universal Scalability Law
+
+  Amdahl's law assumes the serial part only waits. In real systems threads also pay to keep shared data coherent: cache lines bouncing between cores, lock hand-offs, coordination messages. Neil Gunther's Universal Scalability Law adds that term, and it predicts what load tests often show: throughput rises, flattens, then falls as threads are added. If adding threads lowers throughput, look for contention, not for missing capacity.
+
+  ### Processes for isolation
+
+  Separate processes cost more memory and slower communication but contain failures: a memory-corrupting bug or a native crash in one worker does not kill the others, and the operating system can limit each one's CPU and memory. That is why browsers isolate sites in processes, PostgreSQL isolates connections, and a service that runs untrusted or crash-prone native code (an image library, a PDF renderer) often runs it in a separate worker process.
+
+interview:
+  answer: |
+    I size a pool with Little's law: threads busy equals arrivals a second times how long each request holds a thread. At 1,000 requests a second and 20 ms that's 20, so I'd plan about 40 to stay near 60% utilisation, using the p99 rather than the mean. The danger is a slow dependency: if one call goes from 20 ms to a second for a fifth of the traffic, the same load needs over 200 threads, the shared pool fills, and healthy endpoints start failing. So every remote call gets a time-out, each dependency gets a bulkhead, and I watch pool occupancy and rejections.
+  followups:
+    - q: "Would virtual threads solve the slow-dependency problem?"
+      a: |
+        Partly. They remove the thread ceiling, so the healthy endpoints keep working, but the slow calls still pile up: a thousand requests waiting on a struggling bank, each holding memory and an HTTP connection. I'd still put a time-out on the call and a semaphore in front of the dependency, which is the virtual-thread version of a bulkhead.
+    - q: "What is pinning, and is it still a problem in Java 25?"
+      a: |
+        A virtual thread is pinned when it blocks but can't leave its carrier, so it blocks a platform thread too. Up to Java 23 that happened inside synchronized; JEP 491 in JDK 24 fixed that. In Java 25 it still happens with a native frame on the stack, such as a JNI or FFM callback, and in class initialisers. I'd check a load test with JFR's VirtualThreadPinned event.
+
+recall:
+  line: "Threads busy = arrivals × time held (Little's law); size for the p99, bound every queue, time out and bulkhead every dependency; virtual threads make waiting cheap, not computing faster."
+  cards:
+    - front: "How many threads does an I/O-bound pool need?"
+      back: "L = λ × W, or cores × target utilisation × (1 + wait ÷ compute). 1,000 requests/s × 20 ms = 20 busy threads, plus headroom."
+    - front: "Why does one slow dependency take down a shared pool?"
+      back: "Its W grows, so L = λ × W grows past the pool size; the queue fills and healthy requests are rejected too. Fix: time-outs and bulkheads."
+    - front: "What changed for virtual threads in JDK 24?"
+      back: "JEP 491: blocking inside synchronized no longer pins. Native frames (JNI or FFM callbacks) and class initialisers still pin."
+    - front: "Amdahl's law with 5% serial work?"
+      back: "speed-up = 1 / (0.05 + 0.95 / N): 5.9× on 8 cores, never above 20×."
+
+quick:
+  - id: q1
+    type: single
+    q: "A `ThreadPoolExecutor` has 10 core threads, a maximum of 50 and an unbounded `LinkedBlockingQueue`. Under a long overload, how many threads run?"
+    options:
+      - text: "10"
+        correct: true
+        why: "It only grows past the core size when the queue is full, and an unbounded queue never is. The maximum of 50 has no effect; the backlog grows instead."
+      - text: "50"
+        why: "That would need the queue to reject a task first."
+      - text: "As many as there are tasks"
+        why: "That is the behaviour of a cached pool with a SynchronousQueue and no maximum, not this one."
+      - text: "The number of CPU cores"
+        why: "ThreadPoolExecutor does not look at the cores; it follows its core size, queue and maximum."
+  - id: q2
+    type: number
+    q: "A service makes 2,000 database queries a second and each holds a connection for 5 ms. How many connections are in use on average?"
+    answer: 10
+    tolerance: { rel: 0.05 }
+    unit: "connections"
+    why: |
+      L = λ × W = 2,000 × 0.005 = 10 connections, exactly HikariCP's default pool size. Any slowdown in the database makes callers wait for a connection, so this pool needs headroom.
+  - id: q3
+    type: multi
+    q: "In Java 25, which of these pin a virtual thread to its carrier while it blocks?"
+    options:
+      - text: "Blocking inside a callback from native code (JNI or an FFM upcall)"
+        correct: true
+        why: "A native frame on the stack cannot be moved to the heap, so the virtual thread stays mounted."
+      - text: "Blocking inside a class's static initialiser"
+        correct: true
+        why: "Class initialisation runs with a VM frame on the stack; JEP 491 lists it as a remaining case."
+      - text: "Blocking inside a synchronized block"
+        why: "Not since JDK 24: JEP 491 lets virtual threads hold monitors independently of their carriers."
+      - text: "Waiting in BlockingQueue.take()"
+        why: "java.util.concurrent blocking operations unmount the virtual thread."
+
+references:
+  - { title: "JEP 444: Virtual Threads", url: "https://openjdk.org/jeps/444", publisher: "OpenJDK" }
+  - { title: "JEP 491: Synchronize Virtual Threads without Pinning", url: "https://openjdk.org/jeps/491", publisher: "OpenJDK" }
+  - { title: "Java SE 25 API: ThreadPoolExecutor", url: "https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/ThreadPoolExecutor.html", publisher: "Oracle" }

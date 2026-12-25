@@ -114,7 +114,7 @@ const NON_PROSE = new Set(['id', 'num', 'kind', 'type', 'lang', 'url', 'href', '
   'preset', 'ask', 'starter', 'expect', 'pattern', 'accept', 'aliases', 'files', 'evidence', 'tone', 'from', 'to', 'nodes', 'prereqs',
   'lessons', 'modules', 'sessions', 'see', 'continues', 'problem', 'cheatsheets', 'relies', 'topics', 'tags', 'storageKey', 'checked',
   'published', 'at', 'via', 'port', 'span', 'svg', 'needs', 'compare', 'label', 'icon', 'shape', 'group', 'value', 'unit', 'module',
-  'stack', 'category', 'level', 'difficulty', 'frequency', 'assist', 'narrow', 'dir', 'file', 'highlight', 'task', 'sha']);
+  'stack', 'category', 'level', 'difficulty', 'frequency', 'assist', 'narrow', 'dir', 'file', 'highlight', 'task', 'sha', 'fact']);
 // …but these keys are prose even though some share a name above in other contexts.
 const PROSE_BY_FILE = { 'src/content/course.yaml': new Set(['title', 'subtitle', 'focus', 'short']) };
 

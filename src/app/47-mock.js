@@ -68,20 +68,22 @@
   const dimsFor = (kind) => (kind === 'lld' ? LLD_DIMS : kind === 'mc' ? L.dims('mc') : kind === 'behavioural' ? BEH_DIMS : kind === 'estimation' ? [{ key: 'e1', label: 'Prompt 1' }, { key: 'e2', label: 'Prompt 2' }, { key: 'e3', label: 'Prompt 3' }] : L.dims('hld'));
 
   // ------------------------------------------------------------------ prompts per kind
-  function pickPrompts(fmt, seed) {
+  function pickPrompts(fmt, seed, want) {
     const rand = U.rng(`mock-${fmt.id}-${seed}`);
     const used = new Set((D().mocks || []).map((x) => x.prompt));
+    // The prompt asked for (?prompt=<id>) comes first, even when it was used in an earlier round.
+    const first = (all, list) => { const w = want ? all.find((p) => p.id === want) : null; return w ? [w].concat(list.filter((p) => p !== w)) : list; };
     if (fmt.kind === 'hld') {
       const ps = C().prompts || [];
       const fresh = ps.filter((p) => !used.has(p.id));
-      return U.shuffle(fresh.length ? fresh : ps, rand).map((p) => ({ id: p.id, title: p.title, html: p.prompt, focus: p.focus, sde2: p.sde2, senior: p.senior, checklist: p.checklist }));
+      return first(ps, U.shuffle(fresh.length ? fresh : ps, rand)).map((p) => ({ id: p.id, title: p.title, html: p.prompt, focus: p.focus, sde2: p.sde2, senior: p.senior, checklist: p.checklist }));
     }
     if (fmt.kind === 'lld' || fmt.kind === 'mc') {
       const mcs = Object.values(C().lessons || {}).filter((l) => l.kind === 'mc');
       const lld = (C().prompts || []).filter((p) => (p.tags || []).includes('lld'));
       const list = mcs.map((l) => ({ id: l.id, title: l.title.replace(/^Machine coding:\s*/i, ''), html: (l.how && l.how.requirements) || l.simple, lesson: l })).concat(lld.map((p) => ({ id: p.id, title: p.title, html: p.prompt, sde2: p.sde2, senior: p.senior })));
       const fresh = list.filter((p) => !used.has(p.id));
-      return U.shuffle(fresh.length ? fresh : list, rand);
+      return first(list, U.shuffle(fresh.length ? fresh : list, rand));
     }
     if (fmt.kind === 'estimation') return U.shuffle(L.sprints(), rand).slice(0, 3).map((p) => ({ id: p.id, title: p.title, text: p.prompt, preset: p }));
     if (fmt.kind === 'behavioural') {
@@ -99,6 +101,9 @@
     if (L.lesson(s)) return L.lesson(s).title;
     if (C().presets && C().presets[s]) return C().presets[s].title;
     if (C().labs[s]) return C().labs[s].title;
+    // The mock widget's built-in sample prompts (used while the prompt bank is empty).
+    const sp = SD.mock && typeof SD.mock.promptById === 'function' ? SD.mock.promptById(s) : null;
+    if (sp && sp.title) return sp.title;
     return s || '–';
   };
   const fmtTitle = (id) => { const f = L.mockFormats().find((x) => x.id === id || x.contentId === id); return f ? f.title : id === 'checkpoint' ? 'Checkpoint practical' : id === 'miniround' ? 'Review mini-round' : id || 'Mock round'; };
@@ -125,12 +130,14 @@
     const act = D().mockActive;
     const widget = SD.widgets.has('mock');
     const actFmt = act ? fmts.find((f) => f.id === act.format || f.contentId === act.format) : null;
+    // Both kinds of round resume on their own format's page (the mock widget continues its round there).
+    const resumeHref = act ? `#/interview/mock/${encodeURIComponent(act.format || 'hld-sde2')}` : '';
     rootEl.innerHTML = String(html`${SD.ui.pageHead({
       crumbs: [{ label: 'Interview', href: '#/interview' }, { label: 'Mock rounds' }], eyebrow: 'Interview', title: 'Mock interview rounds', testid: 'mock-head',
       lead: 'Timed rounds in the formats product companies use, on prompts you have not seen. Score yourself with the rubric afterwards: a mean of 3 or more with no 1 suggests a hire at that level.',
     })}${L.interviewNav('mock')}
       ${act ? html`<div class="card card-blue mock-resume" data-testid="mock-resume"><p>${icon('timer', { size: 18 })}<span>A round is in progress${actFmt ? `: ${actFmt.title}` : ''}${act.startedAt ? `, started ${U.fmtRelDay(act.startedAt)} at ${U.fmtTime(act.startedAt)}` : ''}.</span></p>
-        <div class="btn-row">${SD.ui.button({ label: 'Resume the round', href: `#/interview/mock/${act.by === 'screens' ? act.format : (fmts.find((f) => f.kind === 'hld' && (f.id === act.format || f.contentId === act.format)) || fmts.find((f) => f.kind === 'hld') || {}).id || 'hld-sde2'}`, kind: 'primary', size: 'sm', icon: 'play', testid: 'mock-resume-btn' })}${act.by === 'screens' ? SD.ui.button({ label: 'Discard it', kind: 'ghost', size: 'sm', act: 'm-discard' }) : ''}</div></div>` : ''}
+        <div class="btn-row">${SD.ui.button({ label: 'Resume the round', href: resumeHref, kind: 'primary', size: 'sm', icon: 'play', testid: 'mock-resume-btn' })}${SD.ui.button({ label: 'Discard it', kind: 'ghost', size: 'sm', act: 'm-discard', testid: 'mock-discard-btn' })}</div></div>` : ''}
       <section class="card" aria-labelledby="fmt-h"><h2 class="card-title" id="fmt-h">${icon('list', { size: 20 })}Formats</h2>
         ${SD.ui.table({ caption: 'Mock formats', columns: [{ label: 'Format', render: (f) => html`<strong>${f.title}</strong>` }, { label: 'Length', render: (f) => (f.minutes ? `${f.minutes} min` : '–') }, { label: 'Structure', render: (f) => f.structure || '' }], rows: fmts })}</section>
       <div class="mock-grid">${fmts.filter((f) => f.kind).map((f) => html`<article class="card mock-card" data-testid="mock-card"><div class="hub-card-head"><span class="hub-icon">${icon(f.kind === 'hld' ? 'layers' : f.kind === 'lld' ? 'code' : f.kind === 'mc' ? 'terminal' : f.kind === 'estimation' ? 'bolt' : 'interview', { size: 20 })}</span>
@@ -140,8 +147,11 @@
       <p class="field-hint mock-note">${icon('info', { size: 14 })} Rules differ between companies and rounds, including whether AI tools are allowed. Confirm each round's format with your recruiter; see <a href="#/interview/companies">Company formats</a>.</p>`);
     const onClick = async (e) => {
       if (!e.target.closest('[data-act="m-discard"]')) return;
-      if (!(await SD.ui.confirm('The round in progress is dropped; your notes stay on the Notes page.', { title: 'Discard the round?', ok: 'Discard' }))) return;
-      SD.store.update((d) => { d.mockActive = null; }, { mock: 'discard' });
+      const byWidget = !!(act && act.by === 'widget');
+      if (!(await SD.ui.confirm(byWidget ? 'The round in progress is dropped; your drawing stays in your canvases.' : 'The round in progress is dropped; your notes stay on the Notes page.', { title: 'Discard the round?', ok: 'Discard' }))) return;
+      // A round of the mock widget is dropped through its own API; a round run by this screen is cleared here.
+      if (byWidget && SD.mock && typeof SD.mock.discard === 'function') SD.mock.discard();
+      else SD.store.update((d) => { d.mockActive = null; }, { mock: 'discard' });
       SD.router.refresh();
     };
     rootEl.addEventListener('click', onClick);
@@ -149,16 +159,19 @@
   }
 
   // ------------------------------------------------------------------ one round
-  function renderRound(rootEl, fmt) {
+  function renderRound(rootEl, fmt, opts) {
+    const want = (opts && opts.prompt) || null;
     if (fmt.kind === 'hld' && SD.widgets.has('mock')) {
       rootEl.innerHTML = String(html`${SD.ui.pageHead({ crumbs: [{ label: 'Interview', href: '#/interview' }, { label: 'Mock rounds', href: '#/interview/mock' }, { label: fmt.title }], eyebrow: `${fmt.minutes} minutes`, title: fmt.title, lead: fmt.structure, testid: 'round-head' })}
         <section class="card mock-stage"><div data-mock-mount></div></section>`);
-      const w = SD.widgets.mount(rootEl.querySelector('[data-mock-mount]'), 'mock', { format: fmt.contentId || fmt.id, level: fmt.level }, { frame: false });
+      const cfg = { format: fmt.contentId || fmt.id, level: fmt.level };
+      if (want) cfg.prompt = want;
+      const w = SD.widgets.mount(rootEl.querySelector('[data-mock-mount]'), 'mock', cfg, { frame: false });
       return () => w.destroy();
     }
     const act = D().mockActive && D().mockActive.by === 'screens' && D().mockActive.format === fmt.id ? D().mockActive : null;
     const seed = act ? act.seed : `${U.todayISO()}-${(D().mocks || []).length}`;
-    const prompts = pickPrompts(fmt, seed);
+    const prompts = pickPrompts(fmt, seed, act ? null : want);
     let idx = act ? Math.max(0, prompts.findIndex((p) => p.id === act.prompt)) : 0;
     if (!prompts.length) {
       return L.missing(rootEl, { crumbs: [{ label: 'Interview', href: '#/interview' }, { label: 'Mock rounds', href: '#/interview/mock' }, { label: fmt.title }], title: fmt.title, emptyTitle: 'No prompts for this format in this build',
@@ -335,11 +348,16 @@
     return () => { offNotes(); rootEl.removeEventListener('change', onChange); rootEl.removeEventListener('click', onClick); for (const h of handles) { try { h.destroy(); } catch (err) { console.error(err); } } };
   }
 
-  SD.router.register('interview/mock', (rootEl, args) => {
+  SD.router.register('interview/mock', (rootEl, args, ctx) => {
     if (!args[0]) return renderHome(rootEl);
-    const f = L.mockFormats().find((x) => x.id === args[0] || x.contentId === args[0]);
+    let f = L.mockFormats().find((x) => x.id === args[0] || x.contentId === args[0]);
+    // The mock widget names its round's format by the widget's own id, which this list may not know: resume it on
+    // the HLD page of the same level (the widget continues the round in progress whatever it is mounted with).
+    const wa = SD.mock && typeof SD.mock.active === 'function' ? SD.mock.active() : null;
+    if ((!f || !f.kind) && wa && String(wa.format) === args[0] && SD.widgets.has('mock')) f = L.mockFormats().find((x) => x.id === (/senior/i.test(String(wa.level || wa.format)) ? 'hld-senior' : 'hld-sde2'));
     if (!f || !f.kind) return L.missing(rootEl, { crumbs: [{ label: 'Interview', href: '#/interview' }, { label: 'Mock rounds', href: '#/interview/mock' }, { label: args[0] }], title: 'Format not found', emptyTitle: `“${args[0]}” is not a mock format`, action: SD.ui.button({ label: 'Mock rounds', href: '#/interview/mock', kind: 'primary' }) });
-    return renderRound(rootEl, f);
+    // ?prompt=<id> (the prompt bank's "Run it as a timed mock") starts the round on that prompt.
+    return renderRound(rootEl, f, { prompt: (ctx && ctx.query && ctx.query.prompt) || null });
   }, { title: (args) => (args[0] ? fmtTitle(args[0]) : 'Mock interview rounds'), nav: 'interview' });
   L.promptTitle = promptTitle;
   L.fmtTitle = fmtTitle;

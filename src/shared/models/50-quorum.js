@@ -286,7 +286,14 @@
       send(state, t, op.via, r.from, { kind: 'repair', op: op.id, versions: merged.map(copy) });
     }
     if (!op.repaired.length) return null;
-    return say(state, t, 'repair', `Read repair for read ${op.id}: ${op.responses.length} response${op.responses.length === 1 ? '' : 's'} collected; ${N(state, op.via)} sends ${merged.map((v) => `w${v.writeId}`).join(' and ')} to ${op.repaired.map((i) => N(state, i)).join(', ')}.`, { op: op.id });
+    // The coordinator may itself have answered with the older copy: it repairs that copy rather than "sending" to itself.
+    const via = N(state, op.via);
+    const what = merged.map((v) => `w${v.writeId}`).join(' and ');
+    const others = op.repaired.filter((i) => i !== op.via).map((i) => N(state, i));
+    const parts = [];
+    if (op.repaired.includes(op.via)) parts.push(`${via} repairs its own copy to ${what}`);
+    if (others.length) parts.push(`${parts.length ? 'and sends' : `${via} sends`} ${what} to ${others.join(', ')}`);
+    return say(state, t, 'repair', `Read repair for read ${op.id}: ${op.responses.length} response${op.responses.length === 1 ? '' : 's'} collected; ${parts.join(' ')}.`, { op: op.id });
   }
 
   function handle(state, ev) {

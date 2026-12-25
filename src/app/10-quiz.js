@@ -3,7 +3,7 @@
    the learner commits before any reveal, every option explains itself, wrong answers offer "Make a card",
    "Retry incorrect" re-asks only the misses, and attempts are saved to quizzes[quizId] (last 10 kept).
    Quiz id conventions: "<moduleId>-quiz", "<lessonId>-quick", "<lessonId>-tryit", "<reviewId>", "<checkpointId>",
-   "place-<moduleId>", "weekly-<year>-w<NN>", "catchup-<date>". */
+   "place-<moduleId>", "weekly-<year>-w<NN>", "catchup-<date>", "sprint-<NN>" (estimation sprints). */
 (function (root) {
   'use strict';
   const SD = (root.SD = root.SD || {});
@@ -190,24 +190,39 @@
       if (/^m\d\d-checkpoint$/.test(s)) return `#/checkpoint/${s}`;
       if (/^weekly-/.test(s)) return '#/practice/weekly';
       if (/^place-m\d\d$/.test(s)) return '#/welcome';
+      if (/^sprint-\d+$/.test(s)) return `#/practice/sprints/${s}`;
+      if (/^catchup-/.test(s)) return '#/session/catchup';
       return `#/quiz/${s}`;
     },
-    /** A readable name for a quiz id ("Module 3 quiz", "Lesson 3.4 quick questions", …). */
+    /** A readable name for a quiz id: "Module 3 quiz", "Lesson 3.4 quick questions", "Module 3 review quiz",
+        "Phase 1 checkpoint test", "Weekly mixed quiz, week 2", "Estimation sprint 1: SangamLink at launch", … */
     titleFor(id) {
       const s = String(id);
       const C = SD.C || {};
       let m;
-      const modNum = (mid) => { const mod = (C.modules || []).find((x) => x.id === mid); return mod ? mod.num : Number(mid.slice(1)); };
+      const mod = (mid) => (C.modules || []).find((x) => x.id === mid) || null;
+      const modNum = (mid) => { const x = mod(mid); return x ? x.num : Number(mid.slice(1)); };
       if ((m = /^(m\d\d)-quiz$/.exec(s))) return `Module ${modNum(m[1])} quiz`;
       if ((m = /^((m\d\d)-l\d+)-(quick|tryit)$/.exec(s))) {
-        const l = SD.sessions ? SD.sessions.lessonInfo(m[1]) : null;
-        return `Lesson ${l ? l.num : m[1]} ${m[3] === 'quick' ? 'quick questions' : 'Try it'}`;
+        const l = (SD.sessions && SD.sessions.lessonInfo ? SD.sessions.lessonInfo(m[1]) : null) || (C.lessons && C.lessons[m[1]]) || null;
+        return `Lesson ${l && l.num ? l.num : m[1]} ${m[3] === 'quick' ? 'quick questions' : 'Try it'}`;
       }
-      if (/^m\d\d-review$/.test(s)) return (C.reviews && C.reviews[s] && C.reviews[s].title) || `Module ${modNum(s.slice(0, 3))} review quiz`;
-      if (/^m\d\d-checkpoint$/.test(s)) return (C.checkpoints && C.checkpoints[s] && C.checkpoints[s].title) || 'Checkpoint test';
+      // The review's mixed quiz and the checkpoint's test are saved under the page id; name the quiz, not the page.
+      if (/^m\d\d-review$/.test(s)) return `Module ${modNum(s.slice(0, 3))} review quiz`;
+      if (/^m\d\d-checkpoint$/.test(s)) {
+        const ph = (C.phases || []).find((p) => p && p.checkpoint === s);
+        return ph && ph.num != null ? `Phase ${ph.num} checkpoint test` : `Checkpoint test (module ${modNum(s.slice(0, 3))})`;
+      }
       if ((m = /^weekly-(\d+)-w(\d+)$/.exec(s))) return `Weekly mixed quiz, week ${Number(m[2])}`;
       if ((m = /^place-(m\d\d)$/.exec(s))) return `Placement: module ${modNum(m[1])}`;
+      if ((m = /^catchup-(\d{4}-\d{2}-\d{2})$/.exec(s))) return `Catch-up quiz, ${U.fmtShort(m[1])}`;
       if (/^catchup-/.test(s)) return 'Catch-up quiz';
+      if ((m = /^sprint-(\d+)$/.exec(s))) {
+        // Sprint presets are titled "Sprint 1: SangamLink at launch" in presets.yaml.
+        const p = C.presets && C.presets[s];
+        const what = p && p.title ? String(p.title).replace(/^sprint\s*\d+\s*[:.\-–]\s*/i, '').trim() : '';
+        return `Estimation sprint ${Number(m[1])}${what ? `: ${what}` : ''}`;
+      }
       return s;
     },
     /** Creates a flashcard from a missed question. → { id, existed } */
@@ -220,7 +235,11 @@
 
   function compactAnswer(q, a) {
     if (a == null) return null;
-    if (q.type === 'open' || q.type === 'design') return { r: a.rating, t: String(a.text || '').slice(0, 200) };
+    if (q.type === 'open' || q.type === 'design') {
+      const c = { r: a.rating, t: String(a.text || '').slice(0, 200) };
+      if (a.minutes != null) c.min = Math.round(a.minutes * 10) / 10;   // canvas timer minutes at the commit
+      return c;
+    }
     if (q.type === 'code') { const p = parseSummary(a.text); return p ? p.line.slice(0, 120) : String(a.text || '').slice(0, 80); }
     if (Array.isArray(a)) return a;
     if (typeof a === 'number') return a;
@@ -239,7 +258,10 @@
     let order = U.shuffle(Array.from({ length: n }, (_, i) => i), rand);
     if (n > 1 && order.every((v, i) => v === i)) order = order.slice(1).concat(order[0]);
     const perm = U.shuffle(Array.from({ length: (q.pairs || []).length }, (_, i) => i), rand);
-    const useCanvas = type === 'design' && SD.widgets && SD.widgets.has('canvas');
+    // Design questions with the canvas: the canvas owns Commit and the model answer (with the checklist in its
+    // Check tab); the question records the commit through ctx.onCommit and asks only for the self-rating.
+    let useCanvas = type === 'design' && SD.widgets && SD.widgets.has('canvas');
+    const canvasId = `${o.quizId}--${q.id}`;
     let widget = null;
 
     const badges = [];
@@ -306,23 +328,39 @@
         <button type="button" class="btn btn-ghost btn-icon btn-sm" data-move="down" aria-label="Move down: ${textOf(q.items[k])}"${raw(pos === n - 1 ? ' disabled' : '')}>${SD.ui.icon('arrow-down', { size: 16 })}</button></span></li>`);
     }
 
+    const commitButton = () => html`<button type="submit" class="btn btn-primary" data-q="commit" data-testid="q-commit">${type === 'design' || type === 'open' ? 'Commit and show the model' : type === 'code' ? 'Check the summary' : 'Check answer'}</button>`;
+    const canvasHint = () => html`<p class="q-hint q-canvas-hint" data-q="canvas-hint">When your design is ready, press <strong>Commit</strong> on the canvas. The model answer opens there; then rate your attempt here.</p>`;
     host.innerHTML = String(html`<form class="q" data-type="${type}" data-qid="${q.id}" novalidate data-testid="question">
       <div class="q-head">${o.total > 1 ? html`<span class="q-count">Question ${o.n} of ${o.total}</span>` : ''}<span class="q-badges">${badges}</span></div>
       <div class="q-stem prose" id="${id}-stem" tabindex="-1">${raw(q.q || '')}</div>
       ${q.prompt ? html`<div class="q-prompt prose">${raw(q.prompt)}</div>` : ''}
       <div class="q-body">${bodyHTML()}</div>
       <div class="q-feedback" id="${id}-fb" aria-live="polite"></div>
-      <div class="q-actions"><button type="submit" class="btn btn-primary" data-q="commit" data-testid="q-commit">${type === 'design' || type === 'open' ? 'Commit and show the model' : type === 'code' ? 'Check the summary' : 'Check answer'}</button>
+      <div class="q-actions">${useCanvas ? canvasHint() : commitButton()}
         <span class="q-msg" role="status"></span></div></form>`);
     const form = host.querySelector('form');
     const fb = form.querySelector('.q-feedback');
     const msg = form.querySelector('.q-msg');
-    const input = form.querySelector(`#${id}-in`);
 
     if (useCanvas) {
       widget = SD.widgets.mount(form.querySelector('.q-canvas'), 'canvas', {
-        id: `${o.quizId}--${q.id}`, task: { prompt: q.prompt || q.q, minutes: q.minutes, checklist: q.checklist, model: q.model, first: !!q.first },
-      }, { lessonId: o.lessonId, onCommit: () => { if (!st.committed) commit(); } });
+        id: canvasId, task: { prompt: q.prompt || q.q, minutes: q.minutes, checklist: q.checklist, model: q.model, first: !!q.first },
+      }, { lessonId: o.lessonId, onCommit: (info) => canvasCommitted(info) });
+      const editor = widget && widget.handle;
+      if (!editor) {
+        // The canvas could not start: answer in the text box with the question's own commit button instead.
+        if (widget) widget.destroy();
+        widget = null;
+        useCanvas = false;
+        form.querySelector('.q-body').innerHTML = String(bodyHTML());
+        form.querySelector('[data-q="canvas-hint"]').outerHTML = String(commitButton());
+      }
+    }
+    const input = form.querySelector(`#${id}-in`);
+    if (useCanvas && widget.handle.isCommitted && widget.handle.isCommitted()) {
+      // Committed on an earlier visit (the drawing is saved and its model is open): only the rating is left.
+      const m = widget.handle.model ? widget.handle.model() : {};
+      canvasCommitted({ id: canvasId, committed: m.committed, minutes: m.minutes, earlier: true });
     }
 
     function readAnswer() {
@@ -366,6 +404,18 @@
       st.result = check(q, a);
       reveal();
       finish();
+    }
+    /** The canvas reported its commit (ctx.onCommit): record it and ask for the rating. Nothing is locked, so the
+        drawing stays editable. info: { id, committed, minutes, earlier } */
+    function canvasCommitted(info) {
+      if (st.committed) return;
+      const i = info || {};
+      st.committed = true;
+      st.answer = { text: '', rating: null, canvas: canvasId, minutes: Number.isFinite(Number(i.minutes)) && i.minutes != null ? Number(i.minutes) : null };
+      const hint = form.querySelector('[data-q="canvas-hint"]');
+      if (hint) hint.remove();
+      const lost = !document.activeElement || document.activeElement === document.body;
+      revealSelf({ focus: !i.earlier && lost });
     }
     function verdict(r) {
       if (r.excluded) return html`<p class="q-verdict is-info">${SD.ui.icon('info', { size: 20 })}<span>This estimate cannot be checked in this build: the estimator script is missing. It is not counted.</span></p>`;
@@ -445,11 +495,14 @@
         <div class="est-scale" aria-hidden="true"><span>÷ 8</span><span>÷ 2</span><span>× 2</span><span>× 8</span></div>
         ${r.model.formulas && r.model.formulas.length ? html`<ul class="est-formulas">${r.model.formulas.map((f) => html`<li><code>${f.formula}</code></li>`)}</ul>` : ''}</div>`;
     }
-    function revealSelf() {
-      const items = q.checklist || [];
-      fb.innerHTML = String(html`${q.model ? html`<div class="q-model"><p class="q-reveal-title">Model answer</p><div class="prose">${raw(q.model)}</div></div>` : ''}
+    /** Open and design answers: the model answer and the self-check list (both on the canvas instead when it is
+        mounted), then the Got it / Partly / Missed it rating. */
+    function revealSelf(ro) {
+      const items = useCanvas ? [] : q.checklist || [];
+      fb.innerHTML = String(html`${q.model && !useCanvas ? html`<div class="q-model"><p class="q-reveal-title">Model answer</p><div class="prose">${raw(q.model)}</div></div>` : ''}
         ${items.length ? html`<fieldset class="q-checklist"><legend class="q-reveal-title">Self-check: did your answer cover these?</legend>${items.map((c, i) => html`<label class="check-row"><input type="checkbox" data-check="${i}"><span>${raw(c)}</span></label>`)}</fieldset>` : ''}
         <div class="q-rate"><p class="q-reveal-title" id="${id}-rate">How did you do? <span class="q-self">${SELF[type]}</span></p>
+        ${useCanvas ? html`<p class="q-hint">Compare your drawing with the model answer and the checklist on the canvas, then rate your attempt.</p>` : ''}
         ${SD.ui.segmented({ name: `${id}-rating`, label: 'How did you do?', options: [{ value: '1', label: 'Got it' }, { value: '0.5', label: 'Partly' }, { value: '0', label: 'Missed it' }], testid: 'q-rating' })}</div>`);
       fb.addEventListener('change', (e) => {
         if (e.target.name !== `${id}-rating` || st.result) return;
@@ -461,7 +514,7 @@
         finish();
       });
       const first = fb.querySelector('input');
-      if (first) first.focus({ preventScroll: true });
+      if (first && (!ro || ro.focus !== false)) first.focus({ preventScroll: true });
     }
     function finish() {
       const r = st.result;
@@ -488,7 +541,7 @@
       (btn && !btn.disabled ? btn : moved).focus();
       SD.ui.announce(`Moved to position ${to + 1} of ${order.length}`);
     }
-    const onSubmit = (e) => { e.preventDefault(); if (!st.committed) commit(); };
+    const onSubmit = (e) => { e.preventDefault(); if (!st.committed && !useCanvas) commit(); };
     const onClick = async (e) => {
       const mv = e.target.closest('[data-move]');
       if (mv && !st.committed) { move(mv.closest('.q-order-item'), mv.dataset.move === 'up' ? -1 : 1); return; }

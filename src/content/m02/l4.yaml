@@ -1,0 +1,332 @@
+id: m02-l4
+num: "2.4"
+kind: concept
+title: "TLS 1.3, certificates and mTLS"
+minutes: 30
+label: Core
+prereqs: [m02-l2]
+topics: [tls, security, networking, mtls]
+notesPrompt: "Draw where TLS starts and ends between Arjun's phone and SangamPay's ledger. Mark which hops are mutual TLS and who issues each certificate."
+
+simple: |
+  TLS is the layer that makes a connection private and proves who is on the other end. In TLS 1.3 the phone and the server agree on fresh encryption keys and the server proves its identity with a certificate, all in one round trip. Mutual TLS asks the caller for a certificate too, so services inside a company can prove to each other who they are. A new "hybrid" key exchange adds a post-quantum algorithm, so traffic recorded today stays private even if quantum computers break today's maths later.
+
+analogy:
+  text: |
+    Opening a new bank locker. The bank shows its banking licence, issued by the RBI, which you trust (the certificate chain). You and the bank each turn a key to set a combination that only the two of you know, and that is changed for every visit (ephemeral keys, so an old combination stolen later opens nothing). For a joint locker, the bank also checks your Aadhaar before it lets you in (mutual TLS).
+  limit: |
+    A bank checks the licence once and remembers you; TLS repeats the proof on every connection unless a resumption ticket is used, and a certificate proves only control of a name, not that the business behind it is honest.
+
+how: |
+  ### The 1-RTT handshake
+
+  TLS 1.3 (now specified in RFC 9846, July 2026, which replaced RFC 8446 without changing the protocol) needs one round trip after TCP's handshake, or none extra inside QUIC (lesson 2.3).
+
+  {{diagram:m02-l4-handshake}}
+
+  1. **ClientHello**: the versions and cipher suites the client supports, **key shares** for the groups it expects the server to pick, the server name (SNI) and the application protocols it can speak (ALPN, for example `h2` or `http/1.1`).
+  2. **ServerHello**: the server's choice and its own key share. Both sides can now compute the same secret, and everything after this point is encrypted.
+  3. The server sends its **certificate chain**, a **CertificateVerify** (a signature over the handshake so far, proving it holds the certificate's private key) and **Finished** (a check value over the whole handshake).
+  4. The client verifies the chain and the name, sends its Finished, and its first request in the same flight.
+
+  Keys come from a fresh (EC)DHE exchange on every handshake, so a server key stolen next year cannot decrypt traffic recorded today: **forward secrecy**. TLS 1.3 removed RSA key transport and old ciphers; in practice three cipher suites remain (`TLS_AES_128_GCM_SHA256`, `TLS_AES_256_GCM_SHA384`, `TLS_CHACHA20_POLY1305_SHA256`). If the client sent no key share for a group the server supports, the server asks again with a HelloRetryRequest, costing a round trip; that is why clients send two shares.
+
+  ### Certificate chains
+
+  The server sends its own (leaf) certificate and the intermediates; the client builds a chain to a **root** in its trust store (the JDK's `cacerts`, the operating system or the browser) and checks every signature, the validity dates, key usage and the name. The name must appear in the **subject alternative name** (SAN) extension; the old common name field is ignored. In the worked example, `cloudflare.com`'s 90-day certificate is issued by the intermediate `WE1`, which chains to `GTS Root R4`.
+
+  Lifetimes are shrinking. Under the CA/Browser Forum's Baseline Requirements, public certificates issued from 15 March 2026 may last at most 200 days, from 15 March 2027 100 days, and from 15 March 2029 47 days. Renewal must be automated (ACME, RFC 8555) and monitored. The chain is also sent on every full handshake, about 2.6 KB in the worked example, so short chains with ECDSA keys keep handshakes small.
+
+  ### SNI and Encrypted Client Hello
+
+  One address can serve many sites, so the client names the site in the ClientHello (SNI) and the server picks the matching certificate. SNI travels in plain text, so anyone on the path learns which site a user visits. **Encrypted Client Hello** (ECH, RFC 9849, March 2026) encrypts the real ClientHello with a key the site publishes in its DNS `HTTPS` record (lesson 2.1).
+
+  ### Resumption and 0-RTT
+
+  After a handshake the server sends session tickets. A returning client presents one as a pre-shared key, alongside a fresh key exchange, and the server skips the certificate: the worked example's resumed handshake read 1,311 bytes instead of about 3,965. It is still one round trip, but cheaper for the server. With **0-RTT** the client also sends its first request in its first flight; the replay rules of lesson 2.3 apply. Servers behind a load balancer must share and rotate ticket keys, or resumption fails whenever a client lands on another server.
+
+  ### Where to terminate TLS
+
+  {{diagram:m02-l4-termination}}
+
+  | Option | What it buys | What it costs |
+  |---|---|---|
+  | At the CDN edge or load balancer, plain HTTP inside | short handshakes near users; the edge can cache, route and filter | anyone inside the network can read traffic; the edge holds private keys |
+  | At the edge, then re-encrypted to the services | the same, plus encryption on every internal hop | a second TLS layer and certificates to manage inside |
+  | Passthrough to the service (layer 4 balancer) | keys stay with the service, end to end | no caching, routing by URL or web firewall at the edge |
+
+  SangamOne terminates public TLS at the edge, re-encrypts to the origin balancer, and uses **mutual TLS** between services.
+
+  ### Mutual TLS between services
+
+  In mutual TLS (mTLS) the server sends a CertificateRequest and the client answers with its own certificate and CertificateVerify. Inside SangamOne, an internal certificate authority issues each service a certificate that lives one day, with an identity in a URI SAN such as `spiffe://sangam.example/ns/pay/sa/payments-api` (the SPIFFE naming scheme used by service meshes). Rotation is automatic, so stolen certificates expire quickly.
+
+  mTLS answers "who is calling?", not "may they do this?". In the worked example the ledger authenticates `notify-worker` and still answers 403, because only `payments-api` is on its allow-list.
+
+  ### Hybrid post-quantum key exchange
+
+  An attacker can record traffic today and decrypt it once a large quantum computer can break elliptic-curve maths: "harvest now, decrypt later". **X25519MLKEM768** combines classic X25519 with ML-KEM-768 (NIST's FIPS 203); the session key stays secret if either part holds. RFC 10024 (August 2026) standardises it for TLS 1.3. It is bigger: the client's key share is 1,216 bytes instead of 32, the server's 1,120.
+
+  {{diagram:m02-l4-pq-bytes}}
+
+  Status in December 2026: Chrome and Edge (131 and later), Firefox (132 on desktop, 145 on Android) and Safari 26 offer it by default, according to Cloudflare's post-quantum support page. Cloudflare Radar counts post-quantum key agreement on {{fact:radar-pq-share}}. Servers lag: only {{fact:radar-pq-origin-share}} accept it. In Java, JEP 527 shipped in JDK 27, released on 15 September 2026, and puts X25519MLKEM768 first in the default groups; the change was backported to OpenJDK 25.0.5, so the worked example on Java 25.0.5.1 already negotiates it. Signatures and certificates are not post-quantum yet; they only need to resist forgery at handshake time, so they can migrate later.
+
+example:
+  intro: |
+    Three views of TLS. The `openssl s_client` commands show a real handshake with `cloudflare.com`: the chain, the negotiated group, the bytes exchanged with and without the post-quantum share, and a resumed handshake with 0-RTT early data. `TlsProbe.java` does the same with the JDK's own TLS stack. `MtlsDemo.java` runs mutual TLS on one machine with a throwaway internal CA made by `make-certs.sh`.
+  tabs:
+    - id: openssl
+      label: WSL 2 (bash)
+      lang: console
+      commands:
+        - cmd: "echo | openssl s_client -connect cloudflare.com:443 -servername cloudflare.com -alpn h2,http/1.1 2>/dev/null | grep -E '^ [0-9] s:|^   i:|^   v:|group|^New|^ALPN|has read'"
+        - cmd: "echo | openssl s_client -connect cloudflare.com:443 -groups X25519 2>/dev/null | grep -E 'Temp Key|group|has read'"
+        - cmd: "printf 'HEAD / HTTP/1.1\\r\\nHost: cloudflare.com\\r\\nConnection: close\\r\\n\\r\\n' > head.txt"
+        - cmd: "openssl s_client -connect cloudflare.com:443 -sess_out session.pem -ign_eof < head.txt 2>/dev/null | grep -E '^New|^Reused|has read|^HTTP'"
+        - cmd: "openssl s_client -connect cloudflare.com:443 -sess_in session.pem -early_data head.txt < /dev/null 2>/dev/null | grep -E '^New|^Reused|has read|Early data'"
+      run: { needs: [network], compare: none }
+      note: |
+        Needs OpenSSL 3.5 or later for the post-quantum group (Ubuntu 26.04 LTS ships 3.5). The certificate chain, issuer and byte counts change when Cloudflare rotates certificates.
+    - id: probe
+      label: TlsProbe.java
+      lang: java
+      source: examples/m02/l4/tls-probe/TlsProbe.java
+      run: { cmd: "java TlsProbe.java", needs: [network], compare: none }
+      note: |
+        Needs Java 25.0.5 or later for X25519MLKEM768 in the default groups; on 25.0.4 and older the first group is x25519.
+    - id: mtls
+      label: MtlsDemo.java
+      lang: java
+      source: examples/m02/l4/mtls/MtlsDemo.java
+      run: { cmd: "export KEYSTORE_PASS=$(openssl rand -hex 16) && bash make-certs.sh && java MtlsDemo.java", compare: digits }
+    - id: certs
+      label: make-certs.sh
+      lang: bash
+      source: examples/m02/l4/mtls/make-certs.sh
+      status: config
+      usedBy: mtls
+  after: |
+    In the `openssl` output, `Negotiated TLS1.3 group: X25519MLKEM768` is the hybrid key exchange. Forcing the classic group alone (`-groups X25519`) shrinks the client's handshake from 1,645 to 393 bytes and the server's from 3,973 to 2,877: the post-quantum shares cost a little over 1 KB each way. The resumed connection says `Reused` and reads about 1,311 bytes, because no certificate chain is sent, and `Early data was accepted` shows the server took the `HEAD` request in 0-RTT data.
+
+    `TlsProbe.java` shows the same from Java: the default groups start with `X25519MLKEM768, x25519`, the server reports `kex=X25519MLKEM768`, connection 2 resumes (same session creation time, no certificate) and connection 3, with a fresh `SSLContext`, does a full handshake again. The first handshake is slow mostly because the JVM is still loading and compiling the TLS code.
+
+    `MtlsDemo.java` shows the four outcomes you will meet in production: `201` for the authorised service, `403` for a service that authenticated but is not allowed, `certificate_required` for a client with no certificate, and `certificate_unknown` for a certificate that does not chain to the internal CA, even though it claims the right name.
+
+tryit:
+  - id: t1
+    type: order
+    q: "Put the steps of a full TLS 1.3 handshake in order, ending with the first request."
+    items:
+      - "Client sends ClientHello with key shares, SNI and ALPN"
+      - "Server sends ServerHello with its key share"
+      - "Server sends its certificate chain, CertificateVerify and Finished, encrypted"
+      - "Client checks the chain, the validity dates and the name in the SAN"
+      - "Client sends Finished and its first request"
+    why: |
+      After the ServerHello both sides share a secret, so the certificate and everything after it are encrypted. The client can send its request in the same flight as its Finished, which is why TLS 1.3 costs one round trip.
+  - id: t2
+    type: multi
+    task: predict
+    q: "In `MtlsDemo.java`, which clients complete the TLS handshake with the ledger (whatever happens to their request afterwards)?"
+    options:
+      - text: "payments-api, with a certificate from the internal CA"
+        correct: true
+        why: "Its chain verifies against the ledger's trust store, and it is also on the allow-list, so it gets 201."
+      - text: "notify-worker, with a certificate from the internal CA"
+        correct: true
+        why: "Authentication succeeds because the CA signed it; authorisation then fails, so it gets 403."
+      - text: "A client with no certificate"
+        why: "The ledger requires a client certificate and ends the handshake with certificate_required."
+      - text: "A rogue client with a self-signed certificate naming payments-api"
+        why: "The name is right but nothing trusted signed it, so the chain fails with certificate_unknown."
+  - id: t3
+    type: number
+    q: "At the toss of the T20 final, SangamPlay's edges complete 8,000 new TLS handshakes a second. Each hybrid handshake carries a 1,216-byte client key share and a 1,120-byte server key share instead of 32 bytes each with X25519 alone. How many extra megabytes a second (both directions together) does the post-quantum exchange add?"
+    answer: 18.2
+    tolerance: { rel: 0.1 }
+    unit: MB/s
+    why: |
+      (1,216 − 32) + (1,120 − 32) = 1,184 + 1,088 = 2,272 extra bytes per handshake; × 8,000 = 18.2 MB a second, about 145 Mbit/s across all edges. Next to the video it is noise, but on a handshake-heavy edge it is worth measuring, along with ClientHellos that no longer fit in one packet.
+  - id: t4
+    type: open
+    q: "Write SangamOne's TLS plan for two paths: (a) Arjun's phone reading the live score from SangamPlay, (b) SangamPay's payments-api posting to the ledger. Say where TLS terminates on each hop, which certificates are used and who issues them, and one failure you would monitor."
+    model: |
+      **(a) Phone to score.** Public TLS 1.3 or QUIC ends at the CDN edge, with a public ECDSA certificate for `api.sangam.example` renewed automatically by ACME well inside the 200-day limit, offering X25519MLKEM768 first. The edge re-encrypts to the origin load balancer in Mumbai over warm connections; the balancer's certificate comes from the internal CA. Session tickets with shared, rotated keys let returning phones resume; 0-RTT only for GETs. Monitor certificate expiry (alert 30 days ahead) and handshake failure rate by client version.
+
+      **(b) payments-api to ledger.** Mutual TLS inside the Mumbai region: both services hold one-day certificates from the internal CA with SPIFFE identities in the URI SAN, rotated automatically at half their lifetime. The ledger checks the chain, then allows only `spiffe://sangam.example/ns/pay/sa/payments-api` to post entries. TLS for payment traffic terminates only in Indian locations. Monitor CA availability and certificate age, because a CA outage longer than a certificate's remaining life stops every new connection.
+    checklist:
+      - "Public TLS ends at the edge with an automatically renewed public certificate"
+      - "Traffic is re-encrypted from the edge to the origin"
+      - "Service-to-service hops use mTLS with short-lived internal certificates"
+      - "Authorisation by the identity in the certificate, not just authentication"
+      - "Resumption and 0-RTT limited to safe requests"
+      - "At least one failure monitored: expiry, CA outage or handshake errors"
+
+mistakes:
+  - mistake: Using an `SSLSocket` without endpoint identification
+    fix: |
+      A raw `SSLSocket` checks the chain but not that the certificate names the host you meant, so any valid certificate passes. Call `setEndpointIdentificationAlgorithm("HTTPS")` on its `SSLParameters`, as `TlsProbe.java` does, or use `HttpClient`, which checks the name by default.
+  - mistake: Serving the leaf certificate without its intermediate
+    fix: |
+      Browsers often paper over it by fetching or caching intermediates, but Java clients, `curl` and mobile apps fail with "unable to find valid certification path". Serve the full chain (leaf plus intermediates, not the root) and test with `openssl s_client`.
+  - mistake: Renewing certificates by hand
+    fix: |
+      With public lifetimes at 200 days now and 47 days from 2029, manual renewal guarantees an outage. Automate with ACME, renew at two thirds of the lifetime, and alert on certificates that expire within 30 days.
+  - mistake: Treating mTLS as authorisation
+    fix: |
+      A valid certificate from the internal CA proves who the caller is, nothing more. Check the identity in the SAN against a per-endpoint allow-list, as the ledger does for `payments-api`.
+  - mistake: Letting each server behind a balancer keep its own session-ticket key
+    fix: |
+      A ticket issued by one server cannot be read by another, so returning clients fall back to full handshakes. Share ticket keys across the pool, rotate them at least daily, and keep them as secrets.
+
+production: |
+  **Key custody.** Terminating at a CDN means the CDN holds your private keys or signs on your behalf. Keep keys in a hardware or managed key service where the provider allows it, and treat edge configuration changes as security changes.
+
+  **Payment data.** RBI's direction on payment system data sets where it may be stored: {{fact:rule-rbi-payment-data-local}}. Edge logs and caches of decrypted requests are storage too, so SangamPay's payment API terminates TLS only at edges and balancers in India and keeps request bodies out of edge logs.
+
+  **Handshake CPU.** Full handshakes cost the server a signature: ECDSA P-256 certificates are much cheaper to sign with than 4,096-bit RSA. A reconnect storm (every phone reconnecting after an edge failure) is a handshake storm; resumption, pooled connections and admission control keep it survivable.
+
+  **Watch the PKI.** Monitor expiry dates, Certificate Transparency logs for certificates issued for `sangam.example` that you did not request, `CAA` records limiting which CAs may issue, and the internal CA's health. Rotate internal certificates at half their lifetime so a CA outage of a few hours causes no failures.
+
+  **Post-quantum readiness.** Check that every terminator (CDN, load balancers, Java services on 25.0.5 or later, OpenSSL 3.5 or later) offers X25519MLKEM768, and test old middleboxes that mishandle ClientHellos larger than one packet.
+
+deeper: |
+  ### What CertificateVerify proves
+
+  A certificate is public; anyone can send a copy. CertificateVerify is a signature, made with the certificate's private key, over a hash of every handshake message so far, including both key shares. It proves the server holds the key and ties the identity to this particular key exchange, so a man in the middle cannot reuse it.
+
+  ### Key schedule
+
+  TLS 1.3 derives separate keys for the handshake and for application data, in each direction, with HKDF from the shared secret and the transcript hash. Early data uses keys derived only from the resumption secret, which is why 0-RTT data lacks forward secrecy against a stolen ticket key and can be replayed.
+
+  ### Revocation
+
+  Revocation lists and online status checks exist, but clients check them inconsistently, and an attacker who can block the check often wins. Short lifetimes are the practical defence, which is one reason the CA/Browser Forum is cutting them to 47 days.
+
+  ### Certificates beyond the web PKI
+
+  Internal certificates need no public CA: a service mesh or SPIRE issues them from a private root. The trade-off is that you now run a CA, with its own availability, audit and key-protection duties. Post-quantum signatures (ML-DSA) are available in Java 24 and later as APIs but not yet in TLS; browsers are exploring alternatives to very large post-quantum certificates.
+
+interview:
+  answer: |
+    TLS 1.3 takes one round trip. The client sends key shares, the server name and the protocols it speaks; the server replies with its key share, and from then on everything is encrypted: its certificate chain, a signature over the handshake and Finished. The client checks the chain and the name and sends its request with its own Finished. Keys are ephemeral, so there's forward secrecy. I'd terminate public TLS at the edge for short handshakes and caching, re-encrypt to the origin, and use mTLS with short-lived certificates between services, checking identities against allow-lists. I'd also make sure every terminator offers the hybrid X25519MLKEM768.
+  followups:
+    - q: What does mTLS give you that an API key in a header does not?
+      a: |
+        The caller proves it holds a private key that never leaves it, the identity rotates automatically every day, and nothing reusable travels with each request. An API key is a long-lived secret that leaks into logs and can be replayed. I'd still authorise on the identity in the certificate, per endpoint.
+    - q: Why adopt post-quantum key exchange before quantum computers exist?
+      a: |
+        Because recorded traffic can be decrypted later: harvest now, decrypt later. Hybrid X25519MLKEM768 keeps today's security and adds ML-KEM, for about a kilobyte more each way per handshake. Browsers already use it by default; servers lag, so the work is on our terminators.
+
+recall:
+  line: "TLS 1.3: key shares and SNI in the ClientHello, encrypted certificate and Finished back, request after one round trip; ephemeral keys give forward secrecy; terminate at the edge, re-encrypt, mTLS inside; X25519MLKEM768 hybrid is the default in browsers and Java 25.0.5+."
+  cards:
+    - front: What makes TLS 1.3 a 1-RTT handshake?
+      back: The client sends key shares in its first message, so the server can answer with its share, certificate and Finished at once; the request follows the client's Finished.
+    - front: What does mTLS add, and what does it not do?
+      back: The client also proves its identity with a certificate; it authenticates but does not authorise, so check the identity against an allow-list.
+    - front: What is X25519MLKEM768?
+      back: A hybrid TLS 1.3 key exchange of X25519 plus ML-KEM-768, secure if either holds; a 1,216-byte client share, standardised in RFC 10024.
+    - front: Maximum lifetime of a public TLS certificate issued in December 2026?
+      back: 200 days (from 15 March 2026); 100 days from 15 March 2027 and 47 days from 15 March 2029.
+
+quick:
+  - id: q1
+    type: single
+    q: "Why can a server key stolen next year not decrypt TLS 1.3 traffic recorded today?"
+    options:
+      - text: "Every handshake uses a fresh, ephemeral (EC)DHE key exchange"
+        correct: true
+        why: "The session keys came from ephemeral secrets that were discarded; the certificate's key only signed the handshake."
+      - text: "Certificates expire before next year"
+        why: "Expiry stops new handshakes; it does not protect recorded traffic."
+      - text: "TLS 1.3 encrypts with the certificate's public key"
+        why: "That was RSA key transport, which TLS 1.3 removed precisely because it lacked forward secrecy."
+      - text: "The client deletes the recording"
+        why: "The attacker made the recording, not the client."
+  - id: q2
+    type: text
+    q: "What is the name of the ClientHello extension that tells a server which site the client wants, so it can choose the right certificate?"
+    accept: ["SNI", "server name indication", "server_name", "server name"]
+    why: |
+      Server Name Indication (SNI). It is sent in plain text unless the client uses Encrypted Client Hello (RFC 9849).
+  - id: q3
+    type: multi
+    q: "Which statements about certificate chains are true?"
+    options:
+      - text: "The server sends its leaf certificate and the intermediates, not the root"
+        correct: true
+        why: "The client already has the root in its trust store; sending it wastes bytes."
+      - text: "The client checks the host name against the subject alternative name"
+        correct: true
+        why: "The common name is ignored for this check; the SAN must list the name."
+      - text: "A certificate's signature proves that the server holds the private key"
+        why: "The CA's signature on the certificate proves the CA vouches for the name; CertificateVerify proves the server holds the key."
+      - text: "Public certificates issued after 15 March 2026 may last at most 200 days"
+        correct: true
+        why: "The CA/Browser Forum's Baseline Requirements cut it to 200 days, then 100 days in 2027 and 47 days in 2029."
+
+references:
+  - { title: "RFC 9846: The Transport Layer Security (TLS) Protocol Version 1.3", url: "https://www.rfc-editor.org/rfc/rfc9846", publisher: "IETF" }
+  - { title: "RFC 10024: Post-Quantum Traditional (PQ/T) Hybrid Key Agreement Mechanisms for TLS 1.3", url: "https://www.rfc-editor.org/rfc/rfc10024", publisher: "IETF" }
+  - { title: "JEP 527: Post-Quantum Hybrid Key Exchange for TLS 1.3", url: "https://openjdk.org/jeps/527", publisher: "OpenJDK" }
+
+diagrams:
+  - id: m02-l4-handshake
+    kind: seq
+    title: A full TLS 1.3 handshake
+    alt: >-
+      The phone sends a ClientHello with two key shares, the server name and the protocols it speaks. The edge answers
+      with a ServerHello and its key share; from then on everything is encrypted. The edge sends its certificate chain,
+      CertificateVerify and Finished; the phone sends Finished with its first request and receives the response and
+      a session ticket for resumption.
+    caption: "Messages in braces are encrypted. The request leaves one round trip after the ClientHello."
+    actors:
+      - { id: phone, label: "Kavya's phone", type: client }
+      - { id: edge, label: "SangamPlay edge", type: cdn }
+    steps:
+      - { from: phone, to: edge, label: "ClientHello: key shares (X25519MLKEM768, x25519), SNI, ALPN", delay: true }
+      - { from: edge, to: phone, kind: return, label: "ServerHello: key share", delay: true }
+      - { note: "Both sides now hold the same secret", over: [phone, edge], tone: accent }
+      - { from: edge, to: phone, kind: return, label: "{certificate chain, CertificateVerify, Finished}", delay: true }
+      - { from: phone, to: edge, label: "{Finished} + {GET /score}", tone: accent, delay: true }
+      - { from: edge, to: phone, kind: return, label: "{200 OK}, {session ticket}", delay: true }
+  - id: m02-l4-termination
+    kind: arch
+    title: Where TLS ends in SangamOne's design
+    alt: >-
+      Phones use public TLS 1.3 or QUIC to the CDN edge, which re-encrypts to the origin load balancer in Mumbai. The
+      balancer uses mutual TLS to payments-api and the score service, and payments-api uses mutual TLS to the ledger,
+      which only accepts payments-api's identity. An internal CA issues one-day certificates to every service.
+    caption: "Public certificates at the edge; internal one-day certificates with SPIFFE identities everywhere behind it."
+    nodes:
+      - { id: phone, type: client, label: "Phones", at: [0, 1] }
+      - { id: edge, type: cdn, label: "CDN edge", sub: "public certificate", at: [1, 1] }
+      - { id: lb, type: lb, label: "Origin balancer", sub: "Mumbai", at: [2, 1] }
+      - { id: pay, type: service, label: "payments-api", at: [3, 0] }
+      - { id: score, type: service, label: "Score service", at: [3, 2] }
+      - { id: ledger, type: service, label: "Ledger", sub: "allow-list", at: [4, 0] }
+      - { id: ca, type: box, label: "Internal CA", sub: "one-day certificates", at: [4, 2] }
+    edges:
+      - { from: phone, to: edge, label: "TLS 1.3 / QUIC", tone: accent }
+      - { from: edge, to: lb, label: "re-encrypted TLS" }
+      - { from: lb, to: pay, label: "mTLS" }
+      - { from: lb, to: score, label: "mTLS" }
+      - { from: pay, to: ledger, label: "mTLS", tone: accent }
+      - { from: ca, to: score, kind: event, label: "issues" }
+      - { from: ca, to: ledger, kind: event, label: "issues" }
+    groups:
+      - { label: "Mumbai region", nodes: [lb, pay, score, ledger, ca] }
+  - id: m02-l4-pq-bytes
+    kind: bars
+    title: Handshake bytes with and without the post-quantum share
+    alt: >-
+      Measured against cloudflare.com: with X25519 alone the client sent 393 bytes and received 2,877; with
+      X25519MLKEM768 it sent 1,645 and received 3,973. The hybrid key shares add a little over 1 KB in each direction.
+    caption: "Measured with openssl s_client 3.5.10 from the build machine on 25 December 2026; the received bytes include a certificate chain of about 2.6 KB."
+    scale: linear
+    unit: bytes
+    series: ["X25519 only", "X25519MLKEM768"]
+    bars:
+      - { label: "Client to server", values: [393, 1645] }
+      - { label: "Server to client", values: [2877, 3973] }

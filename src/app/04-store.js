@@ -1,7 +1,11 @@
 /* SD.store: all progress in one localStorage key (ARCHITECTURE §4, BRIEF B6).
    Reads and writes only SD.store.key; never touches other keys. Saves are debounced (300 ms) and flushed on
    visibilitychange/pagehide. Handles blocked storage (memory mode), a full quota, unreadable data, changes made
-   in another tab, export/import (Replace or Merge) with one undo, and a guarded reset with one undo. */
+   in another tab, export/import (Replace or Merge) with one undo, and a guarded reset with one undo.
+   Other tabs: the store remembers the raw text it last read or wrote. Before every write (debounced, flushed or
+   immediate) it reads the key again; when the text differs, another tab wrote it, so nothing is written and the
+   "changed in another tab" banner opens (the storage event opens it too, usually earlier). Writing again needs the
+   learner's choice: reload, or keep this tab's version (keepMine). */
 (function (root) {
   'use strict';
   const SD = (root.SD = root.SD || {});
@@ -96,7 +100,7 @@
     on: bus.on, off: bus.off, emit: bus.emit,
     defaults, migrate, clone,
   };
-  let lastWritten = null;
+  let lastRaw = null;   // the raw text this tab last read from or wrote to the key (null: the key was absent)
   let everSaved = false;
   let memUndo = null;   // undo slot kept in memory when it does not fit in storage
   let dirtySinceExport = false;
@@ -115,20 +119,20 @@
       goBlocked(e);
       return { fresh: true, blocked: true };
     }
-    if (text == null) { store.data = defaults(); return { fresh: true }; }
+    if (text == null) { store.data = defaults(); lastRaw = null; return { fresh: true }; }
     let parsed;
     try { parsed = JSON.parse(text); } catch (e) { parsed = undefined; }
     if (!isObj(parsed)) {
       // Unreadable: keep the raw text inside our own key so nothing is lost, start fresh, offer a download.
       store.data = defaults();
       store.data.recovered = { at: nowISO(), text: String(text).slice(0, 4000000) };
-      lastWritten = text;
+      lastRaw = text;
       store.save();
       return { fresh: true, recovered: true };
     }
     if (Number(parsed.schemaVersion) > SCHEMA) store.newer = true;
     store.data = migrate(parsed);
-    lastWritten = text;
+    lastRaw = text;
     store.bytes = text.length;
     return { fresh: false };
   };
@@ -155,15 +159,23 @@
 
   const isQuota = (e) => !!e && (e.name === 'QuotaExceededError' || e.name === 'NS_ERROR_DOM_QUOTA_REACHED' || e.code === 22 || e.code === 1014);
 
-  /** Writes now. Returns true when saved. */
-  store.save = function () {
+  /** True when the key no longer holds the text this tab last read or wrote: another tab wrote it. */
+  function changedElsewhere() {
+    let now;
+    try { now = ls().getItem(store.key); } catch (e) { return false; }   // unreadable now: the write below reports it
+    return now !== lastRaw;
+  }
+  /** Writes now. Returns true when saved. Never writes over another tab's change (see keepMine). */
+  store.save = function () { return write(false); };
+  function write(force) {
     saveSoon.cancel();
-    if (store.blocked || store.conflict) return false;
+    if (store.blocked || (store.conflict && !force)) return false;
+    if (!force && changedElsewhere()) { markConflict({ via: 'check' }); return false; }
     let json = JSON.stringify(store.data);
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
         ls().setItem(store.key, json);
-        lastWritten = json;
+        lastRaw = json;
         everSaved = true;
         store.ok = true;
         store.bytes = json.length;
@@ -190,27 +202,34 @@
       }
     }
     return false;
-  };
+  }
   const saveSoon = U.debounce(() => store.save(), 300);
   store.saveSoon = saveSoon;
-  /** Saves pending changes immediately (pagehide, visibilitychange, before reload). */
+  /** Saves pending changes immediately (pagehide, visibilitychange, before reload); never over another tab's change. */
   store.flush = function () {
     bus.emit('flush');
-    store.save();
+    return store.save();
   };
 
   // ------------------------------------------------------------------ other tabs
-  function onStorage(e) {
-    if (e.key !== store.key && e.key !== null) return;
-    if (e.key !== null && e.newValue === lastWritten) return;
-    store.conflict = true;
+  /** Another tab wrote the key: stop saving and tell the learner ("external" opens the banner). */
+  function markConflict(info) {
     saveSoon.cancel();
-    bus.emit('external', e);
+    store.conflict = true;
+    bus.emit('external', info || {});
   }
-  /** After another tab changed the key: keep this tab's data and write it (an explicit choice, never silent). */
+  function onStorage(e) {
+    if (e.key !== store.key && e.key !== null) return;   // null: another tab cleared this origin's storage
+    let now = e.newValue;
+    if (e.key === null) { try { now = ls().getItem(store.key); } catch (err) { now = null; } }
+    if (now === lastRaw) return;
+    markConflict({ via: 'storage', event: e });
+  }
+  /** After another tab changed the key: keep this tab's data and write it over theirs (an explicit choice, never
+      silent: the banner asks for a confirmation first). Returns true when saved. */
   store.keepMine = function () {
     store.conflict = false;
-    return store.save();
+    return write(true);
   };
 
   // ------------------------------------------------------------------ export / import
@@ -343,7 +362,7 @@
     store.data = next;
     store.data.updatedAt = nowISO();
     store.rev++;
-    store.conflict = false;
+    // Saved like any change: if another tab wrote the key, the banner asks before anything is written over it.
     store.save();
     bus.emit('change', store.data, Object.assign({ replaced: true }, info));
     bus.emit('replaced', info || {});

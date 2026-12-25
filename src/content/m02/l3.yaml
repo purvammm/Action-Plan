@@ -1,0 +1,388 @@
+id: m02-l3
+num: "2.3"
+kind: concept
+title: "HTTP/1.1, HTTP/2 and HTTP/3"
+minutes: 60
+label: Core
+prereqs: [m02-l2]
+topics: [http, quic, networking, cdn, load-balancing]
+notesPrompt: "For SangamPlay's live-score screen, write which HTTP version you would serve at the edge and inside the data centre, and the one number that justifies each choice."
+
+simple: |
+  HTTP is the language of requests and responses between apps and servers. HTTP/1.1 carries one request at a time on each connection, so browsers open several connections side by side. HTTP/2 sends many requests at once over a single connection, but because that connection is TCP, one lost packet still holds up all of them. HTTP/3 runs on QUIC, a newer transport built on UDP: streams no longer hold each other up, an encrypted connection opens in one round trip, and it survives a phone moving from Wi-Fi to mobile data.
+
+analogy:
+  text: |
+    Picture ordering at a busy Irani café in Mumbai. With HTTP/1.1, a waiter takes one order and brings it before taking the next, so a big table calls six waiters at once. With HTTP/2, one waiter writes every order on one pad and brings dishes as they are ready, but all trays pass through one narrow kitchen door: if a tray is dropped in the doorway, nothing behind it comes out until the floor is cleared. With HTTP/3, every dish has its own runner, a dropped tray delays only that dish, and the waiter knows you by your table token even if you move to another table.
+  limit: |
+    A dropped tray is rare and obvious; on mobile networks lost packets are routine and invisible, and the analogy says nothing about header compression, priorities or the encryption that QUIC builds into every packet.
+
+how: |
+  ### One request, three ways to carry it
+
+  The T20 final will bring millions of phones to SangamPlay's match centre at once, so the platform team checks how each request travels. All three versions share the same semantics (methods, status codes, headers and caching, RFC 9110); what changes is how messages are carried.
+
+  | | HTTP/1.1 (RFC 9112) | HTTP/2 (RFC 9113) | HTTP/3 (RFC 9114) |
+  |---|---|---|---|
+  | Transport | TCP, usually with TLS | TCP with TLS | QUIC over UDP, TLS 1.3 built in |
+  | Requests in flight per connection | one | many streams | many streams |
+  | Header compression | none | HPACK | QPACK |
+  | Round trips before the first request, new connection | 2 (TCP, then TLS 1.3) | 2 | 1, or 0 when resuming |
+  | A lost packet delays | that connection's response | every stream on the connection | only the stream it belonged to |
+  | Survives a change of IP address | no | no | yes, through connection IDs |
+
+  ### HTTP/1.1: persistent connections, one request at a time
+
+  HTTP/1.1 connections are persistent by default: after a response, the same TCP and TLS connection carries the next request (lesson 2.2). But a connection carries **one request at a time**. Pipelining, sending several requests before the first response, is in the standard but unusable in practice, because responses must come back in order and a slow first response blocks the rest. Browsers therefore open up to **six connections per origin**, and sites once split assets across extra host names ("domain sharding") to get more. Headers travel as plain text on every request, so cookies and user-agent strings are repeated in full each time.
+
+  HTTP/1.1 is not dead: it is simple, every proxy understands it, and most bots and many internal services still use it.
+
+  ### HTTP/2: streams and frames on one connection
+
+  HTTP/2 keeps the semantics and changes the wire format to binary **frames**. Each request and its response form a **stream** with its own number, and frames of different streams interleave on a single TCP connection: `HEADERS` and `DATA` carry messages, `SETTINGS` negotiates limits such as the maximum number of concurrent streams (100 is a common value), `WINDOW_UPDATE` does flow control per stream and per connection, `RST_STREAM` cancels one stream and `GOAWAY` tells the client to stop opening new streams so the server can drain before a deploy.
+
+  {{diagram:m02-l3-timeline}}
+
+  **Priorities.** The original dependency tree from RFC 7540 was hard to implement and is deprecated. Current clients use the simpler Extensible Priorities scheme (RFC 9218): a `priority` header with an urgency from 0 (most urgent) to 7 (default 3) and an `incremental` flag. SangamPlay's app can mark the score JSON `u=1` and player photos `u=5, i`, so a slow photo never delays the score.
+
+  **HPACK** (RFC 7541) compresses headers with a static table of 61 common fields, a per-connection dynamic table (4,096 bytes by default) and Huffman coding. After the first request, a repeated cookie or user agent costs a byte or two instead of hundreds. It deliberately avoids general-purpose compression of secrets across requests, which the CRIME attack exploited.
+
+  **What HTTP/2 did not fix.** All streams share one TCP byte stream, so one lost packet stalls every stream until it is retransmitted: head-of-line blocking moved from HTTP down to TCP. On a lossy mobile link, one HTTP/2 connection can do worse than HTTP/1.1's six, which lose and recover independently. **Server push**, which let a server send responses nobody asked for, was rarely useful; Chrome disabled it in version 106 in 2022, and `103 Early Hints` (telling the browser what to fetch) replaced it.
+
+  ### HTTP/3: QUIC streams over UDP
+
+  QUIC (RFC 9000 to 9002) moves streams into the transport. It runs over UDP, encrypts almost all of every packet, and does loss recovery and congestion control in user space, with algorithms close to TCP's. Because QUIC knows which stream each packet belongs to, **a lost packet delays only its own stream**: the worked example shows the live score arriving at 26 ms over QUIC and at 65 ms over TCP when a photo packet is lost.
+
+  **The handshake.** QUIC carries the TLS 1.3 handshake inside its own, so transport and encryption are set up together:
+
+  {{diagram:m02-l3-quic}}
+
+  On a first visit the request leaves after **one round trip** instead of two. On a return visit the client can resume with a key from the earlier session and send the request in its very first flight: **0-RTT**. The same feature exists in TLS 1.3 over TCP (lesson 2.4), where it saves the TLS round trip but not TCP's.
+
+  **0-RTT and replay.** Early data is encrypted, but an attacker who records the client's first flight can send it again, and the server cannot tell the copy from the original. So 0-RTT is safe only for requests that do no harm when repeated. `GET /v1/matches/t20f-2027-mm-bb/score` is fine; `POST /v1/payments` must never be processed from early data, even with an idempotency key, because the duplicate may reach a different server before the key is recorded. Edges that accept early data mark the forwarded request with `Early-Data: 1`, and the origin can reply `425 Too Early` to make the client retry after the handshake (RFC 8470).
+
+  **Size limits in the handshake.** The client pads its first packet to at least 1,200 bytes, and until the server has confirmed the client's address it may send no more than three times what it has received. A long certificate chain plus a post-quantum key share can exceed that budget and add a round trip, one more reason to keep certificate chains short (lesson 2.4).
+
+  **QPACK** (RFC 9204) replaces HPACK, which assumes header blocks arrive in order. QUIC streams arrive in any order, so QPACK sends dynamic-table updates on a separate stream and lets the encoder avoid references that could block a stream. Its static table has 99 entries.
+
+  **Connection migration.** A TCP connection is identified by the two addresses and ports; when Arjun walks out of his flat in Bengaluru and his phone moves from Wi-Fi to 4G, the address changes, the connection dies, and the app must reconnect and re-request. A QUIC connection is identified by **connection IDs** that the endpoints choose, so packets from the new address belong to the same connection. The server validates the new path with a challenge and carries on: the live-score stream survives the walk.
+
+  **Discovery and fallback.** A client cannot assume UDP 443 is reachable. Servers advertise HTTP/3 with an `Alt-Svc: h3=":443"` header on an HTTP/1.1 or HTTP/2 response, or in the DNS `HTTPS` record (`alpn="h3,h2"`, lesson 2.1) before the first connection. Browsers race QUIC against TCP and use whichever connects; networks that block UDP get HTTP/2. In Java, `java.net.http.HttpClient` speaks HTTP/1.1 and HTTP/2 in Java 25; JDK 26 added HTTP/3 as an opt-in (`HttpClient.Version.HTTP_3`, JEP 517).
+
+  ### Round trips, simulated
+
+  The waterfall below models a first request to SangamOne's Mumbai servers. For Lena in Frankfurt, a cold HTTP/2 request takes about 481 ms at the median, HTTP/3 about 336 ms and an HTTP/3 0-RTT resumption about 190 ms; ending her connection at an edge in Frankfurt, with warm connections to Mumbai, brings HTTP/2 down to about 225 ms. Switch the toggles and watch the dominant hop move from connection set-up to network travel.
+
+  {{widget:latency http=2 region=mumbai-frankfurt}}
+
+  ### What changes for load balancers and CDNs
+
+  {{diagram:m02-l3-edge}}
+
+  - **UDP 443 must be open** end to end: firewalls, security groups and DDoS protection that were built for TCP need rules for QUIC.
+  - **Layer 4 balancers must route by connection ID.** A balancer that hashes addresses and ports sends a migrated connection's packets to a server that has never seen it. QUIC-aware balancers route on the connection ID, often with servers encoding their identity into the IDs they issue; the IETF's QUIC-LB specification for this was still a draft (revision 22) in December 2026.
+  - **Terminate at the edge.** Most designs end HTTP/3 at the CDN or the layer 7 load balancer and speak HTTP/2 or HTTP/1.1 to origins over warm TCP connections. Inside a data centre, loss is rare and round trips are fractions of a millisecond, so QUIC's gains are small there. HAProxy 3.4 and nginx both terminate HTTP/3.
+  - **Budget CPU.** QUIC encrypts and packetises every packet in user space, so it costs more CPU per byte than kernel TCP; stacks send batches of packets with UDP segmentation offload to narrow the gap. Size edges on CPU, not only bandwidth.
+  - **Observe at the endpoints.** Packet numbers and acknowledgements are encrypted, so a network tap can no longer measure round trips or loss; export them from the servers instead.
+  - **Limit streams.** In 2023 the "Rapid Reset" attack (CVE-2023-44487) opened and cancelled HTTP/2 streams faster than servers could clean up. Concurrency limits, reset-rate limits and patched balancers are now baseline.
+
+  ### Adoption in December 2026
+
+  Cloudflare Radar reports which versions browsers and other clients use for requests to Cloudflare's network:
+
+  | Version | Share of human requests, worldwide |
+  |---|---|
+  | HTTP/2 | {{fact:radar-http2-share}} |
+  | HTTP/3 | {{fact:radar-http3-share}} |
+  | HTTP/1.x | {{fact:radar-http1-share}} |
+
+  {{diagram:m02-l3-adoption}}
+
+  Counting all traffic, bots included, Radar shows HTTP/1.x at 26.9% and HTTP/3 at 21.4% over the same 28 days, because many crawlers and scripts still speak HTTP/1.1. Read it as: HTTP/3 is mainstream for people using browsers and apps, HTTP/2 remains the majority and the fallback, and HTTP/1.1 is what machines and simple clients still send.
+
+  ### Choosing for SangamPlay
+
+  Offer HTTP/3 at the edge with HTTP/2 as the fallback: phones on lossy 4G, and users who move between networks during a three-hour match, gain the most. Allow 0-RTT only for safe reads such as the score. Inside the Mumbai region, use HTTP/2 (gRPC, lesson 2.6) or pooled HTTP/1.1 between services. The one-line test interviewers listen for: QUIC matters when round trips are long, loss is common or addresses change, and matters little inside a data centre.
+
+example:
+  intro: |
+    Two looks at the protocols. The commands ask `cloudflare-quic.com` (Cloudflare's public HTTP/3 test site) how it advertises HTTP/3, time one request over each version, and then send four parallel requests per version to show how many connections each one needs. `StreamStall.java` simulates head-of-line blocking: the same three responses with one lost packet, delivered over TCP and over QUIC.
+  tabs:
+    - id: versions
+      label: WSL 2 (bash)
+      lang: console
+      commands:
+        - cmd: "dig +noall +answer cloudflare-quic.com HTTPS"
+        - cmd: "curl -sI --http2 https://cloudflare-quic.com/ | grep -i -E '^(HTTP/|alt-svc)'"
+        - cmd: "W='%{http_version}: TCP or QUIC done %{time_connect} s, TLS done %{time_appconnect} s, first byte %{time_starttransfer} s\\n'"
+        - cmd: "curl -s -o /dev/null --http1.1 -w \"$W\" https://cloudflare-quic.com/"
+        - cmd: "curl -s -o /dev/null --http2 -w \"$W\" https://cloudflare-quic.com/"
+        - cmd: "curl-h3 -s -o /dev/null --http3-only -w \"$W\" https://cloudflare-quic.com/"
+        - cmd: "U=https://cloudflare-quic.com/cdn-cgi/trace; P='%{http_version} transfer %{urlnum}: new connections %{num_connects}, local port %{local_port}\\n'"
+        - cmd: "curl -s --parallel --http1.1 -o /dev/null -o /dev/null -o /dev/null -o /dev/null -w \"$P\" $U $U $U $U"
+        - cmd: "curl -s --parallel --http2 -o /dev/null -o /dev/null -o /dev/null -o /dev/null -w \"$P\" $U $U $U $U"
+        - cmd: "curl-h3 -s --parallel --http3-only -o /dev/null -o /dev/null -o /dev/null -o /dev/null -w \"$P\" $U $U $U $U"
+      run: { needs: [network], compare: none }
+      note: |
+        `curl-h3` is the build machine's curl 8.24.0 built with ngtcp2 and nghttp3. Ubuntu 26.04 LTS's own `curl` has no HTTP/3 (its package does not depend on any QUIC library); on a laptop, run these commands in a `debian:trixie-slim` container after `apt-get install -y curl`, whose curl is built with HTTP/3 support, and replace `curl-h3` with `curl`. `--http3-only` fails loudly instead of quietly falling back to HTTP/2.
+    - id: stall
+      label: StreamStall.java
+      lang: java
+      source: examples/m02/l3/stream-stall/StreamStall.java
+      run: { cmd: "java StreamStall.java", compare: exact }
+  after: |
+    The `HTTPS` record and the `alt-svc` header are the two ways a client learns that HTTP/3 is available; the record works before the first connection. In the timing lines, HTTP/1.1 and HTTP/2 report TCP done and TLS done separately, while for HTTP/3 the two times are almost equal, because QUIC finishes transport and TLS in the same handshake. The build machine is 2 to 3 ms from Cloudflare's Ashburn data centre, so processing dominates and HTTP/3 even comes out a little slower: setting up QUIC costs more CPU than the 3 ms round trip it saves. From a phone in Pune, at 30 ms or more per round trip, the saved round trip is what you see.
+
+    The parallel runs are the clearest result: HTTP/1.1 opened four connections (four local ports) for four requests, HTTP/2 and HTTP/3 carried all four on one connection (one port, `new connections 0` after the first). In `StreamStall.java` the score needed only 3 of the 25 packets, none of them lost. Over TCP it still waited until 65 ms for the photo's lost packet; over QUIC it finished at 26 ms, as if nothing had been lost, and only the photo paid.
+
+tryit:
+  - id: t1
+    type: match
+    q: "Match each problem with the mechanism that addresses it."
+    pairs:
+      - { left: "Browsers open six connections per origin to fetch in parallel", right: "HTTP/2 streams multiplexed on one connection" }
+      - { left: "The same cookie and user-agent headers repeated on every request", right: "HPACK and QPACK header compression" }
+      - { left: "One lost packet stalls every response on the connection", right: "QUIC streams that recover from loss independently" }
+      - { left: "A phone moves from Wi-Fi to 4G in the middle of a stream", right: "QUIC connection IDs and path validation" }
+      - { left: "Two round trips before the first request can leave", right: "QUIC's combined transport and TLS handshake" }
+    why: |
+      HTTP/2 fixed parallelism and header overhead but kept TCP's single ordered byte stream. HTTP/3 kept HTTP/2's ideas and moved them onto QUIC, which fixes cross-stream blocking, joins the two handshakes and identifies connections by ID instead of by address.
+  - id: t2
+    type: number
+    q: "Lena in Amsterdam opens SangamPlay against servers in Mumbai, 139 ms away per round trip. Ignoring DNS, server time and bandwidth, after how many milliseconds does the first byte of the response arrive on a brand-new HTTP/2 connection with TLS 1.3?"
+    answer: 417
+    tolerance: { rel: 0.05 }
+    unit: ms
+    why: |
+      One round trip for TCP, one for TLS 1.3, one for the request and the start of the response: 3 × 139 = 417 ms. HTTP/3 needs two (278 ms), HTTP/3 with 0-RTT one (139 ms), and an edge in Amsterdam with warm connections to Mumbai turns two of the long round trips into short local ones.
+  - id: t3
+    type: multi
+    q: "SangamPlay's edge accepts TLS 1.3 and QUIC 0-RTT early data. Which requests may the origin process straight from early data?"
+    options:
+      - text: "`GET /v1/matches/t20f-2027-mm-bb/score`"
+        correct: true
+        why: "Safe and idempotent: a replayed copy returns the same score and changes nothing."
+      - text: "`GET /v1/players/p_mm_7`"
+        correct: true
+        why: "A read with no side effects; replaying it costs a little server time and nothing else."
+      - text: "`POST /v1/predictions` (a fan's prediction for the next over)"
+        why: "A replay would record the prediction twice or after the over started. Answer 425 Too Early and let the client retry after the handshake."
+      - text: "`POST /v1/payments` with an Idempotency-Key header"
+        why: "A replay may reach another server before the key is stored; payments never run from early data."
+  - id: t4
+    type: open
+    q: "The edge team wants HTTP/3 on for the T20 final, three weeks away. List what must change in the network, the load balancers and the release plan, and the metrics that tell you the canary is healthy."
+    model: |
+      **Network.** Open UDP 443 through firewalls and security groups; extend DDoS protection and rate limits to UDP; keep TCP 443 for HTTP/2 fallback.
+
+      **Load balancers and edges.** Terminate QUIC at the CDN or the layer 7 balancer; any layer 4 balancer in front must route by connection ID so migrated connections reach the same server. Size edge CPU for QUIC's higher cost per byte. Keep HTTP/2 or HTTP/1.1 over warm connections to the origin. Set stream and reset limits.
+
+      **Advertising.** Add `Alt-Svc: h3=":443"; ma=3600` and the `HTTPS` record with `alpn="h3,h2"`; a short `ma` makes rollback quick, because clients forget the advertisement within the hour.
+
+      **0-RTT.** Accept early data only for safe GETs; forward `Early-Data: 1`; the origin answers 425 for anything else.
+
+      **Canary.** Start with 1% of edges or users. Watch the share of requests on HTTP/3, the QUIC handshake failure and fallback rate, p50 and p99 time to first byte per protocol and per network type, edge CPU per request, and error rates. Roll forward a week before the final, not on the day.
+    checklist:
+      - "UDP 443 opened and protected, TCP kept for fallback"
+      - "Connection-ID routing or termination at the edge"
+      - "Alt-Svc and the HTTPS record, with a short lifetime for rollback"
+      - "0-RTT limited to safe requests"
+      - "CPU headroom for QUIC"
+      - "Canary metrics per protocol: fallback rate, time to first byte, CPU, errors"
+
+mistakes:
+  - mistake: Keeping HTTP/1.1 workarounds such as domain sharding under HTTP/2
+    fix: |
+      Extra host names mean extra DNS lookups, handshakes and congestion windows, and they split prioritisation across connections. Serve an origin's assets from one host over one HTTP/2 or HTTP/3 connection.
+  - mistake: Saying HTTP/2 removed head-of-line blocking
+    fix: |
+      It removed blocking between requests at the HTTP layer. Every stream still shares TCP's ordered byte stream, so one lost packet stalls all of them; only QUIC (HTTP/3) isolates streams.
+  - mistake: Processing non-idempotent requests from 0-RTT early data
+    fix: |
+      Early data can be replayed by anyone who recorded it. Accept only safe requests early, forward `Early-Data: 1`, and answer `425 Too Early` for the rest.
+  - mistake: Rolling out HTTP/3 without a TCP fallback or UDP rules
+    fix: |
+      Some networks block or throttle UDP. Advertise HTTP/3 with `Alt-Svc` or the `HTTPS` record, keep HTTP/2 on TCP 443, and let clients race the two.
+  - mistake: Putting QUIC behind a layer 4 balancer that hashes addresses and ports
+    fix: |
+      After migration or a NAT rebinding, packets arrive from a new address and are hashed to a server with no state for the connection. Route by connection ID, or terminate QUIC at a layer 7 proxy or the CDN.
+
+production: |
+  **Where to terminate.** Terminate HTTP/3 and TLS at the edge, close to users, and keep a pool of warm HTTP/2 connections from the edge to the origin load balancer. The edge then absorbs handshakes, slow start and loss on the last mile, and the origin sees few, long-lived connections.
+
+  **Draining on deploys.** HTTP/2 and HTTP/3 servers send `GOAWAY` with the last stream they will process; clients finish those streams and open new ones elsewhere. Combine it with the load balancer's connection draining (lesson 3.1) so a deploy fails no requests, and remember that one multiplexed connection may carry a user's whole session, including a live stream.
+
+  **Measure per protocol.** Dashboards should split time to first byte, error rates and fallback rates by HTTP version and network type: HTTP/3 usually helps the slowest users most, which shows in p99 more than in p50. Edge CPU per request rises with QUIC; capacity plans for the final must include it.
+
+  **Limits and abuse.** Cap concurrent streams, header sizes and the rate of stream resets; patch for issues such as Rapid Reset (CVE-2023-44487). UDP floods need their own protection at the edge.
+
+  **Cost.** HTTP/2 and HTTP/3 reduce connections per user, which reduces memory and handshake CPU at the edge. The CDN bill is driven by bytes and requests, not by protocol, so the saving is in latency and origin load rather than on the invoice.
+
+deeper: |
+  ### Flow control windows
+
+  HTTP/2 starts each stream with a flow-control window of 65,535 bytes. A client that never raises it with `WINDOW_UPDATE` or `SETTINGS` caps a download at 64 KB per round trip, which on a 139 ms path is under 0.5 MB/s, however fast the link. Servers and clients therefore advertise much larger windows; QUIC has the same mechanism per stream and per connection.
+
+  ### QPACK's blocked streams
+
+  QPACK can refer to dynamic-table entries that the decoder has not received yet, in which case the stream must wait for the encoder stream: a small, deliberate head-of-line risk. The decoder announces how many streams may block (`SETTINGS_QPACK_BLOCKED_STREAMS`), and the dynamic table starts at zero bytes until the decoder allows more, so many deployments run QPACK with only the static table and Huffman coding.
+
+  ### WebSockets over HTTP/2 and HTTP/3
+
+  RFC 8441 and RFC 9220 run WebSockets inside one stream of an HTTP/2 or HTTP/3 connection using an extended `CONNECT` method, so a WebSocket can share a connection with ordinary requests. Support in browsers, proxies and load balancers is uneven, so check every hop before relying on it (lesson 2.5). WebTransport goes further and gives an application raw QUIC streams and datagrams from the browser.
+
+  ### Versions of QUIC
+
+  QUIC version 2 (RFC 9369) is functionally identical to version 1 with different constants, published to keep middleboxes from assuming that version 1's bytes never change. The lesson: anything a network device can read, it will eventually depend on, which is why QUIC encrypts almost everything.
+
+interview:
+  answer: |
+    HTTP/1.1 carries one request at a time per connection, so browsers open six. HTTP/2 multiplexes streams over one TCP connection with HPACK header compression, but a lost packet still stalls every stream, because TCP delivers bytes in order. HTTP/3 runs on QUIC over UDP: streams recover from loss independently, the transport and TLS handshake take one round trip, or zero on resumption for safe requests, and connections survive a change of network. QUIC matters for phones on lossy 4G and long round trips, so I'd offer it at the edge with an HTTP/2 fallback and keep HTTP/2 or gRPC inside the data centre.
+  followups:
+    - q: What is the risk with 0-RTT, and how do you contain it?
+      a: |
+        Early data can be replayed by anyone who captured it, and the server cannot tell. I'd accept only safe, idempotent requests such as reading a score in 0-RTT, have the edge forward an `Early-Data: 1` header, and let the origin answer 425 Too Early for anything that changes state, so the client resends it after the handshake.
+    - q: What changes for your load balancers when you turn on HTTP/3?
+      a: |
+        UDP 443 has to be open and protected, and a layer 4 balancer must route by QUIC connection ID, because after migration the client's address changes. Usually I terminate QUIC at the edge or the layer 7 balancer, keep HTTP/2 to the origin, and budget more CPU, since QUIC encrypts every packet in user space.
+
+recall:
+  line: "HTTP/1.1: one request per connection at a time; HTTP/2: streams on one TCP connection, HPACK, but TCP head-of-line blocking; HTTP/3: QUIC over UDP, independent streams, 1-RTT (0-RTT for safe requests), QPACK and connection migration."
+  cards:
+    - front: What did HTTP/2 fix, and what did it leave?
+      back: It multiplexed many streams on one connection and compressed headers (HPACK), but kept TCP's ordered byte stream, so one loss stalls every stream.
+    - front: Why is 0-RTT only for idempotent requests?
+      back: Early data can be captured and replayed; the server answers 425 Too Early for anything that must not run twice.
+    - front: How does a QUIC connection survive a phone moving from Wi-Fi to 4G?
+      back: It is identified by connection IDs, not by addresses and ports, so packets from the new address are validated and continue the same connection.
+    - front: Share of human requests to Cloudflare on HTTP/3, December 2026?
+      back: About a third (33.3% over the 28 days to 25 December 2026, Cloudflare Radar); HTTP/2 about 59%.
+
+quick:
+  - id: q1
+    type: single
+    q: "An HTTP/2 connection carries ten streams and one TCP packet is lost. What happens?"
+    options:
+      - text: "All ten streams wait until the lost packet is retransmitted"
+        correct: true
+        why: "TCP delivers bytes in order, so frames for every stream queue behind the gap."
+      - text: "Only the stream whose frame was in the packet waits"
+        why: "That is HTTP/3 over QUIC; TCP has no idea which stream a byte belongs to."
+      - text: "The connection is closed and reopened"
+        why: "TCP retransmits; it does not close the connection for a single loss."
+      - text: "The lost frame is skipped and the response is incomplete"
+        why: "TCP is reliable; nothing is skipped, it is resent."
+  - id: q2
+    type: text
+    q: "Which HTTP status code tells a client to resend a request because it arrived in 0-RTT early data?"
+    accept: ["425", "425 Too Early", "Too Early"]
+    why: |
+      425 Too Early (RFC 8470). The client repeats the request after the handshake completes, when it can no longer be a replay.
+  - id: q3
+    type: multi
+    q: "Which statements about HTTP/3 are true?"
+    options:
+      - text: "It runs over QUIC, which runs over UDP"
+        correct: true
+        why: "QUIC provides reliability, congestion control and encryption on top of UDP."
+      - text: "It compresses headers with QPACK rather than HPACK"
+        correct: true
+        why: "HPACK needs in-order delivery; QPACK works with streams that arrive in any order."
+      - text: "It works without TLS"
+        why: "QUIC always uses TLS 1.3; there is no unencrypted HTTP/3."
+      - text: "Clients usually learn about it from Alt-Svc or the DNS HTTPS record"
+        correct: true
+        why: "A client cannot assume UDP works, so servers advertise HTTP/3 and clients race it against TCP."
+
+references:
+  - { title: "RFC 9114: HTTP/3", url: "https://www.rfc-editor.org/rfc/rfc9114", publisher: "IETF" }
+  - { title: "RFC 9000: QUIC, a UDP-based multiplexed and secure transport", url: "https://www.rfc-editor.org/rfc/rfc9000", publisher: "IETF" }
+  - { title: "RFC 9113: HTTP/2", url: "https://www.rfc-editor.org/rfc/rfc9113", publisher: "IETF" }
+
+diagrams:
+  - id: m02-l3-timeline
+    kind: timeline
+    title: Twelve small requests on a 40 ms round trip
+    alt: >-
+      HTTP/1.1 opens six connections, spends 80 ms on TCP and TLS, then needs two rounds of requests and finishes at
+      160 ms. HTTP/2 spends the same 80 ms on one connection and sends all twelve requests at once, finishing at
+      120 ms. HTTP/3 needs one 40 ms round trip for QUIC and finishes at 80 ms; a 0-RTT resumption finishes at 40 ms.
+    caption: "Simplified: a 40 ms round trip, small responses, no DNS, no loss and no bandwidth limit. HTTP/1.1 sends six requests at a time, one per connection."
+    unit: ms
+    rows:
+      - label: "HTTP/1.1, 6 connections"
+        segments:
+          - { start: 0, end: 80, label: "TCP + TLS", tone: muted }
+          - { start: 80, end: 120, label: "requests 1–6" }
+          - { start: 120, end: 160, label: "7–12" }
+      - label: "HTTP/2, 1 connection"
+        segments:
+          - { start: 0, end: 80, label: "TCP + TLS", tone: muted }
+          - { start: 80, end: 120, label: "1–12", tone: accent }
+      - label: "HTTP/3, 1 connection"
+        segments:
+          - { start: 0, end: 40, label: "QUIC", tone: muted }
+          - { start: 40, end: 80, label: "1–12", tone: accent }
+      - label: "HTTP/3, 0-RTT resumption"
+        segments:
+          - { start: 0, end: 40, label: "1–12", tone: ok }
+  - id: m02-l3-quic
+    kind: seq
+    title: QUIC handshakes, first visit and return visit
+    alt: >-
+      On a first visit the phone sends a QUIC Initial packet with the TLS ClientHello; the edge answers with its
+      ServerHello, certificate and Finished; the phone sends its Finished together with the GET request, so the
+      request leaves after one round trip. On a return visit the phone sends the ClientHello with a resumption key
+      and the GET request in 0-RTT data in its first flight, and the response comes back after one round trip.
+    actors:
+      - { id: phone, label: "Arjun's phone", type: client }
+      - { id: edge, label: "SangamPlay edge", type: cdn }
+    steps:
+      - frame: alt
+        label: "first visit: 1-RTT"
+        steps:
+          - { from: phone, to: edge, label: "Initial: ClientHello + key shares", delay: true }
+          - { from: edge, to: phone, kind: return, label: "ServerHello, certificate, Finished", delay: true }
+          - { from: phone, to: edge, label: "Finished + GET /score", tone: accent, delay: true }
+          - { from: edge, to: phone, kind: return, label: "200, score JSON", delay: true }
+        else:
+          label: "return visit: 0-RTT"
+          steps:
+            - { from: phone, to: edge, label: "ClientHello + resumption key + 0-RTT GET /score", tone: accent, delay: true }
+            - { from: edge, to: phone, kind: return, label: "ServerHello, Finished, 200 score JSON", delay: true }
+      - { note: "0-RTT data can be replayed: safe requests only", over: [phone, edge], tone: warn }
+  - id: m02-l3-edge
+    kind: arch
+    title: Where HTTP/3 ends in SangamPlay's design
+    alt: >-
+      Phones reach a CDN edge over HTTP/3 on UDP port 443, with HTTP/2 over TCP as the fallback. The edge terminates
+      QUIC and TLS and keeps warm HTTP/2 connections to the origin load balancer in Mumbai, which routes to the score
+      and match services over HTTP/2 inside the region.
+    caption: "Most designs terminate QUIC at the edge. A layer 4 balancer in front of QUIC servers must route by connection ID, not by address."
+    nodes:
+      - { id: phone, type: client, label: "Phones", sub: "4G and Wi-Fi", at: [0, 1] }
+      - { id: edge, type: cdn, label: "CDN edge", sub: "ends QUIC and TLS", at: [1, 1] }
+      - { id: lb, type: lb, label: "Origin L7 balancer", sub: "Mumbai", at: [2, 1] }
+      - { id: score, type: service, label: "Score service", at: [3, 0] }
+      - { id: match, type: service, label: "Match service", at: [3, 2] }
+    edges:
+      - { from: phone, to: edge, label: "HTTP/3, UDP 443", tone: accent }
+      - { from: edge, to: lb, label: "HTTP/2, warm TCP" }
+      - { from: lb, to: score, label: "HTTP/2" }
+      - { from: lb, to: match, label: "HTTP/2" }
+    groups:
+      - { label: "Mumbai region", nodes: [lb, score, match] }
+  - id: m02-l3-adoption
+    kind: bars
+    title: HTTP versions in requests to Cloudflare, 28 days to 25 December 2026
+    alt: >-
+      For human traffic, HTTP/2 carries 58.6% of requests, HTTP/3 33.3% and HTTP/1.x 8.1%. Counting all traffic,
+      bots included, HTTP/2 carries 51.7%, HTTP/3 21.4% and HTTP/1.x 26.9%.
+    caption: "Source: Cloudflare Radar, Adoption & Usage, worldwide (checked 25 December 2026). Bots keep HTTP/1.x high in the all-traffic view."
+    scale: linear
+    unit: "%"
+    series: ["Human traffic", "All traffic"]
+    bars:
+      - { label: "HTTP/2", values: [58.6, 51.7] }
+      - { label: "HTTP/3", values: [33.3, 21.4] }
+      - { label: "HTTP/1.x", values: [8.1, 26.9] }

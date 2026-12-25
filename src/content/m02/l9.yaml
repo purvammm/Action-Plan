@@ -1,0 +1,368 @@
+id: m02-l9
+num: "2.9"
+kind: concept
+title: "Memory, the page cache, disks and durability"
+minutes: 60
+label: Core
+prereqs: [m01-l3, m02-l7]
+topics: [storage, durability, memory, os]
+notesPrompt: "For a database you use, write where a committed row lives one millisecond, one second and one minute after the commit, and what would be lost if the power failed at each moment."
+
+simple: |
+  Data on its way to disk passes through memory several times: your program's buffer, the kernel's page cache, the drive's own cache, and only then the flash chips or the spinning platter. A write that has only reached memory is fast but disappears if the power fails; making it durable means waiting for the device with `fsync`, which takes about a millisecond on cloud disks. Databases stay both fast and durable by appending changes to a log and flushing many commits with one `fsync`. Memory has its own slow moments too: garbage-collection pauses can stop a Java service for tens of milliseconds.
+
+analogy:
+  text: |
+    A bank branch in Hyderabad: the teller writes each deposit on a slip (your buffer) and drops it in the branch tray (the page cache); a courier carries the tray to the vault now and then (write-back). A customer who wants proof waits until the courier comes back with a stamped receipt (`fsync`). The branch saves trips by sending every slip from the last few minutes in one bag (group commit), and it keeps all slips in one ledger in the order they arrived, never rewriting an old page (an append-only log).
+  limit: |
+    The courier's trip takes the same time whatever the bag holds, while a disk's flush time depends on what else is queued, and some cheap drives stamp the receipt before the deposit has really reached the vault.
+
+how: |
+  ### Virtual memory
+
+  Every process sees its own **virtual address space**. The CPU translates virtual addresses to physical memory in pages, usually 4 KiB (with 2 MiB and 1 GiB "huge pages" as options), using page tables that the kernel maintains, and caches recent translations in the TLB. Lesson 1.3's latency ladder shows the TLB at work: a main-memory reference measured {{fact:lat-dram}}, but about 178 ns with 4 KiB pages, because most loads also missed the TLB.
+
+  Memory is handed out lazily. A JVM started with `-Xmx8g` reserves 8 GB of addresses but uses physical memory only for pages it touches: the first touch of a page is a **minor page fault** (the kernel supplies a zeroed page, about a microsecond), and a page that must come from disk is a **major fault**, which costs a device read. The resident set size (RSS) is what is really in memory. When memory runs out, Linux's out-of-memory killer ends the process with the highest OOM score, usually the largest, and in a container reaching the cgroup's memory limit triggers it. Java 25 sizes its default heap at 25% of the container's memory (`MaxRAMPercentage`), so set the heap explicitly for servers. Swap is poison for a JVM: a garbage collector walks every live object, and each swapped page it touches is a major fault.
+
+  ### The page cache and mmap
+
+  Linux keeps recently used file pages in memory that applications are not using: the **page cache** (the "buff/cache" column of `free -m`). A read of a cached page is a memory copy. In the worked example a random 4 KB `read()` of a cached file took about 1.3 µs, against {{fact:lat-nvme-4k}} for a random read from a data-centre NVMe drive and about 12 ms on a hard disk.
+
+  Writes go to the page cache too. `write()` copies your bytes into cached pages, marks them **dirty** and returns. In the example, writing 512 MB took about 0.2 seconds and left about 504 MB of dirty pages; the `force()` that followed took about 3.3 seconds, which is the cloud volume's real speed of about 157 MB/s. Kernel flusher threads write dirty pages back when they are 30 seconds old (`vm.dirty_expire_centisecs` = 3000) or when dirty memory passes a threshold, and past `vm.dirty_ratio` (20% on the build machine) the kernel makes writers wait. Until write-back or `fsync` happens, a power failure loses those writes, even though `write()` "succeeded".
+
+  Systems lean on the page cache on purpose. Kafka keeps its log in it, so consumers reading recent messages rarely touch the disk; Lucene-based search engines map their index files into memory; PostgreSQL has its own buffer pool (`shared_buffers`) and still relies on the page cache beneath it. Some databases bypass it with `O_DIRECT` to manage caching themselves.
+
+  **mmap** maps a file into the process's address space, so reading the file is reading memory: no system call per access, and a page fault loads any page that is not cached. In the example a memory-mapped random 4 KB read took about 0.9 µs against 1.3 µs for `read()`. In Java, `FileChannel.map` returns a `MappedByteBuffer` (at most 2 GB each) or, since Java 22, a `MemorySegment` of any size. The price is control: a fault can stall a thread at any instruction, the kernel decides what to evict, and an I/O error arrives as a signal (`SIGBUS`; in Java an `InternalError` from whichever read touched the page) rather than as an `IOException`, which is why many database engines avoid mmap for their data files.
+
+  ### Garbage-collection pauses and tail latency
+
+  A Java collector must sometimes stop application threads. While it does, no request makes progress, and every request that arrives waits. If pauses take 2% of the time, at least 2% of requests meet one, so the p99 lands inside a pause.
+
+  | Collector (Java 25) | Pauses | Trade-off |
+  |---|---|---|
+  | G1, the default | young and mixed collections, pause target `MaxGCPauseMillis` 200 ms by default | balanced throughput and latency |
+  | ZGC (generational only since JDK 24) | well under a millisecond, whatever the heap size | more CPU and spare heap for concurrent work |
+  | Shenandoah (generational mode a product feature in JDK 25) | concurrent, short pauses | similar to ZGC |
+  | Parallel | long stop-the-world pauses | the highest throughput for batch jobs |
+  | Serial | one thread, stop the world | chosen automatically in JDK 25 when a container has 1 CPU or under 1,792 MB of memory; JDK 27 makes G1 the default everywhere (JEP 523) |
+
+  The worked example keeps about 1 GB of live objects and serves 20,000 requests a second for 10 seconds. With G1, about 2.2% of the run was spent in pauses of up to about 27 ms, which put the request p99 near 9 ms and the p99.9 near 23 ms. With ZGC, the longest pause was about 0.02 ms and the p99.9 under a third of a millisecond.
+
+  {{diagram:m02-l9-gc-tail}}
+
+  A request that fans out to ten services meets the slowest of them, so pauses compound across a call graph. The levers are: allocate less, keep the live set small (move large caches to Valkey or off the heap), size the heap with headroom, and choose ZGC or Shenandoah for latency-sensitive services that can afford some extra CPU.
+
+  ### Disks: HDD, SATA SSD and NVMe
+
+  | Device | Random 4 KB read | Sequential | Parallelism |
+  |---|---|---|---|
+  | Hard disk, 7,200 RPM | about 12 ms (a seek plus half a turn), so about 80 reads a second | about 300 MB/s | one head assembly; a queue only reorders seeks |
+  | Data-centre SATA SSD | 98,000 reads a second at queue depth 32, so about 0.33 ms each at that depth by Little's law | 550 MB/s, near the 6 Gbit/s SATA link's limit | AHCI: one queue of 32 commands |
+  | Data-centre NVMe SSD (PCIe Gen5) | about 55 µs at queue depth 1; up to 2.1 million reads a second with deep queues | 12,000 MB/s, about 83 µs per MB | about 64,000 queues of up to 64,000 commands |
+  | Cloud block storage | a network round trip per I/O; `fdatasync` about 1.4 ms (measured) | set by the volume's provisioned throughput (about 157 MB/s measured here) | set by provisioned IOPS |
+
+  Sources: a hard-disk seek of {{fact:lat-hdd-seek}} and half a turn of {{fact:lat-hdd-rotation}}; an NVMe random read of {{fact:lat-nvme-4k}} and 1 MB read sequentially in {{fact:lat-ssd-seq-1mb}} (the Micron 7600 brief also gives the 2.1 million reads a second); `fdatasync` on the build machine's volume {{fact:lat-fsync-ebs}}; the SATA row from Samsung's PM893 data sheet (checked 25 December 2026).
+
+  **Sequential versus random** matters most on hard disks: 80 random 4 KB reads a second is 0.3 MB/s, against 300 MB/s sequential, a gap of about a thousand times. On SSDs random reads are nearly as fast as sequential ones once the queue is deep, but random small writes still cost more, because flash is erased in large blocks and the drive must move valid data around before it can reuse a block.
+
+  ### fsync and write-ahead logs
+
+  `fsync(fd)` writes the file's dirty pages and metadata to the device and makes the device flush its volatile cache, and returns only when the device confirms. `fdatasync` skips metadata that is not needed to read the data back, such as the modification time; Java's `FileChannel.force(false)` is `fdatasync` on Linux. A new or renamed file also needs an `fsync` of its directory, or the name may be lost even though the data survived.
+
+  {{diagram:m02-l9-write-path}}
+
+  The cost depends on the device: {{fact:lat-fsync-nvme}} on an NVMe drive with power-loss protection (capacitors let it acknowledge from its cache), {{fact:lat-fsync-nvme-noplp}} on consumer drives without it, 17 to 25 ms on hard disks (Percona's 2018 measurements), and on the build machine's cloud volume about 1.0 ms per `fdatasync` into a preallocated file and 2.1 ms when appending, because a growing file also changes its size, which the file system must journal. On the cloud volume, one thread that forces every write can therefore commit at most about 500 to 1,000 times a second; even an NVMe drive with power-loss protection allows only about 10,000.
+
+  Databases solve this with a **write-ahead log** (WAL). Before changing any data page, the database appends a record describing the change to a sequential log and forces the log at commit. The changed data pages stay in memory and are written later, at checkpoints. After a crash, recovery replays the log from the last checkpoint. PostgreSQL writes its WAL in 16 MB segment files that it zero-fills in advance (`wal_init_zero`) and recycles (`wal_recycle`), so a commit's flush is a pure data flush, and uses `fdatasync` by default on Linux (`wal_sync_method`). Kafka takes another route: by default it never forces its log (`log.flush.interval.messages` is effectively infinite) and relies on replication to other brokers plus the page cache.
+
+  ### Group commit
+
+  A flush makes durable everything written before it. So instead of one flush per commit, a log writer can flush once for every commit that arrived while the previous flush was running. In the worked example, 64 writers on one log thread shared each `force()` about 32 at a time: about 21,600 durable commits a second against about 740 with one force per commit, at a p50 commit latency of about 2.3 ms, roughly two flush times.
+
+  {{diagram:m02-l9-group-commit}}
+
+  PostgreSQL does this automatically for concurrent transactions; `commit_delay` (in microseconds, 0 by default) makes it wait a little longer to gather bigger groups when at least `commit_siblings` transactions are active. The same idea appears as batched inserts in applications and as `linger.ms` batching in Kafka producers. When even that is too slow, `synchronous_commit = off` returns before the WAL flush and risks the last commits, up to three times `wal_writer_delay` (200 ms by default), so about 600 ms, but never corrupts data. Turning `fsync` off does risk corruption: never do it on data you need.
+
+  ### Write amplification
+
+  **Write amplification** is the bytes physically written divided by the bytes the application asked to write. It comes from every layer: a 100-byte row update in PostgreSQL writes a WAL record, a full 8 KB page image in the WAL on the first change to a page after a checkpoint (`full_page_writes`, which protects against half-written pages), and later the 8 KB page itself; LSM-tree databases rewrite data several times during compaction (lesson 4.2); the SSD's flash translation layer moves valid pages while it erases blocks; replication multiplies everything by the number of copies. It costs throughput, cloud I/O charges and SSD endurance, which data sheets state as drive writes per day.
+
+  ### Why logs are append-only
+
+  - **Sequential writes are the fastest pattern on every device**: no seeks on a hard disk, full pages and little garbage collection on an SSD, and the page cache's read-ahead works for readers.
+  - **Recovery is simple**: only the tail of an append-only file can be incomplete, and a checksum on each record finds the torn tail, which is cut off.
+  - **Readers never see half-updated data**, and many readers can follow the same log at their own offsets: Kafka consumers, PostgreSQL replicas streaming WAL, change data capture.
+  - **History is kept**: an audit trail, or a ledger rebuilt from its entries (lesson 8.4).
+
+  The costs are space and lookups: logs are split into segments with retention or compaction, and something else must answer "what is the current value of key K?" quickly, which is why databases pair a log with an index (lesson 4.2).
+
+diagrams:
+  - id: m02-l9-write-path
+    kind: stack
+    title: Where a write goes before it is durable
+    alt: >-
+      Four layers from top to bottom: the JVM's byte array, lost if the process crashes; the kernel's page cache,
+      lost on an operating-system crash or power failure; the device's write cache, safe only on drives with
+      power-loss protection; and the NAND flash or platter, which is durable. write() moves data from the first
+      layer to the second; fsync moves it from the page cache through the device cache to the medium.
+    caption: "write() returns at the second layer. Only fsync, or replication to another machine, makes a commit survive a power failure."
+    layers:
+      - { label: "JVM heap: a byte[] buffer", sub: "lost if the process crashes" }
+      - { label: "Kernel page cache (dirty pages)", sub: "lost on an OS crash or power failure", tone: warn }
+      - { label: "Device write cache", sub: "safe only with power-loss protection" }
+      - { label: "NAND flash or platter", sub: "durable", tone: ok }
+    side:
+      - { from: 0, to: 1, label: "write(): about 1 µs" }
+      - { from: 1, to: 3, label: "fsync(): 0.1 to 25 ms", tone: accent }
+  - id: m02-l9-group-commit
+    kind: timeline
+    title: Group commit with a 1 ms flush
+    alt: >-
+      A log thread flushes the log three times, from 0 to 1 ms, 1 to 2 ms and 2 to 3 ms. Writer A's commit arrives
+      first and is made durable by the first flush. Writers B, C and D arrive while that flush is running; they
+      wait and are made durable together by the second flush. Writer E arrives during the second flush and goes
+      out with the third. Three flushes make five commits durable.
+    caption: "Simplified. A commit waits for the flush in progress plus its own, so latency rises to up to two flush times while throughput grows with the batch."
+    unit: ms
+    rows:
+      - label: "Log thread"
+        segments:
+          - { start: 0, end: 1, label: "flush: A", tone: accent }
+          - { start: 1, end: 2, label: "flush: B, C, D", tone: accent }
+          - { start: 2, end: 3, label: "flush: E", tone: accent }
+      - label: "Writer A"
+        segments:
+          - { start: 0, end: 1, label: "waits" }
+      - label: "Writer B"
+        segments:
+          - { start: 0.2, end: 2, label: "waits" }
+      - label: "Writer C"
+        segments:
+          - { start: 0.5, end: 2, label: "waits" }
+      - label: "Writer D"
+        segments:
+          - { start: 0.8, end: 2, label: "waits" }
+      - label: "Writer E"
+        segments:
+          - { start: 1.4, end: 3, label: "waits" }
+  - id: m02-l9-gc-tail
+    kind: bars
+    title: Request latency with G1 and ZGC (recorded run, 1 GB live set)
+    alt: >-
+      A logarithmic bar chart from the worked example's recorded run. With G1, the request p99 is about 9.4 ms, the
+      p99.9 about 23 ms and the maximum 27 ms, because about 2% of the run was spent in pauses of up to about 27 ms.
+      With ZGC, the p99 is about 0.12 ms, the p99.9 about 0.28 ms and the maximum 1 ms.
+    caption: "Same program, same heap, 20,000 requests a second. The pauses, not the work, set G1's tail."
+    scale: log
+    unit: ms
+    series: ["G1", "ZGC"]
+    bars:
+      - { label: "p50", values: [0.002, 0.005], display: "0.002 / 0.005 ms" }
+      - { label: "p99", values: [9.4, 0.12], display: "9.4 / 0.12 ms" }
+      - { label: "p99.9", values: [22.9, 0.28], display: "22.9 / 0.28 ms" }
+      - { label: "max", values: [27.0, 1.0], display: "27 / 1.0 ms" }
+
+example:
+  intro: |
+    Four runs on the build machine and its cloud volume, all with the JDK or PostgreSQL's own tools. `FsyncBench` writes 100-byte commit records four ways: buffered, with a force per record while appending, with a force per record into a preallocated file, and with group commit for 64 writers. `pg_test_fsync`, which ships with PostgreSQL, times the operating system's sync methods on the same disk. `PageCache` writes 512 MB, forces it, then reads it back through `read()` and through a memory map. `GcTail` keeps 1 GB of live objects and serves 20,000 requests a second, once with G1 and once with ZGC. Run them on the disk and machine you care about; a laptop's SSD, a cloud volume and `/tmp` (a RAM disk on many Linux distributions, where `fsync` costs nothing) give very different numbers.
+  tabs:
+    - id: fsync
+      label: "Durable writes, four ways"
+      lang: java
+      source: examples/m02/l9/fsync/FsyncBench.java
+      run: { cmd: "java FsyncBench.java", compare: digits, timeout: 180 }
+    - id: pgfsync
+      label: "pg_test_fsync"
+      lang: console
+      commands:
+        - cmd: "pg_test_fsync -s 1"
+      run: { cwd: examples/m02/l9/fsync, compare: none, timeout: 180 }
+      note: |
+        `-s 1` runs each test for 1 second. On WSL 2, install PostgreSQL 19 or run it inside the course's container: `docker compose exec postgres pg_test_fsync -s 1` measures the container's disk. The numbers depend on the device, so the page compares only the exit code.
+    - id: pagecache
+      label: "Page cache and mmap"
+      lang: java
+      source: examples/m02/l9/page-cache/PageCache.java
+      run: { cmd: "java PageCache.java", compare: digits, timeout: 180 }
+      note: |
+        Needs 512 MB of free disk space and enough free memory to cache it. The Dirty line reads `/proc/meminfo`, so it appears on Linux and WSL 2 only.
+    - id: gc
+      label: "GC pauses: G1 and ZGC"
+      lang: java
+      source: examples/m02/l9/gc-tail/GcTail.java
+      run: { cmd: "java -Xmx3g -XX:+UseG1GC GcTail.java && java -Xmx3g -XX:+UseZGC GcTail.java", compare: digits, timeout: 180 }
+      note: |
+        Needs about 3.5 GB of free memory. On an 8 GB laptop, close other programs or lower `LIVE` to 2,000,000 and use `-Xmx2g`.
+  after: |
+    `FsyncBench` lines 2 to 4 are the lesson in three numbers. Forcing every append costs about 2 ms, because a growing file needs a journal update for its size as well as the data flush; a preallocated file halves that, which is why PostgreSQL zero-fills and recycles its WAL segments; and group commit multiplies throughput by about 30 at a p50 of roughly two flush times, because 32 commits share each force. `pg_test_fsync` agrees: one 8 kB write plus `fdatasync` takes about 1.3 ms on this volume, and `open_datasync` (O_DIRECT plus O_DSYNC) about 1.0 ms.
+
+    `PageCache` shows the gap the page cache hides: 512 MB "written" in about 0.2 seconds, then over 3 seconds to make it durable. Reads of a cached file cost a microsecond or so, a memory map a little less because it needs no system call per read.
+
+    In `GcTail`, the work per request is the same for both collectors. G1 stopped the application for about 2.2% of the run, in pauses of up to about 27 ms, and every request that arrived during one waited for it: that is the p99 and p99.9. ZGC does almost all of its work concurrently and its longest pause was about 0.02 ms, so its tail stays at about a millisecond or less.
+
+tryit:
+  - id: t1
+    type: order
+    q: "Put the places a committed write passes through in order, from the application to durable storage."
+    items:
+      - "The application's buffer in the JVM heap"
+      - "The kernel's page cache (dirty pages)"
+      - "The device's write cache"
+      - "NAND flash or the disk platter"
+    why: |
+      `write()` moves data from the first to the second; `fsync` pushes it through the third to the fourth. A crash of the process loses only the first; a power failure also loses the second, and the third unless the drive has power-loss protection.
+  - id: t2
+    type: number
+    q: "A log volume takes 2 ms per flush. With group commit, the log writer flushes back to back and each flush carries 40 commits on average. How many commits a second can it make durable?"
+    answer: 20000
+    tolerance: { rel: 0.05 }
+    unit: "commits/s"
+    why: |
+      2 ms per flush allows 500 flushes a second; × 40 commits each = 20,000 commits a second. With one commit per flush it would be 500. Each commit waits for up to two flush times (the one in progress, then its own): about 2 to 4 ms.
+  - id: t3
+    type: single
+    task: predict
+    q: "Before you run `GcTail`: if G1 spends about 2% of the run in stop-the-world pauses of 10 to 30 ms, where will the request latency percentiles land?"
+    options:
+      - text: "The p50 stays tiny, but the p99 and p99.9 land inside the pauses: milliseconds to tens of milliseconds"
+        correct: true
+        why: "At least 2% of requests arrive during a pause and wait for it, so anything above the 98th percentile measures pauses, not work. The recorded run shows a p99 of about 9 ms and a p99.9 of about 23 ms."
+      - text: "Every percentile rises by about 2%"
+        why: "Pauses do not slow every request a little; they stop some requests for a long time and leave the rest untouched."
+      - text: "Only the maximum changes"
+        why: "2% of requests is far more than the single worst one: 4,000 of the 200,000 requests meet a pause."
+      - text: "Nothing changes, because G1 collects concurrently"
+        why: "G1 marks concurrently, but its young and mixed collections stop the application threads."
+  - id: t4
+    type: open
+    q: |
+      SangamPay's ledger writes 3,000 payments a second at the Diwali sale peak to PostgreSQL on a cloud volume where `fdatasync` takes about 1.4 ms. Each payment is one transaction. Can one primary keep up? Explain what group commit needs from the application, which durability settings you keep for money, what synchronous replication to a standby in another zone adds, and what you would measure.
+    model: |
+      **Arithmetic.** A flush takes 1.4 ms, so the WAL can be flushed about 714 times a second. 3,000 commits a second therefore needs at least 3,000 ÷ 714 ≈ 4.2 commits per flush on average. One connection committing serially cannot do it (at most 714 a second); 20 to 40 connections committing concurrently can, because PostgreSQL groups their commit records into shared flushes. Commit latency becomes about 1.5 to 3 ms.
+
+      **Settings for money.** Keep `fsync = on` and `synchronous_commit = on`: a lost payment is not acceptable, and `synchronous_commit = off` could lose up to about 600 ms of commits (about 1,800 payments). Keep `full_page_writes = on`. Put the WAL on a volume with enough provisioned IOPS and throughput, and consider `commit_delay` only if measurements show small groups at peak.
+
+      **Synchronous standby.** With a standby in another zone and `synchronous_commit = on`, each commit also waits for the standby to confirm its WAL flush: one cross-zone round trip ({{fact:lat-cross-zone-rtt}}) plus the standby's flush, so roughly 3 to 4 ms per commit. Group commit still amortises it. The gain: a lost primary loses no committed payment.
+
+      **Measure.** Commit latency p50 and p99, WAL flush time and bytes per second, group size (commits per flush), volume IOPS and throughput utilisation, and replication lag. Load-test at 2 to 3 times the forecast peak before the sale.
+    checklist:
+      - "Computes flushes a second from the fsync time and the commits per flush needed"
+      - "Explains that group commit needs many concurrent connections, not one"
+      - "Keeps fsync and synchronous_commit on for money and states what off would lose"
+      - "Adds the cross-zone round trip for a synchronous standby"
+      - "Names the measurements to watch"
+
+mistakes:
+  - mistake: "Treating a successful write() as durable"
+    fix: |
+      `write()` only copies into the page cache. A power failure in the next 30 seconds loses it. Force the data (`fsync`, `FileChannel.force`) before you acknowledge a commit, or acknowledge only after another machine has the data.
+  - mistake: "Forcing every small write from a single thread"
+    fix: |
+      That caps you at one flush per commit: about 700 a second on a cloud volume, about 50 on a hard disk. Batch: let one log writer force a group of commits, and make the application send commits concurrently or in batches.
+  - mistake: "Creating or renaming a file without forcing its directory"
+    fix: |
+      The data can survive a crash while the new name does not. For an atomic file replacement: write a temporary file, force it, rename it over the old name, then force the directory.
+  - mistake: "Switching off fsync or synchronous_commit for speed without saying what you lose"
+    fix: |
+      `synchronous_commit = off` can lose the last ~600 ms of commits but never corrupts data, which is fine for click counts and wrong for payments. `fsync = off` can corrupt the database after a crash. State the loss in the design, per feature.
+  - mistake: "Measuring durability on the wrong disk"
+    fix: |
+      `/tmp` is a RAM disk on many systems, where `fsync` costs nothing; a laptop SSD is not the production volume; and some consumer drives acknowledge flushes they have not done. Measure on the target volume with `pg_test_fsync` or `fio`, and buy drives with power-loss protection for databases.
+  - mistake: "Giving a latency-sensitive service the biggest heap you can"
+    fix: |
+      A bigger live set means more work per G1 collection, and the container still needs memory for threads, metaspace, direct buffers and the page cache. Size the heap from the live set with headroom, and use ZGC when the p99.9 matters more than a little CPU.
+
+production: |
+  **Put the commit path on storage chosen for it.** The WAL volume decides commit latency, so give it the IOPS and throughput it needs, or a separate volume from the data files. Local NVMe instance storage flushes fastest but disappears with the instance, so it needs replication; network block storage survives the instance but adds a round trip per I/O.
+
+  **Budget memory on database and JVM hosts.** On a PostgreSQL host, `shared_buffers` is often about a quarter of RAM and the page cache uses most of the rest; starving it turns cache hits into disk reads. In a JVM container, leave room beyond the heap for thread stacks, metaspace, direct buffers and the file cache: a heap of 50% to 75% of the container limit is a common starting point.
+
+  **Watch durability and pauses directly.** Commit latency p99 and WAL flush time, dirty and writeback pages (`/proc/meminfo`), major page faults per second, GC pause times (JFR's `jdk.GarbageCollection` events or `-Xlog:gc`), and SSD wear from SMART data. A p99.9 that jumps every few seconds is usually GC or write-back throttling, not the code.
+
+  **Cost.** Provisioned IOPS and throughput are billed separately on most cloud volumes, write amplification multiplies the I/O you pay for and wears out SSDs, and replication triples storage. A design that turns small random writes into large sequential appends saves money as well as time.
+
+deeper: |
+  ### Torn pages and full-page writes
+
+  A database page is 8 KB, but the device may only guarantee that 512-byte or 4 KiB sectors are written atomically. A crash in the middle of a page write can leave half old and half new data. PostgreSQL's `full_page_writes` stores a full copy of each page in the WAL the first time it changes after a checkpoint, so recovery can restore the whole page before replaying changes; other engines use a doublewrite buffer or copy-on-write pages.
+
+  ### When fsync fails
+
+  In 2018 PostgreSQL developers found that on Linux a failed `fsync` could clear the error and the dirty state of the pages, so a retry reported success although the data was gone. PostgreSQL's answer is `data_sync_retry = off` (the default): on a flush failure the server panics and recovers from the WAL instead of trusting a retry. The lesson for any storage code: treat an `fsync` error as data loss, not as a transient failure.
+
+  ### Direct I/O and io_uring for files
+
+  `O_DIRECT` bypasses the page cache, so the database's own cache is the only copy in memory and reads and writes go straight to the device in aligned blocks. Java supports it with `ExtendedOpenOption.DIRECT`. Combined with io_uring (lesson 2.8), a database can keep many file reads and writes in flight from one thread, which NVMe's deep queues reward.
+
+  ### Huge pages and compact headers
+
+  A JVM with a large heap spends real time on TLB misses; `-XX:+UseTransparentHugePages` backs the heap with 2 MiB pages where the kernel allows it. Java 25 also offers compact object headers (JEP 519, `-XX:+UseCompactObjectHeaders`), which shrink every object's header and so the live set and GC work of object-heavy services.
+
+  ### mmap in databases
+
+  "Are You Sure You Want to Use MMAP in Your Database Management System?" (Crotty, Leis and Pavlo, CIDR 2022) measures why: page-table contention, TLB shootdowns when pages are evicted, and no control over when dirty pages are written. Engines that start with mmap often move to their own buffer pool as they grow.
+
+interview:
+  answer: |
+    fsync waits until the device confirms the data is stored. That's about a tenth of a millisecond on an NVMe drive with power-loss protection, about a millisecond on cloud block storage, which I measured at 1 to 1.4 ms, and 20 ms or so on a hard disk. So one thread forcing every write gets at most a few hundred to a thousand durable writes a second. Databases append each change to a write-ahead log, write data pages later, and flush the log once for a whole group of concurrent commits. In my benchmark 64 writers shared each flush about 32 at a time, for 30 times the throughput.
+  followups:
+    - q: "Why are write-ahead logs append-only?"
+      a: |
+        Appends are the fastest pattern on every device, recovery only has to check the tail with checksums and cut off a torn record, and nothing is overwritten in place, so readers and replicas can follow the log by offset. PostgreSQL even preallocates its WAL segments, so each commit's flush is a pure data flush without a file-size change.
+    - q: "Your service's p99 is fine but its p99.9 is 30 ms. Where do you look?"
+      a: |
+        First at GC pauses, in the GC log or JFR: if pauses take about a tenth of a percent or more of the time, they set the p99.9. Then at major page faults and write-back throttling on the host, and at noisy neighbours. Fixes are a smaller live set, ZGC if a little extra CPU is acceptable, and keeping commits off a saturated volume.
+
+recall:
+  line: "write() reaches only the page cache; fsync costs about 0.1 to 25 ms by device, so databases append to a WAL and group-commit; logs are append-only for speed and simple recovery; GC pauses set the tail."
+  cards:
+    - front: "What does fsync guarantee, and what does it cost?"
+      back: "The file's data and metadata are on stable storage when it returns: about 0.1 ms on NVMe with power-loss protection, about 1 ms on cloud volumes, 17 to 25 ms on hard disks."
+    - front: "How does group commit raise durable throughput?"
+      back: "One flush covers every commit that arrived while the previous flush ran, so throughput = flushes a second × commits per flush, at up to two flush times of latency."
+    - front: "Why does a 2% GC pause share hurt the p99?"
+      back: "At least 2% of requests arrive during a pause and wait for it, so every percentile above the 98th measures pauses."
+    - front: "Why are logs append-only?"
+      back: "Sequential writes are fastest, recovery only checks the tail, nothing is overwritten in place, and readers and replicas follow by offset."
+
+quick:
+  - id: q1
+    type: single
+    q: "A service calls write() on a log file and acknowledges the commit. The server loses power one second later. What happens to the commit?"
+    options:
+      - text: "It is probably lost: the data was only in the page cache"
+        correct: true
+        why: "Dirty pages are written back after about 30 seconds or under memory pressure. Without fsync, a power failure loses them."
+      - text: "It is safe, because write() returned successfully"
+        why: "write() only copies into kernel memory; success means the kernel accepted the bytes, not that the disk has them."
+      - text: "It is safe if the file was opened for appending"
+        why: "Append mode changes where bytes go, not when they reach the disk."
+      - text: "The kernel replays it from its own journal"
+        why: "A file system journal protects the file system's structure, not your unsynced data."
+  - id: q2
+    type: number
+    q: "A hard disk spins at 7,200 RPM. How many milliseconds is half a rotation, the average wait for the right sector to come round?"
+    answer: 4.17
+    tolerance: { rel: 0.03 }
+    unit: "ms"
+    why: |
+      7,200 rotations a minute is 120 a second, so one rotation takes 8.33 ms and half of one 4.17 ms. Add an average seek of about 7.7 ms and a random read costs about 12 ms, which is why hard disks manage only about 80 random reads a second.
+  - id: q3
+    type: multi
+    q: "Which settings or techniques keep commits durable while avoiding one flush per commit?"
+    options:
+      - text: "Group commit: one WAL flush for many concurrent commits"
+        correct: true
+        why: "Every commit is still flushed before it is acknowledged; the flush is shared."
+      - text: "Replicating each commit to another machine before acknowledging"
+        correct: true
+        why: "Kafka's acks=all relies on this: copies on other brokers survive the loss of one machine without forcing the disk each time."
+      - text: "synchronous_commit = off"
+        why: "Faster, but it acknowledges before the flush and can lose the last ~600 ms of commits."
+      - text: "fsync = off"
+        why: "It removes durability altogether and can corrupt the database after a crash."
+
+references:
+  - { title: "fsync(2): synchronize a file's in-core state with storage device", url: "https://man7.org/linux/man-pages/man2/fsync.2.html", publisher: "Linux man-pages project" }
+  - { title: "PostgreSQL 19 documentation: Write-Ahead Logging (WAL)", url: "https://www.postgresql.org/docs/19/wal-intro.html", publisher: "PostgreSQL Global Development Group" }
+  - { title: "Java SE 25: HotSpot Virtual Machine Garbage Collection Tuning Guide", url: "https://docs.oracle.com/en/java/javase/25/gctuning/", publisher: "Oracle" }

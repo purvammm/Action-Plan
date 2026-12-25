@@ -178,16 +178,87 @@ try {
 
   // ------------------------------------------------------------------ another tab changes the key
   {
+    // The race from BRIEF B6: tab A changes route (its debounced save is due 300 ms later) and tab B writes within
+    // those 300 ms. Both tabs start in sync (A has nothing pending when B opens). Whichever write lands first is kept
+    // (B's, unless the machine is so slow that A's save lands first); the other tab must show the banner and must not
+    // write over it, however late the storage event arrives.
+    const races = [];
+    const stored = (p) => p.evaluate(() => { const o = JSON.parse(localStorage.getItem(SD.store.key)); return { note: (o.notes || {})['m01-l1'] || null, x: (o.notes || {}).x || null, route: (o.last || {}).route }; });
+    for (const delay of [0, 100, 200]) {
+      const ctx = await browser.newContext({ viewport: DESKTOP });
+      const a = await openPage(ctx);
+      await onboard(a);
+      await go(a, '#/today');
+      await a.evaluate(() => SD.store.flush());
+      const b = await openPage(ctx, '#/today');
+      await b.waitForTimeout(450); // B's own route save (the same bytes) has landed
+      const synced = (await a.evaluate(() => !SD.store.conflict)) && (await b.evaluate(() => !SD.store.conflict));
+      await a.evaluate(() => { location.hash = '#/plan'; });
+      if (delay) await b.waitForTimeout(delay);
+      const bSaved = await b.evaluate(() => { SD.store.update((d) => { d.notes['m01-l1'] = 'Written in tab B'; }); return SD.store.save(); });
+      const [first, second] = bSaved ? [b, a] : [a, b];
+      await second.waitForSelector('[data-testid="banner-other-tab"]', { timeout: 3000 }).catch(() => {});
+      await second.waitForTimeout(450); // A's debounced save was due by now
+      const banner = await second.isVisible('[data-testid="banner-other-tab"]');
+      const firstBanner = await first.isVisible('[data-testid="banner-other-tab"]');
+      const s1 = await stored(second);
+      const kept = bSaved ? s1.note === 'Written in tab B' : s1.route === '#/plan' && !s1.note;
+      const paused = await second.evaluate(() => { SD.store.update((d) => { d.notes.x = 'second tab'; }); return SD.store.save(); });
+      const s2 = await stored(second);
+      const still = JSON.stringify(s2) === JSON.stringify(s1) && !s2.x;
+      races.push({ delay, synced, first: bSaved ? 'B' : 'A', banner, firstBanner, kept, paused, still });
+      if (delay === 200 && !banner) check('"Reload" in the banner writes nothing and shows the other tab’s change', false, 'no banner');
+      else if (delay === 200) {
+        // Reload in the banner: nothing is written on the way out, and the page shows the change that was kept.
+        await Promise.all([second.waitForEvent('load'), second.click('[data-testid="banner-other-tab"] [data-banner-action="0"]')]);
+        await second.waitForSelector('html[data-ready="1"]');
+        await second.waitForTimeout(300);
+        const after = await second.evaluate(() => ({ note: SD.store.data.notes['m01-l1'] || null, x: SD.store.data.notes.x || null, banner: !!document.querySelector('[data-testid="banner-other-tab"]') }));
+        check('"Reload" in the banner writes nothing and shows the other tab’s change', after.note === s1.note && !after.x && !after.banner, JSON.stringify(after));
+      }
+      await ctx.close();
+    }
+    const show = (k) => races.map((r) => `${r.delay} ms: ${r[k]}`).join(', ');
+    check('a storage event from another tab shows the reload banner', races.every((r) => r.synced && r.banner && !r.firstBanner), JSON.stringify(races));
+    check('this tab does not overwrite silently while the banner is open', races.every((r) => r.kept && r.paused === false && r.still), `kept ${show('kept')}; paused ${show('paused')}; first ${show('first')}`);
+
+    // Without any storage event (another document's write is simulated in this one, which gets no event): the store
+    // reads the key before every write and refuses to write over a change it did not make.
     const ctx = await browser.newContext({ viewport: DESKTOP });
-    const a = await openPage(ctx);
-    await onboard(a);
-    await go(a, '#/today');
-    const b = await openPage(ctx, '#/today');
-    await b.evaluate(() => { SD.store.update((d) => { d.notes['m01-l1'] = 'Written in tab B'; }); SD.store.save(); });
-    await a.waitForSelector('[data-testid="banner-other-tab"]', { timeout: 3000 }).catch(() => {});
-    check('a storage event from another tab shows the reload banner', await a.isVisible('[data-testid="banner-other-tab"]'));
-    const paused = await a.evaluate(() => { SD.store.update((d) => { d.notes.x = 'tab A'; }); return SD.store.save(); });
-    check('this tab does not overwrite silently while the banner is open', paused === false);
+    const p0 = await openPage(ctx);
+    await onboard(p0);
+    await p0.close();
+    const outside = (page, k) => page.evaluate((key) => { const o = JSON.parse(localStorage.getItem(SD.store.key)); o.notes[key] = 'Written elsewhere'; localStorage.setItem(SD.store.key, JSON.stringify(o)); }, k);
+    const storedNotes = (page) => page.evaluate(() => JSON.parse(localStorage.getItem(SD.store.key)).notes || {});
+    const modes = {};
+    for (const mode of ['debounced save', 'visibilitychange', 'pagehide']) {
+      const k = `elsewhere-${mode}`;
+      const p = await openPage(ctx, '#/today');
+      await outside(p, k);
+      await p.evaluate(() => { SD.store.update((d) => { d.notes.mine = 'Written here'; }); });
+      if (mode === 'debounced save') await p.waitForTimeout(500);
+      else if (mode === 'visibilitychange') await p.evaluate(() => { Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'hidden' }); document.dispatchEvent(new Event('visibilitychange')); });
+      else await p.evaluate(() => window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: false })));
+      const n = await storedNotes(p);
+      modes[mode] = { kept: n[k] === 'Written elsewhere' && !n.mine, conflict: await p.evaluate(() => SD.store.conflict), banner: await p.isVisible('[data-testid="banner-other-tab"]') };
+      if (mode !== 'pagehide') { await p.close(); continue; }
+      if (!modes[mode].banner) { check('"Keep this tab’s version" asks for a confirmation, then writes this tab’s data and saving resumes', false, 'no banner to choose from'); await p.close(); continue; }
+      // "Keep this tab's version" asks first; Cancel writes nothing, OK writes this tab's data.
+      await p.click('[data-testid="banner-other-tab"] [data-banner-action="1"]');
+      await p.waitForSelector('[data-testid="confirm-ok"]');
+      const asked = (await p.textContent('dialog[open]')).includes('replaced');
+      await p.keyboard.press('Escape');
+      await p.waitForTimeout(150);
+      const cancelled = await storedNotes(p);
+      await p.click('[data-testid="banner-other-tab"] [data-banner-action="1"]');
+      await p.click('[data-testid="confirm-ok"]');
+      await p.waitForTimeout(200);
+      const mine = await storedNotes(p);
+      const after = await p.evaluate(() => ({ conflict: SD.store.conflict, banner: !!document.querySelector('[data-testid="banner-other-tab"]'), saved: (() => { SD.store.update((d) => { d.notes.later = 'and later'; }); return SD.store.save(); })() }));
+      check('"Keep this tab’s version" asks for a confirmation, then writes this tab’s data and saving resumes', asked && cancelled[k] === 'Written elsewhere' && !cancelled.mine && mine.mine === 'Written here' && !mine[k] && !after.conflict && !after.banner && after.saved, JSON.stringify({ asked, cancelled: Object.keys(cancelled), mine: Object.keys(mine), after }));
+      await p.close();
+    }
+    check('without a storage event, the store still refuses to write over another tab’s change (debounced save, visibilitychange, pagehide) and opens the banner', Object.values(modes).every((m) => m.kept && m.conflict && m.banner), JSON.stringify(modes));
     await ctx.close();
   }
 

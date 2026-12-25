@@ -117,6 +117,18 @@ try {
     await mountBoth(page, 'lb-sim', { bogus: 1, servers: 20 });
     const note2 = await page.evaluate(() => document.querySelector('#wl [data-testid="widget-devnote"]') ? document.querySelector('#wl [data-testid="widget-devnote"]').textContent : '');
     check('lb-sim validates its embed keys (unknown key, value above the maximum)', /bogus/.test(note2) && /servers/.test(note2), note2.slice(0, 120));
+    // The preset= ids documented in docs/MODELS.md §11: each one selects its scenario chip, with no dev-build warning.
+    const DOC = { latency: ['cold', 'warm', 'fra', 'edge'], 'lb-sim': ['uneven', 'kill', 'slow', 'hash'], 'cache-sim': ['zipf', 'hot', 'scan', 'stampede'] };
+    const bad = [];
+    for (const [name, ids] of Object.entries(DOC)) {
+      for (const id of ids) {
+        await mountBoth(page, name, { preset: id });
+        const r = await page.evaluate((p) => ({ chips: Array.from(document.querySelectorAll('#wl [data-preset]')).map((c) => c.dataset.preset), on: (document.querySelector(`#wl [data-preset="${p}"]`) || { getAttribute: () => null }).getAttribute('aria-pressed'), note: !!document.querySelector('#wl [data-testid="widget-devnote"]') }), id);
+        if (r.on !== 'true' || r.note) bad.push(`${name} ${id}: ${JSON.stringify(r)}`);
+        if (id === ids[0] && JSON.stringify(r.chips) !== JSON.stringify(ids)) bad.push(`${name}: chips ${r.chips.join(',')} vs documented ${ids.join(',')}`);
+      }
+    }
+    check('the preset= ids documented in MODELS.md §11 are exactly the scenarios of latency, lb-sim and cache-sim', bad.length === 0, bad.slice(0, 4).join(' | '));
     await page.ctxRef.close();
   }
 

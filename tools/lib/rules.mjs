@@ -1131,6 +1131,7 @@ export function checkBanks(ctx) {
     if (s.checked != null && !DATE_RE.test(String(s.checked))) E('checked', `"${s.checked}" must be a date like 2026-12-23`);
   });
   // Presets
+  const factIds = new Set(fs1.map(({ data: f }) => (isObj(f) && f.id ? String(f.id) : null)).filter(Boolean));
   items('presets').forEach(({ data: p, file }, i) => {
     const id = isObj(p) && p.id ? p.id : `presets[${i}]`;
     const E = (field, msg) => ctx.error(file, id, field, msg, 'estimates');
@@ -1139,6 +1140,14 @@ export function checkBanks(ctx) {
     if (!str(p.title)) E('title', 'missing');
     if (p.inputs != null && !isObj(p.inputs)) E('inputs', 'must be a mapping of estimator inputs (MODELS.md §2)');
     if (p.checked != null && !DATE_RE.test(String(p.checked))) E('checked', `"${p.checked}" must be a date like 2026-12-23`);
+    // source is shown to learners; the facts behind a preset go in fact: (one id or a list), which is never shown.
+    const internal = str(p.source) ? /\b[\w./-]+\.ya?ml\b|src\/content\/\S*/i.exec(p.source) : null;
+    if (internal) E('source', `names an internal file ("${internal[0]}"); learners see this text: keep the public source and put the fact ids in fact: [ids]`);
+    if (p.fact != null) {
+      const ids = Array.isArray(p.fact) ? p.fact : [p.fact];
+      if (!ids.length || ids.some((f) => !str(f))) E('fact', 'must be a fact id or a list of fact ids (src/content/facts*.yaml)');
+      else for (const f of ids) if (fs1.length && !factIds.has(String(f))) E('fact', `"${f}" is not a fact id in src/content/facts*.yaml`);
+    }
     if (p.ask != null) {
       if (!Array.isArray(p.ask) || p.ask.some((a) => !str(a))) E('ask', 'must be a list of estimator output names');
       else p.ask.forEach((a, j) => (ctx.estimateAsks = ctx.estimateAsks || []).push({ file, id, field: `ask[${j}]`, ask: a, inputs: p.inputs }));

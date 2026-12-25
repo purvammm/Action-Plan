@@ -58,7 +58,7 @@ Formulas (simplified on purpose, as in an interview):
 
 The learner commits an estimate first; the widget then shows the factor-of-two band (`value / 2 … value × 2`), whether the commitment falls inside it, every formula with its numbers, and the input that moved the result most.
 
-Presets live in `src/content/presets.yaml` (and in `presets:` of any page file): `{ id, title, source?, url?, checked?, inputs }`. Indian-scale presets cite dated public sources from `facts.yaml` (UPI volume, rail booking capacity, streaming peak).
+Presets live in `src/content/presets.yaml` (and in `presets:` of any page file): `{ id, title, source?, url?, checked?, fact?, inputs }`. `source` names the public source only (it is shown to learners); `fact` holds the id of the dated figure in `facts-*.yaml` (UPI volume, rail booking capacity, streaming peak), which the validator checks.
 
 
 Details (as built):
@@ -71,7 +71,7 @@ Details (as built):
 - Every `formulas` entry is `{ name, label, formula, value, unit, display }`; `name` is the output (or `costBreakdown.servers` and so on), `formula` shows the arithmetic with the real numbers, for example `3,333,333 writes a day ÷ 86,400 s = 38.58 writes/s`.
 - Default prices: `COURSE.presets["prices-2026-12"].inputs.prices` when `SD.C.presets` exists (the page, and the validator's Node context), otherwise the built-in copy `SDEstimator.builtinPrices`, which `tests/unit/estimator.test.mjs` keeps equal to `src/content/presets.yaml`. A partial `prices` input overrides only the keys it gives.
 - Bad inputs throw an `Error` whose message names the input (`estimator input "peakFactor" must be at least 1 (got 0.5)`); numeric strings are accepted.
-- Presets in `src/content/presets.yaml` (December 2026): `prices-2026-12`; products `sangamlink`, `sangampaste`, `chat-messages`, `photo-uploads`, `ride-locations`, `food-orders`, `ad-clicks`, `notifications`; calibration `upi-2026-11`, `tatkal-10am`, `live-final-stream` (with `source` naming the facts entry and `checked`); and the M1 lab sprint `sprint-01` … `sprint-10`, each with `prompt` (one paragraph of plain text) and `ask` (the outputs the learner estimates). Presets may carry a `note` (plain text) with the assumptions.
+- Presets in `src/content/presets.yaml` (December 2026): `prices-2026-12`; products `sangamlink`, `sangampaste`, `chat-messages`, `photo-uploads`, `ride-locations`, `food-orders`, `ad-clicks`, `notifications`; calibration `upi-2026-11`, `tatkal-10am`, `live-final-stream` (with the public `source`, `url`, `checked` and the `fact` id); and the M1 lab sprint `sprint-01` … `sprint-10`, each with `prompt` (one paragraph of plain text) and `ask` (the outputs the learner estimates). Presets may carry a `note` (plain text) with the assumptions.
 
 ## 3. Latency waterfall (`SDModels.latency`) — "Simulated"
 
@@ -217,6 +217,43 @@ r.driver.text;      // "doubling writesPerMonth (100,000,000 → 200,000,000) mu
 ### Widget embed keys
 
 These are the `params` of each model (`{{widget:cache-sim stream=zipf skew=1.1 policy=lru}}`). Lists are comma-separated (`speeds="1,1,0.5"`, `kill="C@5000"`), booleans are `true`/`false`. The `estimator` widget takes `preset=<id>` plus any estimator input; the `canvas` and `mock` widgets have no model.
+
+#### Scenario presets (`preset=<id>`)
+
+Every simulator also takes `preset=<id>`: one of the scenarios offered as chips above the widget. The preset's settings go under the embed keys and keys given explicitly win, so `{{widget:quorum preset=fast readRepair=true}}` starts the "fast" scenario with read repair on. An unknown id is ignored (development builds list it in a note above the widget). The `estimator` takes the ids of `COURSE.presets` instead (`src/content/presets.yaml` and the pages' `presets:`).
+
+| Widget | `preset=` | Scenario (chip label) | Settings it applies |
+|---|---|---|---|
+| `latency` | `cold` | First request, same city | `http=2 reuse=false zeroRtt=false dnsCached=false region=same-city edge=false requests=1` |
+| | `warm` | Warm connection | as `cold` with `reuse=true dnsCached=true` |
+| | `fra` | Frankfurt, no CDN | as `cold` with `region=mumbai-frankfurt` |
+| | `edge` | Frankfurt via a CDN edge | `http=3 region=mumbai-frankfurt edge=true` (no reuse, no 0-RTT, DNS not cached, one request) |
+| `lb-sim` | `uneven` | Uneven servers, round robin | `algorithm=round-robin speeds=1,1,0.75,0.5 rate=120`, no faults |
+| | `kill` | Kill a server, least connections | `algorithm=least-connections speeds=1,1,1,1 rate=120 kill=C@5000 revive=C@14000` |
+| | `slow` | A slow server, power of two choices | `algorithm=p2c speeds=1,1,1,1 slow=B*5@6000 rate=140` |
+| | `hash` | Hot keys on a hash ring | `algorithm=consistent-hash speeds=1,1,1,1 rate=150 skew=1.2` |
+| `cache-sim` | `zipf` | Zipf 1.1, LRU | `stream=zipf skew=1.1 policy=lru` |
+| | `hot` | One hot key | `stream=hot hotShare=0.3 ttlMs=2000 policy=lru` |
+| | `scan` | Scan pollution | `stream=scan skew=1 policy=lru` (the scan at request 3,000 touches 2,000 keys) |
+| | `stampede` | Stampede after a flush | `stream=zipf skew=1.1 policy=lru rate=2000 requests=20000 flushAt=5000` |
+| `ring` | `add-node` | A fifth node joins | `nodes=A,B,C,D vnodes=8 add=E` |
+| | `one-point` | One point per node | `nodes=A,B,C,D vnodes=1 add=E` |
+| | `many-points` | 100 points per node | `nodes=A,B,C,D vnodes=100 add=E` |
+| | `node-fails` | Node C fails | `nodes=A,B,C,D vnodes=8 remove=C` |
+| `quorum` | `overlap` | R + W > N | `n=3 r=2 w=2` |
+| | `fast` | R = 1, W = 1 and a missed write | `n=3 r=1 w=1 crash=C@95-180 ops="w:A@0, r:C@20, w:A@100, r:B@140, r:C@250, r:C@350"` |
+| | `skew` | Clock skew loses an update | `n=3 r=2 w=2 skew=0,0,-80 ops="w:A@0, w:C@40, r:B@200, r:A@300"` |
+| | `sloppy` | Partition and hinted handoff | `n=3 r=2 w=2 sloppy=true spares=1 partition=B+C@0-400 ops="w:A@20, r:B@120, r:A@200, r:C@600"` |
+| `shards` | `celebrity` | A celebrity on hash shards | `scheme=hash pattern=celebrity shards=8` |
+| | `train` | Tatkal train on range shards | `scheme=range pattern=flash-train shards=8` |
+| | `orders` | Time-ordered order ids | `scheme=range pattern=time-ordered shards=8` |
+| | `uniform` | Uniform users (baseline) | `scheme=range pattern=uniform shards=8` |
+| `rate-limiter` | `edge` | Bursts at window edges | `trace=edge count=120 burstSize=16 burstGapMs=10` |
+| | `steady` | 15 a second against 10 | `trace=steady count=150 rate=15` |
+| | `bursty` | Bursts after quiet spells | `trace=bursty count=128 burstSize=16 burstGapMs=10 quietMs=1500` |
+| | `keys` | Memory for 50 keys | `trace=steady count=2000 rate=200 keys=50` |
+
+Every `lb-sim` preset sets `servers=4 serviceMs=20` (skew 0.8 unless its row says otherwise) and clears the kills, slow-downs and restarts it does not schedule; every `cache-sim` preset starts from `keys=10000 capacity=100 requests=10000 rate=1000 dbMs=50 ttlMs=0 jitter=0 coalesce=false doorkeeper=false` and changes what its row shows; every `rate-limiter` preset also sets the policy `limit=10 windowMs=1000 capacity=10 refill=10`. The `ring`, `quorum`, `shards` and `rate-limiter` widgets open on their first scenario when the embed gives no keys; when it gives keys, they add a first chip ("This lesson's …") with the preset's settings (if any) under those keys. The `latency`, `lb-sim` and `cache-sim` widgets apply the preset's settings, then the keys, over the model defaults, and mark the chip whose settings match.
 
 #### `latency` (`SDModels.latency`)
 

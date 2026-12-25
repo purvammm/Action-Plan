@@ -97,23 +97,10 @@
   }
 
   // ------------------------------------------------------------------ placement check
-  const AUTO = new Set(['single', 'multi', 'order', 'match', 'text', 'number', 'estimate']);
-  /** 8 auto-checked questions: from the module quiz and the lessons' quick questions, seeded per module and day. */
-  function placementQuestions(m) {
-    const rand = U.rng(`place-${m.id}-${U.todayISO()}`);
-    const fromQuiz = U.shuffle((m.quiz || []).filter((q) => AUTO.has(q.type)), rand).map((q) => Object.assign({}, q, { _ref: `${m.id}-quiz/${q.id}` }));
-    const fromLessons = [];
-    for (const id of m.lessons || []) {
-      const l = L.lesson(id);
-      for (const q of (l && l.quick) || []) if (AUTO.has(q.type)) fromLessons.push(Object.assign({}, q, { id: `${id}-${q.id}`, _ref: `${id}-quick/${q.id}` }));
-    }
-    const lessonsPick = U.shuffle(fromLessons, rand).slice(0, Math.min(3, fromLessons.length));
-    const out = fromQuiz.slice(0, 8 - lessonsPick.length).concat(lessonsPick);
-    if (out.length < 8) out.push(...U.shuffle(fromLessons.filter((q) => !lessonsPick.includes(q)), rand).slice(0, 8 - out.length));
-    return U.shuffle(out, rand).slice(0, 8);
-  }
+  // The questions and the stored result are shared with the welcome page (SD.plan.placementQuestions and
+  // SD.plan.recordPlacement): 8 auto-checked questions, a pass at 80% marks the module's lessons as tested out.
   function runPlacement(m, onClose) {
-    const qs = placementQuestions(m);
+    const qs = SD.plan.placementQuestions(m);
     if (qs.length < 3) { SD.ui.toast('This module does not have enough questions for a placement check yet.', 'warn'); return; }
     const box = document.createElement('div');
     box.className = 'place-box';
@@ -125,12 +112,7 @@
         quiz = L.mountQuiz(box.querySelector('.place-quiz'), qs, {
           id: `place-${m.id}`, mode: 'quiz',
           onDone(r) {
-            const passed = r.total > 0 && r.score / r.total >= 0.8;
-            const at = L.nowISO();
-            SD.store.update((d) => {
-              d.placement[m.id] = { at, score: r.score, total: r.total, passed };
-              if (passed) for (const id of m.lessons || []) { const x = d.lessons[id] || (d.lessons[id] = {}); x.testedOut = U.todayISO(); }
-            }, { placement: m.id });
+            const passed = SD.plan.recordPlacement(m.id, r).passed;
             const note = document.createElement('div');
             note.className = `callout ${passed ? 'callout-tip' : 'callout-note'}`;
             note.dataset.testid = 'placement-result';

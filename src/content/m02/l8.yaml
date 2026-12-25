@@ -1,0 +1,367 @@
+id: m02-l8
+num: "2.8"
+kind: concept
+title: "I/O models and event loops"
+minutes: 60
+label: Core
+prereqs: [m02-l2, m02-l7]
+topics: [io, os, concurrency, networking]
+notesPrompt: "For a server you know, write how it waits for sockets (thread per connection, event loop or virtual threads), what happens when a client stops reading, and which limit it would hit first at 10 times the connections."
+
+simple: |
+  A server spends most of its life waiting for the network. With blocking I/O, a thread waits on one socket at a time, so 10,000 connections need 10,000 threads. With non-blocking I/O, one thread asks the kernel "which of my sockets have data?" and works only on those: an event loop, which is how Nginx and Netty hold huge numbers of connections with a few threads. Java's virtual threads now give the same scale with ordinary blocking code, and when a client reads too slowly, the kernel's socket buffers fill up and push back.
+
+analogy:
+  text: |
+    In a busy Irani café in Mumbai, blocking I/O is one waiter per table, standing there until the customer decides. `select` and `poll` are one waiter walking past every table asking "ready to order?"; `epoll` is customers raising a hand, so the waiter goes only where a hand is up; `io_uring` is handing the kitchen a tray of orders at once and collecting a tray of finished dishes. Virtual threads are a café that gives every table its own waiter, but lets waiters fade away while customers think.
+  limit: |
+    A waiter cooking a dish himself makes every table wait, which is exactly why an event loop must never run slow or blocking work, and the analogy hides how cheap a raised hand is: one system call can report a thousand ready sockets.
+
+how: |
+  ### What a server waits for
+
+  Most of a request's life is waiting: for the client's bytes to arrive over a slow mobile network, for a database, for a bank. When a thread calls `read()` on a socket with no data, the kernel puts it to sleep until bytes arrive. That is **blocking I/O**, and it is the simplest code to write: read, process, write, in order. Its cost is a thread for every connection that is waiting, which lesson 2.7 put at a megabyte of reserved stack, about 100 µs to start and microseconds per switch.
+
+  **Non-blocking I/O** changes the system calls. A socket opened with `O_NONBLOCK` (in Java, `SocketChannel.configureBlocking(false)`) never sleeps: `read()` returns the bytes that are there or nothing (`EAGAIN` in C, 0 in Java), and `write()` copies what fits into the kernel's send buffer and returns how much that was, possibly 0. A thread can now juggle thousands of sockets, but only if something tells it which ones are ready; looping over all of them would burn CPU.
+
+  ### Readiness: select, poll, epoll and kqueue
+
+  The kernel offers **readiness notification**: you register interest in sockets and ask which are ready.
+
+  | API | How it works | Cost per call | Limits and notes |
+  |---|---|---|---|
+  | `select` (4.2BSD) | pass bitmaps of descriptors each call; the kernel scans them all | grows with every watched socket | only descriptor numbers below `FD_SETSIZE` (1024) on Linux, "an unreasonably low limit" that "will not change" (man page) |
+  | `poll` | pass an array of descriptors each call | grows with every watched socket | no 1024 limit, still a full scan and copy each call |
+  | `epoll` (Linux 2.5.44) | register each socket once (`epoll_ctl`); `epoll_wait` returns only ready ones | grows with ready sockets only | about 160 bytes of kernel memory per watched socket on 64-bit; level-triggered by default, edge-triggered with `EPOLLET` |
+  | `kqueue` (FreeBSD, macOS) | one `kevent` call both registers changes and returns events | grows with ready events | also watches timers, signals, files and processes |
+
+  {{diagram:m02-l8-epoll}}
+
+  Java's `Selector` is a thin layer over these: epoll on Linux, kqueue on macOS and wepoll (an epoll-style layer over Windows' socket driver) on Windows, as the JDK's source shows. The difference epoll makes is batching. In the worked example one event loop handled 5,000 connections, and each `select()` call returned about 930 ready sockets: one system call for hundreds of pieces of work, instead of hundreds of sleeping threads each woken separately.
+
+  **Level-triggered** notification (the default) reports a socket for as long as it has unread data, so a handler may read part of it and come back later. **Edge-triggered** (`EPOLLET`) reports only when new data arrives, so the handler must read until `EAGAIN` or it will never hear about the rest. When several processes watch one listening socket, every one wakes for each new connection (the thundering herd); `EPOLLEXCLUSIVE` (Linux 4.5) and `SO_REUSEPORT` wake only one.
+
+  ### io_uring: completion instead of readiness
+
+  `io_uring` (Linux 5.1, 2019) works the other way round. The application and the kernel share two ring buffers: the application writes requests ("read this socket into this buffer", "accept", "send", "fsync this file") into the **submission queue**, one `io_uring_enter` call submits the whole batch (or none, with a kernel polling thread), and results appear in the **completion queue**. The kernel does the read itself, so there is no second system call to fetch the data, and it works for regular files, which epoll cannot watch because a file is always "ready".
+
+  {{diagram:m02-l8-uring}}
+
+  As of December 2026, Netty ships io_uring as a supported transport (graduated from incubator in Netty 4.2.0, April 2025), while the JDK's own NIO and virtual threads use epoll on Linux. Its weak point is security: in June 2023 Google reported that 60% of the Linux kernel exploits submitted to its kCTF bug bounty used io_uring, and limited it across its products (disabled in ChromeOS, unreachable to Android apps); Docker's default seccomp profile blocks the io_uring system calls since late 2023 (moby pull request 46762). In containers it is often simply unavailable, so treat it as an optimisation with an epoll fallback.
+
+  ### The reactor pattern: Netty and Nginx
+
+  An event loop built on readiness is the **reactor pattern**: one thread waits for events on many sockets and dispatches each ready socket to a handler, which must return quickly. One loop runs on one core, so servers run one loop per core and spread connections across them:
+
+  - **Netty**: a boss loop accepts connections and hands each one to a worker loop, which owns it for life, so no locks are needed for that connection's state. Each connection has a pipeline of handlers (decode, business logic, encode). Since Netty 4.2 a loop group is a `MultiThreadIoEventLoopGroup` with a pluggable I/O handler (NIO, epoll or io_uring), and its default size is twice the number of cores.
+  - **Nginx**: a master process and one single-threaded worker process per core (`worker_processes auto`). Each worker runs an epoll or kqueue loop for up to `worker_connections` connections (default 512, counting connections to upstream servers too). `accept_mutex` is off by default since 1.11.3, because `EPOLLEXCLUSIVE` and `reuseport` already wake one worker per new connection. With `aio threads`, blocking file reads go to thread pools so they do not stall the loop.
+
+  {{diagram:m02-l8-reactor}}
+
+  The rule that makes or breaks an event loop: **never block it**. A 5 ms database call or a large JSON parse inside a handler stalls every other connection on that loop for 5 ms. Blocking and CPU-heavy work goes to a separate executor, and the result comes back to the loop as an event. The worked example shows the other limit: one loop serving 5,000 connections at 100,000 echoes a second fell behind (p50 about 54 ms) because one core could not keep up, while one loop per core answered with a p50 of about 0.1 ms.
+
+  ### The C10K problem and its modern form
+
+  In 1999 Dan Kegel's page "The C10K problem" asked how one server could handle 10,000 clients at once. Thread per connection did not scale, and the answer was non-blocking I/O with readiness notification and event loops, the designs above. Today 10,000 connections is small. The modern forms of the question are:
+
+  - **Millions of mostly idle connections** (push gateways, chat, devices). Memory per connection decides: lesson 2.5 measured about 32 KB of heap per idle stream on the JDK's HttpServer against about 4 KB in the kernel.
+  - **Tens of thousands of slow calls inside one service**: requests waiting on banks, LLM APIs or other regions. This is where virtual threads fit.
+  - **Limits outside your code**: file descriptors (`ulimit -n`, Nginx's `worker_rlimit_nofile`), the listen backlog (`somaxconn`), and ephemeral ports when a proxy opens connections to one backend (28,232 with Linux's default range 32768 to 60999, per source IP and destination).
+  - **Per-core throughput at millions of packets a second**, where designs move to one shard per core or bypass the kernel's network stack entirely (DPDK). Know the term; it is rarely the answer in an interview.
+
+  ### Back-pressure at the socket
+
+  Every TCP connection has a send buffer on the sender and a receive buffer on the receiver, and Linux grows them as needed (on the build machine `tcp_wmem` and `tcp_rmem` allow up to 4 MB and 6 MB). When a phone stops reading, because the app went to the background or the phone entered a lift, its receive buffer fills, TCP advertises a zero window, the server's send buffer fills, and then a blocking `write()` blocks its thread while a non-blocking one returns 0. In the worked example the kernel held about 2.5 MB for one phone that stopped reading before `write()` accepted nothing more.
+
+  {{diagram:m02-l8-backpressure}}
+
+  That is back-pressure: the slow reader slows the writer. The application must then choose, per connection:
+
+  1. **Stop producing** for that connection and propagate the pressure upstream. Netty marks a channel unwritable when its outbound buffer passes the high water mark (64 KB by default) and writable again below the low mark (32 KB); a proxy stops reading from the fast side (`autoRead` off) until the slow side drains.
+  2. **Buffer, with a cap.** Never unbounded: 100,000 slow phones × 2.5 MB is 250 GB.
+  3. **Drop or conflate.** For a score, only the latest matters, so the queue keeps the newest updates and drops stale ones, as the example does with a cap of 50.
+  4. **Disconnect** a consumer that stays slow past a time limit, and let it reconnect and resume (lesson 2.5).
+
+  ### Where virtual threads fit against event loops
+
+  When a virtual thread blocks on a socket, the JDK runs the event loop for you: it registers the socket with its internal poller (epoll on Linux, kqueue on macOS), unmounts the thread and mounts it again when the socket is ready. In the worked example, thread-per-connection on virtual threads held 5,000 connections on about 8 carrier threads with a p50 of about 0.1 ms, close to one loop per core, with plain blocking code.
+
+  | | Platform thread per connection | Event loop (Netty, Nginx) | Virtual thread per connection |
+  |---|---|---|---|
+  | Code | blocking, simple | callbacks or reactive, must never block | blocking, simple |
+  | Cost per connection | an OS thread with a reserved stack | a channel object and its buffers | a heap stack of about a kilobyte when parked, plus buffers |
+  | Failure mode | thread limits and switching | one blocking call stalls a whole loop | pinning; dependencies flooded by unlimited concurrency |
+  | Best for | small, fixed concurrency | proxies and gateways with very many mostly idle connections, fine control of buffers | request-and-response services calling slow dependencies |
+
+  Choose virtual threads for business services: JDBC, HTTP clients and readable stack traces all keep working. Choose an event-loop framework for gateways and proxies that hold hundreds of thousands of mostly idle connections, where the smallest per-connection footprint and exact control of buffers and back-pressure matter. Many systems combine them: Netty loops for the sockets, virtual threads for the per-request logic.
+
+diagrams:
+  - id: m02-l8-epoll
+    kind: seq
+    title: One event loop with epoll
+    alt: >-
+      The event loop registers each socket with epoll once. In its loop it calls epoll_wait, which returns only the
+      ready sockets, for example 3 of 5,000. For each ready socket it reads until the kernel says there is nothing
+      more (EAGAIN), writes the reply, and goes back to epoll_wait. A handler that blocked here would stall every
+      other socket on the loop.
+    actors:
+      - { id: loop, label: "Event loop thread", type: service }
+      - { id: kernel, label: "Kernel (epoll)", type: box }
+    steps:
+      - { from: loop, to: kernel, label: "epoll_ctl(ADD, fd) once per socket: 5,000 sockets" }
+      - frame: loop
+        label: "forever"
+        steps:
+          - { from: loop, to: kernel, label: "epoll_wait(timeout)" }
+          - { from: kernel, to: loop, kind: return, label: "ready: fd 7, 9, 12 (3 of 5,000)" }
+          - { from: loop, to: kernel, label: "read(fd 7)" }
+          - { from: kernel, to: loop, kind: return, label: "64 bytes" }
+          - { from: loop, to: kernel, label: "read(fd 7)" }
+          - { from: kernel, to: loop, kind: return, label: "EAGAIN: nothing more" }
+          - { from: loop, to: kernel, label: "write(fd 7, reply)" }
+          - { note: "same for fd 9 and 12; never block here", over: [loop], tone: warn }
+  - id: m02-l8-uring
+    kind: arch
+    title: io_uring's two rings
+    alt: >-
+      The application writes requests such as read, send, accept and fsync into a submission queue shared with the
+      kernel and submits the batch with one system call. The kernel performs the operations and puts results in a
+      completion queue, which the application reads without another system call.
+    nodes:
+      - { id: app, type: service, label: "Your event loop", at: [0, 0] }
+      - { id: sq, type: queue, label: "Submission queue", sub: "read, send, accept, fsync", at: [1, 0] }
+      - { id: kernel, type: box, label: "Kernel", sub: "does the I/O itself", at: [2, 0] }
+      - { id: cq, type: queue, label: "Completion queue", sub: "results", at: [1, 1] }
+    edges:
+      - { from: app, to: sq, label: "write requests" }
+      - { from: sq, to: kernel, label: "one io_uring_enter per batch", tone: accent }
+      - { from: kernel, to: cq, label: "results" }
+      - { from: cq, to: app, label: "no system call to read" }
+  - id: m02-l8-reactor
+    kind: arch
+    title: The reactor pattern, one loop per core
+    alt: >-
+      Phones connect to an acceptor thread, which hands each new connection to one of eight event loops, one per
+      core. Each loop waits on its own epoll instance for the sockets it owns and runs their handlers. Work that
+      blocks or takes long, such as a database query, goes to a separate worker pool and comes back to the loop as
+      an event.
+    caption: "Netty's boss and worker loops, or Nginx's worker processes: a connection stays on one loop for life, so its state needs no locks."
+    nodes:
+      - { id: phones, type: client, label: "5,000 connections", at: [0, 1] }
+      - { id: acceptor, type: service, label: "Acceptor", sub: "1 thread", at: [1, 1] }
+      - { id: loops, type: service, label: "Event loops", sub: "one per core, own epoll", badge: "×8", tone: accent, at: [2, 1] }
+      - { id: workers, type: worker, label: "Worker pool", sub: "blocking or slow work", at: [3, 0] }
+      - { id: db, type: db, label: "PostgreSQL", at: [4, 0] }
+      - { id: cache, type: cache, label: "Valkey", sub: "non-blocking client", at: [3, 2] }
+    edges:
+      - { from: phones, to: acceptor, label: "connect" }
+      - { from: acceptor, to: loops, label: "hand over" }
+      - { from: loops, to: workers, label: "offload", kind: event }
+      - { from: workers, to: db, label: "JDBC, blocks" }
+      - { from: loops, to: cache, label: "async calls" }
+  - id: m02-l8-backpressure
+    kind: stack
+    title: Back-pressure from a phone that stopped reading
+    alt: >-
+      Five layers from the server application down to the phone app. The phone app stopped reading, so the phone's
+      receive buffer is full and TCP advertises a zero window. The server's send buffer fills, a non-blocking write
+      returns 0 after about 2.5 MB in total, and the server application must queue with a cap, conflate, or
+      disconnect.
+    layers:
+      - { label: "Score server: per-connection queue", sub: "capped at 50; stale scores dropped", tone: warn }
+      - { label: "Server's socket send buffer", sub: "full: write() returns 0" }
+      - { label: "TCP between them", sub: "receive window advertised as 0" }
+      - { label: "Phone's socket receive buffer", sub: "full" }
+      - { label: "Phone app", sub: "stopped reading (background, lift)", tone: hot }
+    side:
+      - { from: 4, to: 3, label: "stops reading" }
+      - { from: 3, to: 2, label: "zero window" }
+      - { from: 2, to: 1, label: "nothing acknowledged" }
+      - { from: 1, to: 0, label: "write() returns 0: pressure reaches the app", tone: accent }
+
+example:
+  intro: |
+    Two programs, JDK only. `EchoLoad` runs one echo service four ways (one event loop with a `Selector`; an acceptor plus one loop per core; a virtual thread per connection; a platform thread per connection) under the same load: 5,000 connections that each send a 64-byte message every 50 ms, 100,000 echoes a second in total. Client and server share one JVM and the same cores, so read the shape rather than the exact milliseconds. `SlowPhone` pushes score updates over a non-blocking socket to a phone that has stopped reading, shows where `write()` stops, and applies a capped, conflating queue until the phone reads again.
+  tabs:
+    - id: echo
+      label: "Four server designs"
+      lang: java
+      source: examples/m02/l8/selector-echo/EchoLoad.java
+      run: { cmd: "java EchoLoad.java", compare: digits, timeout: 180 }
+      note: |
+        Opens 10,000 sockets (both ends are in this process) and 5,000 platform threads for the last design; `ulimit -n` must allow at least 12,000 open files. On macOS the Selector uses kqueue and the numbers differ.
+    - id: slow
+      label: "A phone that stops reading"
+      lang: java
+      source: examples/m02/l8/backpressure/SlowPhone.java
+      run: { cmd: "java SlowPhone.java", compare: digits, timeout: 60 }
+  after: |
+    In `EchoLoad`, the single event loop holds 5,000 connections with one thread, and each `select()` returns about 930 ready sockets, which is how readiness APIs batch work. At 100,000 echoes a second it is still too slow, because one loop is one core, so its p50 sits around 50 ms. One loop per core brings the p50 down to about a tenth of a millisecond with 8 threads. Virtual threads reach the same range with blocking code on about 8 carriers, and platform threads too, but only by creating 5,000 OS threads. The p99 values move from run to run because the client's 5,000 virtual threads compete for the same cores.
+
+    In `SlowPhone`, step 1 is TCP flow control doing its job: about 2.5 MB fitted into the kernel's buffers, then the writer was told "no more". A `select()` for writability then waits, because the socket stays full until the phone reads. Step 2 is the application's decision, and the part you design: a cap of 50 updates per connection, keeping the newest. Step 3 shows the pressure releasing once the phone reads.
+
+tryit:
+  - id: t1
+    type: order
+    q: "Arjun's phone stops reading a score stream. Put what happens in order."
+    items:
+      - "The app on the phone stops reading from its socket"
+      - "The phone's socket receive buffer fills"
+      - "TCP on the phone advertises a zero receive window"
+      - "The server's socket send buffer fills with unacknowledged data"
+      - "The server's non-blocking write() returns 0"
+      - "The server application queues with a cap, conflates or disconnects"
+    why: |
+      Back-pressure travels from the slow reader to the writer: buffer, window, buffer, system call, and finally the application, which is where you choose a policy. Without a policy, the application's own queue grows without limit.
+  - id: t2
+    type: single
+    task: predict
+    q: "In the `EchoLoad` output, one event loop shows a p50 around 50 ms, but one loop per core shows about 0.1 ms. Why?"
+    options:
+      - text: "One loop runs on one core, and 100,000 echoes a second is more than one thread can serve, so every socket waits its turn"
+        correct: true
+        why: "The single loop is overloaded: each select() returns about 930 ready sockets that it serves one after another. Eight loops share the work across eight cores."
+      - text: "epoll is slower with 5,000 sockets than with 625"
+        why: "epoll's cost per call grows with the ready sockets, not the watched ones; the difference is the work, not the waiting."
+      - text: "The single loop uses select() and the others use epoll"
+        why: "All four designs use the same Selector, which is epoll on Linux."
+      - text: "The multi-loop design skips the acceptor"
+        why: "It has an acceptor too; accepting happens once per connection, before the measured traffic starts."
+  - id: t3
+    type: number
+    q: "A load balancer opens connections from its single IP address to one backend at 10.0.4.17:8080, with Linux's default ephemeral port range of 32768 to 60999. At most how many connections can it hold to that backend at once?"
+    answer: 28232
+    tolerance: { abs: 2 }
+    unit: "connections"
+    why: |
+      Each connection needs a unique source port for the same source IP, destination IP and destination port: 60999 − 32768 + 1 = 28,232. Proxies get past it with more source IPs, more backend IPs or ports, a wider port range, and by reusing upstream connections instead of opening one per client.
+  - id: t4
+    type: open
+    q: |
+      Design the I/O model of a SangamChat WebSocket gateway that must hold 500,000 connections per server and forward about 20,000 messages a second, of about 2 KB each. Choose between an event-loop framework and virtual threads, say where message handling runs, give the slow-consumer policy and the limits you would raise, with numbers.
+    model: |
+      **Choice.** An event-loop framework (Netty) for the sockets: half a million mostly idle connections need the smallest per-connection footprint and exact control of buffers, and the gateway's own logic is small. Eight loops on an 8-core server, about 62,500 connections each.
+
+      **Memory budget.** Aim for under 10 KB per idle connection, about 5 GB for 500,000: release read buffers between messages, pool write buffers, no per-connection compression context. Measure it, as lesson 2.5 did.
+
+      **Message handling.** Decode and route on the loop (a registry lookup in memory). Anything that blocks, such as storing the message or calling the auth service, goes to virtual threads or a separate executor, with the result posted back to the connection's loop.
+
+      **Slow consumers.** Outbound water marks at 32 and 64 KB per connection; when a channel is unwritable, queue at most 100 messages (200 KB), then close it with code 1008 or 1013 and let the client resume with its last sequence number. Worst case for 1% slow clients: 5,000 × 200 KB = 1 GB.
+
+      **Limits.** `ulimit -n` and `fs.nr_open` above 600,000, the listen backlog (`somaxconn`) at 4,096 or more for reconnect bursts, an L4 load balancer with idle time-outs longer than the heartbeat, and heartbeats every 30 s: 500,000 ÷ 30 ≈ 16,700 pings a second, small next to 20,000 messages a second.
+    checklist:
+      - "Picks event loops or virtual threads and justifies it with the connection count and memory per connection"
+      - "Keeps blocking work off the event loop"
+      - "States a memory budget per connection with a total"
+      - "Defines a slow-consumer policy with a cap and a disconnect rule"
+      - "Raises file-descriptor and backlog limits with numbers"
+
+mistakes:
+  - mistake: "Calling a blocking API inside an event-loop handler"
+    fix: |
+      A JDBC query, `Thread.sleep`, a synchronous HTTP call or a large JSON parse on a Netty or Vert.x loop stalls every connection on that loop. Move blocking and CPU-heavy work to a separate executor (or virtual threads) and post the result back; monitor event-loop lag to catch offenders.
+  - mistake: "Writing to a slow connection without checking writability"
+    fix: |
+      Each `write` that the socket cannot take piles up in the framework's outbound buffer until the server runs out of memory. Check `isWritable()` (or the water marks), cap the queue per connection, conflate or drop stale data, and disconnect consumers that stay slow.
+  - mistake: "Using edge-triggered epoll without reading until EAGAIN"
+    fix: |
+      Edge-triggered mode reports a socket once per arrival. If the handler reads only part of the data, it is never told about the rest and the connection hangs. Drain until the kernel says `EAGAIN`, or use level-triggered mode, which is the default and what Java's Selector gives you.
+  - mistake: "Planning on io_uring without checking where it will run"
+    fix: |
+      Docker's default seccomp profile blocks the io_uring system calls, and some platforms disable it for security. Treat it as an optional transport with an epoll fallback, and measure the gain before depending on it.
+  - mistake: "Assuming virtual threads make event loops obsolete"
+    fix: |
+      They make blocking code scale for request-and-response services. A gateway holding a million mostly idle connections still benefits from the smallest per-connection footprint and fine control of buffers that event-loop frameworks give; measure memory per connection for your stack.
+
+production: |
+  **Raise the limits before the traffic arrives.** File descriptors per process (`ulimit -n`, `LimitNOFILE` in systemd units, Nginx's `worker_rlimit_nofile`), the system maximum (`fs.nr_open`), the listen backlog (`somaxconn`, and the backlog your server passes to `listen`), and the ephemeral port range on proxies. Reuse upstream connections (HTTP keep-alive, HTTP/2) so a proxy does not burn a port and a TIME_WAIT entry per client request.
+
+  **Watch the loop, not just the CPU.** Event-loop lag (the delay between scheduling a task on a loop and running it), pending tasks per loop, bytes queued per connection, slow-consumer disconnects and open descriptors per process. A loop that lags while overall CPU is low usually means a blocking call on the loop.
+
+  **Defend against slow clients on purpose.** Event loops make idle connections cheap, not free. Slowloris-style clients that send headers one byte at a time hold connections open; set header and body read time-outs, limit connections per client IP at the edge, and cap per-connection buffers.
+
+  **Cost.** The gain from a better I/O model is fewer servers for the same connections. Lesson 2.5's measured 32 KB per stream means 1 million connections need about 32 GB of heap with that stack; a gateway at 8 KB per connection fits them in 8 GB. At {{fact:price-server-month}} for a 2 vCPU, 8 GB server, memory per connection translates directly into rupees a month.
+
+deeper: |
+  ### Reactor and proactor
+
+  Readiness APIs (select, poll, epoll, kqueue) give the reactor pattern: the kernel says a socket is ready and the application does the I/O. Completion APIs (Windows I/O completion ports, io_uring) give the proactor pattern: the application hands the kernel a buffer and an operation, and is told when it is done. Completion models need buffers committed in advance for every pending read, which with 100,000 idle connections means 100,000 buffers, unless the API supports provided-buffer pools as io_uring does.
+
+  ### Zero copy
+
+  Serving a file over a socket normally copies it from the page cache into the application and back into the kernel. `sendfile` (Java's `FileChannel.transferTo` on Linux) moves it inside the kernel instead, which is how Kafka serves consumers from the page cache and how Nginx serves static files. TLS complicates it, because the bytes must be encrypted; kernel TLS offload restores part of the benefit.
+
+  ### Inside the JDK's poller
+
+  On Linux, Java 25 parks a virtual thread that blocks on a socket by registering the descriptor with an epoll-based poller and unmounting the thread. By default the read pollers are themselves virtual threads, as many as the largest power of two that does not exceed the core count, at most 32, so the JDK runs event loops on your behalf. That is why virtual threads reach event-loop scale for I/O but still cost a stack per waiting request.
+
+  ### Thundering herds
+
+  When many threads or processes wait on one listening socket, a new connection can wake all of them while only one wins `accept`. Fixes, in order of age: an accept mutex (Nginx's `accept_mutex`), `EPOLLEXCLUSIVE` on Linux 4.5 and later, and `SO_REUSEPORT`, which gives each worker its own listening socket and lets the kernel spread connections by a hash of the address pair.
+
+  ### Kernel bypass
+
+  At millions of packets a second per core, the kernel's network stack itself becomes the cost. DPDK and similar libraries hand the network card's queues to user space, and shard-per-core designs give each core its own connections and memory. These suit packet processors and specialised databases; for SDE-2 designs, knowing why they exist is enough.
+
+interview:
+  answer: |
+    For 10,000 concurrent slow calls I'd use virtual threads. A pool of platform threads caps throughput at pool size divided by call time, and 10,000 platform threads means 10,000 OS threads with reserved stacks and kernel switching. An event loop handles it with a thread per core, but every handler must be non-blocking, which forces callback or reactive code. Virtual threads give me event-loop scale with plain blocking code, because the JDK parks them on epoll underneath. I'd still put a semaphore and a time-out on the slow dependency. For a gateway holding a million idle connections I'd pick Netty, where per-connection memory is smallest.
+  followups:
+    - q: "What is the difference between epoll and select?"
+      a: |
+        Select passes the whole set of descriptors on every call and the kernel scans them all, and on Linux it can't watch descriptor numbers above 1023. Epoll registers each socket once and epoll_wait returns only the ready ones, so the cost grows with activity, not with the number of connections. That's why every event-loop server on Linux uses epoll.
+    - q: "A client stops reading. What happens on your server?"
+      a: |
+        Its receive buffer fills, TCP advertises a zero window, my send buffer fills, and a non-blocking write returns zero. Then it's my policy: cap that connection's queue, keep only the latest updates for data like scores, and disconnect it if it stays slow, so it reconnects and resumes. Without a cap, a few thousand slow clients can exhaust memory.
+
+recall:
+  line: "Blocking I/O costs a thread per wait; epoll or kqueue lets one loop per core serve thousands of sockets; never block the loop; slow readers push back through full buffers, so cap, conflate or disconnect; virtual threads give loop-scale with blocking code."
+  cards:
+    - front: "Why does epoll scale better than select and poll?"
+      back: "Sockets are registered once and epoll_wait returns only the ready ones, so the cost grows with activity; select and poll pass and scan every descriptor on every call (select is capped at descriptor 1023 on Linux)."
+    - front: "What is the one rule of an event loop?"
+      back: "Never block it: one slow or blocking handler stalls every connection on that loop. Offload blocking and CPU-heavy work."
+    - front: "What happens when a TCP client stops reading?"
+      back: "Its receive buffer fills, the window drops to zero, the sender's send buffer fills and a non-blocking write returns 0. The application must cap, conflate or disconnect."
+    - front: "Event loop or virtual threads?"
+      back: "Virtual threads for request-and-response services with blocking libraries; event loops for gateways and proxies with very many idle connections and fine buffer control."
+
+quick:
+  - id: q1
+    type: single
+    q: "What does a non-blocking `write()` on a TCP socket return when the send buffer is full?"
+    options:
+      - text: "It returns at once with 0 or a partial count, and the caller must retry when the socket is writable"
+        correct: true
+        why: "In C it returns -1 with EAGAIN when nothing fits; Java's SocketChannel.write returns 0. Register for OP_WRITE and write again when space frees."
+      - text: "It blocks until the receiver reads"
+        why: "That is a blocking socket. A non-blocking socket never sleeps."
+      - text: "It drops the bytes that do not fit"
+        why: "TCP never drops data silently; the bytes that did not fit are simply not taken, and the count says how many were."
+      - text: "It throws an exception"
+        why: "A full buffer is normal flow control, not an error. Exceptions mean the connection failed."
+  - id: q2
+    type: text
+    q: "Which Linux API registers each socket once and then returns only the sockets that are ready?"
+    accept: ["epoll", "epoll_wait", "epoll(7)"]
+    why: |
+      `epoll`: `epoll_ctl` registers interest once, and `epoll_wait` returns the ready descriptors, so its cost grows with activity rather than with the number of watched sockets. On macOS and BSD the equivalent is `kqueue`.
+  - id: q3
+    type: multi
+    q: "Which statements about io_uring are true (December 2026)?"
+    options:
+      - text: "Requests and results travel through two ring buffers shared by the application and the kernel"
+        correct: true
+        why: "The submission queue carries requests and the completion queue carries results, so a batch needs one system call or none."
+      - text: "It can do I/O on regular files, which epoll cannot watch"
+        correct: true
+        why: "Files are always 'ready' to epoll; io_uring performs the read or write and reports completion."
+      - text: "Docker's default seccomp profile allows it"
+        why: "Since late 2023 the default profile blocks the io_uring system calls, so many containers cannot use it."
+      - text: "Java 25's NIO uses io_uring on Linux"
+        why: "The JDK's Selector and virtual-thread pollers use epoll on Linux; Netty offers an io_uring transport."
+
+references:
+  - { title: "epoll(7): I/O event notification facility", url: "https://man7.org/linux/man-pages/man7/epoll.7.html", publisher: "Linux man-pages project" }
+  - { title: "io_uring(7): asynchronous I/O facility", url: "https://man7.org/linux/man-pages/man7/io_uring.7.html", publisher: "Linux man-pages project" }
+  - { title: "Connection processing methods", url: "https://nginx.org/en/docs/events.html", publisher: "nginx" }

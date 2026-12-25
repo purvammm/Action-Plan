@@ -510,7 +510,12 @@ export function loadContent({ dev = false, root = ROOT } = {}) {
   // ---- files offered for download (labs, machine-coding folders, examples shown on pages) ----
   const files = {};
   const addFile = (p) => { try { files[p] = readText(p); } catch { /* missing files are reported by the validator */ } };
-  for (const lab of Object.values(labs)) for (const p of lab.fileList || []) addFile(p);
+  for (const lab of Object.values(labs)) {
+    for (const p of lab.fileList || []) addFile(p);
+    // The model solution (small text files under dir/solution/): its own "Model solution (.zip)" download on the
+    // lab page; fileList (the lab files zip) never includes it.
+    for (const p of labSolutionFiles(lab, root)) addFile(p);
+  }
   for (const l of Object.values(lessons)) if (l.kind === 'mc' && l.mc && typeof l.mc.dir === 'string') for (const p of walkFiles(l.mc.dir, { root })) addFile(p);
   for (const pr of projects) if (typeof pr.dir === 'string') for (const p of walkFiles(pr.dir, { root })) addFile(p);
 
@@ -580,4 +585,12 @@ export function labFiles(lab, root = ROOT) {
     return [...out].sort();
   }
   return dirRel ? walkFiles(dirRel, { root, include: (r) => !r.startsWith(`${dirRel}/solution/`) }) : [];
+}
+
+/** The model solution a lab offers as a separate download: the text files under `dir/solution/` (build output and
+    binaries are skipped, as everywhere). */
+export function labSolutionFiles(lab, root = ROOT) {
+  const dirRel = lab && typeof lab.dir === 'string' ? path.posix.normalize(posix(lab.dir)).replace(/\/+$/, '') : null;
+  if (!dirRel || dirRel.startsWith('..')) return [];
+  return walkFiles(`${dirRel}/solution`, { root });
 }

@@ -1,0 +1,223 @@
+id: m02
+num: 2
+title: "Networks and operating systems for designers"
+short: "Networks and OS"
+phase: 1
+
+intro: |
+  SangamPlay has the streaming rights to the T20 final between the Mumbai Mavericks and the Bengaluru Blasters, and marketing has promised that every wicket reaches fans' phones within two seconds. Millions of phones will open the app at the toss, keep a live connection through a four-hour match and reconnect every time they switch from Wi-Fi to 4G. Before anyone draws boxes, the platform team studies the wire and the machine: what each hop of a request costs, how a server holds a million open connections, and what happens inside a server when threads wait, sockets fill up and disks flush.
+
+  This module covers the networking and operating-system questions that design and back-end interviews probe, so that later decisions rest on how machines really behave. Lessons 2.1 to 2.4 follow one request: DNS and anycast, TCP and UDP, HTTP/1.1, HTTP/2 and HTTP/3, and TLS 1.3 with mutual TLS. Lesson 2.5 lets the server speak first, with polling, server-sent events, WebSockets and push through APNs and FCM, and lesson 2.6 compares REST, gRPC and GraphQL for the APIs between services. Lessons 2.7 to 2.9 open the machine: processes, threads and virtual threads with pools sized by Little's law, I/O models from `select` to `epoll` and `io_uring`, and memory, the page cache, disks and `fsync`.
+
+  Most lessons measure what they claim with small Java 25 programs, and the lab turns those measurements into your own results table on WSL 2: DNS, TCP, TLS and first-byte times, a TLS 1.3 handshake read with `openssl s_client`, platform against virtual threads and buffered writes against `fsync`. The phase checkpoint then asks you to design the live-score push service for 5 million connected phones in 35 minutes.
+
+objectives:
+  - "Trace a request through DNS, TCP or QUIC, TLS 1.3 and HTTP, and count the round trips and name a failure at each hop"
+  - "Choose HTTP/1.1, HTTP/2 or HTTP/3 and REST, gRPC or GraphQL for a given client, and say what each choice costs"
+  - "Pick polling, server-sent events, WebSockets or push for a feature, and size connections, fan-out bandwidth and reconnect storms for millions of phones"
+  - "Size thread and connection pools with Little's law, and explain where platform threads, virtual threads and event loops fit"
+  - "Explain the page cache, fsync, write-ahead logs and group commit, and state what each durability setting can lose"
+  - "Find the machine-level causes of tail latency and back-pressure: GC pauses, full socket buffers, slow disks and exhausted pools"
+
+quiz:
+  - id: m02-q01
+    type: order
+    q: "Kavya's phone looks up `api.sangam.example` for the first time today, and no resolver has it cached. Put the steps in order."
+    items:
+      - "The phone's stub resolver asks its configured recursive resolver"
+      - "The recursive resolver asks a root server, which refers it to the servers for the top-level domain"
+      - "The top-level-domain servers refer it to SangamOne's authoritative servers"
+      - "An authoritative server answers with the record and its TTL"
+      - "The recursive resolver caches the answer for the TTL and returns it to the phone"
+    why: |
+      The recursive resolver does the walking; the phone only asks once. Every answer is cached for its TTL, which is why the next lookup costs one short round trip, and why changes take at least a TTL to be seen (lesson 2.1).
+  - id: m02-q02
+    type: single
+    q: "SangamOne moves `api.sangam.example` from Mumbai to Hyderabad by changing a DNS record with a 60-second TTL. Why do some users still reach Mumbai minutes later?"
+    options:
+      - text: "Health checks take time to decide, resolvers and JVMs keep cached answers, and pooled connections never look the name up again"
+        correct: true
+        why: "The delays add up: detection, the TTL in resolvers, client caches (the JVM keeps a successful lookup for 30 seconds by default) and keep-alive connections that keep their old address until they break."
+      - text: "DNS changes spread across the internet at about 1,000 km a second"
+        why: "Nothing propagates like that; resolvers simply keep cached answers until the TTL runs out."
+      - text: "TTLs are counted in minutes, so 60 means an hour"
+        why: "TTLs are in seconds. The slowness comes from caches beyond the TTL and from open connections."
+      - text: "Anycast always overrides DNS records"
+        why: "Anycast decides which site an address reaches; it does not change which address DNS returns."
+  - id: m02-q03
+    type: number
+    q: "A new TCP connection starts with an initial window of 10 segments of about 1,460 bytes, and the window doubles every round trip while nothing is lost. After the handshake, how many round trips does it take to deliver a 100 KB response?"
+    answer: 3
+    tolerance: { abs: 0 }
+    unit: "round trips"
+    why: |
+      Slow start sends about 14.6 KB, then 29.2 KB, then 58.4 KB: 102.2 KB after three round trips. On a 139 ms path from Mumbai to Amsterdam, plus one round trip each for TCP and TLS, that is about 700 ms before the last byte, which is why designs end connections near users and keep them warm (lesson 2.2).
+  - id: m02-q04
+    type: text
+    q: "A request written to a socket in two small writes stalls for about 40 ms because of Nagle's algorithm and delayed ACKs. Which socket option sends small segments at once?"
+    accept: ["TCP_NODELAY", "TCP NODELAY", "NODELAY", "setTcpNoDelay"]
+    why: |
+      `TCP_NODELAY` (Java: `Socket.setTcpNoDelay(true)`) turns Nagle's algorithm off. Writing each message in one call avoids the stall as well (lesson 2.2).
+  - id: m02-q05
+    type: match
+    q: "Match each HTTP version to what happens when one packet is lost."
+    pairs:
+      - left: "HTTP/1.1"
+        right: "Only the one request on that connection waits; others travel on other connections"
+        why: "One request at a time per connection, so browsers open about six connections side by side."
+      - left: "HTTP/2"
+        right: "Every stream on the TCP connection waits for the retransmission"
+        why: "Streams share one TCP byte stream, which is delivered strictly in order."
+      - left: "HTTP/3"
+        right: "Only the QUIC stream that lost the packet waits"
+        why: "QUIC runs over UDP and orders bytes per stream, not per connection."
+    why: |
+      HTTP/2 removed HTTP/1.1's one-request-at-a-time limit but inherited TCP's head-of-line blocking; HTTP/3 moved streams into QUIC to remove it (lesson 2.3).
+  - id: m02-q06
+    type: single
+    q: "A phone resumes a QUIC connection and sends `POST /v1/payments` in 0-RTT early data. What should the server do?"
+    options:
+      - text: "Not run it early: answer 425 Too Early so the client resends it after the handshake"
+        correct: true
+        why: "Early data can be captured and replayed, so only safe, idempotent requests may run in 0-RTT; a payment must not."
+      - text: "Process it, because the early data is encrypted"
+        why: "Encryption does not stop an attacker from replaying the same encrypted bytes."
+      - text: "Answer 401 Unauthorized"
+        why: "The client is not unauthenticated; the request simply arrived in a replayable form."
+      - text: "Close the connection and block the client"
+        why: "0-RTT is a normal feature; the fix is to defer unsafe requests, not to punish the client."
+  - id: m02-q07
+    type: multi
+    q: "Which statements about TLS 1.3 and mutual TLS are true?"
+    options:
+      - text: "A new connection needs one round trip before the request can be sent"
+        correct: true
+        why: "The client sends its key shares in the first message, so the server answers with its share, certificate and Finished at once."
+      - text: "Mutual TLS proves which service is calling, but the server must still check that it is allowed"
+        correct: true
+        why: "mTLS authenticates; authorisation is a separate check against an allow-list or policy."
+      - text: "Ephemeral key shares mean a server key stolen next year cannot decrypt traffic recorded today"
+        correct: true
+        why: "That is forward secrecy: each session's keys come from a fresh key exchange."
+      - text: "The server's certificate travels unencrypted in TLS 1.3"
+        why: "TLS 1.3 encrypts everything after the ServerHello, the certificate included."
+      - text: "Terminating TLS at the edge forces plain HTTP inside the network"
+        why: "The edge can re-encrypt to the origin, and services can use mTLS between them."
+  - id: m02-q08
+    type: single
+    q: "SangamPlay exposes the live score of the final to millions of phones and wants a CDN to absorb most reads. Which API style fits that endpoint best?"
+    options:
+      - text: "REST: a GET on the score resource with Cache-Control, which CDNs cache natively"
+        correct: true
+        why: "Public, identical, cacheable reads are where resource APIs and HTTP caching shine (lesson 2.6)."
+      - text: "gRPC, because Protocol Buffers are smaller"
+        why: "gRPC has no HTTP caching and browsers need gRPC-Web or a gateway; it suits calls between services."
+      - text: "GraphQL, so each phone asks for exactly its fields"
+        why: "Client-shaped POST queries defeat CDN caching unless you add persisted queries sent as GET."
+      - text: "A WebSocket request-and-response protocol"
+        why: "A WebSocket is a delivery channel, not a cacheable API; the score page's base state should come from a cached GET."
+  - id: m02-q09
+    type: single
+    q: "Which delivery choices fit the T20 final's live score for 10 million phones and SangamChat's messages?"
+    options:
+      - text: "Server-sent events for the score, WebSockets for chat, and APNs or FCM for apps in the background"
+        correct: true
+        why: "The score flows one way and tolerates a second or two; chat is two-way and sub-second; only push reaches an app that is not running (lesson 2.5)."
+      - text: "WebSockets for the score and long polling for chat"
+        why: "A one-way feed gains nothing from a two-way channel, and long polling is too slow and chatty for chat."
+      - text: "Push notifications for every ball and for every chat message"
+        why: "Push is best effort and rate-limited (FCM: 600,000 messages a minute per project by default); it is for alerts, not streams."
+      - text: "Short polling every second for both"
+        why: "10 million phones polling every second is 10 million requests a second, almost all of them answered 'nothing changed'."
+  - id: m02-q10
+    type: number
+    q: "A push gateway holding 300,000 streams crashes. Its phones reconnect with random jitter spread evenly over 5 seconds, each with a new TLS handshake on the remaining gateways. How many new connections a second must the fleet absorb?"
+    answer: 60000
+    tolerance: { rel: 0.05 }
+    unit: "connections/s"
+    why: |
+      300,000 ÷ 5 s = 60,000 new connections and TLS handshakes a second. Without jitter they would arrive in the same second. That is why push fleets keep headroom, jitter retries and cap new connections per server (lessons 2.5 and 2.8).
+  - id: m02-q11
+    type: number
+    q: "A SangamPay service handles 500 requests a second. 60% call a profile store in 20 ms and 40% call BharatSwitch, which has just slowed from 20 ms to 500 ms. How many threads does it now need on average (Little's law)?"
+    answer: 106
+    tolerance: { rel: 0.05 }
+    unit: "threads"
+    why: |
+      L = λ × W per dependency: 300 × 0.020 + 200 × 0.500 = 6 + 100 = 106 threads, up from 10 before the slowdown. A shared pool of 50 is exhausted and the profile requests fail too; time-outs and a bulkhead per dependency contain it (lesson 2.7).
+  - id: m02-q12
+    type: single
+    q: "What changed for Java virtual threads in JDK 24?"
+    options:
+      - text: "Blocking inside synchronized no longer pins the carrier thread (JEP 491)"
+        correct: true
+        why: "Virtual threads now hold monitors independently of their carriers. Native callbacks and class initialisers still pin."
+      - text: "Virtual threads became a final feature"
+        why: "They have been final since Java 21 (JEP 444)."
+      - text: "Native calls no longer pin"
+        why: "A native frame on the stack still pins in Java 25; JFR's jdk.VirtualThreadPinned event reports it."
+      - text: "The scheduler started time-slicing CPU-bound virtual threads"
+        why: "The virtual-thread scheduler still does not preempt CPU-bound threads."
+  - id: m02-q13
+    type: single
+    q: "An ordinary Java service with JDBC and a blocking HTTP client must make 10,000 concurrent calls to a slow bank API. Which concurrency model fits best?"
+    options:
+      - text: "Virtual threads, with a semaphore and a time-out on the bank calls"
+        correct: true
+        why: "Blocking code keeps working and scales, because the JDK parks virtual threads on epoll; the semaphore and time-out protect the bank and the service (lessons 2.7 and 2.8)."
+      - text: "A fixed pool of 200 platform threads"
+        why: "Little's law caps it at 200 ÷ call time: at 2 s a call, 100 calls a second."
+      - text: "An event loop running the JDBC and HTTP calls inside its handlers"
+        why: "Blocking calls stall every connection on the loop; an event loop needs non-blocking code throughout."
+      - text: "10,000 platform threads"
+        why: "Ten thousand OS threads with reserved stacks and kernel switching, created at about 100 µs each, for work that virtual threads do on a few carriers."
+  - id: m02-q14
+    type: multi
+    q: "Which statements about epoll, event loops and back-pressure are true?"
+    options:
+      - text: "epoll_wait returns only the sockets that are ready, so its cost grows with activity, not with connections"
+        correct: true
+        why: "Sockets are registered once with epoll_ctl; select and poll pass and scan every descriptor on each call."
+      - text: "A non-blocking write returns 0 or a partial count when the socket's send buffer is full"
+        correct: true
+        why: "The kernel takes only what fits; the application must wait for writability and decide what to queue or drop."
+      - text: "On Linux, select can watch any number of descriptors"
+        why: "It is limited to descriptor numbers below FD_SETSIZE, 1024."
+      - text: "A blocking call inside an event-loop handler delays only its own connection"
+        why: "It stalls every connection served by that loop until it returns."
+  - id: m02-q15
+    type: match
+    q: "Match each durability choice to what a power failure can cost."
+    pairs:
+      - left: "write() with no fsync"
+        right: "Writes from roughly the last 30 seconds, still dirty in the page cache"
+      - left: "PostgreSQL synchronous_commit = off"
+        right: "Acknowledged commits from up to about the last 600 ms, without corruption"
+      - left: "PostgreSQL fsync = off"
+        right: "A corrupted database"
+      - left: "Group commit with fsync on"
+        right: "Nothing that was acknowledged"
+    why: |
+      Durability is about what has reached stable storage before you say "done". Group commit keeps every acknowledged commit and still avoids one flush per commit; the other settings trade a stated loss for speed, and `fsync = off` trades the whole database (lesson 2.9).
+
+summary: |
+  **The path of a request.** DNS walks from a recursive resolver through root, top-level-domain and authoritative servers, cached by TTL at every step; failover by DNS takes minutes. TCP costs a handshake and slow start from about 14.6 KB; TLS 1.3 adds one round trip (QUIC folds both into one); keep connections warm and end them near users.
+
+  **HTTP and APIs.** HTTP/1.1 runs one request per connection at a time, HTTP/2 multiplexes streams over one TCP connection but stalls them all on a loss, HTTP/3 runs streams over QUIC with 1-RTT setup and connection migration; 0-RTT only for idempotent requests. REST for cacheable resources, gRPC with deadlines between services, GraphQL for client-shaped reads with cost limits.
+
+  **Real-time delivery.** Choose by direction, freshness and whether the app runs: SSE for one-way feeds with `Last-Event-ID` resume, WebSockets for two-way, APNs and FCM (4 KB, best effort) for background apps, polling when slow is fine. Size gateways by fan-out at the busiest moment (10 million × 300 bytes in 2 s is 12 Gbit/s), heartbeat inside the shortest idle time-out, and reconnect with jitter.
+
+  **Threads.** Threads busy = arrivals × time held (Little's law); one slow dependency multiplies the time held and exhausts shared pools, so time-out and bulkhead every call. Platform threads cost about 100 µs to start and microseconds to switch; virtual threads under a microsecond and under 1 KB parked; since JDK 24 `synchronized` no longer pins. Amdahl: 5% serial work caps the speed-up at 20×.
+
+  **I/O.** epoll and kqueue report only ready sockets, so one event loop per core serves thousands of connections; never block a loop. Full socket buffers push back on writers; cap, conflate or disconnect slow consumers. Virtual threads give event-loop scale with blocking code; event loops still suit huge numbers of idle connections.
+
+  **Memory and disks.** `write()` reaches the page cache; `fsync` costs about 0.1 ms on NVMe with power-loss protection, about 1 ms on cloud volumes and 20 ms on hard disks. Write-ahead logs plus group commit make commits durable at tens of thousands a second; logs are append-only for speed and simple recovery. GC pauses set the tail: about 2% of time in G1 pauses put the p99 near 9 ms in the lesson's run, ZGC kept it under a millisecond.
+
+cheatsheets: [cs-protocols-realtime]
+
+references:
+  - { title: "RFC 9000: QUIC, a UDP-based multiplexed and secure transport", url: "https://www.rfc-editor.org/rfc/rfc9000.html", publisher: "IETF" }
+  - { title: "RFC 9846: The Transport Layer Security (TLS) Protocol Version 1.3", url: "https://www.rfc-editor.org/rfc/rfc9846.html", publisher: "IETF" }
+  - { title: "RFC 6455: The WebSocket Protocol", url: "https://www.rfc-editor.org/rfc/rfc6455.html", publisher: "IETF" }
+  - { title: "JEP 444: Virtual Threads", url: "https://openjdk.org/jeps/444", publisher: "OpenJDK" }
+  - { title: "PostgreSQL 19 documentation: Reliability and the Write-Ahead Log", url: "https://www.postgresql.org/docs/19/wal.html", publisher: "PostgreSQL Global Development Group" }

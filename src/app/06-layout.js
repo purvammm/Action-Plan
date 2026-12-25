@@ -307,15 +307,24 @@
       dismissible: false,
     }));
     st.on('quota-ok', () => SD.ui.closeBanner('storage-full'));
-    st.on('external', () => SD.ui.banner({
+    // Another tab wrote the key (seen through the storage event or the store's own check before a write).
+    const keepMine = async () => {
+      const ok = await SD.ui.confirm('The progress saved by the other tab or window is replaced by what this tab shows, and the changes made there are lost. Choose Reload instead to see them.', { title: "Keep this tab's version?", ok: "Keep this tab's version", danger: true });
+      if (!ok) return;
+      // The banner may have been drawn again while the dialog was open: close it by id.
+      if (st.keepMine()) { SD.ui.closeBanner('other-tab'); SD.ui.toast("Saved this tab's version.", 'ok'); }
+    };
+    const otherTab = () => SD.ui.banner({
       id: 'other-tab', tone: 'warn', title: 'Your progress changed in another tab or window.',
       html: 'Reload to see the latest progress. Changes you make here are not saved until you choose.',
       actions: [
         { label: 'Reload', onClick: () => root.location.reload() },
-        { label: "Keep this tab's version", kind: 'secondary', onClick: (close) => { st.keepMine(); close(); SD.ui.toast("Saved this tab's version.", 'ok'); } },
+        { label: "Keep this tab's version", kind: 'secondary', onClick: keepMine },
       ],
       dismissible: false,
-    }));
+    });
+    if (st.conflict) otherTab();
+    st.on('external', otherTab);
     if (st.data.recovered) {
       SD.ui.banner({
         id: 'recovered', tone: 'warn', title: 'Saved progress could not be read, so the course started fresh.',

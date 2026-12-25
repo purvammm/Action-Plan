@@ -115,6 +115,18 @@ try {
     await mountBoth(page, 'quorum', { r: 1, w: 1, ops: 'w:A@0, r:C@20' });
     const lesson = await page.evaluate(() => ({ chip: (document.querySelector('#wl [data-preset="lesson"]') || {}).getAttribute ? document.querySelector('#wl [data-preset="lesson"]').getAttribute('aria-pressed') : null, reads: document.querySelectorAll('#wl [data-predict] .wk-choice').length }));
     check('quorum: explicit embed keys make "This lesson’s replicas" the first scenario', lesson.chip === 'true' && lesson.reads === 1, JSON.stringify(lesson));
+    // The preset= ids documented in docs/MODELS.md §11: each one selects its scenario chip, with no dev-build warning.
+    const DOC = { ring: ['add-node', 'one-point', 'many-points', 'node-fails'], quorum: ['overlap', 'fast', 'skew', 'sloppy'], shards: ['celebrity', 'train', 'orders', 'uniform'], 'rate-limiter': ['edge', 'steady', 'bursty', 'keys'] };
+    const bad = [];
+    for (const [name, ids] of Object.entries(DOC)) {
+      for (const id of ids) {
+        await mountBoth(page, name, { preset: id });
+        const r = await page.evaluate((p) => ({ chips: Array.from(document.querySelectorAll('#wl [data-preset]')).map((c) => c.dataset.preset), on: (document.querySelector(`#wl [data-preset="${p}"]`) || { getAttribute: () => null }).getAttribute('aria-pressed'), note: !!document.querySelector('#wl [data-testid="widget-devnote"]') }), id);
+        if (r.on !== 'true' || r.note) bad.push(`${name} ${id}: ${JSON.stringify(r)}`);
+        if (id === ids[0] && JSON.stringify(r.chips) !== JSON.stringify(ids)) bad.push(`${name}: chips ${r.chips.join(',')} vs documented ${ids.join(',')}`);
+      }
+    }
+    check('the preset= ids documented in MODELS.md §11 are exactly the scenarios of ring, quorum, shards and rate-limiter', bad.length === 0, bad.slice(0, 4).join(' | '));
     await page.ctxRef.close();
   }
 
@@ -218,6 +230,10 @@ try {
       await waitDone(page, L, 40000);
       const rr = await page.evaluate((L) => ({ last: [...document.querySelectorAll(`${L} [data-ops] tbody tr`)].pop().textContent, repairs: document.querySelector(`${L} [data-stat="repairs"] .wk-stat-value`).textContent, line: document.querySelectorAll(`${L} .wq-svg .wq-m-repair`).length }), L);
       check('quorum: with read repair the replica is repaired and the last read via C is fresh', /fresh/.test(rr.last) && /^[1-9]/.test(rr.repairs) && rr.line >= 1, JSON.stringify(rr));
+      // When the coordinator answered with the older copy, the log says it repairs its own copy (never "C sends w3 to C").
+      const words = await page.evaluate(() => SDModels.quorum.simulate({ r: 1, w: 1, readRepair: true, crash: ['C@95-180'], ops: ['w:A@0', 'r:C@20', 'w:A@100', 'r:B@140', 'r:C@250', 'r:C@350'] }).snapshot.log.filter((l) => /^Read repair for/.test(l)));
+      const selfSend = words.filter((l) => /\b([A-Z]\d?) sends w\d+(?: and w\d+)* to (?:[A-Z]\d?, )*\1[,.]/.test(l));
+      check('quorum: read repair by the coordinator reads “C repairs its own copy to w3”, never “C sends w3 to C”', words.some((l) => /; C repairs its own copy to w3\./.test(l)) && !selfSend.length, words.join(' | '));
       // Clock skew under last-writer-wins: a lost update; version vectors keep siblings instead.
       await page.click(`${L} [data-preset="skew"]`);
       await page.click(`${L} [data-predict] [data-wk="skip"]`);

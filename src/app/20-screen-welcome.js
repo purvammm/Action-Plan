@@ -62,11 +62,11 @@
   }
 
   function placementList() {
-    const mods = (SD.C.modules || []).filter((m) => (m.quiz || []).length >= 3);
+    const mods = (SD.C.modules || []).filter((m) => SD.plan.placementQuestions(m).length >= 3);
     if (!mods.length) return '';
     const pl = SD.store.data.placement;
     return html`<fieldset class="welcome-section"><legend class="field-label">Placement checks <span class="field-optional">(optional)</span></legend>
-      <p class="field-hint">Already know a module? Take a short test. Score 80% or more and you can skip its lessons in the plan; every lesson stays open.</p>
+      <p class="field-hint">Already know a module? Take a short test. Score 80% or more and its lessons are marked as tested out; you can also skip them in the plan. Every lesson stays open.</p>
       <ul class="placement-list" role="list">${mods.map((m) => {
         const r = pl[m.id];
         return html`<li class="placement-row"><span class="placement-num">${m.num}</span><span class="placement-title">${m.title}</span>
@@ -75,24 +75,25 @@
       })}</ul></fieldset>`;
   }
 
+  /** The placement check of a module: the same questions and the same stored result as the module page's check
+      (SD.plan.placementQuestions and SD.plan.recordPlacement). */
   function runPlacement(mid, refresh) {
     const m = SD.C.modules.find((x) => x.id === mid);
-    const qs = U.shuffle(m.quiz, U.rng(`place-${mid}`)).slice(0, 8);
+    const qs = SD.plan.placementQuestions(m);
     const box = document.createElement('div');
-    let result = null;
+    let quiz = null;
     SD.ui.dialog({
       title: `Placement: module ${m.num}`, size: 'lg', body: box, testid: 'placement-dialog',
       onOpen() {
-        SD.quiz.render(box, qs, {
+        const opts = {
           id: `place-${mid}`, mode: 'quiz',
           onDone(r) {
-            const passed = r.total > 0 && r.score / r.total >= 0.8;
-            result = { at: new Date(U.now()).toISOString(), score: r.score, total: r.total, passed };
-            SD.store.update((d) => { d.placement[mid] = result; });
+            const passed = SD.plan.recordPlacement(mid, r).passed;
             const note = document.createElement('div');
             note.className = `callout ${passed ? 'callout-tip' : 'callout-note'}`;
+            note.dataset.testid = 'placement-result';
             note.innerHTML = String(passed
-              ? html`<p class="callout-title">You passed</p><p>You can skip the lesson sessions of this module. Labs, reviews and checkpoints stay in the plan.</p><p>${SD.ui.button({ label: 'Skip its lessons in my plan', kind: 'primary', act: 'place-skip' })}</p>`
+              ? html`<p class="callout-title">You passed</p><p>The lessons of this module are marked as tested out, and you can skip their sessions. Labs, reviews and checkpoints stay in the plan.</p><p>${SD.ui.button({ label: 'Skip its lessons in my plan', kind: 'primary', act: 'place-skip' })}</p>`
               : html`<p class="callout-title">Keep the module in your plan</p><p>Below 80%: the lessons will fill the gaps quickly.</p>`);
             box.prepend(note);
             note.addEventListener('click', (e) => {
@@ -102,8 +103,11 @@
               SD.ui.toast(`Module ${m.num} lessons are skipped in your plan. You can reopen any of them from the Plan.`, 'ok');
             });
           },
-        });
+        };
+        // With the Learn screens in the build, question stems may hold diagrams: mountQuiz hydrates them.
+        quiz = SD.learn && typeof SD.learn.mountQuiz === 'function' ? SD.learn.mountQuiz(box, qs, opts) : SD.quiz.render(box, qs, opts);
       },
+      onClose() { if (quiz) quiz.destroy(); },
     }).then(() => refresh());
   }
 

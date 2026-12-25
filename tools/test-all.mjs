@@ -9,7 +9,8 @@
 //   npm test -- --skip e2e
 //
 // Steps: unit (node --test tests/unit/*.test.*), validate, examples (run-examples --check), models
-// (tools/compare-models.mjs, if present), labdocs (gen-lab-docs --check), build, e2e (tests/e2e/run.mjs, if present).
+// (tools/compare-models.mjs, if present), labdocs (gen-lab-docs --check), build, e2e (tests/e2e/run.mjs: it builds the
+// course once into a scratch folder, --dev with --dev and a full build otherwise, and runs every browser suite on it).
 // Every step runs even when an earlier one fails; the exit code is 1 when any step failed.
 import fs from 'node:fs';
 import path from 'node:path';
@@ -44,7 +45,7 @@ const STEPS = [
   { name: 'models', what: 'JS models against the Java mirrors', cmd: () => (fs.existsSync(path.join(ROOT, 'tools', 'compare-models.mjs')) ? [node, 'tools/compare-models.mjs'] : null), missing: 'tools/compare-models.mjs is not there yet' },
   { name: 'labdocs', what: 'lab READMEs up to date', cmd: () => [node, 'tools/gen-lab-docs.mjs', '--check'] },
   { name: 'build', what: `build system-design-course.html${dev ? ' (dev)' : ''}`, cmd: () => [node, 'tools/build.mjs', ...(dev ? ['--dev'] : [])] },
-  { name: 'e2e', what: 'browser tests', cmd: () => (fs.existsSync(path.join(ROOT, 'tests', 'e2e', 'run.mjs')) ? [node, 'tests/e2e/run.mjs'] : null), missing: 'tests/e2e/run.mjs is not there yet' },
+  { name: 'e2e', what: `browser tests on a scratch build${dev ? ' (dev)' : ''}`, cmd: () => (fs.existsSync(path.join(ROOT, 'tests', 'e2e', 'run.mjs')) ? [node, 'tests/e2e/run.mjs', ...(dev ? [] : ['--full'])] : null), missing: 'tests/e2e/run.mjs is not there yet' },
 ];
 
 const unknown = [...skip, ...only].filter((s) => !STEPS.some((x) => x.name === s));

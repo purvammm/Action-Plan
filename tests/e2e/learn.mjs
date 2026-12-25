@@ -3,7 +3,8 @@
 // reviews, checkpoints (readiness report), Practice, simulators, canvases, Projects, Interview (bank, mock rounds,
 // prompts, calibration, company formats) and Reference (cheat sheets, glossary, numbers, commands).
 //   node tests/e2e/learn.mjs                              builds the fixture course and the real course (--dev) first
-//   node tests/e2e/learn.mjs <fixture.html> <course.html> uses existing builds
+//   node tests/e2e/learn.mjs <course.html>                uses that build of the course; builds the fixture course
+//   node tests/e2e/learn.mjs <fixture.html> <course.html> uses existing builds (tests/e2e/run.mjs passes both)
 // Environment: SD_SHOTS=<folder> also saves screenshots (desktop and phone, light and dark); SD_LEARN_OUT=<folder>
 // keeps the builds and downloads (default: a temporary folder that is removed). Exits with 1 when a check fails.
 import { chromium } from 'playwright';
@@ -11,6 +12,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { factValue } from '../../tools/lib/markdown.mjs';
+import { loadContent } from '../../tools/lib/content.mjs';
 
 const ROOT = path.resolve(import.meta.dirname, '..', '..');
 const KEEP = !!process.env.SD_LEARN_OUT;
@@ -24,7 +26,8 @@ const PHONE = { width: 390, height: 844 };
 function build(out, extra) {
   execFileSync(process.execPath, [path.join(ROOT, 'tools', 'build.mjs'), '--dev', ...extra, '--out', out], { cwd: ROOT, stdio: ['ignore', 'ignore', 'inherit'] });
 }
-let [FIXTURE, COURSE] = process.argv.slice(2).map((p) => path.resolve(p));
+const given = process.argv.slice(2).filter((a) => !a.startsWith('--')).map((p) => path.resolve(p));
+let [FIXTURE, COURSE] = given.length >= 2 ? given : [null, given[0] || null];
 if (!FIXTURE) { FIXTURE = path.join(OUT, 'fixture.html'); build(FIXTURE, ['--root', path.join(ROOT, 'tests', 'fixtures', 'content')]); }
 if (!COURSE) { COURSE = path.join(OUT, 'course.html'); build(COURSE, []); }
 
@@ -330,6 +333,30 @@ try {
     await ctx.close();
   }
 
+  // ------------------------------------------------------------------ the welcome page's placement check (fixture)
+  {
+    const ctx = await newCtx(FIXTURE, DESKTOP);
+    const page = await openPage(ctx);
+    await go(page, '#/welcome');
+    const expectQs = await store(page, () => SD.plan.placementQuestions(SD.C.modules.find((m) => m.id === 'm01')).map((q) => q.id));
+    await page.click('[data-act="place"][data-module="m01"]');
+    await page.waitForSelector('[data-testid="placement-dialog"] form.q');
+    const wq = await page.locator('[data-testid="placement-dialog"] .q-count').first().textContent();
+    const firstQ = await page.getAttribute('[data-testid="placement-dialog"] form.q', 'data-qid');
+    await answerSteps(page, '[data-testid="placement-dialog"]', 'place-m01', true);
+    await page.waitForSelector('[data-testid="placement-dialog"] [data-testid="placement-result"]');
+    const wp = await store(page, () => {
+      const m = SD.C.modules.find((x) => x.id === 'm01');
+      return { p: SD.store.data.placement.m01, lessons: (m.lessons || []).map((id) => ({ id, t: (SD.store.data.lessons[id] || {}).testedOut || null, st: SD.learn.lessonStatus(id) })), today: SD.util.todayISO() };
+    });
+    check('welcome placement: the module page’s 8 questions; a pass marks every lesson of the module as tested out', /of 8/.test(wq) && expectQs.length === 8 && firstQ === expectQs[0] && wp.p && wp.p.passed && wp.p.total === 8 && wp.lessons.length > 0 && wp.lessons.every((l) => l.t === wp.today && l.st === 'tested'), JSON.stringify(wp));
+    await page.keyboard.press('Escape');
+    await page.waitForTimeout(300);
+    check('welcome placement: the list shows the result', /Passed 100%/.test(await page.textContent('.placement-list')));
+    check('no console errors in the welcome placement check', page.errors.length === 0, page.errors.slice(0, 3).join(' | '));
+    await ctx.close();
+  }
+
   // ------------------------------------------------------------------ walkthrough, machine coding, lab (fixture)
   {
     const ctx = await newCtx(FIXTURE, DESKTOP);
@@ -440,6 +467,27 @@ try {
     check('Download lab files (.zip): starter, verify scripts and README in a valid zip (unzip -t)', ['m01-fixture-lab/README.md', 'm01-fixture-lab/verify.sh', 'm01-fixture-lab/verify.ps1', 'm01-fixture-lab/starter/estimates.csv'].every((p) => zList.includes(p)), zList.join(', '));
     const one = await download(page, '.lab-files .file-btn >> nth=0');
     check('per-file downloads work', fs.statSync(one.file).size > 0, one.name);
+    // The model solution: the build adds dir/solution/ to COURSE.files (tools/lib/content.mjs) and the lab page offers
+    // it as its own zip; the lab files zip and the file list keep fileList (no solution files).
+    const solRoot = path.join(OUT, 'fixture-with-solution');
+    fs.cpSync(path.join(ROOT, 'tests', 'fixtures', 'content'), solRoot, { recursive: true });
+    fs.mkdirSync(path.join(solRoot, 'labs', 'm01-fixture-lab', 'solution'), { recursive: true });
+    fs.writeFileSync(path.join(solRoot, 'labs', 'm01-fixture-lab', 'solution', 'estimates.csv'), 'prompt,estimate\nSangamLink peak reads,11600\n');
+    fs.writeFileSync(path.join(solRoot, 'labs', 'm01-fixture-lab', 'solution', 'NOTES.md'), '# Model estimates\n\nPeak = average × 3.\n');
+    const loaded = loadContent({ dev: true, root: solRoot });
+    const solFiles = Object.keys(loaded.course.files).filter((p) => p.startsWith('labs/m01-fixture-lab/solution/'));
+    const listed = (loaded.course.labs['m01-lab'] || {}).fileList || [];
+    check('the build adds lab solution files to COURSE.files, outside the lab files list', solFiles.length === 2 && listed.length > 0 && !listed.some((p) => p.includes('/solution/')), JSON.stringify({ solFiles, listed }));
+    await store(page, (files) => { Object.assign(SD.C.files, files); }, Object.fromEntries(solFiles.map((p) => [p, loaded.course.files[p]])));
+    await go(page, '#/learn');
+    await go(page, '#/lab/m01-lab');
+    const solBtn = await page.textContent('[data-testid="dl-lab-solution"]').catch(() => '');
+    const labSol = await download(page, '[data-testid="dl-lab-solution"]', 'model-solution.zip');
+    const solList = unzipOk(labSol.file) ? unzipList(labSol.file) : [];
+    const lab2 = await download(page, '[data-testid="dl-lab"]', 'lab2.zip');
+    const labList = unzipOk(lab2.file) ? unzipList(lab2.file) : [];
+    const fileBtns = await page.evaluate(() => Array.from(document.querySelectorAll('.lab-files .file-btn')).map((b) => b.dataset.path));
+    check('lab page: "Model solution (.zip)" downloads dir/solution/ as its own valid zip; the lab files zip has no solution', /^Model solution \(\.zip, 2 files\)$/.test(solBtn.trim()) && solList.length === 2 && solList.every((p) => p.startsWith('m01-fixture-lab/solution/')) && labList.length > 0 && !labList.some((p) => p.includes('/solution/')) && !fileBtns.some((p) => p.includes('/solution/')), JSON.stringify({ solBtn: solBtn.trim(), solList, labList }));
     check('no console errors in the walkthrough, machine-coding and lab checks', page.errors.length === 0, page.errors.slice(0, 3).join(' | '));
     await ctx.close();
   }
@@ -460,11 +508,12 @@ try {
     const hasShow = await page.locator('[data-srs-host] [data-act="srs-show"], [data-srs-host] button').count();
     check('due flashcards are reviewed inline', hasShow > 0);
     const mini = await page.locator('[data-round-host] form.q');
-    await mini.evaluate((f) => window.__answer(f, 'x', true));
-    await mini.locator('[data-testid="q-commit"]').click();
+    const miniBefore = await mini.evaluate((f) => ({ commits: f.querySelectorAll('[data-testid="q-commit"], [data-testid="cv-commit"]').length }));
+    const miniHow = await commitDesign(page, '[data-round-host]', '[data-round-host] [data-testid="q-commit"]');
     await rate(page, mini);
-    const mres = await store(page, () => ({ model: !!document.querySelector('[data-round-host] .q-model'), mocks: SD.store.data.mocks.filter((m) => m.format === 'miniround').length }));
-    check('mini-round: commit opens the model answer and the checklist; the round is logged', mres.model && mres.mocks === 1, JSON.stringify(mres));
+    const mres = await store(page, () => ({ canvasModel: document.querySelectorAll('[data-round-host] [data-testid="cv-model"]').length, quizModel: document.querySelectorAll('[data-round-host] .q-model').length, checklist: document.querySelectorAll('[data-round-host] .q-checklist, [data-round-host] [data-testid="canvas"] [data-check]').length, mocks: SD.store.data.mocks.filter((m) => m.format === 'miniround').length }));
+    const oneModel = miniHow === 'canvas' ? mres.canvasModel === 1 && mres.quizModel === 0 : mres.quizModel === 1;
+    check(`mini-round: one Commit, then one model answer and the checklist (${miniHow}); the round is logged`, miniBefore.commits === 1 && oneModel && mres.checklist > 0 && mres.mocks === 1, JSON.stringify({ miniBefore, mres }));
 
     await go(page, '#/checkpoint/m02-checkpoint');
     await page.click('[data-testid="cp-start"]');
@@ -632,6 +681,33 @@ try {
     const ph = await page.evaluate(() => document.querySelector('[data-p-models]').hidden);
     await page.click('[data-testid="p-designed"]');
     check('prompt bank: the SDE-2 and senior answers stay behind "I have designed it"', ph && !(await page.evaluate(() => document.querySelector('[data-p-models]').hidden)) && (await page.locator('[data-p-models] [role="tab"]').count()) === 2);
+    // "Run it as a timed mock" passes the prompt id; the round (mock widget config.prompt, or this screen) starts on it.
+    const runHref = await page.getAttribute('[data-testid="p-mock"]', 'href');
+    const pTitle = await store(page, () => SD.C.prompts.find((p) => p.id === 'pr-fixture-otp').title);
+    await page.click('[data-testid="p-mock"]');
+    await page.waitForTimeout(500);
+    const startOn = widget ? await page.textContent('[data-testid="mock"] [data-testid="mk-prompt-title"]').catch(() => '') : await page.textContent('[data-m-prompt]').catch(() => '');
+    check('prompt bank: "Run it as a timed mock" opens the round on this prompt', /^#\/interview\/mock\/hld-sde2\?prompt=pr-fixture-otp$/.test(runHref || '') && startOn.includes(pTitle), `${runHref} → ${startOn.trim().slice(0, 60)}`);
+    if (widget) {
+      // The launcher with a round of the mock widget in progress: Resume goes to its format's page, Discard uses SD.mock.discard().
+      await go(page, '#/interview/mock/hld-senior', 400);
+      await page.click('[data-testid="mock"] [data-testid="mk-start"]');
+      await page.waitForTimeout(300);
+      const act = await store(page, () => { const a = SD.store.data.mockActive; return a ? { by: a.by, format: a.format, prompt: a.prompt } : null; });
+      await go(page, '#/interview/mock');
+      const resumeHref = await page.getAttribute('[data-testid="mock-resume-btn"]', 'href').catch(() => null);
+      await page.click('[data-testid="mock-resume-btn"]');
+      await page.waitForTimeout(500);
+      const stage = await page.getAttribute('[data-testid="mock"]', 'data-stage').catch(() => null);
+      check('mock launcher: a widget round resumes on #/interview/mock/<its format>', !!act && act.by === 'widget' && resumeHref === `#/interview/mock/${act.format}` && /^#\/interview\/mock\/hld-senior$/.test(resumeHref) && stage === 'run', JSON.stringify({ act, resumeHref, stage }));
+      await go(page, '#/interview/mock');
+      await store(page, () => { const orig = SD.mock.discard; window.__discards = 0; SD.mock.discard = function () { window.__discards++; return orig.apply(this, arguments); }; });
+      await page.click('[data-testid="mock-discard-btn"]');
+      await page.click('[data-testid="confirm-ok"]');
+      await page.waitForTimeout(300);
+      const gone = await store(page, () => ({ calls: window.__discards, active: SD.store.data.mockActive, card: !!document.querySelector('[data-testid="mock-resume"]') }));
+      check('mock launcher: "Discard it" drops a widget round through SD.mock.discard()', gone.calls === 1 && gone.active === null && !gone.card, JSON.stringify(gone));
+    }
     await go(page, '#/interview/calibration');
     check('level calibration: one prompt with SDE-1, SDE-2 and senior answers side by side', (await page.locator('.calib-grid .calib-col').count()) === 3);
     await go(page, '#/interview/companies');
@@ -701,8 +777,56 @@ try {
     const sp = await page.locator('[data-testid="sprint-row"]').count();
     await go(page, '#/practice/sprints/sprint-01', 300);
     check('estimation sprints: sprint-01 … sprint-10 as estimate tasks', sp === 10 && (await page.locator('[data-quiz-host="sprint"] form.q[data-type="estimate"]').count()) >= 1, String(sp));
+    // Preset sources are learner-facing: the public source only; the fact ids sit in `fact` and are never shown.
+    const internal = /\.ya?ml\b|src\/content|facts-(tech|market)\b/i;
+    const srcs = await store(page, () => Object.values(SD.C.presets).filter((p) => p.source).map((p) => ({ id: p.id, source: p.source, fact: p.fact })));
+    await go(page, '#/practice/sprints/sprint-07', 300);
+    const sprintSrc = await page.evaluate(() => ({ text: document.querySelector('.sprint-card').textContent, main: document.getElementById('main').textContent }));
+    const estSrc = await page.evaluate(async () => {
+      const host = document.createElement('div');
+      document.getElementById('main').appendChild(host);
+      const w = SD.widgets.mount(host, 'estimator', { preset: 'tatkal-10am' }, {});
+      await new Promise((r) => setTimeout(r, 300));
+      const t = (host.querySelector('.ew-source') || {}).textContent || '';
+      w.destroy();
+      host.remove();
+      return t;
+    });
+    const leaks = srcs.filter((p) => internal.test(p.source)).map((p) => p.id);
+    const factIds = new Set((await store(page, () => SD.C.facts.map((f) => f.id))));
+    const unknownFacts = srcs.flatMap((p) => [].concat(p.fact || [])).filter((f) => !factIds.has(f));
+    check('preset sources name the public source only (no internal file names on screen); fact ids are kept in `fact`', srcs.length >= 4 && !leaks.length && !unknownFacts.length && srcs.filter((p) => p.fact).length >= 4 && /NPCI/.test(sprintSrc.text) && !internal.test(sprintSrc.main) && /PIB/.test(estSrc) && !internal.test(estSrc), JSON.stringify({ leaks, unknownFacts, sprint: sprintSrc.text.slice(0, 120), estimator: estSrc.slice(0, 120) }));
     await go(page, '#/interview/mock/estimation', 300);
     check('estimation lightning: three presets with three minutes each', (await page.locator('.est-round').count()) === 3 && (await page.locator('.est-round [data-testid="countdown"]').count()) === 3);
+    // Quiz titles and routes (SD.quiz.titleFor / routeFor) for every kind of saved quiz, with this course's content.
+    const qt = await store(page, () => {
+      const ids = ['sprint-01', 'sprint-07', 'm01-review', 'm02-checkpoint', 'm01-quiz', 'm01-l4-quick', 'm01-l7-tryit', 'weekly-2027-w02', 'place-m01', 'catchup-2027-01-04'];
+      const out = Object.fromEntries(ids.map((id) => [id, { t: SD.quiz.titleFor(id), r: SD.quiz.routeFor(id) }]));
+      const strip = (id) => SD.C.presets[id].title.replace(/^Sprint \d+:\s*/, '');
+      const ph = SD.C.phases.find((p) => p.checkpoint === 'm02-checkpoint');
+      return { out, want: { s1: `Estimation sprint 1: ${strip('sprint-01')}`, s7: `Estimation sprint 7: ${strip('sprint-07')}`, cp: `Phase ${ph.num} checkpoint test`, l4: `Lesson ${SD.sessions.lessonInfo('m01-l4').num} quick questions` } };
+    });
+    const o = qt.out;
+    check('quiz titles: sprints, reviews, checkpoints, module quizzes, quick questions and weekly quizzes have readable titles and routes',
+      o['sprint-01'].t === qt.want.s1 && o['sprint-07'].t === qt.want.s7 && o['sprint-01'].r === '#/practice/sprints/sprint-01' && o['m01-review'].t === 'Module 1 review quiz' && o['m01-review'].r === '#/review/m01-review'
+      && o['m02-checkpoint'].t === qt.want.cp && o['m02-checkpoint'].r === '#/checkpoint/m02-checkpoint' && o['m01-quiz'].t === 'Module 1 quiz' && o['m01-quiz'].r === '#/quiz/m01-quiz'
+      && o['m01-l4-quick'].t === qt.want.l4 && o['m01-l4-quick'].r === '#/learn/m01/m01-l4' && o['weekly-2027-w02'].t === 'Weekly mixed quiz, week 2' && o['weekly-2027-w02'].r === '#/practice/weekly'
+      && o['catchup-2027-01-04'].r === '#/session/catchup' && /^Catch-up quiz, /.test(o['catchup-2027-01-04'].t) && Object.entries(o).every(([id, x]) => x.t !== id), JSON.stringify(o));
+    // Today's "Retry incorrect" names a sprint by its title and links to the sprint page.
+    await store(page, () => SD.quiz.save('sprint-01', { at: new Date().toISOString(), score: 1, total: 2, seconds: 60, wrong: ['q2'], answers: {} }));
+    await go(page, '#/today', 300);
+    const retry = await page.evaluate(() => Array.from(document.querySelectorAll('.retry-list a')).map((a) => ({ text: a.textContent.trim(), href: a.getAttribute('href') })));
+    check('Today: "Retry incorrect" lists a sprint by its title, linked to the sprint page', retry.some((r) => r.text === qt.want.s1 && r.href === '#/practice/sprints/sprint-01'), JSON.stringify(retry));
+    // The mock history names the built-in sample prompts by title (SD.mock.promptById), not by id.
+    const sample = await store(page, () => {
+      const p = SD.mock.samples[0];
+      const now = new Date().toISOString();
+      SD.store.update((d) => { d.mocks.push({ id: 'mock-e2e-sample', prompt: p.id, format: 'hld-sde2', startedAt: now, finishedAt: now, scores: { requirements: 3, estimation: 3, api: 3, hld: 3, deepdives: 3, tradeoffs: 3, reliability: 3, communication: 3 }, level: 'SDE-2' }); });
+      return { id: p.id, title: p.title, inBank: (SD.C.prompts || []).some((x) => x.id === p.id), via: SD.learn.promptTitle(p.id) };
+    });
+    await go(page, '#/interview/mock', 300);
+    const hist = await page.textContent('.mock-history');
+    check('mock history: a sample prompt shows its title, not its id', !sample.inBank && sample.via === sample.title && hist.includes(sample.title) && !hist.includes(sample.id), JSON.stringify(sample));
     check('no console errors in the real-course checks', page.errors.length === 0, page.errors.slice(0, 3).join(' | '));
     await ctx.close();
   }

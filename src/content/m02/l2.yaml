@@ -1,0 +1,321 @@
+id: m02-l2
+num: "2.2"
+kind: concept
+title: "TCP and UDP for designers"
+minutes: 30
+label: Core
+prereqs: [m02-l1]
+topics: [tcp, udp, networking, connection-pools]
+notesPrompt: "List every round trip a brand-new connection pays before Kavya's phone has a 100 KB response, and which design choice removes each one."
+
+simple: |
+  TCP turns the internet's unreliable packets into a reliable, ordered stream of bytes: nothing is lost, nothing arrives out of order. That safety costs time: a round trip to open a connection, a careful start before it sends at full speed, and a wait whenever one packet goes missing, because everything behind it has to queue. UDP skips all of that and just sends packets, which is what live voice, games and the newer QUIC protocol want. Designers choose between them, and keep TCP connections open and reused so the start-up costs are paid rarely.
+
+analogy:
+  text: |
+    TCP is a registered parcel service between Pune and Mumbai. Before the first parcel, the two offices confirm by phone that both are open (the handshake). The courier starts with a small van and sends a bigger one only after each delivery is signed for (slow start). Parcels are handed over strictly in numbered order, so if parcel 2 is lost, parcels 3 and 4 wait in the Mumbai office until a replacement for 2 arrives (head-of-line blocking). UDP is dropping postcards in a letter box: no call first, no signatures, no order, and some never arrive.
+  limit: |
+    A courier can deliver parcel 3 to a different person than parcel 2, but TCP cannot: everything on one connection is a single stream, which is exactly why HTTP/3 moved to QUIC.
+
+how: |
+  ### What TCP gives you and what it costs
+
+  TCP (RFC 9293) gives each connection a reliable, ordered byte stream with flow control (the receiver advertises how much it can buffer) and congestion control (the sender limits itself so the network does not collapse). Designers feel three costs, all measured in **round trips**: one to open a connection, several for a new connection to reach full speed, and at least one whenever a packet is lost.
+
+  ### The three-way handshake
+
+  {{diagram:m02-l2-handshake}}
+
+  The client sends `SYN`, the server answers `SYN-ACK`, and the client's `ACK` can already carry the request, so the request leaves after one round trip. TLS 1.3 adds a second round trip before it (lesson 2.4). On the server side the kernel completes handshakes into an **accept queue** (its limit is `net.core.somaxconn`, 4,096 on the build machine) and uses SYN cookies to survive floods of fake `SYN`s. A lost `SYN` is retried only after the initial retransmission timeout of **1 second**, so on lossy mobile networks an occasional new connection costs a whole second: one reason p99 latency is worse than p50 for first requests.
+
+  ### Slow start and congestion control in one picture
+
+  A new connection may send only its **initial window**: 10 segments (RFC 6928), about 14.6 KB with the usual 1,460-byte segments. Every round trip in which everything is acknowledged doubles the window (slow start), until a loss signals congestion. Then the window is cut, to 70% with CUBIC (RFC 9438, the Linux default) or 50% with classic Reno, and grows slowly again. BBR, an alternative, paces sending from measured bandwidth and round-trip time instead of reacting to loss.
+
+  {{diagram:m02-l2-cwnd}}
+
+  With nothing lost, a fresh connection delivers 14.6 KB in its first round trip, 43.8 KB after two, 102 KB after three and 219 KB after four. The round-trip time decides what that costs. From Pune on 4G, assume 30 ms; Lena's round trip from Amsterdam to SangamOne's servers is about {{fact:lat-mum-ams-rtt}}.
+
+  | Response | Round trips (fresh connection) | Pune, 30 ms round trip | Amsterdam, 139 ms round trip |
+  |---|---|---|---|
+  | 10 KB score JSON | 1 | 30 ms | 139 ms |
+  | 100 KB match page | 3 | 90 ms | 417 ms |
+  | 1 MB image set | 7 | 210 ms | 973 ms |
+
+  Three design consequences: keep hot responses small, reuse warm connections whose window has already grown, and serve from an edge near the user to shrink the round trip (lesson 3.3). Linux also resets the window after a connection idles for longer than its retransmission timeout (`tcp_slow_start_after_idle = 1`), so a push server that goes quiet between overs pays slow start again unless that setting is turned off.
+
+  The window also caps throughput at **window ÷ round trip**. A round trip between Mumbai and Frankfurt takes {{fact:lat-mum-fra-rtt}}. To fill 1 Gbit/s over that path a connection needs about 16 MB in flight, but Linux's default maximum receive buffer is 6 MB, so one connection tops out near 6 MB ÷ 0.128 s ≈ 47 MB/s (about 390 Mbit/s, simplified). That is why cross-region copies use several connections or larger buffers (lesson 1.4).
+
+  ### Retransmissions and head-of-line blocking
+
+  The receiver acknowledges the highest byte it has received **in order**. When a segment is missing, later segments trigger duplicate acknowledgements, and the sender resends after three of them or after a timer (at least 200 ms on Linux; modern kernels use the time-based RACK-TLP method, RFC 8985). Until the gap is filled, the receiving kernel holds every later byte back from the application.
+
+  {{diagram:m02-l2-hol}}
+
+  That is **head-of-line blocking**: one lost packet delays everything behind it, even data for an unrelated request on the same connection. It is the reason HTTP/2's many streams over one TCP connection all stall together (lesson 2.3), and why late audio in a call is useless.
+
+  Dead peers are slow to detect. With data unacknowledged, Linux keeps retrying for about 15 minutes (`tcp_retries2 = 15`, 924.6 seconds) before giving up; an idle connection with `SO_KEEPALIVE` is probed only after 2 hours. Applications need their own timeouts and heartbeats.
+
+  ### Nagle and delayed ACKs
+
+  **Nagle's algorithm** (RFC 896) holds back a small segment while earlier data is unacknowledged, to avoid sending many tiny packets. **Delayed ACKs** make the receiver wait (at least 40 ms on Linux) in the hope of sending its acknowledgement with a reply. A client that writes a request in two small pieces and then waits gets the worst of both: the second piece waits for an ACK that the server is deliberately delaying. The worked example measures about 50 ms per exchange over loopback, against 0.05 ms without the stall. Fix it with `TCP_NODELAY` (`socket.setTcpNoDelay(true)`; nginx and Go set it by default, Java's `Socket` does not) or by writing each message in one call.
+
+  ### Keep-alive and connection pools
+
+  "Keep-alive" means two different things. **HTTP persistent connections** reuse one TCP (and TLS) connection for many requests. **TCP keepalive** probes an idle connection to detect a dead peer. Pools exist for the first kind, because every new connection costs two round trips, slow start, a TLS handshake's CPU and, after it closes, 60 seconds in `TIME_WAIT` on the side that closed first. With the default ephemeral port range of 32,768–60,999, one client address can open only about 470 new connections a second to one server address and port before it runs out of ports.
+
+  Size a pool with Little's law (lesson 1.3): 2,000 requests a second at 5 ms each keep about 10 connections busy. Bound the wait for a connection, keep the client's idle timeout below the server's (nginx closes idle connections after 75 seconds by default), and give connections a maximum lifetime so DNS changes take effect (lesson 2.1).
+
+  ### Where UDP wins
+
+  UDP adds an 8-byte header to IP and nothing else: no handshake, ordering, retransmission or congestion control. It wins when:
+
+  - **one datagram each way is the whole exchange**: DNS;
+  - **late data is worthless**: voice and video calls conceal a lost 20 ms audio frame rather than wait 200 ms for it;
+  - **the newest state replaces the old**: a game or a live map wants the latest position, not a retransmitted old one;
+  - **you want a new transport without new kernels**: QUIC builds reliability, congestion control and encryption per stream on UDP (lesson 2.3).
+
+  The price: the application must handle loss and congestion itself, some networks block or throttle UDP (so a fallback to TCP is needed), and servers must avoid being used to amplify attacks.
+
+example:
+  intro: |
+    Two measurements. `NagleDelay.java` sends 40 small requests over loopback three ways (two writes with Nagle on, two writes with `TCP_NODELAY`, one write with Nagle on), so the only delay left is the Nagle and delayed-ACK interaction. The `curl` commands fetch `example.com` three times over one persistent connection and three times with `Connection: close`, then print the kernel defaults this lesson quotes.
+  tabs:
+    - id: nagle
+      label: NagleDelay.java
+      lang: java
+      source: examples/m02/l2/nagle/NagleDelay.java
+      run: { cmd: "java NagleDelay.java", compare: digits }
+      highlight: [50, 51]
+      note: |
+        Recorded on Linux. Windows and macOS use other delayed-ACK timers (up to 200 ms), so the first line can be slower there; run it in WSL 2 to match the recording.
+    - id: reuse
+      label: WSL 2 (bash)
+      lang: console
+      commands:
+        - cmd: "curl -s --http1.1 -o /dev/null -o /dev/null -o /dev/null -w 'request %{urlnum}: new connections %{num_connects}, local port %{local_port}, TCP %{time_connect} s, TLS %{time_appconnect} s, first byte %{time_starttransfer} s\\n' https://example.com/ https://example.com/ https://example.com/"
+        - cmd: "curl -s --http1.1 -H 'Connection: close' -o /dev/null -o /dev/null -o /dev/null -w 'request %{urlnum}: new connections %{num_connects}, local port %{local_port}, TCP %{time_connect} s, TLS %{time_appconnect} s, first byte %{time_starttransfer} s\\n' https://example.com/ https://example.com/ https://example.com/"
+        - cmd: "sysctl net.ipv4.tcp_congestion_control net.ipv4.tcp_slow_start_after_idle net.ipv4.tcp_keepalive_time net.ipv4.ip_local_port_range"
+      run: { needs: [network], compare: none }
+      note: |
+        The build machine sits a couple of milliseconds from the server, so handshakes look cheap here; multiply by your own round trip (30 ms or more from a phone in Pune) to see what each new connection costs.
+  after: |
+    In `NagleDelay.java` the first line is the stall: about 50 ms per exchange, hundreds of times slower than the other two lines, on a path where the network itself costs microseconds. The header goes out at once because nothing is in flight; the body waits for the header's ACK; the server's kernel delays that ACK because it has nothing to reply with yet. Either fix works: `TCP_NODELAY` sends the body at once, and one write never leaves a small piece waiting.
+
+    In the `curl` output, the first run opens one connection (`new connections 1`) and reuses it: requests 1 and 2 report the same local port, zero connect time and a first byte in a few milliseconds. With `Connection: close`, every request pays TCP and TLS again from a new local port, and each closed connection leaves a `TIME_WAIT` entry behind. The later TLS times are shorter because `curl` resumes the TLS session (lesson 2.4); the TCP handshake cannot be skipped.
+
+tryit:
+  - id: t1
+    type: number
+    q: "A fresh TCP connection starts with 10 segments of 1,460 bytes and doubles its window every round trip, with no loss. How many round trips of data does a 150,000-byte response need?"
+    answer: 4
+    tolerance: { abs: 0 }
+    unit: round trips
+    why: |
+      After 1, 2, 3 and 4 round trips the connection has delivered 14,600, 43,800, 102,200 and 219,000 bytes. 150,000 bytes needs the fourth round trip. From Pune at 30 ms that is 120 ms after the handshakes; from Amsterdam at 139 ms, more than half a second.
+  - id: t2
+    type: multi
+    task: fixbug
+    q: "A Java client writes a 30-byte header, then a 200-byte body, then waits for the reply, and each call takes about 40 ms more than the server's processing time. Which changes remove the delay?"
+    options:
+      - text: "`socket.setTcpNoDelay(true)` on the client"
+        correct: true
+        why: "The body is sent at once instead of waiting for the header's acknowledgement."
+      - text: "Build the whole request in a buffer and send it with one write and one flush"
+        correct: true
+        why: "With one write nothing small is left waiting, so Nagle never holds anything back."
+      - text: "Turn on `SO_KEEPALIVE`"
+        why: "Keepalive probes idle connections every two hours; it does not change when data is sent."
+      - text: "Make the receive buffer larger"
+        why: "The window is not the limit here; a few hundred bytes are waiting for an ACK."
+  - id: t3
+    type: number
+    q: "A reporting job opens a new connection for every request to one API server address and port, and closes each connection itself. Linux keeps each closed connection in TIME_WAIT for 60 seconds and offers local ports 32,768 to 60,999. At most how many new connections a second can it sustain before it runs out of ports?"
+    answer: 470
+    tolerance: { rel: 0.05 }
+    unit: connections a second
+    why: |
+      60,999 − 32,768 + 1 = 28,232 ports, each blocked for 60 seconds after use: 28,232 ÷ 60 ≈ 470 a second. A pool of a few persistent connections removes the limit, along with two round trips and a TLS handshake per request.
+  - id: t4
+    type: open
+    q: "SangamPlay plans three features for the T20 final: (a) live audio commentary that fans can join as a call-in show, (b) the ball-by-ball score feed in the app, (c) a 4K replay download after the match. For each, choose TCP, UDP or QUIC and give one reason."
+    model: |
+      **(a) Call-in audio: UDP** (WebRTC media over UDP). A 20 ms audio frame that arrives 200 ms late is useless, so it is better to lose and conceal it than to wait for a retransmission; congestion control is done by the media stack, which lowers the bitrate.
+
+      **(b) Score feed: TCP or QUIC**, through HTTP (server-sent events or WebSockets, lesson 2.5). Every update must arrive and in order, and an update every few seconds is tiny. QUIC (HTTP/3) helps phones that move between Wi-Fi and 4G, because the connection survives the change of address.
+
+      **(c) 4K replay: TCP or QUIC** over HTTP from a CDN. Every byte matters and the transfer is long, so the connection reaches full speed and slow start is a small share of the time.
+    checklist:
+      - "Audio chosen as UDP because late data is worthless"
+      - "Score feed needs reliable, ordered delivery"
+      - "The download is bulk transfer where TCP's start-up cost is small"
+      - "QUIC named where connection migration or per-stream loss recovery helps"
+
+mistakes:
+  - mistake: Opening a new connection for every request
+    fix: |
+      Each one pays the TCP and TLS handshakes, slow start and a TLS handshake's CPU, and leaves a TIME_WAIT entry that can exhaust ports at a few hundred connections a second. Use a pool of persistent connections per destination and reuse it across requests.
+  - mistake: Writing one message in several small writes with Nagle on
+    fix: |
+      The second write can wait 40 ms or more for a delayed ACK. Set `TCP_NODELAY` for request/response protocols, and write each message from a buffer in one call.
+  - mistake: Relying on TCP keepalive to notice a dead server
+    fix: |
+      Linux starts keepalive probes after 2 hours of idleness, and an unacknowledged write is retried for about 15 minutes. Use request timeouts and, for long-lived streams, application heartbeats every 15 to 30 seconds.
+  - mistake: A client pool idle timeout longer than the server's
+    fix: |
+      The server closes the idle connection first, and the client's next request on it fails with a reset. Keep the client's idle timeout below the server's and the load balancer's (nginx's default is 75 seconds), and retry idempotent requests once on a fresh connection.
+  - mistake: Choosing UDP because "it is faster"
+    fix: |
+      UDP is not faster; it does less. Without your own loss handling and congestion control you either lose data or flood the network. Choose it when late data is worthless or when you use a protocol such as QUIC that rebuilds the guarantees you need.
+
+production: |
+  **Connection counts are a capacity dimension.** Every open TCP connection costs kernel memory for buffers and state, and every TLS connection a little more in user space. A server holding 100,000 mostly idle connections is normal for push services (the Phase 1 checkpoint sizes one), but the accept queue, file-descriptor limits (`ulimit -n`) and memory per connection must be set for it.
+
+  **Proxies run out of ports first.** A reverse proxy or service mesh sidecar that opens connections to one backend address is limited by its ephemeral ports, exactly like the reporting job in the try-it. Pool upstream connections, and spread them across several backend addresses.
+
+  **Watch retransmissions.** `ss -ti` shows each connection's round-trip time, congestion window and retransmissions; a rising retransmission rate is often the first sign of a congested link or a failing network card. Track the TCP connection rate as well as the request rate: a deploy that breaks connection reuse shows up there first.
+
+  **Tune deliberately.** Long-lived connections that send in bursts (push servers, HTTP/2 proxies) commonly set `tcp_slow_start_after_idle = 0`; cross-region replication raises socket buffers or opens parallel streams. Change one setting at a time and measure, because defaults suit most traffic.
+
+  **Security.** SYN cookies keep a SYN flood from filling the accept queue; idle timeouts stop slow clients from holding connections forever; UDP services must not answer a small request with a large response to an unverified address, or they become amplifiers in someone else's attack.
+
+deeper: |
+  ### Segment sizes
+
+  Ethernet carries 1,500-byte packets. IPv4 and TCP headers take 40 bytes, leaving a maximum segment size of 1,460 bytes (1,448 with the timestamp option most stacks use). Tunnels and VPNs shrink it further, and a mismatch causes mysterious stalls when large packets are silently dropped; path MTU discovery finds the safe size.
+
+  ### Opening faster
+
+  TCP Fast Open (RFC 7413) lets a client that has connected before send data in its `SYN`, saving a round trip, but middleboxes that drop unusual `SYN`s kept it rare on the open internet. TLS 1.3 resumption and QUIC 0-RTT (lessons 2.3 and 2.4) remove round trips more reliably.
+
+  ### Smarter recovery
+
+  Selective acknowledgements (SACK) tell the sender exactly which ranges arrived, so it resends only the gaps. RACK-TLP (RFC 8985) detects loss by time rather than by counting duplicate ACKs, and sends a probe at the end of a burst so the last segment's loss is found quickly instead of after a full timeout.
+
+  ### TIME_WAIT
+
+  The side that closes first keeps the connection's address and port pair for twice the maximum segment lifetime (fixed at 60 seconds on Linux), so a late duplicate packet cannot be mistaken for a new connection. `net.ipv4.tcp_tw_reuse` lets outgoing connections reuse such pairs safely when timestamps prove that old packets cannot be confused with new ones; it relieves port pressure but does not replace pooling.
+
+interview:
+  answer: |
+    TCP gives me a reliable, ordered byte stream, and I pay for it in round trips: one for the handshake, plus one for TLS 1.3, then slow start, so a fresh connection sends about 14 KB in its first round trip and doubles from there. One lost packet blocks everything behind it on that connection. So I reuse warm connections through pools, set TCP_NODELAY for request-response traffic, keep hot responses small and terminate close to users. I'd pick UDP only when late data is useless, like voice, or through QUIC, which rebuilds reliability per stream.
+  followups:
+    - q: Why is a first request from Amsterdam to Mumbai so slow, even on a fast link?
+      a: |
+        Round trips, not bandwidth. At about 139 ms each, TCP and TLS take two before the request leaves, and slow start needs three more to deliver 100 KB: about 700 ms. Ending connections at an edge in Europe with warm connections to Mumbai removes most of that.
+    - q: What is the difference between HTTP keep-alive and TCP keepalive?
+      a: |
+        HTTP keep-alive, or persistent connections, reuses one connection for many requests and saves handshakes. TCP keepalive sends probes on an idle connection to detect a dead peer, by default only after two hours on Linux, so for detection I use application heartbeats and timeouts.
+
+recall:
+  line: "TCP costs round trips: a handshake, slow start from about 14.6 KB, and head-of-line blocking on loss; pool connections, set TCP_NODELAY, and use UDP or QUIC where late data is worthless or streams must not block each other."
+  cards:
+    - front: How much can a brand-new TCP connection send in its first round trip?
+      back: Its initial window, 10 segments of about 1,460 bytes, roughly 14.6 KB; it then doubles each round trip until a loss.
+    - front: What is head-of-line blocking in TCP?
+      back: The receiver holds every byte after a lost segment until the retransmission arrives, so one loss delays all later data on the connection.
+    - front: "Nagle plus delayed ACK: symptom and fix?"
+      back: A request sent in two small writes stalls about 40 ms; set TCP_NODELAY or write each message in one call.
+    - front: When does UDP beat TCP?
+      back: When late data is useless (voice, video, games), for one-datagram exchanges (DNS), and as the base for QUIC.
+
+quick:
+  - id: q1
+    type: single
+    q: "Why do designers prefer reusing a warm TCP connection to opening a new one?"
+    options:
+      - text: "It skips the handshake round trips and keeps the congestion window that has already grown"
+        correct: true
+        why: "A new connection pays one round trip for TCP, one for TLS 1.3, and slow start from about 14.6 KB."
+      - text: "Warm connections are encrypted more strongly"
+        why: "The encryption is the same; only the set-up cost differs."
+      - text: "New connections are limited to HTTP/1.1"
+        why: "The protocol is negotiated on every connection, new or old."
+      - text: "The kernel gives warm connections a higher priority"
+        why: "There is no such priority; the saving is round trips and CPU."
+  - id: q2
+    type: text
+    q: "Which algorithm, named after its author, holds back small TCP segments while earlier data is still unacknowledged?"
+    accept: ["Nagle", "Nagle's algorithm", "Nagles algorithm"]
+    why: |
+      Nagle's algorithm (RFC 896). It saves packets for chatty terminals but stalls request/response protocols that write in pieces; `TCP_NODELAY` turns it off.
+  - id: q3
+    type: multi
+    q: "Which statements about UDP are true?"
+    options:
+      - text: "It has no handshake, so the first datagram can carry the request"
+        correct: true
+        why: "That is why a DNS lookup is one datagram each way."
+      - text: "A lost datagram is not resent unless the application resends it"
+        correct: true
+        why: "UDP has no retransmission; protocols on top, such as QUIC, add their own."
+      - text: "It delivers datagrams in the order they were sent"
+        why: "There is no ordering; datagrams can arrive in any order or not at all."
+      - text: "QUIC runs on top of it"
+        correct: true
+        why: "QUIC rebuilds reliability, congestion control and encryption in user space on UDP."
+
+references:
+  - { title: "RFC 9293: Transmission Control Protocol (TCP)", url: "https://www.rfc-editor.org/rfc/rfc9293", publisher: "IETF" }
+  - { title: "RFC 6928: Increasing TCP's Initial Window", url: "https://www.rfc-editor.org/rfc/rfc6928", publisher: "IETF" }
+  - { title: "IP sysctl: TCP variables", url: "https://docs.kernel.org/networking/ip-sysctl.html", publisher: "The Linux kernel documentation" }
+
+diagrams:
+  - id: m02-l2-handshake
+    kind: seq
+    title: A new TCP connection from Pune to Mumbai
+    alt: >-
+      Kavya's phone sends SYN at 0 ms, the load balancer in Mumbai answers SYN-ACK, and at 30 ms the phone sends its
+      ACK together with the request. The first part of the response arrives at 60 ms. TLS 1.3 would add one more
+      round trip before the request.
+    caption: "Assumes a 30 ms round trip from a phone on 4G in Pune to the Mumbai region."
+    actors:
+      - { id: phone, label: "Kavya's phone", type: client }
+      - { id: lb, label: "Load balancer, Mumbai", type: lb }
+    steps:
+      - { from: phone, to: lb, label: "SYN", time: "0 ms", delay: true }
+      - { from: lb, to: phone, kind: return, label: "SYN-ACK", time: "15 ms", delay: true }
+      - { from: phone, to: lb, label: "ACK + GET /v1/matches/t20f/score", time: "30 ms", delay: true }
+      - { from: lb, to: phone, kind: return, label: "response, up to 10 segments", time: "60 ms", delay: true }
+      - { note: "With TLS 1.3 the request waits one more round trip (lesson 2.4)", over: [phone, lb], tone: accent }
+  - id: m02-l2-cwnd
+    kind: bars
+    title: Congestion window per round trip (simplified)
+    alt: >-
+      A fresh connection's congestion window doubles from 10 segments to 20, 40, 80 and 160 in its first five round
+      trips; a loss in round trip five cuts it to 112 segments, 70% as CUBIC does, and it then grows slowly to 116, 121
+      and 127.
+    caption: "Slow start doubles the window each round trip until a loss; CUBIC then cuts it to 70% and grows it slowly. One segment is about 1,460 bytes."
+    scale: linear
+    unit: segments
+    bars:
+      - { label: "Round trip 1", value: 10, display: "10 (14.6 KB)" }
+      - { label: "Round trip 2", value: 20, display: "20" }
+      - { label: "Round trip 3", value: 40, display: "40" }
+      - { label: "Round trip 4", value: 80, display: "80" }
+      - { label: "Round trip 5: a loss", value: 160, display: "160, loss", tone: hot }
+      - { label: "Round trip 6", value: 112, display: "112 (× 0.7)", tone: accent }
+      - { label: "Round trip 7", value: 116, display: "116" }
+      - { label: "Round trip 8", value: 121, display: "121" }
+      - { label: "Round trip 9", value: 127, display: "127" }
+  - id: m02-l2-hol
+    kind: seq
+    title: One lost segment holds back the rest
+    alt: >-
+      The server sends segments 1 to 4. Segment 2 is lost; segments 3 and 4 arrive but the phone's kernel holds them,
+      because TCP delivers bytes only in order. Duplicate acknowledgements tell the server that 2 is missing; it sends 2
+      again, and the kernel then hands 2, 3 and 4 to the app together.
+    actors:
+      - { id: srv, label: "Score server", type: service }
+      - { id: kern, label: "Phone's TCP stack", type: box }
+      - { id: app, label: "SangamPlay app", type: client }
+    steps:
+      - { from: srv, to: kern, label: "segment 1", delay: true }
+      - { from: kern, to: app, label: "bytes of 1" }
+      - { from: srv, to: kern, kind: lost, label: "segment 2 (lost)", tone: hot }
+      - { from: srv, to: kern, label: "segment 3", delay: true }
+      - { from: srv, to: kern, label: "segment 4", delay: true }
+      - { note: "3 and 4 wait in the kernel: 2 is missing", over: [kern], tone: warn }
+      - { from: kern, to: srv, kind: return, label: "duplicate ACKs: still want 2" }
+      - { from: srv, to: kern, label: "segment 2 again", tone: accent, delay: true }
+      - { from: kern, to: app, label: "bytes of 2, 3 and 4 at once" }

@@ -33,6 +33,9 @@ Everything lives under `/projects/sandbox/.work/opt` (1.2 GB) and is on `PATH` a
 
 JDK 27 runs preview code like this: `$JDK27_HOME/bin/java --enable-preview --source 27 Demo.java`.
 
+
+> **JDK in this sandbox (25 December 2026).** The Eclipse Temurin 25.0.5.1+2 and 27.0.1.1+4 downloads were moved out of `/projects/sandbox/.work/opt/` by the lead while Adoptium investigates a security incident (adoptium/infrastructure#4634, opened 24 December 2026). The binaries predate the incident and their checksums and signatures verified, but the sandbox does not need them: `env.sh` falls back to the image's Amazon Corretto 25.0.5.1.2, the same OpenJDK 25.0.5.1 update, so recorded outputs show the Corretto version string. Learners are still told to install Temurin 25 (see research/notes/tech.md for the incident status and the alternatives).
+
 ## Installing: `tools/sandbox/setup.sh`
 
 ```bash

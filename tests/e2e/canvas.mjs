@@ -508,13 +508,27 @@ try {
       await page.mouse.click(bq.x + 200, bq.y + 160);
       await page.keyboard.type('Redirect service');
       await page.keyboard.press('Enter');
+      // The canvas owns Commit and the model answer: the question shows neither a second Commit nor its own model.
+      const qform = (sel) => page.evaluate((s) => { const f = document.querySelector('[data-testid="q-canvas"]').closest('form.q'); return { commits: f.querySelectorAll('[data-testid="q-commit"]').length + f.querySelectorAll('[data-testid="cv-commit"]').length, quizModel: f.querySelectorAll('.q-model, .q-checklist').length, rating: !!f.querySelector('[data-testid="q-rating"]'), hint: !!f.querySelector('[data-q="canvas-hint"]'), cvModel: f.querySelectorAll('[data-testid="cv-model"]').length, extra: s ? !!f.querySelector(s) : null }; }, sel || null);
+      const qb = await qform();
       await page.click('[data-testid="q-canvas"] [data-testid="cv-commit"]');
       await page.click('[data-testid="confirm-ok"]');
       await wait(200);
-      const qa = await page.evaluate(() => ({ model: !!document.querySelector('[data-testid="q-canvas"] [data-testid="cv-model"]'), quiz: !!document.querySelector('.q-model') || !!document.querySelector('[data-testid="q-rating"]'), editable: !!document.querySelector('[data-testid="q-canvas"] .cv-palette') && !document.querySelector('[data-testid="q-canvas"] [data-testid="cv-in-label"]')?.readOnly }));
+      const qa = await page.evaluate(() => ({ model: !!document.querySelector('[data-testid="q-canvas"] [data-testid="cv-model"]'), editable: !!document.querySelector('[data-testid="q-canvas"] .cv-palette') && !document.querySelector('[data-testid="q-canvas"] [data-testid="cv-in-label"]')?.readOnly }));
+      const qc = await qform();
+      await page.locator('[data-testid="q-canvas"]').locator('xpath=ancestor::form[1]').locator('input[name$="-rating"][value="1"]').evaluate((x) => x.click());
+      await wait(150);
+      const rated = await page.evaluate(() => ({ tried: ((SD.store.data.lessons['m01-l7'] || {}).tried || {}).t1, verdict: !!document.querySelector('[data-testid="q-canvas"]').closest('form.q').querySelector('.q-verdict.is-ok') }));
       await flush(page);
       const sq = await stored(page, 'm01-l7-tryit--t1');
-      check('lesson 1.7 try-it mounts the canvas with its 25-minute timer and 10 task checks; commit reveals the model and the quiz rating', q.id === 'm01-l7-tryit--t1' && q.timer && q.time === '25:00' && q.checks === 19 && qa.model && qa.quiz && qa.editable && !!(sq && sq.committed), `${JSON.stringify(q)} ${JSON.stringify(qa)}`);
+      check('lesson 1.7 try-it mounts the canvas with its 25-minute timer and 10 task checks; commit reveals the model and the quiz rating', q.id === 'm01-l7-tryit--t1' && q.timer && q.time === '25:00' && q.checks === 19 && qa.model && qc.rating && qa.editable && !!(sq && sq.committed), `${JSON.stringify(q)} ${JSON.stringify(qa)}`);
+      check('design question with the canvas: one Commit (the canvas’s) and one model answer (on the canvas); the rating is recorded', qb.commits === 1 && qb.hint && !qb.rating && qc.commits === 0 && qc.quizModel === 0 && qc.cvModel === 1 && !qc.hint && rated.tried === 1 && rated.verdict, JSON.stringify({ before: qb, after: qc, rated }));
+      // Reopening the lesson: the saved, committed canvas asks only for the rating again.
+      await go(page, '#/learn/m01');
+      await go(page, '#/learn/m01/m01-l7');
+      await page.waitForSelector('[data-testid="q-canvas"] [data-testid="canvas"]', { timeout: 8000 });
+      const qr = await qform();
+      check('a design question whose canvas was committed earlier opens with the rating (no Commit, no second model)', qr.commits === 0 && qr.rating && qr.quizModel === 0, JSON.stringify(qr));
       const v4 = await axeScan(page, '[data-testid="q-canvas"]');
       check('axe: no serious or critical issues on the lesson canvas', v4.length === 0, v4.join(' | '));
     } else check('lesson 1.7 is in this build', false, 'm01-l7 missing');

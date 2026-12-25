@@ -1,0 +1,418 @@
+id: m02-l5
+num: "2.5"
+kind: concept
+title: "Real-time delivery"
+minutes: 60
+label: Core
+prereqs: [m02-l2, m02-l3]
+topics: [realtime, networking]
+notesPrompt: "Pick three features of an app you use daily. For each, write who speaks first, how stale an update may be, and which technique from this lesson you would choose."
+
+simple: |
+  Some features need the server to speak first: a wicket in the T20 final, a new chat message, a driver turning into your lane. HTTP was built for the phone to ask and the server to answer, so real-time delivery is about letting the server push. You can ask again and again (polling), keep one request open (long polling and server-sent events), open a two-way channel (WebSockets), or hand a short message to Apple or Google to wake the phone (push notifications). Each choice trades freshness against open connections, battery and complexity.
+
+analogy:
+  text: |
+    In a Bengaluru office during the final, an intern can walk to the TV every five minutes and report back (polling), stand by the TV and run back only when something happens (long polling), or the office can wire a speaker from the TV room to every desk (a stream that only talks one way) or put a phone line on every desk (a channel that talks both ways). People who have gone home hear only the building's SMS alert, which is short and arrives when the operator gets round to it (push).
+  limit: |
+    An idle intern costs nothing, but an idle connection still holds memory, a file descriptor and a slot on a load balancer, and real connections break every time a phone changes network.
+
+how: |
+  ### The problem: the server has the news, the phone has the connection
+
+  Phones sit behind carrier NAT and firewalls that accept only connections the phone opens, so the server cannot call a phone directly. Every technique in this lesson is a way for the phone to open something the server can answer late, or to let Apple or Google, who already hold a connection to every phone, deliver for you.
+
+  Three questions pick the technique for a feature:
+
+  1. **Who speaks?** Server to phone only (scores, prices, a payment's status), or both ways (chat, typing indicators, a collaborative cursor)?
+  2. **How fresh, for how many?** A wicket shown five seconds late to 10 million fans is fine; a chat message that takes five seconds feels broken. Multiply the users by the update rate: that product sets your connections, messages a second and bandwidth.
+  3. **Is the app in the foreground?** iOS and Android suspend apps in the background, and their open connections soon stop working. Only the platform's push service reaches an app that is not running.
+
+  {{diagram:m02-l5-timeline}}
+
+  ### Short polling
+
+  The phone sends `GET /v1/matches/t20-final/score` every N seconds. It is plain HTTP, stateless, and works through every proxy. Public data such as a score is identical for everyone, so a CDN can answer most polls from its cache with a TTL of a second or two (lesson 3.3).
+
+  The costs are arithmetic. A news item waits N ÷ 2 seconds on average before the next poll sees it. The request rate is users ÷ N: 10 million phones polling every 5 seconds is 2 million requests a second, and almost every answer is "nothing changed". Each poll also wakes the phone's radio, which costs battery. Use short polling when updates are slow and freshness of tens of seconds is fine: an order-tracking page, a dashboard that refreshes every minute.
+
+  ### Long polling
+
+  The phone sends a request with a cursor (`GET /v1/payments/SGM-PAY-2027-000042/status?after=41`) and the server holds it open until there is news or a time-out of 20 to 30 seconds, then answers. The phone immediately sends the next request with the new cursor. Delivery takes about one network trip after the event, and it still works through old proxies.
+
+  Every delivery costs a full HTTP response plus a new request, and events that happen between a response and the next request must wait in a buffer, which is why the cursor is not optional. Long polling is the usual fallback when a corporate proxy breaks streaming, and a good fit for "wait for this one payment to finish".
+
+  ### Server-sent events
+
+  Server-sent events (SSE, defined in the WHATWG HTML standard) keep one HTTP response open and write events into it as they happen. The phone sends `GET` with `Accept: text/event-stream`; the server answers `200` with `Content-Type: text/event-stream` and never finishes the body. Each event is a few text lines ended by a blank line:
+
+  ```text
+  retry: 500
+  id: 7
+  event: ball
+  data: {"over":"17.4","score":"BLR 155/5","need":"28 from 14"}
+
+  : hb
+  ```
+
+  The browser's `EventSource` reconnects by itself after a lost connection, waiting the `retry` time in milliseconds, and sends the `id` of the last event it saw in a `Last-Event-ID` request header. If the server keeps the last few hundred events, it replays exactly what the phone missed; if the phone asks from further back than the buffer, the server sends a snapshot instead. A line that starts with a colon is a comment; servers send one every 15 seconds or so as a heartbeat, so proxies and NAT boxes do not close an idle stream.
+
+  {{diagram:m02-l5-sse-resume}}
+
+  SSE has limits. It is one-way: the phone sends its own actions as ordinary POSTs. It carries UTF-8 text only, so binary data needs base64. Over HTTP/1.1 each stream holds one TCP connection, and browsers allow about six connections per origin, so a second tab can starve; over HTTP/2 every stream shares one connection (lesson 2.3). Proxies that buffer responses hold events back: nginx buffers by default, and the response header `X-Accel-Buffering: no` turns it off for one response.
+
+  ### WebSockets
+
+  A WebSocket (RFC 6455) starts as an HTTP/1.1 request and turns the TCP connection into a two-way channel of small frames:
+
+  ```http
+  GET /v1/live HTTP/1.1
+  Upgrade: websocket
+  Connection: Upgrade
+  Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==
+  Sec-WebSocket-Version: 13
+
+  HTTP/1.1 101 Switching Protocols
+  Upgrade: websocket
+  Connection: Upgrade
+  Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=
+  ```
+
+  The accept value is the base64 of SHA-1 over the key plus a fixed GUID, which proves the server understood the upgrade. After the `101`, frames flow both ways: text, binary, ping, pong and close. Frames from the client are masked with a random 4-byte key, so a proxy that does not understand WebSockets cannot be tricked into caching attacker-chosen bytes. RFC 8441 runs a WebSocket inside one HTTP/2 stream and RFC 9220 inside HTTP/3, but support across browsers, proxies and load balancers is uneven, so the HTTP/1.1 upgrade remains the safe default.
+
+  Four mechanisms make WebSockets work at scale:
+
+  - **Heartbeats.** Load balancers and carrier NAT drop connections that stay silent: an AWS Application Load Balancer's default idle time-out is 60 seconds, and TCP's own keepalive starts only after 2 hours of silence on Linux (`tcp_keepalive_time` 7200). The server sends a ping every 25 to 30 seconds; a missing pong after two pings means the phone is gone, so the server frees the connection instead of writing into a dead socket for minutes.
+  - **Reconnect with resume tokens.** Phones reconnect constantly: Wi-Fi to 4G, a lift, a tunnel. Give every message a sequence number per conversation or topic; on reconnect the client sends the last number it processed (or an opaque resume token the server issued), and the server replays from a buffer or sends a snapshot. Without this, a drop silently loses messages.
+  - **Sticky routing and a connection registry.** A connection lives on one gateway server for its whole life; the load balancer chooses once, at the upgrade. To deliver to Farhan, the system must know which gateway holds his socket, so each gateway records `user → gateway` in a registry with a TTL (in Valkey, for example), or gateways subscribe to the topics their users follow and the score service publishes once.
+  - **Connections per server.** Each open connection costs memory in the kernel and in your process, one file descriptor and some CPU for heartbeats. The worked example measures it: the JDK's HttpServer holds about 32 KB of heap per idle stream, the kernel about 4 KB. Memory is rarely the first limit at match time, though. A wicket makes every connection on a gateway receive a message in the same second, so fan-out messages a second and bandwidth usually decide the gateway count.
+
+  {{diagram:m02-l5-gateway}}
+
+  Size it with numbers. SangamPlay plans for 10 million phones following the final's live score (the public record for a cricket match in India is {{fact:stream-peak-concurrency}}, so 10 million is a modest share). At 200,000 connections a gateway that is 50 gateways. One ball event of about 300 bytes on the wire to every phone is 3 GB; delivered within 2 seconds it is 1.5 GB/s, 12 Gbit/s across the fleet and 240 Mbit/s with 100,000 messages a second on each gateway. Heartbeats every 30 seconds add 333,000 small packets a second across the fleet even when nothing happens.
+
+  ### Push through APNs and FCM
+
+  When the app is in the background, its connections are soon gone. Apple Push Notification service (APNs) and Firebase Cloud Messaging (FCM) keep one connection to each device, shared by every app on it, and deliver for you (on iPhones, FCM delivers through APNs). Your server calls them over HTTPS; they decide when the phone wakes. As of December 2026:
+
+  | | APNs (Apple) | FCM (Google) |
+  |---|---|---|
+  | Your request | HTTP/2 POST per device token, TLS 1.2 or later, token or certificate auth | HTTP v1 API with OAuth 2.0; targets are moving from registration tokens to Firebase Installation IDs |
+  | Payload | 4 KB (5 KB for VoIP calls) | 4,096 bytes |
+  | Urgency | `apns-priority` 10 now, 5 when the device decides, 1 lowest | normal or high; high must lead to a visible notification or it is deprioritised |
+  | Offline device | stores one notification per app, up to the `apns-expiration` you set | up to 100 non-collapsible messages per Android device; time to live up to 28 days |
+  | Replace old ones | `apns-collapse-id`, up to 64 bytes | collapse keys, four per device at a time |
+  | One message, many phones | broadcast channels for Live Activities (iOS 18 and later) | topics, tuned for throughput rather than latency |
+  | Limits | best effort, may reorder; Live Activity updates have a budget per hour | 600,000 messages a minute per project by default |
+
+  Two design rules follow. Push is for waking and alerting, not for streaming every ball: at FCM's default quota, 10 million individual messages take about 17 minutes, so a wicket alert goes to a topic or a broadcast channel. And push is best effort, so the app always fetches the real state when it opens; the notification only says "something happened".
+
+  ### WebTransport, for awareness
+
+  WebTransport runs over HTTP/3 and QUIC and gives a web page many independent streams plus unreliable datagrams, so a lost packet delays only its own stream and a stale position can simply be dropped. As of December 2026 the W3C API is a Candidate Recommendation Snapshot (30 July 2026), the IETF protocol draft is in working-group last call (draft-ietf-webtrans-http3-17, November 2026), and Chrome 97, Firefox 114 and Safari 26.4 or later support it. It suits games, live media and positions that go stale in a second. Load balancers and CDNs must pass QUIC through, and some networks block UDP, so in an interview name it as an option with a WebSocket fallback, not as the default.
+
+  ### Choosing per feature
+
+  | Feature | Who speaks | Freshness | Choice |
+  |---|---|---|---|
+  | SangamPlay live score, 10 million phones | server only | a few seconds | SSE over HTTP/2 with `Last-Event-ID` resume; push to a topic for wickets when the app is in the background |
+  | SangamChat messages | both ways | under a second | WebSocket with heartbeats, per-conversation sequence numbers and a connection registry; push for offline users |
+  | SangamRide driver on the way | mostly server, every 4 s | the latest position only | WebSocket or SSE that drops stale positions; WebTransport datagrams later |
+  | SangamPay payment status page | server, once | seconds | long polling or SSE until the final state; push when done |
+  | Merchant dashboard totals | server | a minute | short polling against a cached endpoint |
+
+  > [!INTERVIEW]
+  > Say which way data flows and how stale it may be before you name a protocol. "Scores flow one way to 10 million phones and a few seconds is fine, so SSE; chat is two-way and needs sub-second delivery, so WebSockets; background apps need APNs or FCM" answers must-include question 4 in one breath.
+
+diagrams:
+  - id: m02-l5-timeline
+    kind: timeline
+    title: When does the phone hear about a wicket at 7 s?
+    alt: >-
+      Five rows from 0 to 15 seconds. Short polling every 5 seconds sends polls at 0, 5 and 10 seconds and learns
+      of the wicket at 10 seconds. Long polling holds a request open until the wicket at 7 seconds, then sends the
+      next one. Server-sent events and a WebSocket keep one connection open and deliver the wicket at about 7
+      seconds. Push through APNs or FCM reaches a phone in the background some seconds later, on a best-effort basis.
+    caption: "Simplified: one network trip is drawn as 0.3 s. Polling's delay is set by its interval; the open connections deliver within one trip."
+    unit: s
+    rows:
+      - label: "Short polling, every 5 s"
+        segments:
+          - { start: 0, end: 0.3, label: "poll", tone: muted }
+          - { start: 5, end: 5.3, label: "poll", tone: muted }
+          - { start: 10, end: 10.3, label: "sees it", tone: hot }
+      - label: "Long polling"
+        segments:
+          - { start: 0, end: 7.3, label: "request held open" }
+          - { start: 7.3, end: 15, label: "next request", tone: muted }
+      - label: "Server-sent events"
+        segments:
+          - { start: 0, end: 7, label: "one open stream" }
+          - { start: 7, end: 7.3, tone: accent }
+          - { start: 7.3, end: 15, label: "stream continues" }
+      - label: "WebSocket"
+        segments:
+          - { start: 0, end: 7, label: "two-way channel" }
+          - { start: 7, end: 7.3, tone: accent }
+          - { start: 7.3, end: 15, label: "channel continues" }
+      - label: "Push, app in background"
+        segments:
+          - { start: 7, end: 10, label: "APNs or FCM, best effort", tone: warn }
+    marks:
+      - { at: 7, label: "wicket at 7 s" }
+  - id: m02-l5-sse-resume
+    kind: seq
+    title: An SSE stream that survives a dropped connection
+    alt: >-
+      Arjun's phone opens an event stream to the score service and receives events up to number 3. The connection
+      drops during a Wi-Fi to 4G handover while events 4 to 6 go into the server's buffer of the last 8 events.
+      After the retry delay the phone reconnects with Last-Event-ID 3 and the server replays events 4 to 6, then
+      continues live. If the phone had asked from before the oldest buffered event, the server would send a snapshot.
+    actors:
+      - { id: phone, label: "Arjun's phone", type: client }
+      - { id: svc, label: "Score service", type: service }
+    steps:
+      - { from: phone, to: svc, label: "GET …/events, Accept: text/event-stream" }
+      - { from: svc, to: phone, kind: return, label: "200 text/event-stream, retry: 500" }
+      - { from: svc, to: phone, kind: event, label: "id: 3, event: wicket" }
+      - { note: "Wi-Fi to 4G handover: the connection is lost", over: [phone], tone: warn }
+      - { note: "#4 to #6 go into the buffer of the last 8 events", over: [svc], tone: muted }
+      - { from: phone, to: svc, label: "after 500 ms: GET, Last-Event-ID: 3", delay: true }
+      - { from: svc, to: phone, kind: event, label: "replay #4, #5, #6" }
+      - { from: svc, to: phone, kind: event, label: "#7 live", tone: ok }
+      - frame: alt
+        label: "Last-Event-ID older than the buffer"
+        steps:
+          - { from: svc, to: phone, kind: event, label: "snapshot of the score, then live", tone: accent }
+  - id: m02-l5-gateway
+    kind: arch
+    title: Live scores to 10 million phones
+    alt: >-
+      Phones hold SSE or WebSocket connections through an L4 load balancer to 50 stream gateways of 200,000
+      connections each. Gateways record which user they hold in a Valkey connection registry and subscribe to a
+      score topic. The score service publishes one event per ball to the topic, which fans out to every gateway,
+      and sends wicket alerts through a push sender to APNs and FCM for phones whose app is in the background.
+    caption: "One ball event of about 300 bytes to 10 million phones is 3 GB; within 2 seconds that is 12 Gbit/s across the gateways."
+    nodes:
+      - { id: registry, type: cache, label: "Connection registry", sub: "user → gateway", at: [3, 0] }
+      - { id: phones, type: client, label: "Phones", sub: "10 million", at: [0, 1] }
+      - { id: lb, type: lb, label: "L4 load balancer", at: [1, 1] }
+      - { id: gw, type: service, label: "Stream gateways", sub: "200,000 each", badge: "×50", at: [2, 1] }
+      - { id: topic, type: queue, label: "Score topic", sub: "pub/sub", at: [3, 1] }
+      - { id: score, type: service, label: "Score service", sub: "event per ball", at: [4, 1] }
+      - { id: pushgw, type: external, label: "APNs / FCM", sub: "best effort", at: [0, 2] }
+      - { id: sender, type: worker, label: "Push sender", at: [3, 2] }
+    edges:
+      - { from: phones, to: lb, label: "SSE or wss" }
+      - { from: lb, to: gw, label: "sticky" }
+      - { from: gw, to: registry, label: "register" }
+      - { from: score, to: topic, kind: event, label: "ball" }
+      - { from: topic, to: gw, kind: event, label: "fan-out", tone: accent }
+      - { from: score, to: sender, kind: event, label: "wicket" }
+      - { from: sender, to: pushgw, label: "HTTP/2" }
+      - { from: pushgw, to: phones, kind: event, label: "background" }
+    groups:
+      - { label: "Mumbai region", nodes: [lb, gw, registry, topic, score, sender] }
+
+example:
+  intro: |
+    Three programs, all with the JDK only. `LiveScores` serves a SangamPlay score stream with server-sent events on the JDK's `HttpServer` (one virtual thread per open stream) and drives Arjun's phone, a `java.net.http.HttpClient`, through two dropped connections: the first is resumed from the buffer with `Last-Event-ID`, the second asks from too far back and gets a snapshot. `WsHeartbeat` writes a WebSocket server by hand on a plain socket, so you can see the HTTP upgrade, a masked client frame, a ping answered by a pong and the closing handshake. `IdleStreams` opens 10,000 idle event streams and measures what each one costs.
+  tabs:
+    - id: sse
+      label: "SSE with resume"
+      lang: java
+      source: examples/m02/l5/sse-resume/LiveScores.java
+      run: { cmd: "java LiveScores.java", compare: exact, timeout: 60 }
+    - id: ws
+      label: "WebSocket upgrade and ping"
+      lang: java
+      source: examples/m02/l5/websocket-ping/WsHeartbeat.java
+      run: { cmd: "java WsHeartbeat.java", compare: exact, timeout: 60 }
+    - id: idle
+      label: "Cost of 10,000 streams"
+      lang: java
+      source: examples/m02/l5/connection-cost/IdleStreams.java
+      run: { cmd: "java IdleStreams.java", compare: digits, timeout: 120 }
+      note: |
+        Needs about 1 GB of heap and 20,000 file descriptors (`ulimit -n` of at least 25,000; WSL 2 and most Linux distributions allow 65,536 or more for a user). Clients and server share one process here, so the heap figure includes a few hundred bytes of client-side objects per stream.
+  after: |
+    In `LiveScores`, the server's line before each reconnect is the whole resume protocol: with `Last-Event-ID: 3` it replays #4 to #6 from its buffer of 8; with `Last-Event-ID: 7` the oldest buffered event is #13, so the phone gets a snapshot of the score at #20 and then #21 live. Nothing was lost and nothing was sent twice, and the server kept only eight events. The heartbeat comment appears once at the start, when the stream is idle; it keeps flowing every 300 ms in the demo, every 15 to 30 seconds in production.
+
+    `WsHeartbeat` shows that a WebSocket is HTTP for exactly one exchange: after `101 Switching Protocols` the same TCP connection carries frames. The client's frame arrives masked, the client library answers the ping by itself, and the server ends with close code 1001 ("going away"), which is what a gateway sends to every connection when it drains for a deploy.
+
+    `IdleStreams` gives the numbers for capacity planning: about 32 KB of Java heap per idle stream on this server stack against about 4 KB in the kernel. The framework's buffers dominate, so a gateway built for hundreds of thousands of connections must keep its per-connection buffers small. Measure your own stack before you promise a connection count.
+
+tryit:
+  - id: t1
+    type: single
+    task: predict
+    q: "In the `LiveScores` run the phone reconnects twice. Why does the second reconnect get a snapshot instead of a replay?"
+    options:
+      - text: "The phone last saw #7, but the buffer keeps only the last 8 events (#13 to #20), so #8 to #12 are gone"
+        correct: true
+        why: "A replay is possible only when the buffer still holds the event right after Last-Event-ID. When it does not, a snapshot of the current state is the correct answer: a score is state, not a list of facts the phone must see one by one."
+      - text: "The second connection used HTTP/2, which does not support Last-Event-ID"
+        why: "Both connections use HTTP/1.1 here, and Last-Event-ID is an ordinary request header that works on any HTTP version."
+      - text: "The retry time ran out, so the server forgot the phone"
+        why: "The retry field only tells the client how long to wait before reconnecting; the server keeps no per-phone state at all."
+      - text: "Snapshots are sent on every reconnect after the first"
+        why: "The first reconnect got a replay. The server decides each time by comparing Last-Event-ID with its oldest buffered event."
+  - id: t2
+    type: number
+    q: "SangamPlay pushes one score event to 10 million connected phones after every ball. With framing, TLS and packet headers an event is about 400 bytes on the wire, and every phone should have it within 2 seconds. What bandwidth must the gateway fleet sustain, in Gbit/s?"
+    answer: 16
+    tolerance: { rel: 0.1 }
+    unit: "Gbit/s"
+    why: |
+      10,000,000 × 400 B = 4 GB per event. Spread over 2 seconds that is 2 GB/s, and 2 GB/s × 8 bits = 16 Gbit/s. With 50 gateways that is 320 Mbit/s each, plus 200,000 messages a second per gateway, which is why the delivery window, not the connection count, sizes the fleet at a wicket.
+  - id: t3
+    type: match
+    q: "Match each SangamOne feature to the delivery technique that fits it best."
+    pairs:
+      - left: "SangamChat messages and typing indicators"
+        right: "WebSocket"
+        why: "Two-way and sub-second, with many small messages from both sides."
+      - left: "The live score page during the T20 final"
+        right: "Server-sent events"
+        why: "One-way to millions of phones; plain HTTP with built-in reconnect and Last-Event-ID."
+      - left: "A wicket alert to fans whose app is closed"
+        right: "APNs or FCM push"
+        why: "Only the platform push service can reach an app that is not running."
+      - left: "A merchant dashboard that refreshes totals once a minute"
+        right: "Short polling"
+        why: "Slow updates and tolerant freshness: a cached GET every minute is the simplest thing that works."
+    why: |
+      Decide by direction, freshness and whether the app is running. Two-way and fast means WebSockets; one-way to many means SSE; not running means push; slow and tolerant means polling.
+  - id: t4
+    type: open
+    q: |
+      A SangamChat gateway holds 400,000 WebSocket connections and must be restarted for a deploy. Describe what the gateway does before it stops, what each client does, what the client sends when it reconnects, and how you avoid every client reconnecting in the same second. Give the numbers you would use.
+    model: |
+      **Drain, do not kill.** The load balancer stops sending new upgrades to the gateway first. The gateway then sends a close frame with code 1001 ("going away") to its connections in batches, for example 10,000 a second over 40 seconds, rather than all at once, and removes each user's entry from the connection registry as it closes.
+
+      **Clients reconnect with back-off and jitter.** Each client waits a random time before reconnecting: full jitter between 0 and 5 seconds for the first attempt, then an exponential back-off capped at 30 to 60 seconds if attempts fail. 400,000 clients spread over 5 seconds is 80,000 new connections a second across the remaining gateways, each with a TLS handshake, so the fleet keeps headroom (N + 1 gateways) for that burst.
+
+      **Resume, do not resend everything.** On reconnect the client sends, per conversation, the sequence number of the last message it processed (or one opaque resume token from the server). The new gateway registers `user → gateway` with a TTL and fetches the messages after that number from the message store; if a conversation's gap is too large, it sends the latest page and a "load older" marker. Messages carry ids, so a message delivered twice is shown once.
+
+      **Measure it.** Reconnect rate, time to reconnect (p99), messages replayed and resume failures per deploy.
+    checklist:
+      - "The gateway drains with close code 1001 instead of dropping connections"
+      - "Clients reconnect with random jitter and exponential back-off"
+      - "The reconnect carries a sequence number or resume token per conversation"
+      - "The registry is updated, with a TTL so dead entries expire"
+      - "There is capacity headroom for the reconnect burst, with numbers"
+      - "Duplicate deliveries are harmless because messages have ids"
+
+mistakes:
+  - mistake: "Choosing WebSockets for every live feature"
+    fix: |
+      A one-way feed such as scores or prices does not need a two-way channel. SSE is plain HTTP: it passes through CDNs, proxies and HTTP/2 multiplexing, the browser reconnects by itself and `Last-Event-ID` gives you resume for free. Keep WebSockets for features where the client talks a lot too.
+  - mistake: "Reconnecting without a resume protocol"
+    fix: |
+      A phone drops its connection every time it changes network. Number every message per topic or conversation, keep a short buffer on the server, and make the client send its last number when it reconnects. Without it, messages sent during the gap are lost, or the server must resend everything.
+  - mistake: "Reconnecting immediately and all together"
+    fix: |
+      After a gateway restart, 400,000 clients reconnecting in the same second is a self-inflicted denial of service, mostly TLS handshakes. Add random jitter to the first retry and exponential back-off after failures, and drain gateways gradually during deploys.
+  - mistake: "Relying on push notifications for delivery"
+    fix: |
+      APNs and FCM are best effort: APNs keeps only one pending notification per app for an offline device, both may reorder or delay, and both have quotas. Use push to alert and wake the app; fetch the real state from your own API when it opens.
+  - mistake: "Forgetting idle time-outs between the phone and the server"
+    fix: |
+      A load balancer with a 60-second idle time-out, a carrier NAT or nginx's `proxy_read_timeout` (60 s by default) silently closes quiet connections. Send heartbeats more often than the shortest time-out on the path, every 15 to 30 seconds, and raise the time-outs on the proxies that carry streams.
+  - mistake: "Leaving response buffering on for event streams"
+    fix: |
+      A buffering proxy collects the response before passing it on, so events arrive late and in bursts. Turn buffering off for `text/event-stream` responses (`proxy_buffering off` in nginx, or the response header `X-Accel-Buffering: no`) and flush after every event.
+
+production: |
+  **Capacity is fan-out, not connections.** A gateway that holds 200,000 idle connections comfortably must also send 200,000 messages within a couple of seconds after every wicket, with TLS encryption for each. Load-test with the real event rate and message size, and watch CPU and egress, not just memory. Before the final, scale the gateways out in advance: autoscaling reacts in minutes, and new gateways only fill up as clients reconnect.
+
+  **Egress costs money.** 10 million phones × about 600 events in a match × 300 bytes is 1.8 TB. At {{fact:price-egress-gb}} for internet egress at list price, that is about ₹18,000 for one match before CDN or committed-use discounts. Smaller events (short field names, binary encodings on WebSockets, sending deltas instead of the whole scorecard) cut the bill directly.
+
+  **Security.** Use `wss://` and HTTPS only. Authenticate the upgrade or the stream request with a short-lived token in a header or the first message, not in the URL query string, which ends up in access logs. Check the `Origin` header on WebSocket upgrades, because browsers send cookies with them and a hostile page could otherwise open a socket as the user (cross-site WebSocket hijacking). Limit message rates per connection, and cap per-connection send queues so one slow phone cannot hold megabytes of memory (lesson 2.8).
+
+  **Observability.** Track open connections per gateway, connects and disconnects a second, reconnect storms after deploys, delivery lag from event creation to client acknowledgement, and messages dropped for slow consumers. Delivery lag is the number users feel.
+
+deeper: |
+  ### Why SSE over HTTP/2 scales better in browsers
+
+  Over HTTP/1.1 every SSE stream needs its own TCP connection, and browsers cap connections per origin at about six, which the SSE standard warns about. HTTP/2 multiplexes many streams over one TLS connection, so a page can hold several event streams and its normal API calls at once. A CDN or load balancer that terminates HTTP/2 must still keep one stream open per client towards the origin, unless the edge itself fans out events.
+
+  ### Delivery semantics
+
+  Real-time channels are at-least-once at best: a reconnect can replay an event the client already processed. Give every event an id, make clients ignore ids they have seen, and keep order per topic or conversation with a sequence number. Global order across all users is neither needed nor affordable.
+
+  ### Compression costs memory per connection
+
+  WebSockets can compress messages with permessage-deflate (RFC 7692). Keeping the compression context between messages compresses small, repetitive score updates well, but zlib documents about 268 KB for one compressor at its default settings, and the server needs one per connection (plus about 40 KB to decompress what clients send). At 200,000 connections that is tens of gigabytes. Either negotiate `server_no_context_takeover` and smaller windows, or compress nothing and keep messages small.
+
+  ### Choosing the fan-out shape
+
+  Topic fan-out (every gateway subscribes to `match:t20-final` and forwards each event to its local subscribers) suits public data: one publish, a few hundred deliveries to gateways, then local loops. Per-user delivery (chat) needs the registry lookup or per-user channels. Mixed designs are common: public topics for scores, per-user routing for replies to a fan's own comment.
+
+  ### Mobile networks and battery
+
+  A phone's radio stays in a high-power state for seconds after each packet, so many small messages cost more battery than a few larger ones. Batch non-urgent updates (send the scorecard every 10 seconds, the wicket at once) and let the platform push services carry background alerts: they share one connection for every app on the phone.
+
+interview:
+  answer: |
+    I start from the direction and the freshness. Live scores flow one way, from us to millions of phones, and a delay of a second or two is fine, so I'd use server-sent events over HTTP/2: plain HTTP that passes through CDNs and proxies, with automatic reconnect and Last-Event-ID, so we replay missed balls from a short buffer or send a snapshot. Chat is two-way and needs sub-second delivery, so WebSockets with heartbeats, per-conversation sequence numbers for resume and a registry that maps each user to a gateway. For apps in the background I'd use APNs and FCM. Long polling is my fallback where proxies break streaming.
+  followups:
+    - q: "How many connections can one gateway hold, and what limits it?"
+      a: |
+        Memory per connection sets the ceiling: I measured about 32 KB of heap per idle stream on the JDK HttpServer and about 4 KB in the kernel, so the framework's buffers matter most. But at match time fan-out limits it first: every connection gets a message within seconds after a wicket. I'd plan about 200,000 per gateway, load-test at the real event rate, and keep headroom for one gateway failing.
+    - q: "A gateway holding 300,000 connections crashes during the final. What happens?"
+      a: |
+        Clients notice through a missing pong or a closed socket and reconnect with jitter and back-off through the load balancer to the other gateways, sending their last event id. The registry entries of the dead gateway expire by TTL, and the remaining gateways need headroom for 300,000 extra connections and their TLS handshakes over the next few seconds. Users see a short gap, then replayed or snapshot state.
+
+recall:
+  line: "Pick by direction, freshness and foreground: SSE for one-way feeds, WebSockets for two-way, APNs and FCM for background apps, polling when slow is fine; always resume by event id."
+  cards:
+    - front: "What does an SSE client send when it reconnects, and what can the server do with it?"
+      back: "The Last-Event-ID header with the id of the last event it saw; the server replays newer events from its buffer, or sends a snapshot if the id is older than the buffer."
+    - front: "Why do WebSocket servers send pings every 25 to 30 seconds?"
+      back: "To keep NAT and load balancers (often a 60-second idle time-out) from closing quiet connections, and to detect dead phones quickly."
+    - front: "What usually sizes a live-score gateway fleet at a wicket?"
+      back: "Fan-out: messages a second and bandwidth when every phone gets the event within seconds, more than memory per idle connection."
+    - front: "What are APNs and FCM good for in a real-time design?"
+      back: "Waking and alerting apps in the background with small (4 KB) best-effort messages, not streaming every update."
+
+quick:
+  - id: q1
+    type: single
+    q: "What does a WebSocket server answer to a valid upgrade request?"
+    options:
+      - text: "101 Switching Protocols, with a Sec-WebSocket-Accept header"
+        correct: true
+        why: "The accept value is the base64 SHA-1 of the client's key plus a fixed GUID; after it, the connection carries WebSocket frames."
+      - text: "200 OK with Content-Type: text/event-stream"
+        why: "That is the start of a server-sent event stream, not a WebSocket."
+      - text: "204 No Content"
+        why: "204 tells an SSE client to stop reconnecting; it has nothing to do with the upgrade."
+      - text: "426 Upgrade Required"
+        why: "A server sends 426 to ask a client to upgrade, for example when the WebSocket version is unsupported; it does not accept an upgrade."
+  - id: q2
+    type: text
+    q: "Which request header does an SSE client send on reconnect so the server can replay missed events?"
+    accept: ["Last-Event-ID", "Last Event ID", "LastEventID"]
+    why: |
+      `Last-Event-ID` carries the `id` of the last event the client processed. The server replays newer events from its buffer, or sends a snapshot when the id is older than the buffer.
+  - id: q3
+    type: multi
+    q: "Which statements about APNs and FCM are true (December 2026)?"
+    options:
+      - text: "Both limit a notification's payload to about 4 KB"
+        correct: true
+        why: "APNs allows 4,096 bytes (5 KB for VoIP) and FCM 4,096 bytes."
+      - text: "Both are best effort: delivery may be delayed or reordered"
+        correct: true
+        why: "APNs states it may reorder and stores only one notification per app for an offline device; FCM deprioritises high-priority messages that do not show a notification."
+      - text: "They guarantee delivery of every message within a second"
+        why: "Neither guarantees delivery time; quotas and device power state decide."
+      - text: "FCM's default quota is 600,000 messages a minute per project"
+        correct: true
+        why: "So 10 million individual messages would take about 17 minutes; topics fan out one publish instead."
+
+references:
+  - { title: "RFC 6455: The WebSocket Protocol", url: "https://www.rfc-editor.org/rfc/rfc6455.html", publisher: "IETF" }
+  - { title: "HTML Living Standard: Server-sent events", url: "https://html.spec.whatwg.org/multipage/server-sent-events.html", publisher: "WHATWG" }
+  - { title: "Sending notification requests to APNs", url: "https://developer.apple.com/documentation/usernotifications/sending-notification-requests-to-apns", publisher: "Apple" }

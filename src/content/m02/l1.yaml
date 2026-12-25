@@ -1,0 +1,336 @@
+id: m02-l1
+num: "2.1"
+kind: concept
+title: "DNS, anycast and the path of a request"
+minutes: 30
+label: Core
+prereqs: [m01-l6]
+topics: [dns, networking, failover]
+notesPrompt: "Write the chain of caches between Arjun's phone and sangam.example's name servers, with how long each one may keep an answer. Which one surprised you?"
+
+simple: |
+  Before a phone can send anything to `api.sangam.example`, it has to turn the name into a numeric address. DNS does that through a hierarchy of servers, and every step remembers answers for a time the owner chooses, called the TTL. Anycast lets servers in many cities share one address, so the network delivers each user to the nearest of them. Between them, DNS and anycast decide which building a request reaches, and how quickly users can be moved away from one that has failed.
+
+analogy:
+  text: |
+    Arjun wants the number of a restaurant in Pune. He asks a well-connected friend, who rings directory enquiries for the city, is pointed to the restaurant association, and finally gets the number from the restaurant's own listing. The friend writes it on a card and keeps it for a week, so the next person who asks gets it at once. That friend is the recursive resolver, the card is the cache, and the week is the TTL. Anycast is like SangamOne's single toll-free helpline: Kavya in Pune and Farhan in Hyderabad dial the same number, and the telephone network connects each of them to the nearest call centre.
+  limit: |
+    The analogy breaks on what "nearest" means: anycast follows the network's routing tables, which usually but not always match the map, and the friend's card cannot be recalled early, which is exactly why DNS changes spread slowly.
+
+how: |
+  ### Names, resolvers and the hierarchy
+
+  SangamOne's T20 final is three weeks away, and the platform team starts where every request starts: the name. A phone's operating system has a small **stub resolver** that sends the question ("what is the IPv4 address of `api.sangam.example`?") to a **recursive resolver**, usually run by the mobile operator or a public service such as Cloudflare's 1.1.1.1. The recursive resolver does the work. If it has nothing cached, it asks a **root server**, which refers it to the servers for `.example`; those refer it to the **authoritative servers** for `sangam.example`, run by SangamOne's DNS providers, which give the final answer. Each referral and answer carries a TTL (time to live, in seconds), and the resolver caches all of them.
+
+  {{diagram:m02-l1-resolution}}
+
+  Caching makes the expensive path rare. The root and `.example` referrals are cached for two days, so in practice a resolver only asks the authoritative servers when its copy of the record expires. A lookup the resolver can answer from cache costs one round trip to the resolver, often 10 to 30 ms from a phone; a cold lookup adds a round trip to each server it has not cached. The 13 root server identities are each served from many sites: root-servers.org counted 2,060 instances run by 12 operators on 25 December 2026.
+
+  ### Record types you will meet
+
+  | Type | Holds | Design use |
+  |---|---|---|
+  | `A` / `AAAA` | an IPv4 / IPv6 address | where to connect |
+  | `CNAME` | "this name is an alias of that name" | point `cdn.sangam.example` at a CDN's host name; not allowed at the zone apex |
+  | `NS` | the authoritative servers of a zone | delegation; usually a TTL of a day or two |
+  | `SOA` | zone metadata, including how long to cache "no such name" | negative caching |
+  | `TXT` | free text | proving domain ownership to a certificate authority or an e-mail provider |
+  | `CAA` | which certificate authorities may issue for the domain | limits mis-issuance (lesson 2.4) |
+  | `HTTPS` | supported protocols (`alpn="h3,h2"`), address hints, encryption keys for the TLS handshake | lets a browser try HTTP/3 on its first connection (lesson 2.3) |
+
+  ### TTLs: how long an answer lives
+
+  The authoritative server always states the full TTL; every cache counts it down. The worked example shows both: `example.com`'s own server answers with a TTL of 300 seconds and the `aa` (authoritative answer) flag, while the resolver's cached copy shows whatever is left. Negative answers are cached too, for the time in the zone's `SOA` record: 1,800 seconds for `example.com`.
+
+  The resolver is not the last cache. Browsers and operating systems keep short caches of their own, and the JVM keeps successful lookups for **30 seconds whatever the TTL says** (the security property `networkaddress.cache.ttl`) and failures for 10 seconds. Most important of all, an open TCP connection never looks the name up again: a connection pool that keeps connections for an hour keeps sending traffic to the old address for an hour.
+
+  A short TTL buys agility and costs more queries; a long one is cheap and slow to change. A common policy: 60 to 300 seconds for records you may need to move in an incident, a day for stable records such as `NS`.
+
+  ### GeoDNS and latency-based routing
+
+  An authoritative server can give different answers to different askers. **GeoDNS** picks the answer from the location of the asking resolver; **latency-based routing** picks the region with the lowest measured latency from the resolver's network; **weighted** answers send, say, 5% of lookups to a canary region; **failover** answers drop a region whose health checks fail.
+
+  All of these see the resolver, not the user. Kavya using her operator's resolver in Pune is easy to place; a user of a public resolver is placed where that resolver's site is, unless the resolver passes part of the user's address in the EDNS Client Subnet option, which 1.1.1.1 deliberately does not. GeoDNS is therefore a performance hint. It cannot enforce rules such as keeping Lena's EU data in Frankfurt; the servers must check that themselves (lesson 6.9).
+
+  ### Anycast
+
+  With **anycast**, many sites announce the same address range to the internet's routers through BGP (the protocol networks use to exchange routes), and each router forwards packets to the site with the best route, usually a nearby one. Root servers, public resolvers and CDNs all work this way. A short DNS exchange over UDP is the ideal case. TCP works too, because routes rarely change during a connection, though a route change can reset a connection that has been open for hours.
+
+  {{diagram:m02-l1-anycast}}
+
+  Anycast fails over without DNS: a site that withdraws its route stops receiving traffic as soon as routers converge on the next best route, typically in seconds. That is why the edge of most large systems is anycast, with DNS pointing at a stable address that rarely changes.
+
+  ### DNS failover and its limits
+
+  Suppose SangamOne's Mumbai region fails during the final and DNS is configured to fail over to Hyderabad. Count the delays.
+
+  {{diagram:m02-l1-failover}}
+
+  Health checks every 10 seconds that need three failures in a row take 30 seconds to decide. Resolvers that fetched the record just before the change keep the Mumbai address for its 60-second TTL. A JVM that asked such a resolver at the last moment keeps it for another 30 seconds. Pooled connections keep going to Mumbai until they break or reach their maximum lifetime. Some clients ignore TTLs altogether. DNS failover is therefore a **minutes-scale** tool, good enough to move a region in a disaster (lesson 6.9) and far too slow for a failed server, which the load balancer must handle in seconds (lesson 3.1).
+
+  ### "Type a URL and press Enter"
+
+  The classic question is a tour of this module. For `https://s.sangam.example/aZ3k9Qx`:
+
+  1. The browser parses the URL; its HSTS list (HTTP Strict Transport Security) says the site is HTTPS only.
+  2. DNS: browser cache, operating system, then the recursive resolver, possibly fetching the `HTTPS` record too.
+  3. Connection: TCP and TLS 1.3, two round trips, or QUIC, one (lessons 2.2 to 2.4).
+  4. The request travels over HTTP/2 or HTTP/3 to the nearest CDN edge, reached by anycast.
+  5. The edge answers from its cache or forwards the request over a warm connection to the load balancer in Mumbai, then to a service, a cache and a database (lesson 1.6).
+  6. The response returns; the browser renders the page and fetches its other resources over the same connection.
+
+  Interviewers listen for three things: a cache at every layer, round trips counted, and a failure named at each hop.
+
+example:
+  intro: |
+    Two views of the same machinery. The `dig` commands compare the authoritative answer with the resolver's cached copy, show the delegation and the `HTTPS` record, and ask Cloudflare's anycast edge which data centre answered. `DnsQuery.java` speaks DNS by hand, one UDP datagram each way, so you can see the TTL count down between two queries, and then times the JVM's own cache. Both talk to public servers, so your numbers and addresses will differ from the recording.
+  tabs:
+    - id: dig
+      label: WSL 2 (bash)
+      lang: console
+      commands:
+        - cmd: "dig +noall +comments +answer example.com A | grep -E 'flags|IN'"
+        - cmd: "dig +norecurse +noall +comments +answer @$(dig +short example.com NS | head -1) example.com A | grep -E 'flags|IN'"
+        - cmd: "dig +noall +answer example.com NS"
+        - cmd: "dig +noall +answer example.com SOA"
+        - cmd: "dig +noall +answer example.com HTTPS"
+        - cmd: "dig +short cloudflare.com A"
+        - cmd: "curl -s https://cloudflare.com/cdn-cgi/trace | grep '^colo='"
+      run: { needs: [network], compare: none }
+      note: |
+        The recording comes from a build machine in the United States, whose resolver is `127.0.0.11`; from Pune your resolver, query times and `colo` (the airport code of the answering Cloudflare data centre) will differ, while `cloudflare.com` resolves to the same anycast addresses everywhere.
+    - id: query
+      label: DnsQuery.java
+      lang: java
+      source: examples/m02/l1/dns-query/DnsQuery.java
+      run: { cmd: "java DnsQuery.java", needs: [network], compare: none }
+  after: |
+    Read the flags first. The resolver's answer has `rd ra` (recursion desired and available) and a TTL below 300; the authoritative server's has `aa` and exactly 300, its configured TTL. In `DnsQuery.java` the second query, three seconds later, came back with a TTL three seconds lower and the two addresses in another order: the resolver served its cached copy and rotated the records, a simple form of load spreading called DNS round robin.
+
+    The JVM section is the one that matters in production. The first `getAllByName` call took a few milliseconds because it went to the operating system's resolver; the second took a few tens of microseconds because the JVM answered from its own cache, where the answer stays for 30 seconds even if the record's TTL is 5. The failed lookup is cached as well, for 10 seconds, so a name that is created just after a failed lookup stays "unknown" to that JVM for a while.
+
+tryit:
+  - id: t1
+    type: order
+    q: "Kavya's phone looks up `api.sangam.example` and nothing is cached anywhere. Put the steps in order."
+    items:
+      - "The phone's stub resolver asks the recursive resolver"
+      - "The recursive resolver asks a root server and is referred to the .example servers"
+      - "The .example servers refer it to sangam.example's authoritative servers"
+      - "An authoritative server answers with the address and a TTL"
+      - "The recursive resolver caches the answer and returns it to the phone"
+      - "The phone opens a connection to the address"
+    why: |
+      Resolution walks down the hierarchy, one referral at a time, and every step is cached on the way back. The next phone that asks the same resolver within the TTL skips straight from step 1 to step 5.
+  - id: t2
+    type: number
+    q: "Mumbai fails at 20:00:00. Health checks run every 10 seconds and need 3 failures in a row; then the DNS provider answers with Hyderabad's address at once. The record's TTL is 60 seconds. In the worst case, how many seconds after 20:00:00 can a Java 25 client with default settings still make a **new** connection to Mumbai?"
+    answer: 120
+    tolerance: { abs: 2 }
+    unit: seconds
+    why: |
+      30 seconds to detect (3 × 10 s), plus up to 60 seconds for a resolver that fetched the record just before the change, plus up to 30 seconds of JVM cache for a lookup made at the end of that window: 30 + 60 + 30 = 120 seconds. Connections that are already open ignore all of this and keep going to Mumbai until they close.
+  - id: t3
+    type: single
+    task: predict
+    q: "You run `DnsQuery.java` a second time, ten seconds after the first run ended. About how long will its first `InetAddress.getAllByName(\"example.com\")` call take?"
+    options:
+      - text: "A few tens of microseconds, because the JVM cached the answer"
+        why: "That cache lived inside the first JVM process, which has exited. A new JVM starts with an empty cache."
+      - text: "A few milliseconds, because the new JVM must ask the operating system's resolver again"
+        correct: true
+        why: "The JVM cache is empty, but the recursive resolver still holds the record (its TTL had minutes left), so one short round trip answers it."
+      - text: "Hundreds of milliseconds, because the resolver must start again from the root"
+        why: "The resolver's cached copy is still valid; only an expired record sends it back down the hierarchy."
+      - text: "It fails, because the failed lookup of nosuchhost is still cached"
+        why: "Negative caching applies to the name that failed, not to example.com, and it also lived in the old JVM."
+  - id: t4
+    type: open
+    q: "An interviewer asks: \"What happens when I type `https://s.sangam.example/aZ3k9Qx` into a browser and press Enter?\" Write the answer you would give in about 60 seconds, naming a cache and a failure at each hop."
+    model: |
+      "The browser checks its HSTS list, so it goes straight to HTTPS. It resolves `s.sangam.example`: its own cache, the OS, then the recursive resolver, which only walks root, `.example` and our name servers if its cached answer has expired; our records have a 300-second TTL. It also gets the `HTTPS` record, so it can try HTTP/3. Then it connects: TCP plus TLS 1.3 is two round trips, QUIC one. With anycast that connection lands on the nearest CDN edge, which terminates TLS. The edge passes the request over a warm connection to our load balancer in Mumbai, then a stateless redirect pod reads Valkey, and on a miss PostgreSQL, and answers 302. Failures: the DNS provider (we use two), a dead edge (anycast reroutes), a dead pod (health checks), the cache (the database must absorb the misses)."
+    checklist:
+      - "HSTS or the https scheme decides that TLS is used"
+      - "DNS with its caches: browser, OS, recursive resolver, TTL"
+      - "Connection set-up counted in round trips (TCP and TLS 1.3, or QUIC)"
+      - "Where TLS terminates (edge or load balancer)"
+      - "The server path: load balancer, service, cache, database"
+      - "At least two failures with what limits their impact"
+
+mistakes:
+  - mistake: Lowering a record's TTL when the incident starts
+    fix: |
+      Resolvers keep the old answer for the old TTL. If the record had a TTL of a day, lowering it now helps tomorrow. Lower TTLs a day or two before a planned migration, and keep 60 to 300 seconds on records you may need to move in an emergency.
+  - mistake: Expecting every client to move when the TTL expires
+    fix: |
+      JVMs cache for 30 seconds on top of the resolver, some clients ignore TTLs, and pooled keep-alive connections never re-resolve. Give connection pools a maximum lifetime of a few minutes, make clients retry on another address, and put failover that must take seconds behind a load balancer or anycast address.
+  - mistake: Putting a CNAME at the zone apex (`sangam.example` itself)
+    fix: |
+      A CNAME cannot sit beside the `SOA` and `NS` records that the apex must have. Use your DNS provider's alias or flattening feature, which answers with `A`/`AAAA` records, or point the apex at a stable anycast address.
+  - mistake: Looking up a name before creating it, then wondering why it still fails
+    fix: |
+      The "no such name" answer is cached for the time in the `SOA` record, which can be 30 minutes or more, and the JVM caches failures for 10 seconds. Create records before anything asks for them, and test new names against the authoritative server with `dig @ns +norecurse`.
+  - mistake: Treating GeoDNS as the user's location or as a residency control
+    fix: |
+      GeoDNS sees the resolver, and public resolvers such as 1.1.1.1 do not pass the user's subnet. Use it to steer traffic for latency, and enforce data-residency rules in the application and the data layer.
+
+production: |
+  **Two DNS providers.** The authoritative servers are a dependency of every request. A large DNS provider outage takes down every site that relies on it alone, so critical zones are served by two providers, with the same records pushed to both from one source of truth (records as code, reviewed like any other change).
+
+  **DNS inside services.** Service-to-service calls resolve names too. With glibc's defaults (`timeout:5`, `attempts:2` in `/etc/resolv.conf`) one unresponsive resolver can add 5 seconds to a lookup, so a slow resolver looks like a slow dependency. Cache lookups in the process, monitor resolution time, and keep connection pools from pinning one address forever with a maximum connection lifetime.
+
+  **What failover really costs.** Measure it: in drills, track the share of traffic still reaching the failed region minute by minute. SangamLink's Hyderabad standby (lesson 1.7) assumes an RTO of about 15 minutes, which DNS can meet; a 30-second target needs anycast or a global load balancer in front.
+
+  **Security.** DNSSEC signs records so a resolver can detect forged answers, but it does not encrypt queries; DNS over HTTPS or TLS hides them from the local network. `CAA` records limit which certificate authorities may issue certificates for `sangam.example`, and a forgotten `CNAME` to a deleted cloud resource is a classic subdomain-takeover risk, so record clean-up belongs in decommissioning checklists.
+
+  **Cost.** Managed DNS charges per million queries and per health check, so very short TTLs on very popular names have a visible bill; 60 seconds is usually the floor worth paying for.
+
+deeper: |
+  ### UDP, TCP and message size
+
+  A DNS query and answer usually fit in one UDP datagram each. Resolvers today advertise an EDNS buffer of about 1,232 bytes, small enough to avoid IP fragmentation; a bigger answer is sent truncated with the `TC` flag, and the resolver retries over TCP. Large `TXT` records and DNSSEC signatures are the usual reasons. DNS over TLS (RFC 7858), over HTTPS (RFC 8484) and over QUIC (RFC 9250) encrypt the hop from the client to its resolver.
+
+  ### Serving stale answers
+
+  RFC 8767 lets a resolver keep serving an expired answer when the authoritative servers cannot be reached, so an outage at the DNS provider does not instantly break names that were recently resolved. The JDK has a similar setting, `networkaddress.cache.stale.ttl`, off by default.
+
+  ### Anycast and long connections
+
+  Anycast relies on routes staying put. A route change mid-connection sends packets to a site that has no state for the connection, and TCP resets. For short requests this is invisible; for WebSockets or server-sent event streams that stay open for hours (lesson 2.5), clients must reconnect and resume. QUIC adds connection IDs that let a server fleet route by connection rather than by address (lesson 2.3).
+
+  ### The `HTTPS` record
+
+  RFC 9460 defines `SVCB` and `HTTPS` records. The worked example's answer for `example.com` lists `alpn="h3,h2"` and address hints, so a browser can open a QUIC connection first instead of discovering HTTP/3 from an `Alt-Svc` header on a second visit. The same record can carry the keys for Encrypted Client Hello (RFC 9848), which hides the site name during the TLS handshake (lesson 2.4).
+
+interview:
+  answer: |
+    When I type a URL, the browser first decides it must use HTTPS, then resolves the name: its own cache, the OS, then the recursive resolver, which walks root, TLD and our name servers only if its cached copy has expired. It then connects to the nearest edge, which anycast picks: TCP plus TLS 1.3 is two round trips, QUIC one. The edge terminates TLS and forwards over a warm connection to our load balancer, service, cache and database. I'd add that DNS failover takes minutes, because of TTLs, JVM caches and pooled connections, so fast failover belongs to anycast and load balancers.
+  followups:
+    - q: Why can DNS failover take 20 minutes when the TTL is 60 seconds?
+      a: |
+        Because the TTL only bounds the resolvers. Clients cache on top (the JVM for 30 seconds by default), some ignore TTLs, and pooled keep-alive connections never look the name up again, so they keep going to the old region until they break or hit a maximum lifetime. I'd set a pool max lifetime of a few minutes and drain the failed region at the load balancer.
+    - q: Anycast or GeoDNS for sending users to the nearest region?
+      a: |
+        Anycast for the edge: one address, the network picks the nearest site, and a failed site withdraws its route in seconds. GeoDNS when regions have different addresses or different data, such as keeping EU users on Frankfurt, but it sees the resolver rather than the user and moves only as fast as TTLs allow.
+
+recall:
+  line: "Stub → recursive resolver → root → TLD → authoritative, cached by TTL at every step; anycast shares one address across sites; DNS failover takes minutes because clients and pools cache beyond the TTL."
+  cards:
+    - front: "Recursive or authoritative resolver: which one walks the hierarchy?"
+      back: The recursive resolver walks root, TLD and authoritative servers and caches every answer; the authoritative server only answers for its own zone.
+    - front: How long does the JVM cache a successful DNS lookup by default?
+      back: 30 seconds, whatever the record's TTL (networkaddress.cache.ttl); failures for 10 seconds.
+    - front: What is anycast?
+      back: Many sites announce the same address via BGP; routers deliver each packet to the best-routed, usually nearest, site.
+    - front: Why is DNS failover slow?
+      back: Detection time, plus the TTL in resolvers, plus client caches, plus pooled connections that never re-resolve.
+
+quick:
+  - id: q1
+    type: single
+    q: "`dig` shows the flag `aa` and a TTL of exactly 300 on an answer. What does that tell you?"
+    options:
+      - text: "The answer came from an authoritative server for the zone"
+        correct: true
+        why: "`aa` means authoritative answer; authoritative servers always state the full configured TTL."
+      - text: "The answer came from the resolver's cache"
+        why: "A cached answer has no `aa` flag and shows the TTL that is left."
+      - text: "The record is signed with DNSSEC"
+        why: "DNSSEC shows as signature records and the `ad` flag, not `aa`."
+      - text: "The answer will never change"
+        why: "The TTL says how long it may be cached, not that it is permanent."
+  - id: q2
+    type: text
+    q: "Which DNS record type holds an IPv6 address?"
+    accept: ["AAAA", "quad A"]
+    why: |
+      `AAAA`, four times the size of the 32-bit `A` record, because an IPv6 address has 128 bits.
+  - id: q3
+    type: multi
+    q: "Which statements about anycast are true?"
+    options:
+      - text: "Many sites announce the same address, and routing picks one for each packet"
+        correct: true
+        why: "That is the definition: BGP carries the same prefix from every site."
+      - text: "A failed site can stop receiving traffic without waiting for DNS TTLs"
+        correct: true
+        why: "Withdrawing the route moves traffic as fast as routers converge, typically seconds."
+      - text: "It always sends a user to the geographically nearest site"
+        why: "It follows the best route, which usually but not always matches geography."
+      - text: "It only works for UDP"
+        why: "TCP works too, because routes rarely change during a connection; very long connections can be reset by a route change."
+
+references:
+  - { title: "RFC 1035: Domain names, implementation and specification", url: "https://www.rfc-editor.org/rfc/rfc1035", publisher: "IETF" }
+  - { title: "RFC 9499: DNS Terminology", url: "https://www.rfc-editor.org/rfc/rfc9499", publisher: "IETF" }
+  - { title: "InetAddress: caching of name lookups (Java SE 25)", url: "https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/net/InetAddress.html", publisher: "Oracle" }
+
+diagrams:
+  - id: m02-l1-resolution
+    kind: seq
+    title: Resolving api.sangam.example with a cold cache
+    alt: >-
+      Arjun's phone asks its recursive resolver for api.sangam.example. The resolver asks a root server, which
+      refers it to the .example servers, which refer it to sangam.example's authoritative servers; the authoritative
+      server answers 203.0.113.10 with a 60-second TTL, and the resolver caches the answer and returns it. Phones
+      that ask within the next 60 seconds get the cached answer in one round trip.
+    numbered: true
+    actors:
+      - { id: phone, label: "Phone", type: client }
+      - { id: rec, label: "Resolver", type: dns }
+      - { id: root, label: "Root", type: dns }
+      - { id: tld, label: ".example", type: dns }
+      - { id: auth, label: "sangam.example", type: dns }
+    steps:
+      - { from: phone, to: rec, label: "A? api.sangam.example" }
+      - { from: rec, to: root, label: "A? api.sangam.example" }
+      - { from: root, to: rec, kind: return, label: "ask .example (cache 2 days)" }
+      - { from: rec, to: tld, label: "A? api.sangam.example" }
+      - { from: tld, to: rec, kind: return, label: "ask sangam.example" }
+      - { from: rec, to: auth, label: "A? api.sangam.example" }
+      - { from: auth, to: rec, kind: return, label: "203.0.113.10, TTL 60 (aa)" }
+      - { from: rec, to: phone, kind: return, label: "203.0.113.10, TTL 60" }
+      - { note: "For 60 s every phone on this resolver gets the cached answer in one round trip", over: [phone, rec], tone: accent }
+  - id: m02-l1-anycast
+    kind: arch
+    title: One anycast address, three edge sites
+    alt: >-
+      Kavya in Pune, Farhan in Hyderabad and Lena in Amsterdam connect to the same address, 198.51.100.7. Routing
+      delivers each of them to a different edge site, in Mumbai, Hyderabad and Frankfurt, and every edge keeps warm
+      connections to SangamOne's origin in the Mumbai region.
+    caption: "All three edges announce the same prefix through BGP. A site that withdraws its route stops receiving traffic in seconds, without any DNS change."
+    nodes:
+      - { id: kavya, type: client, label: "Kavya, Pune", at: [0, 0] }
+      - { id: farhan, type: client, label: "Farhan, Hyderabad", at: [0, 1] }
+      - { id: lena, type: client, label: "Lena, Amsterdam", at: [0, 2] }
+      - { id: bom, type: cdn, label: "Edge, Mumbai", sub: "198.51.100.7", at: [1, 0] }
+      - { id: hyd, type: cdn, label: "Edge, Hyderabad", sub: "198.51.100.7", at: [1, 1] }
+      - { id: fra, type: cdn, label: "Edge, Frankfurt", sub: "198.51.100.7", at: [1, 2] }
+      - { id: origin, type: lb, label: "Origin load balancer", sub: "Mumbai region", at: [2, 1] }
+    edges:
+      - { from: kavya, to: bom, label: "best route" }
+      - { from: farhan, to: hyd, label: "best route" }
+      - { from: lena, to: fra, label: "best route" }
+      - { from: bom, to: origin, label: "warm connections", tone: accent }
+      - { from: hyd, to: origin }
+      - { from: fra, to: origin, label: "≈ 128 ms round trip" }
+    groups:
+      - { label: "one anycast address", nodes: [bom, hyd, fra] }
+  - id: m02-l1-failover
+    kind: timeline
+    title: DNS failover from Mumbai to Hyderabad, worst case
+    alt: >-
+      Mumbai fails at 0 seconds. Health checks need 30 seconds to mark it down; resolvers that cached the old
+      record keep it until 90 seconds; Java clients with the default 30-second cache keep it until 120 seconds; pooled
+      keep-alive connections with a 5-minute maximum lifetime keep reaching Mumbai until 330 seconds.
+    caption: "Assumptions: checks every 10 s with 3 failures to mark a region down, a 60 s TTL, the JVM's 30 s cache and a 5-minute connection lifetime. Without a lifetime limit, pooled connections never move."
+    unit: s
+    rows:
+      - { label: "Health checks fail (3 × 10 s)", start: 0, end: 30, tone: hot }
+      - { label: "Resolvers keep the old record (TTL 60 s)", start: 30, end: 90 }
+      - { label: "JVM caches keep it (30 s)", start: 90, end: 120 }
+      - { label: "Pooled connections (max lifetime 5 min)", start: 30, end: 330, tone: warn }
+    marks:
+      - { at: 30, label: "marked down" }
+      - { at: 120, label: "new lookups moved" }
+      - { at: 330, label: "last pooled connection" }

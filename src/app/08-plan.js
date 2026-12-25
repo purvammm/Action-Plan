@@ -389,6 +389,38 @@
     isLessonDone: (lessonId) => !!(D().lessons[lessonId] && D().lessons[lessonId].done),
     refreshStreak() { SD.store.update((d) => recomputeStreak(d)); },
 
+    /** The placement check of a module (the welcome page and the module page share it): up to 8 auto-checked
+        questions from the module quiz and its lessons' quick questions, seeded per module and day. */
+    placementQuestions(m) {
+      if (!m) return [];
+      const AUTO = new Set(['single', 'multi', 'order', 'match', 'text', 'number', 'estimate']);
+      const lessons = (SD.C && SD.C.lessons) || {};
+      const rand = U.rng(`place-${m.id}-${U.todayISO()}`);
+      const fromQuiz = U.shuffle((m.quiz || []).filter((q) => q && AUTO.has(q.type)), rand).map((q) => Object.assign({}, q, { _ref: `${m.id}-quiz/${q.id}` }));
+      const fromLessons = [];
+      for (const id of m.lessons || []) {
+        for (const q of (lessons[id] && lessons[id].quick) || []) if (q && AUTO.has(q.type)) fromLessons.push(Object.assign({}, q, { id: `${id}-${q.id}`, _ref: `${id}-quick/${q.id}` }));
+      }
+      const lessonsPick = U.shuffle(fromLessons, rand).slice(0, Math.min(3, fromLessons.length));
+      const out = fromQuiz.slice(0, 8 - lessonsPick.length).concat(lessonsPick);
+      if (out.length < 8) out.push(...U.shuffle(fromLessons.filter((q) => !lessonsPick.includes(q)), rand).slice(0, 8 - out.length));
+      return U.shuffle(out, rand).slice(0, 8);
+    },
+    /** Records a placement result { score, total }: placement[moduleId] = { at, score, total, passed }, and a pass
+        (80% or more) marks every lesson of the module as tested out (lessons[id].testedOut = today). Nothing is
+        locked or skipped here (the learner can still skip the lesson sessions). → the stored record */
+    recordPlacement(moduleId, r) {
+      const m = ((SD.C && SD.C.modules) || []).find((x) => x.id === moduleId) || null;
+      const score = Number(r && r.score) || 0;
+      const total = Number(r && r.total) || 0;
+      const rec = { at: nowISO(), score, total, passed: total > 0 && score / total >= 0.8 };
+      SD.store.update((d) => {
+        d.placement[moduleId] = rec;
+        if (rec.passed && m) for (const id of m.lessons || []) { const x = d.lessons[id] || (d.lessons[id] = {}); x.testedOut = U.todayISO(); }
+      }, { placement: moduleId });
+      return rec;
+    },
+
     /** This week's mixed quiz: 10 questions seeded by the ISO week from modules already started. */
     weeklyQuiz(date, n) {
       const c = ctx();

@@ -1,0 +1,341 @@
+id: m02-l6
+num: "2.6"
+kind: concept
+title: "Service APIs: REST, gRPC and GraphQL"
+minutes: 30
+label: High priority
+prereqs: [m01-l5, m02-l3]
+topics: [api-design, grpc, graphql, rest, gateway]
+notesPrompt: "For each SangamPlay call in the match centre, write which style you chose (REST, gRPC or GraphQL) and the one property that decided it: caching, typing, streaming or client shape."
+
+simple: |
+  Services talk through APIs, and there are three common styles. REST exposes resources (a match, a score) through standard HTTP methods, which makes reads easy to cache. gRPC calls methods on another service with compact, strongly typed messages over HTTP/2, which suits fast internal traffic and streaming. GraphQL lets an app ask for exactly the fields one screen needs in one request, at the price of harder caching and heavier servers. Most real systems use all three, each where it fits.
+
+analogy:
+  text: |
+    Think of how SangamEats talks to a restaurant. REST is the printed menu: every dish has a number and a price, anyone can read it, and a copy at the door saves asking the kitchen. gRPC is the kitchen's order slip: a fixed form in the kitchen's own shorthand, fast for staff who know it, useless to a customer. GraphQL is a thali you assemble yourself: you say exactly which katoris you want and get them on one plate, but the kitchen must assemble a different plate for every guest, so nothing can be prepared in advance.
+  limit: |
+    Restaurants do not change their order slips under a running kitchen, while services evolve their APIs every week with old app versions still calling, which is where the real difficulty lies.
+
+how: |
+  ### Resource APIs versus RPC
+
+  In a **resource API** (REST), URLs name things and HTTP methods say what to do with them, with the semantics of lesson 1.5: `GET` is safe, `PUT` and `DELETE` are idempotent, `POST` needs an idempotency key. The payoff is that HTTP's own machinery works: status codes, conditional requests with `ETag`, and caching. SangamPlay's score is one resource read by millions:
+
+  ```http
+  GET /v1/matches/t20f-2027-mm-bb/score HTTP/2
+  Host: api.sangam.example
+
+  HTTP/2 200
+  cache-control: public, max-age=2
+  etag: "ball-19.4"
+  content-type: application/json
+  ```
+
+  With a two-second lifetime, the CDN answers almost every phone and the origin sees one request per edge every two seconds.
+
+  In **RPC** (remote procedure call) the API is a set of methods: `ScoreService.GetScore`, `FantasyService.RecalculatePoints`. Operations that are not resources feel natural, contracts are explicit and typed, and code is generated for both sides. HTTP caches cannot help, because every call is a `POST`.
+
+  ### gRPC over HTTP/2 with Protocol Buffers
+
+  gRPC defines services in a `.proto` file and carries each call as an HTTP/2 stream (lesson 2.3):
+
+  ```text
+  service ScoreService {
+    rpc GetScore (GetScoreRequest) returns (ScoreUpdate);                // unary
+    rpc WatchMatch (WatchRequest) returns (stream ScoreUpdate);          // server streaming
+  }
+  message ScoreUpdate {
+    string match_id = 1;  uint32 innings = 2;  uint32 over = 3;  uint32 ball = 4;
+    uint32 runs = 5;      uint32 wickets = 6;  Event event = 7;  string text = 8;
+  }
+  ```
+
+  ```http
+  :method = POST
+  :path = /sangam.play.v1.ScoreService/GetScore
+  content-type = application/grpc
+  te = trailers
+  grpc-timeout = 750m
+  DATA: 00 | 00 00 00 31 | 49-byte protobuf message
+  trailers: grpc-status = 0
+  ```
+
+  Each message is prefixed with one flag byte and a four-byte length; the call's status (`0` for OK, `4` for `DEADLINE_EXCEEDED`, `14` for `UNAVAILABLE`) arrives in HTTP/2 **trailers** after the body. Protocol Buffers encode each field as a number, a wire type and a value, so field names never travel: the worked example's score update is 49 bytes against 127 bytes of JSON. Beyond unary calls, gRPC streams: the score service can push every ball to SangamPlay's push servers over one server-streaming call, a stadium scorer can upload events in a client stream, and a bidirectional stream suits chat.
+
+  **Deadlines.** A gRPC client sets a deadline, and the remaining time travels as `grpc-timeout` to every hop. When it expires, the call fails with `DEADLINE_EXCEEDED` and the cancellation flows downstream, so services stop work nobody is waiting for. A call without a deadline waits forever, and slow calls pile up until a pool is exhausted (lesson 2.7).
+
+  {{diagram:m02-l6-deadline}}
+
+  Two practical traps. A layer 4 load balancer pins all calls on a long-lived HTTP/2 connection to one backend, so gRPC needs per-request (layer 7) balancing or client-side balancing. And browsers cannot read HTTP/2 trailers from JavaScript, so web clients need gRPC-Web or a gateway that transcodes JSON to gRPC.
+
+  ### GraphQL for client-shaped reads
+
+  GraphQL exposes one endpoint (`POST /graphql`) and a typed schema. The client sends a query naming exactly the fields one screen needs, and the response has the same shape:
+
+  ```json
+  { "query": "{ match(id: \"t20f-2027-mm-bb\") { score { runs wickets overs } battingTeam { players { name runs balls } } lastBalls(n: 6) { over ball bowler { name } } } }" }
+  ```
+
+  The match centre gets everything in one round trip, with no unused fields: good for phones on slow networks and for app teams that ship screens weekly. The costs land on the server:
+
+  - **Caching.** Every query is a `POST` with a body to one URL, so HTTP caches and CDNs cannot key on it. Persisted queries help: the app sends the hash of a query registered at build time, often as a `GET`, which a CDN can cache. Otherwise caching moves into the GraphQL server, per entity.
+  - **Resolver fan-out (N+1).** Each field has a resolver. Naive resolvers fetch one player per field: 21 backend calls for the query above. Batching loaders collect every id at one depth and fetch them together: 5 calls (worked example).
+  - **Query cost.** A client can ask for deeply nested data. Set depth and complexity limits and timeouts, and accept only persisted queries from first-party apps.
+  - **Errors.** Many servers answer `200 OK` with an `errors` array, so monitoring must read response bodies.
+
+  ### Choosing a style
+
+  | | REST | gRPC | GraphQL |
+  |---|---|---|---|
+  | Best for | public and partner APIs, cacheable reads | service-to-service calls, streaming | screens that combine many resources |
+  | Contract | OpenAPI description, optional | `.proto` files and generated code | a typed schema |
+  | HTTP caching | built in (`Cache-Control`, `ETag`, CDNs) | none | only with persisted queries sent as GET |
+  | Payload | JSON, readable | Protocol Buffers, compact | JSON in the shape of the query |
+  | Browsers | native | need gRPC-Web or a gateway | native |
+  | Typical failure | chatty clients making many calls | missing deadlines, layer 4 balancing | N+1 fan-out, expensive queries |
+
+  ### Backward-compatible changes
+
+  Old app versions stay installed for months, so every change must keep old clients working:
+
+  | Safe | Breaking |
+  |---|---|
+  | add an optional field, a new endpoint or RPC method | remove or rename a JSON field, change a type |
+  | add an enum value that old clients can ignore | make an optional field required |
+  | accept new optional request parameters | change what an existing field or status means |
+  | deprecate with the `Deprecation` (RFC 9745) and `Sunset` (RFC 8594) headers, or `@deprecated` in GraphQL | reuse a deleted protobuf field number |
+
+  Protocol Buffers skip unknown fields, so adding field 9 is safe; renaming is safe on the wire because numbers travel, not names. Reusing a number is not: in the worked example an old app reads the new `extras` as `wickets` and shows 12 wickets. Mark deleted numbers and names `reserved`. Clients should be tolerant readers that ignore fields they do not know. Breaking changes get a new version (`/v2/`, `sangam.play.v2`) and a migration window measured in app releases.
+
+  ### The gateway's role
+
+  {{diagram:m02-l6-styles}}
+
+  An API gateway sits between public clients and the services. It terminates TLS (lesson 2.4), checks the access token once, applies rate limits per user and per key, routes and versions requests, transcodes JSON to gRPC, adds request IDs and records metrics. It must not hold business logic, or every team's change queues behind the gateway team. A backend for frontend (BFF), such as SangamPlay's GraphQL server, is owned by the app team and shapes data for its screens. Lesson 3.2 compares gateways, reverse proxies and service meshes.
+
+example:
+  intro: |
+    Two programs that run offline. `ProtoWire.java` encodes SangamPlay's `ScoreUpdate` in the Protocol Buffers wire format by hand, compares it with JSON, frames it as gRPC does, and then lets an app that only knows schema v1 read two newer messages. `NPlusOne.java` counts the backend calls behind the match-centre GraphQL query with naive and with batched resolvers (simulated services).
+  tabs:
+    - id: proto
+      label: ProtoWire.java
+      lang: java
+      source: examples/m02/l6/proto-wire/ProtoWire.java
+      run: { cmd: "java ProtoWire.java", compare: exact }
+    - id: nplus1
+      label: NPlusOne.java
+      lang: java
+      source: examples/m02/l6/n-plus-one/NPlusOne.java
+      run: { cmd: "java NPlusOne.java", compare: exact }
+  after: |
+    In `ProtoWire.java`, every field starts with a one-byte tag: `0x28` is field 5 with wire type 0 (a varint), and 187 runs take two varint bytes, `bb 01`, because each byte carries 7 bits. The whole update is 49 bytes; the same JSON is 127, mostly field names and quotes. The old app reads version 2 correctly and skips field 9 it does not know: that is why adding fields is safe. Version 3 reused number 6 for `extras`, and the old app silently shows `wickets=12`. Nothing failed, which is what makes this mistake dangerous; `reserved 6;` in the schema would have made the compiler refuse the change.
+
+    `NPlusOne.java` shows the GraphQL server's hidden cost: one query became 21 backend calls with naive resolvers, 17 of them single-player lookups, 4 of those for bowlers already fetched. The batching loader collected the 13 distinct player ids at that depth and fetched them in one call. At 2,000 queries a second that is the difference between 42,000 and 10,000 backend calls a second.
+
+tryit:
+  - id: t1
+    type: match
+    q: "Match each SangamPlay need with the API style that fits it best."
+    pairs:
+      - { left: "The live score, read by 5 million phones and cacheable for 2 seconds", right: "REST GET with Cache-Control, served by the CDN" }
+      - { left: "The score service sends every ball to 75 push servers", right: "gRPC server streaming" }
+      - { left: "The match-centre screen needs score, scorecard and last six balls in one request", right: "A GraphQL query to the app team's BFF" }
+      - { left: "A partner sports site integrates with a documented, long-lived contract", right: "REST with an OpenAPI description and /v1 versioning" }
+    why: |
+      Caching decides the score endpoint; streaming and typed internal calls decide the push feed; client-shaped reads decide the match centre; and partners need a stable, documented resource API they can call with any HTTP client.
+  - id: t2
+    type: single
+    task: fixbug
+    q: "A developer removes `uint32 wickets = 6;` from `ScoreUpdate` and adds `uint32 extras = 6;`. What happens, and what is the fix?"
+    options:
+      - text: "Old apps show extras as wickets; reserve number 6 and the name, and give extras a new number"
+        correct: true
+        why: "Numbers travel on the wire, not names. `reserved 6; reserved \"wickets\";` makes protoc reject any reuse."
+      - text: "Old apps fail to parse the message, so the error is noticed at once"
+        why: "The wire type matches (both varints), so parsing succeeds and the value is silently misread."
+      - text: "Nothing: protobuf renames fields safely"
+        why: "Renaming is safe; reusing a number with a new meaning is not."
+      - text: "Old apps ignore field 6 because it is unknown to them"
+        why: "Field 6 is known to them, as wickets. Only numbers they have never seen are skipped."
+  - id: t3
+    type: number
+    q: "A request reaches the gateway with a 1,000 ms budget. The gateway spends 40 ms on authentication and routing and keeps 100 ms in reserve so it can serve a cached scorecard if the call fails. What `grpc-timeout`, in milliseconds, should it send to the score service?"
+    answer: 860
+    tolerance: { abs: 5 }
+    unit: ms
+    why: |
+      1,000 − 40 − 100 = 860 ms, sent as `grpc-timeout: 860m`. The score service passes on whatever is left when it calls the stats store, so the deadline shrinks at every hop and nobody works on a request whose caller has given up.
+  - id: t4
+    type: open
+    q: "Design the API surface for SangamPlay's match centre during the T20 final: what is REST, what is GraphQL, what is gRPC, where the gateway sits, and how you will add a `winProbability` field next week without breaking last month's app."
+    model: |
+      **Public.** `GET /v1/matches/{id}/score` is REST, `Cache-Control: public, max-age=2` with an `ETag`, served by the CDN to millions of phones. The match-centre screen uses one GraphQL query to the SangamPlay BFF (scorecard, last six balls, player stats), sent as a persisted query by hash so the CDN can cache it for 5 seconds; depth and cost limits reject anything else. Writes such as predictions are `POST /v1/predictions` with an Idempotency-Key.
+
+      **Internal.** The BFF and the gateway call gRPC services (score, match, player) with deadlines that shrink at every hop, batching player lookups. The score service streams every ball to the push servers over a server-streaming RPC.
+
+      **Gateway.** In front of both: TLS, token checks, per-user rate limits, routing, JSON-to-gRPC transcoding for the REST score endpoint, request IDs and metrics. No business logic.
+
+      **Adding winProbability.** Add `uint32 win_probability_bp = 9;` to `ScoreUpdate` (basis points, so no floats), an optional `winProbability` field in the REST JSON and the GraphQL schema. Old apps ignore it: protobuf skips unknown numbers, JSON clients are tolerant readers, and GraphQL clients only get fields they ask for. Never reuse a deleted number; mark it `reserved`.
+    checklist:
+      - "The hot, identical read is a cacheable REST GET"
+      - "Client-shaped screen data through a GraphQL BFF with cost limits and persisted queries"
+      - "gRPC between services, with deadlines and batching"
+      - "A gateway with authentication, rate limits and routing, and no business logic"
+      - "The new field is additive, optional and on a new number"
+
+mistakes:
+  - mistake: Exposing gRPC directly to browsers and partners
+    fix: |
+      Browsers cannot read HTTP/2 trailers, and partners expect plain HTTP and JSON. Put REST (or gRPC-Web, or JSON transcoding at the gateway) in front, and keep gRPC for service-to-service calls.
+  - mistake: Making RPCs without deadlines
+    fix: |
+      Without `grpc-timeout` a server assumes it may take forever, and stuck calls hold threads and connections until the pool is gone. Set a deadline at the edge and propagate the remaining time through every hop.
+  - mistake: Load-balancing gRPC at layer 4
+    fix: |
+      HTTP/2 keeps one connection open for thousands of calls, so a connection-level balancer sends them all to one backend. Balance per request at layer 7, or use client-side balancing across backends.
+  - mistake: A public GraphQL endpoint with no cost limits
+    fix: |
+      One deeply nested query can fan out into thousands of backend calls. Limit depth and complexity, time out resolvers, batch with loaders, and accept only persisted queries from your own apps.
+  - mistake: Renaming or removing fields in a JSON API that mobile apps call
+    fix: |
+      Old app versions break until users update, which can take months. Only add fields; deprecate with the `Deprecation` and `Sunset` headers, measure who still uses the old field, and remove it only in a new version.
+
+production: |
+  **Contracts in CI.** Keep `.proto`, OpenAPI and GraphQL schemas in the repository and check every change for breaking edits in the build (removed fields, reused numbers, changed types). Generated clients turn a breaking change into a compile error instead of an incident.
+
+  **Observability.** Record gRPC status codes per method (`UNAVAILABLE` and `DEADLINE_EXCEEDED` deserve alerts), GraphQL errors from response bodies, and latency per operation name rather than per URL, since every GraphQL request has the same URL.
+
+  **Retries.** Retry only idempotent RPCs, with back-off and a retry budget, and only within the deadline; gRPC's `UNAVAILABLE` is the usual retryable code. A retry storm against a struggling service is worse than the failure it retries.
+
+  **Mobile reality.** SangamPlay's app has a long tail of old versions. Track API usage by app version, keep deprecated fields until usage is near zero, and design new fields as optional with safe defaults.
+
+  **Cost and security.** Cacheable REST reads cost almost nothing at the CDN; GraphQL and gRPC traffic reaches your servers on every call. GraphQL introspection and arbitrary queries widen the attack surface of public endpoints, which persisted queries narrow; the gateway's rate limits apply per operation, not just per URL.
+
+deeper: |
+  ### Why trailers matter
+
+  gRPC sends the status after the body because a streaming call only knows its outcome at the end. HTTP/2 trailers make that possible, but browser `fetch` cannot read them, which is why gRPC-Web moves the status into the body and why gateways can translate. The Connect protocol takes the same approach and also speaks plain HTTP/1.1 with JSON.
+
+  ### Transcoding
+
+  A gateway can map REST paths to gRPC methods (for example `GET /v1/matches/{id}/score` to `ScoreService.GetScore`) using annotations in the `.proto` file, so one internal service serves both styles. The REST response is then cacheable at the CDN while the service stays gRPC-only.
+
+  ### Federation
+
+  Large organisations split one GraphQL schema across teams: each team's service owns part of the graph, and a router plans each query across them. It keeps the client's single endpoint but adds a planner whose mistakes look like N+1 problems across services.
+
+  ### gRPC connection health
+
+  Long-lived HTTP/2 connections can die silently behind NATs and load balancers. gRPC sends HTTP/2 `PING` frames as keepalives and treats a missing answer as a dead connection; servers limit how often clients may ping, so tune both sides together.
+
+interview:
+  answer: |
+    I pick per use. For public, cacheable reads like the live score I use REST: plain GETs with Cache-Control and ETags, so the CDN absorbs millions of phones. Between services I use gRPC over HTTP/2: typed Protocol Buffers contracts, small messages, streaming, and deadlines that I propagate through every hop. For a screen that combines many resources I'd put a GraphQL backend-for-frontend in front of the gRPC services, with persisted queries, cost limits and batched resolvers, because GraphQL is easy for the client and hard to cache. Changes stay additive: new optional fields, never a reused protobuf number.
+  followups:
+    - q: How do deadlines work in gRPC, and why propagate them?
+      a: |
+        The client sets an absolute deadline, and each call carries the remaining time as `grpc-timeout`. Every hop passes on what is left minus its own work, so when the user's budget is spent, every service stops and cancels downstream calls instead of finishing work no one is waiting for.
+    - q: How would you cache GraphQL?
+      a: |
+        HTTP caching does not work for POSTs to one URL, so I'd use persisted queries sent by hash as GETs, which the CDN can cache with a short TTL, plus caching per entity inside the GraphQL server and normalised caches in the app. Anything truly hot and identical, like the score, I'd also expose as a plain REST GET.
+
+recall:
+  line: "REST for cacheable resources and partners; gRPC over HTTP/2 with protobuf, streaming and propagated deadlines between services; GraphQL for client-shaped reads with persisted queries, batching and cost limits; changes stay additive and protobuf numbers are never reused."
+  cards:
+    - front: How does a gRPC call travel on the wire?
+      back: An HTTP/2 POST to /package.Service/Method, length-prefixed protobuf messages in DATA frames, and the status in trailers (grpc-status).
+    - front: What is GraphQL's N+1 problem and its fix?
+      back: Naive resolvers make one backend call per object; a batching loader collects the ids at each depth and fetches them in one call.
+    - front: Why must you never reuse a protobuf field number?
+      back: Old readers decode the new field with the old meaning, silently; mark deleted numbers and names reserved.
+    - front: What does an API gateway do, and what should it not do?
+      back: TLS, authentication, rate limits, routing, transcoding, request IDs and metrics; it should hold no business logic.
+
+quick:
+  - id: q1
+    type: single
+    q: "Where does a gRPC server put the status of a call?"
+    options:
+      - text: "In HTTP/2 trailers, as grpc-status, after the response messages"
+        correct: true
+        why: "A streaming call only knows its outcome at the end, so the status follows the body."
+      - text: "In the HTTP status code, as with REST"
+        why: "The HTTP status is normally 200; the gRPC status is separate and comes in the trailers."
+      - text: "In the first byte of the response message"
+        why: "That byte is the compression flag of the length prefix."
+      - text: "In a separate unary call"
+        why: "The status belongs to the same stream as the call."
+  - id: q2
+    type: text
+    q: "Which request header carries a gRPC call's remaining deadline, for example `750m` for 750 milliseconds?"
+    accept: ["grpc-timeout", "grpc timeout"]
+    why: |
+      `grpc-timeout`, with a unit letter: `H`, `M`, `S`, `m` (milliseconds), `u` or `n`. Each hop sends what is left of the budget.
+  - id: q3
+    type: multi
+    q: "Which changes are backward compatible for clients that are already installed?"
+    options:
+      - text: "Adding an optional field with a new protobuf number"
+        correct: true
+        why: "Old readers skip numbers they do not know."
+      - text: "Renaming a protobuf field while keeping its number and type"
+        correct: true
+        why: "Only numbers travel on the wire, so binary clients are unaffected (JSON mappings that use names are not)."
+      - text: "Renaming a JSON field in a REST response"
+        why: "JSON clients look fields up by name, so old apps lose the value."
+      - text: "Making an optional request parameter required"
+        why: "Old clients that never send it start getting errors."
+
+references:
+  - { title: "gRPC over HTTP2 (protocol specification)", url: "https://github.com/grpc/grpc/blob/master/doc/PROTOCOL-HTTP2.md", publisher: "gRPC Authors" }
+  - { title: "Protocol Buffers: Encoding", url: "https://protobuf.dev/programming-guides/encoding/", publisher: "Google" }
+  - { title: "GraphQL specification", url: "https://spec.graphql.org/", publisher: "GraphQL Foundation" }
+
+diagrams:
+  - id: m02-l6-styles
+    kind: arch
+    title: Three API styles in SangamPlay's match centre
+    alt: >-
+      The SangamPlay app reaches a CDN edge that caches the REST score for two seconds. Misses go to the API gateway,
+      which handles authentication, rate limits and routing. The gateway sends the score request to the score service
+      as gRPC and GraphQL queries to the app team's BFF, which calls the score, match and player services over gRPC
+      with batched player lookups.
+    caption: "REST where caching wins, GraphQL where the screen's shape wins, gRPC between services."
+    nodes:
+      - { id: app, type: client, label: "SangamPlay app", at: [0, 1] }
+      - { id: cdn, type: cdn, label: "CDN edge", sub: "score cached 2 s", at: [1, 1] }
+      - { id: gw, type: gateway, label: "API gateway", sub: "auth, limits, routing", at: [2, 1] }
+      - { id: score, type: service, label: "Score service", sub: "gRPC", at: [3, 0] }
+      - { id: bff, type: service, label: "GraphQL BFF", sub: "app team", at: [3, 2] }
+      - { id: match, type: service, label: "Match service", sub: "gRPC", at: [4, 1] }
+      - { id: player, type: service, label: "Player service", sub: "gRPC", at: [4, 2] }
+    edges:
+      - { from: app, to: cdn, label: "REST + GraphQL", tone: accent }
+      - { from: cdn, to: gw, label: "misses" }
+      - { from: gw, to: score, label: "GetScore" }
+      - { from: gw, to: bff, label: "POST /graphql" }
+      - { from: bff, to: score, label: "gRPC" }
+      - { from: bff, to: match, label: "gRPC" }
+      - { from: bff, to: player, label: "batched" }
+  - id: m02-l6-deadline
+    kind: seq
+    title: A deadline that shrinks at every hop
+    alt: >-
+      The app's request reaches the gateway with a 1,000 ms budget. The gateway calls the score service with
+      grpc-timeout 860m, and the score service calls the stats store with the time that is left. The stats store does
+      not answer in time, so at the deadline the score service returns DEADLINE_EXCEEDED, cancels its call, and the
+      gateway answers the app with the last cached scorecard.
+    actors:
+      - { id: app, label: "App", type: client }
+      - { id: gw, label: "Gateway", type: gateway }
+      - { id: score, label: "Score service", type: service }
+      - { id: stats, label: "Stats store", type: db }
+    steps:
+      - { from: app, to: gw, label: "GET /v1/…/scorecard (budget 1,000 ms)", time: "0 ms" }
+      - { from: gw, to: score, label: "GetScorecard, grpc-timeout: 860m", time: "40 ms" }
+      - { from: score, to: stats, label: "query, 850 ms left", time: "50 ms" }
+      - { note: "The stats store is overloaded and does not answer in time", over: [stats], tone: warn }
+      - { from: score, to: gw, kind: return, label: "DEADLINE_EXCEEDED", tone: hot, time: "900 ms" }
+      - { from: score, to: stats, kind: event, label: "cancel (RST_STREAM)" }
+      - { from: gw, to: app, kind: return, label: "200, cached scorecard (10 s old)", tone: ok, time: "905 ms" }
