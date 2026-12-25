@@ -1,0 +1,24 @@
+$ pay() { curl -s -w ' -> %{http_code}\n' -X POST $BASE/payments -H 'Content-Type: application/json' -H 'X-Client-Id: rasoi-android' "$@"; }
+$ BODY='{"orderNumber":"RR-PNQ-2027-000123","amount":60.00,"upiId":"ananya@paysetu"}'
+$ K1='"8e03978e-40d5-43e8-bc93-6894a57f9324"'; K2='"0b7c2d4e-91aa-4f3e-8d21-5c6f7a8b9c0d"'
+# No key, then the same key three times (the third time with a different amount)
+$ pay -d "$BODY"
+{"detail":"POST /payments requires an Idempotency-Key header","status":400,"title":"Idempotency-Key is missing","type":"https://api.rasoirush.in/problems/idempotency-key-missing"} -> 400
+$ pay -H "Idempotency-Key: $K1" -d "$BODY"
+{"id":"pay-000001","orderNumber":"RR-PNQ-2027-000123","amount":60.00,"status":"CAPTURED"} -> 201
+$ pay -H "Idempotency-Key: $K1" -d "$BODY"
+{"id":"pay-000001","orderNumber":"RR-PNQ-2027-000123","amount":60.00,"status":"CAPTURED"} -> 201
+$ pay -H "Idempotency-Key: $K1" -d "${BODY/60.00/600.00}"
+{"detail":"This key was used with a different request body","status":422,"title":"Idempotency-Key is already used","type":"https://api.rasoirush.in/problems/idempotency-key-reused"} -> 422
+# A new key sent twice, 200 ms apart, while PaySetu takes 1 s
+$ (pay -H "Idempotency-Key: $K2" -d "$BODY" &); sleep 0.2; pay -H "Idempotency-Key: $K2" -d "$BODY"; sleep 1.5
+{"detail":"Retry after the first request completes","status":409,"title":"A request is outstanding for this Idempotency-Key","type":"https://api.rasoirush.in/problems/idempotency-key-in-progress"} -> 409
+{"id":"pay-000002","orderNumber":"RR-PNQ-2027-000123","amount":60.00,"status":"CAPTURED"} -> 201
+# What actually happened, seen from the database
+$ psql -X -A -t -c 'SELECT count(*) FROM paysetu_charge'
+2
+$ psql -X -A -c 'SELECT key, status, response_status FROM idempotency_key ORDER BY created_at'
+key|status|response_status
+8e03978e-40d5-43e8-bc93-6894a57f9324|COMPLETED|201
+0b7c2d4e-91aa-4f3e-8d21-5c6f7a8b9c0d|COMPLETED|201
+(2 rows)
