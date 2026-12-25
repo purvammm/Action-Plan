@@ -12,6 +12,12 @@ that concern your task.
 
 ## 1. Build environment (sandbox notes for agents)
 
+- **Restore first if anything is missing:** `tools/dev/setup-sandbox.sh` (idempotent, about a minute
+  on a complete sandbox; see `tools/dev/README.md`). Commands that need the environment start with
+  `source /root/.cache/tools/env.sh` (sets `UV_PYTHON`, `UV_CACHE_DIR`, `HF_HOME`, `NODE_PATH`,
+  `PLAYWRIGHT_BROWSERS_PATH`, the Maven repo and PATH for `psql`, `pwsh` and the wrappers).
+  Lab builders who need another tool (llama.cpp, an extra model) add an idempotent
+  `tools/dev/setup.d/NN-<name>.sh` and run it; the main script runs every file there.
 - **Python venv (use this for everything):** `/root/.cache/venvs/course/bin/python` (3.13.13).
   Installed: torch 2.16 (CPU), transformers 5.27, sentence-transformers 6.3, tokenizers,
   tiktoken, numpy, scipy, scikit-learn, umap-learn, pandas, matplotlib, pydantic 2, httpx,
@@ -44,11 +50,11 @@ that concern your task.
 - Java 25 + Maven 3.9 (via mise). `~/.m2` is read-only: always pass
   `-Dmaven.repo.local=/root/.cache/m2`.
 - Node 24. Playwright + axe-core + js-yaml: `NODE_PATH=/root/.cache/node-tools/node_modules`,
-  `PLAYWRIGHT_BROWSERS_PATH=/root/.cache/ms-playwright` (Chromium works; WebKit lacks system libs).
+  `PLAYWRIGHT_BROWSERS_PATH=/root/.cache/ms-playwright` (Chromium works headless).
 - Writable places: the repo (`/projects/sandbox/Action-Plan`), `/root/.cache`, `/tmp` (per call).
   Keep big artefacts (models, venvs, caches) in `/root/.cache`, never in the repo.
-- Today is **23 December 2026**. Facts must be checked against official sources now (web_fetch
-  works); do not rely on memory for versions, prices, limits, API shapes or dates.
+- Today is **25 December 2026** (session 2). Facts must be checked against official sources now
+  (web_fetch works); do not rely on memory for versions, prices, limits, API shapes or dates.
 
 ---
 

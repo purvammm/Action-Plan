@@ -15,6 +15,13 @@ Many agents work in parallel in the same repository, so these rules matter.
 
 Repository: `/projects/sandbox/Action-Plan` (branch `genai-llm-engineering-course`, already
 checked out). Python: `/root/.cache/venvs/course/bin/python`. Services: see AUTHORING §1.
+Progress tracker: `docs/BUILD-STATUS.md` (integrator-owned).
+
+Session 2 note: the sandbox was reset between sessions. `tools/dev/setup-sandbox.sh` restores
+the venv, Ollama and its models, PostgreSQL with pgvector, Qdrant, PowerShell, Playwright and the
+Hugging Face models (idempotent; safe to re-run). If a wrapper or package is missing, run it
+before reporting a blocker. If a command needs environment variables, `source
+/root/.cache/tools/env.sh` first.
 
 ## Rules
 
@@ -22,7 +29,9 @@ checked out). Python: `/root/.cache/venvs/course/bin/python`. Services: see AUTH
   a change elsewhere, describe it in your final report.
 - **No git commands that change state** (no add, commit, checkout, switch, stash, reset,
   restore, clean). The integrator commits. Read-only git (`git show`, `git log`) is fine.
-- **Today is 23 December 2026.** Verify fast-moving facts (versions, API shapes, defaults,
+- **Today is 25 December 2026.** Facts that session-1 agents checked on 23 December 2026 stay
+  valid unless an official page now says otherwise; anything you check now gets
+  `checked: 2026-12-25`. Verify fast-moving facts (versions, API shapes, defaults,
   prices, limits, dates) against official sources with web_fetch before writing them. Record
   each fact you rely on in your module's `facts.yaml` (or your research file) with source URL,
   check date and status. If an official page contradicts the course prompt, follow the official
@@ -39,6 +48,8 @@ checked out). Python: `/root/.cache/venvs/course/bin/python`. Services: see AUTH
   pause if a run is killed.
 - Validate your files with `tools/validate.py` (and `tools/run_examples.py --update` for
   examples) before you finish. Fix all errors.
+- Do not overwrite `genai-llm-engineering-course.html`. To preview your work in a browser,
+  build to a scratch path: `tools/build.py --out /root/.cache/preview/<you>.html`.
 - **Final report** (your last message): at most 250 words. List the files you wrote, the
   validation result, facts that differ from the course prompt, anything you could not do, and
   any change you need from the integrator. Do not paste file contents.
