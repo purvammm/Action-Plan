@@ -1,0 +1,652 @@
+id: m05-l2
+num: "5.2"
+title: Ingestion and parsing
+minutes: 60
+label: Core
+prereqs: [m05-l1]
+summary: Turning PDFs and Markdown into clean, structured, versioned text, covering text layers versus scans, OCR, layout-aware parsers, tables kept whole, headers and footers, images, de-duplication, document versions and incremental re-indexing.
+simple: |
+  Before anything can be retrieved, every document has to become clean text that keeps its structure: headings,
+  tables and the version it belongs to. A digital PDF already contains its text; a scan is only a picture, so a
+  program has to read the letters back, and it makes mistakes. Ingestion is the step that does this once, checks
+  it, and then updates only what changed.
+analogy:
+  text: |
+    Think of the records room at the Baner service centre. New paperwork arrives every week: typed manuals, a
+    faxed bulletin, a photocopied price list with a coffee stain. A good clerk types up what cannot be read
+    reliably, staples multi-page tables together, throws away the cover sheets, files each document under its
+    version and stamps the old warranty "superseded" instead of shredding it. Next week the clerk files only what
+    is new or changed, not the whole room again.
+  limit: |
+    A clerk can ask whoever sent a smudged fax what a number says; a parser guesses silently, so you must measure
+    its errors on the fields your answers depend on.
+how: |
+  ### Ingestion is a pipeline with a manifest
+
+  Retrieval quality is capped by ingestion quality: a price the parser misread will be retrieved, cited and
+  repeated with full confidence. Treat ingestion as a pipeline with explicit stages, each of which you can test:
+
+  {{diagram:ingest-pipeline}}
+
+  1. **Detect** the file type and, for PDFs, whether each page has a usable text layer.
+  2. **Parse** the text layer directly, or run OCR on pages that need it.
+  3. **Structure**: headings become section IDs, tables stay tables, page headers and footers are dropped.
+  4. **Label** each section with metadata: document ID, version, effective date, model, language, access level.
+  5. **De-duplicate** exact and near-duplicate content.
+  6. **Diff** against a manifest of content hashes, then chunk, embed and index only what changed.
+
+  Pravah's corpus arrives in two forms: Markdown sources with explicit section IDs (`## Water damage and code
+  E-17 {#water-damage}`) and PDFs built from them for customers, mapped by `docs/pdf/manifest.json`. Real
+  companies are rarely this tidy, so the worked example treats the PDFs as the only copy.
+
+  ### Text layers versus scans
+
+  A **born-digital PDF** stores drawing instructions: put these characters, in this font, at these coordinates.
+  Extraction reads the characters back, so it is fast and exact, but it returns them in drawing order, which is not
+  always reading order, and a table comes out one cell per line with no column names. A **scan** stores only a
+  picture of each page; extraction returns nothing, and the text must be recovered by **optical character
+  recognition** (OCR). Real collections mix the two: a digital manual with a scanned annex, a stamped and
+  re-scanned bulletin, a PDF whose fonts lack character mappings so that text extracts as "�".
+
+  Route pages, not files. A page with almost no extractable text and an image covering most of it goes to OCR; a
+  page with plenty of text does not, because OCR on clean digital text is slower and can only add errors. PyMuPDF
+  applies {{fact:m05.pymupdf.ocr}}.
+
+  ### OCR costs time and accuracy where it hurts most
+
+  OCR detects text regions on the page image and recognises the characters in each. Open engines include
+  Tesseract and the PaddleOCR family, which {{fact:m05.rapidocr}}. On the course laptop OCR took about 3.6
+  seconds a page against about 0.6 seconds for the text layer, and its errors were not random: the worked example
+  scores the OCR output at 98.5% character similarity to the text layer, yet every rupee sign was lost and two of
+  the 58 price rows came back wrong. Overall accuracy hides exactly the characters that answers depend on:
+  currency symbols, decimal points, codes such as `E-17` and part numbers such as `BRK-04`. Measure OCR on those
+  fields, keep the page image for audit, prefer the digital original whenever it exists, and for Hindi documents
+  use an engine with a Devanagari recognition model.
+
+  ### Layout-aware parsers
+
+  A **layout-aware parser** runs a model that segments each page into regions (title, paragraph, list, table,
+  picture, caption, page header, page footer) and orders them for reading. Three are common in Python:
+
+  | Parser | What you get | Weight and licence |
+  |---|---|---|
+  | PyMuPDF | {{fact:m05.pymupdf.to_markdown}} | {{fact:m05.pymupdf}} |
+  | Docling | {{fact:m05.docling}} | heavier: PyTorch models for layout and tables |
+  | Unstructured | typed elements (`Title`, `NarrativeText`, `Table`) from {{fact:m05.unstructured}} | many optional extras per file type |
+
+  The licence matters: a GNU AGPL library inside a network service has obligations that a permissive MIT or Apache
+  licence does not, so check with whoever owns licensing before you ship. Choose a parser by running two or three
+  on twenty of your own documents and counting what matters: tables found, rows recovered, headings detected,
+  pages with no text. Do not choose by a demo on someone else's PDF.
+
+  ### Tables kept whole
+
+  A table row means nothing without its header. Plain extraction turns the price-list row for `BRK-03` into six
+  separate lines, "450", "n/a" and "200" among them, and nothing says which number is the Swift's price, which
+  the Swift Pro's and which the fitting labour. Keep tables as tables (Markdown or HTML rows), stitch a table that
+  continues across pages into one (the continuation repeats the header row, which is how the example detects it),
+  and when a table is too long for one chunk, split it by rows and repeat the header in every piece (lesson 5.3).
+  A large, regular table such as a price list is also a candidate for a database table queried through a tool
+  (text-to-SQL in M6), which answers "how much more is a Swift Pro rear tyre?" exactly.
+
+  ### Headers, footers and boilerplate
+
+  Running headers and footers ("Pravah Electric", "price-list-2026 · version 2026.1", "Page 2 of 3", the
+  disclaimer) repeat on every page. Left in, they split sentences that cross a page break and make unrelated chunks
+  look similar, because every chunk shares the same words. Detect them by repetition across pages with digits
+  masked, or take the parser's header and footer regions, and keep what they carry, the version and the page, as
+  metadata instead of text.
+
+  ### Images with captions
+
+  Pravah's PDFs have no figures, but most manuals do: dashboard diagrams, warning-lamp icons, wiring sketches.
+  Index each figure's caption and nearby text with a pointer to the image, so a citation can show it. If you
+  describe images with a vision model, store the description as generated text with its own label, never as the
+  document's words. Flag pages where images cover most of the page and little text was found, because that is
+  where knowledge silently disappears.
+
+  ### De-duplication
+
+  Exact duplicates are found by hashing normalised text: Unicode normal form, lower case, invisible format
+  characters removed (Pravah's Hindi PDFs extract with zero-width spaces), whitespace collapsed. Pravah's 180
+  sections contain 174 distinct bodies: five bulletins share one contact section, and the two manuals share their
+  range and contact sections. Keep one copy and merge the metadata (`models: [swift, swift-pro]`), or drop pure
+  boilerplate. **Near-duplicates**, such as two FAQ entries that word the same question differently, need
+  embeddings or MinHash; every threshold trades precision against recall, so flag them for a person to review
+  rather than deleting them automatically.
+
+  ### Versions and incremental re-indexing
+
+  Every document carries `doc_id`, `version`, `effective_date` and `supersedes` or `superseded_by`. A superseded
+  document leaves the index customers search, but stays in an archive for audits and for questions such as "what
+  did the 2025 policy say?". A **manifest** maps each section to the hash of its normalised text. Each night, or
+  when a bulletin is published, the pipeline hashes the new corpus, re-embeds only changed and added sections,
+  deletes removed ones in the same transaction, and records the embedding contract from M4. One trap: if the
+  version or date is part of the embedded text, as it is with contextual chunk headers in 5.3, a version bump
+  re-embeds every chunk of that document. That is usually acceptable, but it should be a decision, not a surprise.
+diagrams:
+  - id: ingest-pipeline
+    title: An ingestion pipeline with a manifest
+    alt: >-
+      Source documents are checked for a text layer. Digital pages go to text-layer extraction and scanned pages to
+      OCR. Both feed layout structuring (headings, tables, headers and footers), then metadata and versions, then
+      de-duplication, then a diff against the manifest of content hashes, and only changed sections are chunked,
+      embedded and indexed.
+    type: flow
+    direction: lr
+    nodes:
+      - {id: src, label: Source files, icon: doc, sub: "PDF, Markdown"}
+      - {id: detect, label: "Text layer per page?", icon: code}
+      - {id: text, label: Extract text layer, icon: code}
+      - {id: ocr, label: OCR, icon: model, sub: RapidOCR or Tesseract}
+      - {id: layout, label: "Structure: headings, tables, no headers", icon: code}
+      - {id: meta, label: "Metadata and versions", icon: sql}
+      - {id: dedupe, label: De-duplicate, icon: check}
+      - {id: diff, label: Diff against manifest, icon: db}
+      - {id: index, label: "Chunk, embed, index", icon: db, tone: accent}
+    edges:
+      - {from: src, to: detect}
+      - {from: detect, to: text, label: digital}
+      - {from: detect, to: ocr, label: scan, style: dotted}
+      - {from: text, to: layout}
+      - {from: ocr, to: layout}
+      - {from: layout, to: meta}
+      - {from: meta, to: dedupe}
+      - {from: dedupe, to: diff}
+      - {from: diff, to: index, label: changed only}
+example:
+  intro: |
+    Three tabs, all on the real corpus. The first parses the price-list PDF with PyMuPDF: it checks that every page
+    of the 13 PDFs has a text layer, finds the running headers and footers, shows what plain extraction does to a
+    table row, stitches the price table across its three pages with `find_tables()`, and converts the document to
+    layout-aware Markdown with and without page headers and footers.
+
+    The second turns the same PDF into a scan (every page rendered to a 150 dpi image, no text layer), routes the
+    pages to OCR, and compares the OCR output with the text layer cell by cell. It needs the `rapidocr` package
+    (`uv pip install rapidocr`), which PyMuPDF uses automatically when it is installed; the course venv has it.
+
+    The third covers de-duplication, versions and incremental re-indexing: exact duplicates by normalised hash,
+    FAQ near-duplicates by {{model:local.embed}} cosine against the 11 labelled pairs, the superseded warranty, and
+    a re-index plan for next week's corpus, in which one price changes, a bulletin is added and another withdrawn.
+  tabs:
+    - id: parse-pdf
+      label: Text layer, tables, headers
+      lang: python
+      file: parse_pdf.py
+      run: python
+      deterministic: false
+      timeout: 300
+      code: |
+        import collections
+        import contextlib
+        import glob
+        import io
+        import re
+
+        import pymupdf
+
+        pymupdf.set_messages(stream=io.StringIO())   # keep the parser's progress messages out of the output
+
+        # 1. Does every page have a text layer? A born-digital PDF does; a scan does not.
+        pdfs = sorted(glob.glob("data/docs/pdf/*.pdf"))
+        chars = [len(page.get_text().strip()) for path in pdfs for page in pymupdf.open(path)]
+        print(f"{len(pdfs)} PDFs, {len(chars)} pages; fewest characters on a page: {min(chars)}")
+
+        doc = pymupdf.open("data/docs/pdf/price-list-2026.pdf")
+        lines = [[ln.strip() for ln in page.get_text().splitlines() if ln.strip()] for page in doc]
+
+        # 2. Running headers and footers: lines at the top or bottom of every page, with digits masked.
+        edges = collections.Counter(m for page in lines for m in {re.sub(r"\d+", "#", ln) for ln in page[:2] + page[-2:]})
+        print("on every page:", sorted(ln for ln, n in edges.items() if n == doc.page_count))
+
+        # 3. What plain text extraction does to one table row: six lines, no column names.
+        i = lines[0].index("BRK-03")
+        print("plain text of one row:", lines[0][i:i + 6])
+
+        # 4. Tables: PyMuPDF finds one per page; a table whose header repeats the previous one is its continuation.
+        tables = []
+        for page in doc:
+            for t in page.find_tables().tables:
+                rows = [[" ".join((c or "").split()) for c in row] for row in t.extract()]
+                if tables and rows[0] == tables[-1]["header"]:
+                    tables[-1]["rows"] += rows[1:]
+                    tables[-1]["pages"].append(page.number + 1)
+                else:
+                    tables.append({"header": rows[0], "rows": rows[1:], "pages": [page.number + 1]})
+        for t in tables:
+            print(f"stitched table, pages {t['pages']}: {len(t['rows'])} rows; header: {' | '.join(t['header'])}")
+
+        # 5. Layout-aware Markdown (PyMuPDF Layout), with and without page headers and footers.
+        def running(md):
+            return sum(ln.strip() in ("Pravah Electric", "price-list-2026 · version 2026.1") or ln.strip().startswith("Page ")
+                       for ln in md.splitlines())
+
+
+        with contextlib.redirect_stdout(io.StringIO()):                # an OCR engine prints a banner when it loads
+            full = doc.to_markdown()
+            md = doc.to_markdown(header=False, footer=False)
+        rows = [ln for ln in md.splitlines() if re.match(r"\|[A-Z]{3}-\d\d\|", ln)]
+        tables = sum(ln.startswith("|---") for ln in md.splitlines())
+        print(f"markdown: {len(md):,} characters, {tables} tables (one per page), {len(rows)} item rows; running header"
+              f" and footer lines: {running(full)} by default, {running(md)} with header=False, footer=False")
+        print("last row:", rows[-1])
+    - id: ocr
+      label: Scans and OCR
+      lang: python
+      file: ocr_scan.py
+      run: python
+      deterministic: false
+      timeout: 600
+      code: |
+        import contextlib
+        import difflib
+        import io
+        import re
+        import time
+
+        import pymupdf
+
+        log = io.StringIO()
+        pymupdf.set_messages(stream=log)          # the parser's progress messages go here, not to the output
+        SRC = "data/docs/pdf/price-list-2026.pdf"
+
+        # 1. Make a "scan": every page becomes a 150 dpi picture with no text layer, as a scanner or a phone produces.
+        scan = pymupdf.open()
+        for page in pymupdf.open(SRC):
+            new = scan.new_page(width=page.rect.width, height=page.rect.height)
+            new.insert_image(new.rect, pixmap=page.get_pixmap(dpi=150))
+        scan.save("scan.pdf")
+
+        # 2. Route pages: almost no extractable text and an image over most of the page means OCR.
+        for page in pymupdf.open("scan.pdf"):
+            text = page.get_text().strip()
+            covered = sum(abs(page.get_image_bbox(img)) for img in page.get_images(full=True)) / abs(page.rect)
+            route = "OCR" if len(text) < 50 and covered > 0.8 else "text layer"
+            print(f"page {page.number + 1}: {len(text)} characters of text, image covers {covered:.0%} -> {route}")
+
+
+        # 3. The same layout-aware parser on both files; on the scan it runs OCR (RapidOCR on ONNX Runtime, CPU only).
+        def to_markdown(path):
+            with contextlib.redirect_stdout(io.StringIO()):         # RapidOCR prints a banner when it loads
+                return pymupdf.open(path).to_markdown(header=False, footer=False)
+
+
+        start = time.perf_counter()
+        text_md = to_markdown(SRC)
+        t_text = time.perf_counter() - start
+        start = time.perf_counter()
+        ocr_md = to_markdown("scan.pdf")
+        t_ocr = time.perf_counter() - start
+        print(f"text layer parsed in {t_text:.1f} s; scan parsed in {t_ocr:.1f} s, OCR on", log.getvalue().count("OCR on page"), "pages")
+
+
+        def flat(md):
+            return " ".join(re.sub(r"<br>|[|*#]", " ", md).split())
+
+
+        print(f"character similarity, OCR against text layer: {difflib.SequenceMatcher(None, flat(text_md), flat(ocr_md)).ratio():.3f}")
+        print("rupee signs: text layer", text_md.count("₹"), "| OCR", ocr_md.count("₹"))
+
+
+        # 4. Customers ask about prices, so compare the table cell by cell: Swift, Swift Pro and labour for each code.
+        def price_rows(md):
+            out = {}
+            for line in md.splitlines():
+                cells = [c.strip() for c in line.strip().strip("|").split("|")]
+                if len(cells) >= 5 and re.fullmatch(r"[A-Z]{3}-\d\d", cells[0]):
+                    out[cells[0]] = cells[2:5]
+            return out
+
+
+        truth, seen = price_rows(text_md), price_rows(ocr_md)
+        wrong = [code for code in truth if seen.get(code) != truth[code]]
+        print(f"price rows: text layer {len(truth)}, OCR {len(seen)}; rows with any price cell wrong: {len(wrong)}")
+        for code in wrong:
+            print(f"   {code}: text layer {truth[code]}   OCR {seen.get(code)}")
+    - id: reindex
+      label: Duplicates, versions, re-indexing
+      lang: python
+      file: reindex.py
+      run: python
+      services: [ollama]
+      deterministic: false
+      model: local.embed
+      params: {endpoint: /api/embed, dimensions: 768}
+      timeout: 600
+      code: |
+        import collections
+        import glob
+        import hashlib
+        import itertools
+        import json
+        import re
+        import unicodedata
+
+        import httpx
+        import numpy as np
+
+        OLLAMA, MODEL = "http://127.0.0.1:11434", "{{model:local.embed}}"
+
+
+        def normalise(text):
+            """What a duplicate check compares: Unicode form, case, invisible format characters, whitespace."""
+            text = unicodedata.normalize("NFKC", text).lower()
+            text = "".join(ch for ch in text if unicodedata.category(ch) != "Cf")
+            return " ".join(text.split())
+
+
+        def load(paths):
+            docs = {}
+            for path in paths:
+                raw = open(path, encoding="utf-8").read()
+                front, body = raw.split("\n---\n", 1)
+                meta = dict(re.findall(r"^(\w+): (.+)$", front, re.M))
+                sections = {sid: text.strip() for sid, text in re.findall(r"^## .+? \{#([\w-]+)\}\n(.*?)(?=^## |\Z)", body, re.M | re.S)}
+                docs[meta["doc_id"]] = {"meta": meta, "sections": sections}
+            return docs
+
+
+        docs = load(sorted(glob.glob("data/docs/*.md") + glob.glob("data/docs/bulletins/*.md")))
+
+        # 1. Exact duplicates: hash the normalised body of every section.
+        manifest = {f"{d}#{s}": hashlib.sha256(normalise(t).encode()).hexdigest()
+                    for d, doc in docs.items() for s, t in doc["sections"].items()}
+        groups = collections.defaultdict(list)
+        for key, digest in manifest.items():
+            groups[digest].append(key)
+        dups = [keys for keys in groups.values() if len(keys) > 1]
+        print(f"{len(manifest)} sections, {len(groups)} distinct bodies; duplicate groups:")
+        for keys in dups:
+            print(f"   {len(keys)} x {', '.join(keys)}")
+
+        # 2. Near-duplicates: reworded FAQ entries with the same answer. Exact hashes miss them; embeddings flag them.
+        faq = [json.loads(line) for line in open("data/faq.jsonl", encoding="utf-8")]
+        labelled = {frozenset((f["id"], f["near_duplicate_of"])) for f in faq if f.get("near_duplicate_of")}
+        vectors = []
+        for i in range(0, len(faq), 32):
+            batch = [f"title: none | text: {f['question']} {f['answer']}" for f in faq[i:i + 32]]
+            r = httpx.post(f"{OLLAMA}/api/embed", timeout=600, json={"model": MODEL, "input": batch})
+            r.raise_for_status()
+            vectors += r.json()["embeddings"]
+        V = np.array(vectors, dtype=np.float32)
+        pairs = [(float(V[i] @ V[j]), frozenset((faq[i]["id"], faq[j]["id"])))
+                 for i, j in itertools.combinations(range(len(faq)), 2) if faq[i]["language"] == faq[j]["language"]]
+        print(f"FAQ near-duplicates by cosine, against the {len(labelled)} labelled pairs:")
+        for threshold in (0.94, 0.90, 0.85):
+            flagged = {p for c, p in pairs if c >= threshold}
+            true = len(flagged & labelled)
+            print(f"   cosine >= {threshold:.2f}: flagged {len(flagged):>2}, labelled {true:>2}, precision {true / len(flagged):.2f},"
+                  f" recall {true / len(labelled):.2f}")
+
+        # 3. Versions: superseded documents stay in the archive, not in the index customers search.
+        for d, doc in docs.items():
+            if doc["meta"]["superseded_by"] != "null":
+                newer = docs[doc["meta"]["superseded_by"]]["meta"]
+                print(f"{d} (effective {doc['meta']['effective_date']}) superseded by {doc['meta']['superseded_by']}"
+                      f" (effective {newer['effective_date']}): archive it, exclude it from answers")
+
+        # 4. Incremental re-indexing: next week's corpus against tonight's manifest.
+        nxt = json.loads(json.dumps(docs))
+        table = nxt["price-list-2026"]["sections"]["price-table"]
+        nxt["price-list-2026"]["sections"]["price-table"] = table.replace("| BRK-01 | Front brake pads (set) | 650 | 750 |",
+                                                                         "| BRK-01 | Front brake pads (set) | 650 | 790 |")
+        nxt["price-list-2026"]["meta"]["version"] = '"2026.2"'
+        nxt["SB-2026-007"] = {"meta": {"version": '"1.0"'}, "sections": {
+            "summary": "Swift Pro TFT dashboard may freeze after software 3.3.0; a fix ships in 3.3.1.",
+            "affected": "Swift Pro scooters on software 3.3.0.", "action": "Install 3.3.1 when it is offered."}}
+        del nxt["SB-2026-005"]                                     # the tyre campaign closed; the bulletin is withdrawn
+        new = {f"{d}#{s}": hashlib.sha256(normalise(t).encode()).hexdigest()
+               for d, doc in nxt.items() for s, t in doc["sections"].items()}
+        plan = {"unchanged": [k for k in new if manifest.get(k) == new[k]],
+                "changed": [k for k in new if k in manifest and manifest[k] != new[k]],
+                "added": [k for k in new if k not in manifest], "deleted": [k for k in manifest if k not in new]}
+        print("re-index plan:", ", ".join(f"{name} {len(keys)}" for name, keys in plan.items()), "| changed:", plan["changed"])
+        versioned = sum(1 for k in new if k.startswith("price-list-2026#")) + len(plan["added"])
+        print(f"embedding calls: {len(plan['changed']) + len(plan['added'])} of {len(new)};"
+              f" {versioned} if every chunk header carried the document version")
+  after: |
+    **Parsing the text layer.** All 44 pages of the 13 PDFs have a text layer (the emptiest page still has 527
+    characters), so nothing in Pravah's own corpus needs OCR. Four lines repeat at the top or bottom of every page of
+    the price list: the company name, the document version, the disclaimer and "Page # of #". Plain extraction turns
+    the `BRK-03` row into six loose strings, so a chunk built from it would hold "450", "n/a" and "200" with no
+    column names. `find_tables()` finds one table per page; because pages 2 and 3 repeat the header row, the script
+    stitches them into one table of 58 rows under one header, the shape chunking needs. The layout-aware Markdown
+    keeps all 58 rows as Markdown rows, in three tables because the PDF has three, and with `header=False,
+    footer=False` the nine running lines (two header lines and a page number on each page) disappear.
+
+    **OCR.** The rendered scan has no text at all, so all three pages route to OCR. Parsing took 10.8 seconds
+    against 1.9 for the text layer, a figure that includes loading the layout model. The OCR text is 98.5% similar
+    to the original by characters, yet all 13 rupee signs vanished and two price rows changed: `SRV-05` became
+    "t199", with the last letter of "report" from the neighbouring cell, and `BRK-04` picked up stray characters
+    from the wrapped header row above it. A customer asking what the diagnostic scan costs would be quoted "t199".
+    This is why OCR'd tables need a field-level check against a sample.
+
+    **Duplicates, versions, re-indexing.** Hashing normalised text finds 174 distinct bodies in 180 sections: one
+    contact section shared by five bulletins, and two sections shared by both manuals. The FAQ's near-duplicates are
+    paraphrases that hashing cannot see. Embeddings flag them, but no threshold is clean: at 0.90, 8 pairs are
+    flagged and 6 of them are labelled (recall 0.55); at 0.85 recall rises to 0.64 and precision falls to 0.39. So
+    flag for review rather than delete. Next week's corpus gives a plan of 172 unchanged sections, 1 changed (the
+    price table), 3 added and 7 deleted (the withdrawn bulletin): 4 embedding calls instead of 176, or 8 if every
+    chunk header carried the document version.
+tryit:
+  - id: ocr-trust
+    type: predict
+    prompt: |
+      The OCR output of the price list matches the text layer at 98.5% character similarity. Pravah Mitra will
+      answer price questions from it. What do you expect when you compare the 58 table rows cell by cell?
+    options:
+      - text: Some prices and symbols are wrong, so the OCR text needs a field-level check before it is indexed
+        why: Correct. The worked example lost every rupee sign and corrupted two of 58 rows, including a price cell read as "t199".
+      - text: About 98.5% of the prices are wrong
+        why: Character similarity is not a per-row error rate; most rows are fine, which is what makes the few bad ones dangerous.
+      - text: Every row is right, because 98.5% is above the usual 95% bar
+        why: There is no such bar. The 1.5% of wrong characters cluster in symbols, digits and cell boundaries, which are what price answers need.
+    answer: 0
+    reveal: |
+      Measure parsing on the fields you answer from: prices, codes, dates. Here 56 of 58 rows survived, all 13 ₹
+      signs did not, and one price became "t199" because a letter from the neighbouring cell slid across. Keep the
+      digital original when it exists, route only scanned pages to OCR, and spot-check OCR'd tables against the
+      page image.
+  - id: headers
+    type: python
+    prompt: |
+      Write the running header and footer stripper from the worked example as two pure functions.
+      `running_lines(pages)` returns the masked lines (digits replaced by `#`) that appear among the first or last
+      `edge` lines of at least `share` of the pages. `strip_running(pages)` removes those lines, but only from the
+      top and bottom positions of each page, so the same sentence in the body survives.
+    file: running_headers.py
+    starter: |
+      import re
+      from collections import Counter
+
+
+      def mask(line):
+          """Replace every run of digits with # so that 'Page 2 of 3' and 'Page 3 of 3' compare equal."""
+          return re.sub(r"\d+", "#", line.strip())
+
+
+      def running_lines(pages, edge=2, share=0.8):
+          """Return the set of masked lines that appear among the first or last `edge` lines of at least
+          `share` of the pages. Count a line at most once per page."""
+          ...
+
+
+      def strip_running(pages, edge=2, share=0.8):
+          """Return the pages without their running lines, removed only from the first and last `edge`
+          positions of each page; the same text in the body of a page stays."""
+          ...
+    solution: |
+      import re
+      from collections import Counter
+
+
+      def mask(line):
+          return re.sub(r"\d+", "#", line.strip())
+
+
+      def running_lines(pages, edge=2, share=0.8):
+          """Masked lines found among the first or last `edge` lines of at least `share` of the pages."""
+          counts = Counter()
+          for lines in pages:
+              counts.update({mask(ln) for ln in lines[:edge] + lines[-edge:] if ln.strip()})
+          return {ln for ln, n in counts.items() if n >= share * len(pages)}
+
+
+      def strip_running(pages, edge=2, share=0.8):
+          """Remove running headers and footers, but only where they occur: at the top or bottom of a page."""
+          running = running_lines(pages, edge, share)
+          out = []
+          for lines in pages:
+              last = len(lines) - edge
+              out.append([ln for i, ln in enumerate(lines) if not ((i < edge or i >= last) and mask(ln) in running)])
+          return out
+    tests: |
+      pages = [
+          ["Pravah Electric", "price-list-2026 · version 2026.1", "SRV-01 Periodic service 899",
+           "SRV-03 Battery health check 299", "Page 1 of 3"],
+          ["Pravah Electric", "price-list-2026 · version 2026.1", "BRK-04 Brake fluid 180", "Prices include GST.",
+           "BRK-05 Front brake disc 1,450", "Page 2 of 3"],
+          ["Pravah Electric", "price-list-2026 · version 2026.1", "ACC-08 Floor mat 399", "Prices include GST.",
+           "ACC-07 Pillion backrest 1,199", "Page 3 of 3"],
+      ]
+      assert running_lines(pages) == {"Pravah Electric", "price-list-# · version #.#", "Page # of #"}
+      clean = strip_running(pages)
+      assert clean[0] == ["SRV-01 Periodic service 899", "SRV-03 Battery health check 299"]
+      assert clean[1] == ["BRK-04 Brake fluid 180", "Prices include GST.", "BRK-05 Front brake disc 1,450"]
+      # A sentence repeated in the body of two pages is content, not a running header.
+      assert "Prices include GST." not in running_lines(pages)
+      # A line on the edges of only some pages stays, unless you lower the share.
+      draft = [p + ["DRAFT"] for p in pages[:2]] + [pages[2]]
+      assert "DRAFT" not in running_lines(draft)
+      assert "DRAFT" in running_lines(draft, share=0.6)
+    reveal: |
+      Counting each masked line once per page and comparing against `share × pages` makes the detector tolerant of a
+      missing header on a cover page. Restricting removal to the edge positions protects content: "Prices include
+      GST." repeats on two pages, but in the body, so it stays. In production also keep the removed lines as
+      metadata, because "version 2026.1" in a header is the document version you want on every chunk.
+  - id: zero-width
+    type: predict
+    prompt: |
+      The Hindi PDF of the warranty summary extracts with an invisible zero-width space (U+200B) inside some words;
+      the Markdown source has none. You hash both versions of the same section with SHA-256 **without**
+      normalising. Do the hashes match?
+    options:
+      - text: No; the bytes differ, so the section looks changed and is re-embedded every night
+        why: Correct. A hash sees bytes, not meaning. Normalise first (NFKC, remove format characters of Unicode category Cf, collapse whitespace).
+      - text: Yes; an invisible character does not change the text
+        why: It is invisible on screen but present in the bytes, so the hash changes.
+      - text: Only if both are lower-cased first
+        why: Lower-casing does nothing to U+200B; you must remove format characters explicitly.
+    answer: 0
+    reveal: |
+      The same trap breaks exact-match search ("बैटरी" with a zero-width space inside does not match "बैटरी"), so
+      normalise once at ingestion and store the normalised text. The worked example's `normalise()` does exactly
+      this before hashing.
+mistakes:
+  - mistake: Judging OCR by an overall character accuracy.
+    fix: Score it on the fields answers depend on (prices, codes, dates, units) against a sample with known values, and keep the page image for audit.
+  - mistake: Running OCR on every page "to be safe".
+    fix: Route per page. OCR on a digital page is several times slower and can only add errors; send only pages without usable text, or with garbled text, to OCR.
+  - mistake: Flattening tables into running text, or splitting a long table so that rows lose their header.
+    fix: Keep tables as Markdown or HTML rows, stitch tables that continue across pages, and repeat the header row in every chunk of a split table.
+  - mistake: Leaving running headers, footers and page numbers in the text.
+    fix: Drop them with the parser's header and footer detection or a repetition check across pages, and keep their information (version, page) as metadata.
+  - mistake: Re-embedding the whole corpus on every change, or never deleting sections that were removed.
+    fix: Keep a manifest of normalised content hashes; re-embed changed and added sections, delete removed ones in the same transaction, and keep superseded documents in an archive, not in the live index.
+  - mistake: Deleting near-duplicates automatically at a similarity threshold.
+    fix: Thresholds trade precision for recall; flag pairs for review, keep the better-worded entry and merge their metadata.
+production: |
+  Ingestion runs far less often than retrieval, so you can afford a slower, more careful parser, but its errors are
+  served to every customer until the next run. Parse once, store the normalised Markdown and the manifest next to the
+  original file and its page images, and re-run the parser only when the file or the parser version changes.
+
+  **Throughput and cost.** On the course laptop the text layer of a three-page PDF parsed in under two seconds and
+  OCR took about 11 seconds. A backlog of 20,000 scanned dealer invoices is therefore hours of CPU, best run as a
+  batch job with a queue, a per-file timeout and a dead-letter folder for files that fail. GPU-backed or hosted
+  document-AI services are faster per page; price them against your volume and check where they process the
+  data.
+
+  **Security.** Uploaded PDFs are untrusted input. Parse them in a sandboxed worker with memory, time and page
+  limits, because parser vulnerabilities and decompression bombs exist. Documents also carry text that becomes
+  part of a prompt, which is how M11's planted dealer bulletin injects instructions; record each document's source
+  and owner at ingestion, so that you can trace and quarantine one later.
+
+  **Licences.** Check the parser's licence before it ships inside a hosted service; PyMuPDF's AGPL option is the
+  common surprise.
+
+  **Monitoring.** Track per document: pages, pages without text, OCR share, tables found, rows per table, sections
+  and duplicates. A price list that suddenly parses into two tables instead of one, or a manual whose OCR share
+  jumps from 0% to 100%, is a parsing regression that no retrieval metric will explain.
+deeper: |
+  - **Reading order.** Two-column layouts, sidebars and footnotes extract in drawing order unless a layout model
+    reorders them. Tagged PDFs (PDF/UA) carry a structure tree with headings and table cells; use it when it is
+    present, and do not rely on it when it is not.
+  - **Text-layer artefacts.** Ligatures (ﬁ), hyphenation at line ends, soft hyphens and, in Devanagari, glyphs that
+    map to the wrong characters or to none. The Pravah README documents the zero-width spaces its Hindi PDFs
+    produce; strip characters of category Cf after extraction and spot-check a few words against the source.
+  - **Vision-language parsing.** Small vision-language models can transcribe a page image straight into Markdown,
+    tables included; Docling can run them. They handle odd layouts well but are slower, can invent content and need
+    the same field-level checks as OCR.
+  - **Near-duplicate detection at scale.** All-pairs cosine is quadratic; MinHash with locality-sensitive hashing,
+    or an approximate nearest-neighbour search per item, finds candidate pairs in close to linear time.
+  - **Chunk-level provenance.** Store page numbers and character offsets for every chunk at ingestion. Citations
+    can then open the PDF at the right page, and Anthropic's citations feature (5.5) can point inside your chunks.
+interview:
+  answer: |
+    I treat ingestion as a pipeline with a manifest. For each PDF page I check for a usable text layer; digital
+    pages are extracted directly and only scanned or garbled pages go to OCR, because OCR is slower and its errors
+    land on prices and codes. A layout-aware parser keeps headings as sections and tables as tables, stitches tables
+    across pages and drops running headers and footers. Each section gets metadata: document, version, effective
+    date, model, language and access level. I de-duplicate by normalised hash, flag near-duplicates for review, and
+    re-index incrementally by diffing content hashes, so a price change re-embeds one section, not the corpus.
+  followups:
+    - q: How do you know the OCR is good enough?
+      a: I score it on a labelled sample at field level, for example every price cell in the price list against the digital original, and track pages routed to OCR per document. A high character accuracy can still hide wrong prices and lost currency symbols.
+    - q: What happens to a superseded policy?
+      a: It leaves the customer-facing index in the same transaction that adds the new version, and moves to an archive with its effective dates, so audits and "what did it say last year?" still work. Retrieval filters on `superseded_by` as a second guard (5.4).
+recall:
+  line: Route pages to text extraction or OCR, keep structure and tables intact, label versions, and re-index from a manifest of hashes.
+  cards:
+    - front: How do you decide whether a PDF page needs OCR?
+      back: Little or no extractable text and an image covering most of the page (a scan), or text that extracts as garbled characters. Route per page; never OCR clean digital text.
+    - front: Why must a split table repeat its header row in every chunk?
+      back: A row such as "BRK-03 | 450 | n/a | 200" means nothing without the column names; without them the model cannot tell the Swift price from the Swift Pro price or the labour.
+    - front: What does a re-index manifest store, and what does it buy?
+      back: The hash of each section's normalised text (plus version metadata). Diffing it against the new corpus re-embeds only changed and added sections and deletes removed ones.
+quick:
+  - id: m05-l2-k1
+    type: single
+    q: Why should OCR not run on pages that already have a good text layer?
+    options:
+      - text: It is several times slower and can only add recognition errors to text that was exact.
+        why: Correct. The text layer is the ground truth; OCR is a reconstruction.
+      - text: OCR cannot read digital PDFs.
+        why: It can, after rendering the page to an image; it is just slower and less accurate than extraction.
+      - text: OCR removes the page headers.
+        why: Header handling is a layout step, independent of OCR.
+    answer: 0
+  - id: m05-l2-k2
+    type: multi
+    q: Which steps belong in Pravah's ingestion pipeline before chunking? (Choose all that apply.)
+    options:
+      - text: Drop running headers and footers
+        why: Correct. They split sentences and make unrelated chunks look alike.
+      - text: Label each section with version, effective date, model and access level
+        why: Correct. Filters and citations depend on it (5.4, 5.5).
+      - text: Hash normalised section text into a manifest
+        why: Correct. It drives de-duplication and incremental re-indexing.
+      - text: Translate every Hindi section into English and discard the original
+        why: The multilingual embedding model handles Hindi; discarding the source loses exact wording and citations.
+    answer: [0, 1, 2]
+  - id: m05-l2-k3
+    type: short
+    q: What is the name for recovering text from an image of a page?
+    accept: [ocr, optical character recognition, "optical character recognition (ocr)"]
+    why: Optical character recognition (OCR) detects text regions in the image and recognises the characters.
+refs:
+  - title: PyMuPDF documentation, OCR (when OCR runs, engines, adaptors)
+    url: https://pymupdf.readthedocs.io/en/latest/ocr/index.html
+  - title: Docling documentation
+    url: https://docling-project.github.io/docling/
+  - title: Unstructured documentation, partitioning strategies
+    url: https://docs.unstructured.io/open-source/concepts/partitioning-strategies

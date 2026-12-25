@@ -1,0 +1,554 @@
+id: m05-l3
+num: "5.3"
+title: Chunking strategies
+minutes: 60
+label: Core
+prereqs: [m05-l2, m04-l2]
+summary: Fixed-size with overlap, recursive, structure-aware, semantic and parent-child chunking, contextual chunk headers, and how to choose a chunk size by measuring recall and context tokens instead of guessing.
+simple: |
+  A retriever does not search whole documents; it searches chunks, pieces of a few hundred tokens that each get
+  their own vector. Where you cut decides what can be found: cut a table away from its header or a warning away from
+  its scooter model, and the right answer becomes unfindable. There are several ways to cut, and the only reliable
+  way to choose is to try them on your own questions and count.
+analogy:
+  text: |
+    Cutting a manual into chunks is like a service adviser making index cards for the help desk. Cards cut every
+    twenty lines are quick to make, but some end mid-table and some say "check the pressure" without saying which
+    scooter. Cards cut one per section, with the manual's name and the section title written at the top, take more
+    care and answer the question on their own. Cards that are too big take too long to read during a call; cards
+    that are too small never contain the whole answer.
+  limit: |
+    A person reading a card can turn to the next one when it is cut short; a retriever only returns the cards whose
+    vectors are closest, and the model never sees the neighbour unless you design for it.
+how: |
+  ### Why chunk, and what size means
+
+  A **chunk** is the unit of retrieval and of citation. Documents are cut into chunks for three reasons. Embedding
+  models have an input limit, and M4 showed {{fact:m04.ollama.truncation}}. One vector for a long text averages its
+  topics into a blur. And the prompt has a token budget: five retrieved chunks of 2,000 tokens are 10,000 tokens per
+  question. The trade-off is precision against context. Small chunks match a question sharply but may not contain
+  the whole answer, or the scooter model it applies to; large chunks carry context but dilute the vector and cost
+  tokens. That is why size is something you measure, not a number you copy.
+
+  {{widget:chunking}}
+
+  ### Fixed-size with overlap
+
+  Cut every N tokens and let consecutive chunks share M tokens of **overlap**, typically 10 to 25%, so that a fact
+  straddling a cut appears whole in at least one chunk. It is simple, fast and predictable, and blind to structure:
+  cuts land mid-sentence, mid-table and across sections. In the worked example, overlap of 50 tokens on 200-token
+  chunks turned 195 chunks into 250 and lifted recall@5 by almost five points, which is overlap doing its job.
+
+  ### Recursive splitting
+
+  **Recursive** splitting tries the largest separator first (section headings, then blank lines, then lines, then
+  sentence ends, then spaces), recurses into any piece still over the limit, and merges small neighbours back up
+  to it. LangChain's `RecursiveCharacterTextSplitter` uses {{fact:m05.langchain.recursive}}. It respects
+  paragraphs better than fixed windows, but it does not know what a table is, and for Hindi the sentence separator
+  must include the danda (।).
+
+  ### Structure-aware chunking
+
+  **Structure-aware** chunking uses the structure ingestion preserved (5.2): one chunk per section; a long section
+  split at paragraph boundaries; a table split by rows with its header row repeated in every piece; a list kept
+  with the sentence that introduces it. Each chunk carries its section ID, so a citation names exactly one section.
+  Docling ships this as {{fact:m05.docling.hybrid}}. On Pravah's documents it beat every structure-blind strategy,
+  and it was the only family that delivered price rows together with their column names.
+
+  ### Contextual chunk headers
+
+  A chunk that says "Charge only between 0 and 45 °C" does not say which scooter. A **contextual chunk header**
+  prepends what the chunk cannot say for itself: `Pravah Swift Pro owner's manual (version 3.0, effective
+  2026-04-01) > Charging`. Built from metadata it costs nothing at query time; the header is embedded with the
+  chunk and shown to the model, which also helps it resolve conflicts between versions. A heavier variant asks a
+  model to write a sentence or two of context for every chunk; Anthropic reported that
+  {{fact:m05.contextual_retrieval}}. That costs one model call per chunk at ingestion, so try the free,
+  metadata-only header first.
+
+  ### Semantic chunking
+
+  **Semantic chunking** embeds every sentence and cuts where the similarity between neighbours drops, so each
+  chunk holds one topic. It costs an embedding call per sentence before you have indexed anything, and on
+  documents that already have headings it throws that structure away. A systematic study found that
+  {{fact:m05.semantic_chunking}}, and on Pravah's documents it came last. It can help on long unstructured text,
+  such as call transcripts, where there are no headings to use.
+
+  ### Parent-child retrieval
+
+  **Parent-child** (small-to-big) retrieval indexes small child chunks for sharp matching and returns their
+  parent, usually the whole section, for context. It gave the best recall@5 in the worked example, but it also
+  sent the most tokens, because a parent can be a 1,700-token price table; under a fixed token budget it fell
+  behind. Use it when parents are moderately sized, or make the parent a group of table rows rather than the whole
+  table.
+
+  {{diagram:parent-child}}
+
+  ### Measure, do not guess
+
+  The protocol is the same for every chunking decision:
+
+  1. Fix the labelled questions, the embedding model, its prompts and k.
+  2. Change one thing (strategy, size, overlap, header) and re-embed.
+  3. Report recall@k and the tokens the top k cost, or recall under a fixed token budget, which compares chunk
+     sizes fairly.
+  4. Slice the results: tables, error codes, languages, multi-section questions.
+  5. Read the misses, then pick the cheapest strategy within noise of the best.
+
+  {{diagram:chunk-recall}}
+
+  > [!WATCH]
+  > With 65 questions, one question is 1.5 points of recall. Differences of two or three points between strategies
+  > are one or two questions; read them as ties unless a slice explains them, and confirm on a larger set.
+diagrams:
+  - id: parent-child
+    title: Parent-child retrieval
+    alt: >-
+      Each section is split into small child chunks, about 120 tokens each, which are embedded and indexed. A
+      question is matched against the children. The best children are mapped to their parent sections, duplicates
+      are removed, and the whole parent sections go into the prompt.
+    type: flow
+    direction: lr
+    nodes:
+      - {id: sec, label: Section, icon: doc, sub: parent}
+      - {id: kids, label: Child chunks, icon: code, sub: about 120 tokens}
+      - {id: idx, label: Child index, icon: db}
+      - {id: q, label: Question, icon: user}
+      - {id: map, label: Map to parents, icon: code, sub: unique sections}
+      - {id: prompt, label: Prompt gets whole sections, icon: model, tone: accent}
+    edges:
+      - {from: sec, to: kids, label: split}
+      - {from: kids, to: idx, label: embed}
+      - {from: q, to: idx, label: top children}
+      - {from: idx, to: map}
+      - {from: map, to: prompt}
+  - id: chunk-recall
+    title: Recall@5 by chunking strategy, with the tokens the top five cost (65 Pravah questions)
+    alt: >-
+      Horizontal bars of recall@5 on 65 Pravah questions, with the tokens the top five cost. Fixed 200-token
+      windows without overlap 0.831 (982 tokens); with 50 tokens of overlap 0.877 (995); fixed 500 with overlap
+      0.854 (2,390); recursive 0.838 (1,180); semantic 0.792 (1,019); sections 0.915 (1,050); sections with a
+      contextual header 0.938 (1,192); children returning their parent section 0.946 (1,743).
+    type: bars
+    bars:
+      - {label: "Fixed 200, no overlap (982 tokens)", value: 0.831}
+      - {label: "Fixed 200, overlap 50 (995 tokens)", value: 0.877}
+      - {label: "Fixed 500, overlap 100 (2,390 tokens)", value: 0.854}
+      - {label: "Recursive, max 300 (1,180 tokens)", value: 0.838}
+      - {label: "Semantic (1,019 tokens)", value: 0.792}
+      - {label: "Sections, max 400 (1,050 tokens)", value: 0.915}
+      - {label: "Sections + context header (1,192 tokens)", value: 0.938, tone: ok}
+      - {label: "Child 120 to parent section (1,743 tokens)", value: 0.946}
+example:
+  intro: |
+    One script compares eight strategies on the real corpus: fixed windows of 200 tokens without and with
+    overlap, 500-token windows, recursive splitting, semantic chunking, structure-aware sections, sections with a
+    contextual header, and 120-token children that return their parent section. Every strategy is embedded with
+    {{model:local.embed}} and its document prompt, and scored on the 65 answerable questions that are not follow-ups.
+    For each it prints the number of chunks, their median size, section-level recall@5 (a structure-blind chunk
+    counts for every section it overlaps by at least 30 tokens, which is generous to it), the tokens the top five
+    cost, recall when the context is capped at 1,000 tokens, and the six price-table questions: was the right row
+    retrieved, and was it retrieved together with the header that names its columns?
+
+    Sizes are counted with `o200k_base`, a stand-in tokeniser. The run embeds every strategy and every sentence of
+    the corpus, so it takes several minutes on a laptop CPU.
+  tabs:
+    - id: bakeoff
+      label: Eight strategies, one measurement
+      lang: python
+      file: chunking_bakeoff.py
+      run: python
+      services: [ollama]
+      deterministic: false
+      model: local.embed
+      params: {endpoint: /api/embed, dimensions: 768, k: 5, budget_tokens: 1000}
+      timeout: 1800
+      code: |
+        import glob
+        import json
+        import re
+
+        import httpx
+        import numpy as np
+        import tiktoken
+
+        OLLAMA, MODEL = "http://127.0.0.1:11434", "{{model:local.embed}}"
+        enc = tiktoken.get_encoding("o200k_base")       # sizes in o200k tokens: a stand-in tokeniser, fine for comparing
+        ntok = lambda s: len(enc.encode(s))
+
+
+        def embed(texts):
+            out = []
+            for i in range(0, len(texts), 16):
+                r = httpx.post(f"{OLLAMA}/api/embed", timeout=600, json={"model": MODEL, "input": texts[i:i + 16]})
+                r.raise_for_status()
+                out += r.json()["embeddings"]
+            return np.array(out, dtype=np.float32)
+
+
+        # The corpus: each document's body and metadata, and the character span of every "## Heading {#id}" section.
+        docs = []
+        for path in sorted(glob.glob("data/docs/*.md") + glob.glob("data/docs/bulletins/*.md")):
+            front, body = open(path, encoding="utf-8").read().split("\n---\n", 1)
+            meta = dict(re.findall(r"^(\w+): (.+)$", front, re.M))
+            heads = [(m.start(), m.group(2), m.group(1)) for m in re.finditer(r"^## (.+?) \{#([\w-]+)\}$", body, re.M)]
+            sections = [(sid, title, a, heads[i + 1][0] if i + 1 < len(heads) else len(body))
+                        for i, (a, sid, title) in enumerate(heads)]
+            docs.append({"id": meta["doc_id"], "title": meta["title"].strip('"'), "version": meta["version"].strip('"'),
+                         "effective": meta["effective_date"], "body": body, "sections": sections})
+
+
+        def piece(doc, a, b, title="none", section=None, prefix=""):
+            return {"doc": doc, "a": a, "b": b, "title": title, "section": section, "text": prefix + doc["body"][a:b].strip()}
+
+
+        def fixed(doc, size, overlap):
+            """Windows of `size` tokens that start every `size - overlap` tokens, blind to structure."""
+            tokens = enc.encode(doc["body"])
+            starts = enc.decode_with_offsets(tokens)[1] + [len(doc["body"])]
+            out = []
+            for i in range(0, len(tokens), size - overlap):
+                out.append(piece(doc, starts[i], starts[min(i + size, len(tokens))]))
+                if i + size >= len(tokens):
+                    return out
+
+
+        def recursive(doc, a, b, limit, seps=("\n## ", "\n\n", "\n", ". ", " ")):
+            """Split on the largest separator that brings pieces under the limit, then merge neighbours up to it."""
+            text = doc["body"][a:b]
+            if ntok(text) <= limit or not seps:
+                return [(a, b)]
+            after = seps[0] in (". ", " ")                       # cut after sentence ends and spaces, before headings
+            cuts = [a] + [a + m.start() + (len(seps[0]) if after else 0)
+                          for m in re.finditer(re.escape(seps[0]), text) if m.start() > 0] + [b]
+            spans = []
+            for x, y in zip(cuts, cuts[1:]):
+                spans += recursive(doc, x, y, limit, seps[1:])
+            merged = []
+            for x, y in spans:
+                if merged and ntok(doc["body"][merged[-1][0]:y]) <= limit:
+                    merged[-1] = (merged[-1][0], y)
+                else:
+                    merged.append((x, y))
+            return merged
+
+
+        def semantic(doc, limit=400, percentile=90):
+            """Embed every sentence or line; cut where neighbours are least similar, or at the size limit."""
+            body = doc["body"]
+            units = [(m.start(), m.end()) for m in re.finditer(r"[^\n]*?(?:[.!?।](?=\s)|\n|$)", body) if body[m.start():m.end()].strip()]
+            V = embed([body[a:b].strip() for a, b in units])
+            gaps = 1 - np.sum(V[1:] * V[:-1], axis=1)
+            cut, out, start = np.percentile(gaps, percentile), [], units[0][0]
+            for i in range(1, len(units)):
+                if gaps[i - 1] > cut or ntok(body[start:units[i][1]]) > limit:
+                    out.append(piece(doc, start, units[i][0]))
+                    start = units[i][0]
+            return out + [piece(doc, start, len(body))]
+
+
+        def structured(doc, limit, header=False):
+            """One chunk per section; long sections split at blank lines, tables split by rows with the header repeated."""
+            out = []
+            for sid, title, a, b in doc["sections"]:
+                ctx = f"{doc['title']} (version {doc['version']}, effective {doc['effective']}) > {title}\n" if header else ""
+                pieces = [(a, b, "")]
+                if ntok(doc["body"][a:b]) > limit:
+                    pieces = []
+                    for m in re.finditer(r"(?:^\|.*\n?)+|(?:^(?!\|).+\n?)+", doc["body"][a:b], re.M):
+                        s, e, block = a + m.start(), a + m.end(), m.group(0)
+                        if block.startswith("|") and ntok(block) > limit:      # a long table: rows, header repeated
+                            lines = block.splitlines(True)
+                            head = "".join(lines[:2])
+                            group = x = s + len(head)
+                            for line in lines[2:]:
+                                if ntok(head + doc["body"][group:x + len(line)]) > limit:
+                                    pieces.append((group, x, head))
+                                    group = x
+                                x += len(line)
+                            pieces.append((group, x, head))
+                        elif pieces and not pieces[-1][2] and ntok(doc["body"][pieces[-1][0]:e]) <= limit:
+                            pieces[-1] = (pieces[-1][0], e, "")                 # merge short paragraphs
+                        else:
+                            pieces.append((s, e, ""))
+                out += [piece(doc, x, y, title, (doc["id"], sid), ctx + head) for x, y, head in pieces]
+            return out
+
+
+        strategies = {
+            "fixed 200, no overlap": [c for d in docs for c in fixed(d, 200, 0)],
+            "fixed 200, overlap 50": [c for d in docs for c in fixed(d, 200, 50)],
+            "fixed 500, overlap 100": [c for d in docs for c in fixed(d, 500, 100)],
+            "recursive, max 300": [piece(d, x, y) for d in docs for x, y in recursive(d, 0, len(d["body"]), 300)],
+            "semantic, 90th percentile": [c for d in docs for c in semantic(d)],
+            "sections, max 400": [c for d in docs for c in structured(d, 400)],
+            "sections + context header": [c for d in docs for c in structured(d, 400, header=True)],
+            "child 120 -> parent section": [c for d in docs for c in structured(d, 120, header=True)],
+        }
+
+
+        def sections_of(c):
+            """Sections a chunk covers: its own, or (for structure-blind chunks) any it overlaps by 30+ tokens."""
+            if c["section"]:
+                return {c["section"]}
+            return {(c["doc"]["id"], sid) for sid, _, a, b in c["doc"]["sections"]
+                    if min(b, c["b"]) > max(a, c["a"]) and (ntok(c["doc"]["body"][max(a, c["a"]):min(b, c["b"])]) >= 30
+                                                             or (c["a"] <= a and b <= c["b"]))}
+
+
+        questions = [q for q in map(json.loads, open("data/rag-questions.jsonl", encoding="utf-8"))
+                     if q["must_cite"] and q["type"] != "follow-up"]       # follow-ups need the previous turn (M6)
+        must = [{(c["doc_id"], c["section_id"]) for c in q["must_cite"]} for q in questions]
+        Q = embed([f"task: search result | query: {q['question']}" for q in questions])
+        ROW = {"RQ-015": "BRK-01", "RQ-016": "ACC-08", "RQ-017": "BDY-04", "RQ-018": "TYR-02", "RQ-019": "TYR-04", "RQ-020": "BRK-03"}
+        same = lambda keys: {(d.replace(".hi", ""), s) for d, s in keys}            # a Hindi section counts as its source
+
+        print(f"{len(questions)} answerable questions (follow-ups excluded), {sum(len(d['sections']) for d in docs)} sections,"
+              f" top 5; 'rows' = price-table questions whose row was retrieved, '+hdr' = with its header")
+        print(f"{'strategy':<29}{'chunks':>6}{'median':>7}{'recall@5':>9}{'tok@5':>7}{'R@1k tok':>9}{'rows':>6}{'+hdr':>6}")
+        for name, chunks in strategies.items():
+            S = Q @ embed([f"title: {c['title']} | text: {c['text']}" for c in chunks]).T
+            recall5, tokens5, recall_budget, rows, rows_hdr = [], [], [], 0, 0
+            for qi, q in enumerate(questions):
+                picked = []
+                for j in np.argsort(-S[qi]):
+                    c = chunks[j]
+                    if name.startswith("child"):                    # retrieve children, return whole parent sections
+                        if any(p["secs"] == {c["section"]} for p in picked):
+                            continue
+                        sid, _, a, b = next(s for s in c["doc"]["sections"] if s[0] == c["section"][1])
+                        picked.append({"text": c["doc"]["body"][a:b], "secs": {c["section"]}})
+                    else:
+                        picked.append({"text": c["text"], "secs": sections_of(c)})
+                    if len(picked) == 5:
+                        break
+                got = same(set().union(*(p["secs"] for p in picked)))
+                recall5.append(len(must[qi] & got) / len(must[qi]))
+                tokens5.append(sum(ntok(p["text"]) for p in picked))
+                budget, inside = 1000, set()                         # the same context budget for every strategy
+                for p in picked:
+                    budget -= ntok(p["text"])
+                    if budget < 0:
+                        break
+                    inside |= same(p["secs"])
+                recall_budget.append(len(must[qi] & inside) / len(must[qi]))
+                if q["id"] in ROW:
+                    rows += any(ROW[q["id"]] in p["text"] for p in picked)
+                    rows_hdr += any(ROW[q["id"]] in p["text"] and "Fitting labour" in p["text"] for p in picked)
+            median = int(np.median([ntok(c["text"]) for c in chunks]))
+            print(f"{name:<29}{len(chunks):>6}{median:>7}{np.mean(recall5):>9.3f}{np.mean(tokens5):>7.0f}"
+                  f"{np.mean(recall_budget):>9.3f}{rows:>4}/6{rows_hdr:>4}/6")
+  after: |
+    Read the table in three groups. The structure-blind strategies (fixed windows, recursive, semantic) reach
+    recall@5 between 0.79 and 0.88. Overlap is the best of them: the same 200-token windows with 50 tokens of
+    overlap rise from 0.831 to 0.877 for 55 more chunks. Bigger windows of 500 tokens gain little recall@5 and send
+    2,390 tokens per question, so under the 1,000-token budget they fall to 0.662. Semantic chunking came last
+    (0.792), after embedding every sentence of the corpus first.
+
+    Structure-aware chunking is the step change. One chunk per section, with tables split by rows, reaches 0.915 at
+    about the same context cost as the fixed windows (1,050 tokens), and the contextual header lifts it to 0.938, or
+    0.915 within the budget, the best of all. The price-table columns explain part of the gap: every structure-blind
+    strategy retrieved the right row for four or five of the six price questions, but never together with the
+    header that says which number is the Swift's price, which the Swift Pro's and which the labour. The
+    structure-aware strategies returned all six rows with their header.
+
+    Parent-child retrieval has the highest recall@5 (0.946) because it returns whole sections, but it sends 1,743
+    tokens per question; capped at 1,000 tokens it drops to 0.715, because one parent can be the 1,700-token price
+    table. Its 0.008 lead over sections with headers is about half a question on 65, a tie decided by cost. Pravah
+    Mitra v0 therefore uses sections with a contextual header, about 1,200 tokens for the top five.
+tryit:
+  - id: split-table
+    type: python
+    prompt: |
+      Write the table splitter that made the structure-aware strategy work: split a Markdown table into pieces no
+      longer than `limit`, where every piece starts with the header row and the separator row and no row is ever
+      cut. `count` measures length (characters in the tests; a tokeniser in production). Raise `ValueError` if a
+      single row cannot fit with the header.
+    file: split_table.py
+    starter: |
+      def split_table(table, limit, count=len):
+          """Split a Markdown table into pieces no longer than `limit` (measured by `count`). Every piece starts with
+          the header row and the separator row; rows are never cut. Raise ValueError if a row cannot fit."""
+          lines = table.strip().splitlines()
+          head, rows = lines[:2], lines[2:]
+          ...
+    solution: |
+      def split_table(table, limit, count=len):
+          """Split a Markdown table into pieces no longer than `limit` (measured by `count`). Every piece starts with
+          the header row and the separator row; rows are never cut. Raise ValueError if a row cannot fit."""
+          lines = table.strip().splitlines()
+          head, rows = lines[:2], lines[2:]
+          pieces, current = [], []
+          for row in rows:
+              if count("\n".join(head + current + [row])) <= limit:
+                  current.append(row)
+                  continue
+              if not current or count("\n".join(head + [row])) > limit:
+                  raise ValueError(f"row does not fit with the header: {row[:30]}")
+              pieces.append("\n".join(head + current))
+              current = [row]
+          if current:
+              pieces.append("\n".join(head + current))
+          return pieces
+    tests: |
+      table = """| Code | Item | Swift (₹) | Swift Pro (₹) |
+      |---|---|---|---|
+      | BRK-01 | Front brake pads (set) | 650 | 750 |
+      | BRK-02 | Rear brake pads (set) | n/a | 750 |
+      | BRK-03 | Rear brake shoes (set) | 450 | n/a |
+      | ACC-08 | Floor mat | 399 | 449 |"""
+      pieces = split_table(table, 160)
+      assert len(pieces) == 2
+      assert all(p.startswith("| Code | Item | Swift (₹) | Swift Pro (₹) |\n|---|") for p in pieces)
+      assert all(len(p) <= 160 for p in pieces)
+      assert [r for p in pieces for r in p.splitlines()[2:]] == table.splitlines()[2:]   # every row once, in order
+      assert split_table(table, 1000) == [table]
+      try:
+          split_table(table, 70)
+          raise AssertionError("a row that cannot fit with the header must raise ValueError")
+      except ValueError:
+          pass
+    reveal: |
+      Greedy packing is enough: add rows while the header plus the rows fit, then start a new piece with the header
+      again. Two details matter in production. Pass the embedding model's tokeniser as `count`, because character
+      limits do not match token limits, least of all for Hindi. And decide what happens to a row too wide to fit:
+      raising is right in a pipeline, so a person sees the table instead of a silently truncated row.
+  - id: overlap-cost
+    type: numeric
+    prompt: |
+      A 6,000-token manual is cut into fixed 200-token windows. How many chunks do you get with an overlap of
+      50 tokens (each window starts 150 tokens after the previous one, and the last window may be shorter)?
+    answer: 40
+    abs_tol: 0.5
+    unit: chunks
+    reveal: |
+      Windows start at 0, 150, 300, … The window starting at 5,850 reaches the end (5,850 + 200 ≥ 6,000), so the
+      starts are 0 to 5,850 in steps of 150: 5,850 / 150 + 1 = **40** chunks, against 30 without overlap. A third
+      more chunks means a third more vectors to embed and store, and near-duplicate neighbours in the results,
+      which is the price of not losing facts at the cuts.
+  - id: choose-strategy
+    type: choose
+    prompt: |
+      Pravah will add 3,000 transcripts of Pravah Assist calls, plain text with no headings, to the corpus. Your
+      structure-aware chunker relies on `##` headings. What do you do first?
+    options:
+      - text: Try recursive and semantic chunking on the transcripts and measure recall on labelled questions about them
+        why: Correct. Without headings the structure-aware chunker has nothing to use; transcripts are where semantic chunking can earn its cost. Measure before deciding.
+      - text: Use the structure-aware chunker unchanged; each transcript becomes one chunk
+        why: A 20-minute call is thousands of tokens on several topics; one vector per call would blur them and blow the context budget.
+      - text: Switch the whole corpus to semantic chunking for consistency
+        why: Consistency is not a goal in itself; the manuals measured better with structure. Use different chunkers per document type.
+      - text: Raise k to 20 so that something relevant comes back
+        why: That multiplies the context cost and hides the chunking problem instead of measuring it.
+    answer: 0
+    reveal: |
+      Chunk per document type and measure per document type. Record the chunker name and its settings with every
+      chunk, so the transcripts can be re-chunked later without touching the manuals.
+mistakes:
+  - mistake: Copying a chunk size from a tutorial (512 tokens, 20% overlap) and never measuring it.
+    fix: Run the bake-off on your own labelled questions and report recall@k together with context tokens; pick the cheapest setting within noise of the best.
+  - mistake: Comparing chunk sizes by recall@5 alone.
+    fix: Bigger chunks win recall@k by sending more text. Compare at a fixed token budget, or report tokens next to recall, as the worked example does.
+  - mistake: Splitting tables like prose, so rows lose their header and a long table loses its middle.
+    fix: Split tables by rows, repeat the header row in every piece, and check the price-table questions as their own slice.
+  - mistake: Chunks that do not say which document, version or scooter model they come from.
+    fix: Add a contextual header built from metadata (title, version, effective date, section), embed it with the chunk and show it to the model.
+  - mistake: Using one chunker for every document type.
+    fix: Choose per type (manuals and policies by structure, transcripts recursively or semantically, FAQs one entry per chunk) and store the chunker and its settings with each chunk.
+  - mistake: Changing the chunker without re-embedding everything and re-running the evaluation.
+    fix: Treat a chunking change like an embedding-model change (M4), with a new index version, a full re-embed and the labelled set re-scored before the switch.
+production: |
+  Chunking is cheap to change before launch and expensive after it, because every change re-embeds the corpus and
+  shifts every citation. Version it: store the chunker name, its settings and the embedding contract with every
+  chunk, build a new index next to the old one, compare them on the labelled set and switch with an alias.
+
+  **Cost.** Chunk count drives embedding and storage cost; chunk size drives the prompt bill on every question.
+  Pravah's structure-aware chunks average under 200 tokens, so five of them stay around 1,200 tokens of context.
+  Parent-child retrieval found slightly more must-cite sections but sent about half as many tokens again, a cost
+  that recurs on every request at hosted prices. Overlap adds chunks; LLM-written context adds one model call per
+  chunk at ingestion, which matters at millions of chunks and is a one-off for Pravah's few hundred.
+
+  **Latency.** More chunks in the prompt means longer prefill; more chunks in the index barely changes search time
+  at this scale (M4).
+
+  **Quality risks.** Tables, error-code lists and warnings are where chunking errors become wrong answers. A
+  safety instruction cut away from its condition ("do not ride" without "if E-12 appears") is worse than no
+  answer. Keep the price-table and safety slices in the evaluation and read their misses after every change.
+
+  **Operations.** When a document changes, re-chunk only that document and diff the chunk hashes (5.2); stable
+  section IDs keep citations valid across versions.
+deeper: |
+  - **Late chunking.** Some long-context embedding models can embed a whole document once and then pool token
+    vectors per chunk, so each chunk's vector has seen its neighbours. It needs a model and runtime that expose token
+    embeddings; Ollama's `/api/embed` returns one pooled vector per input.
+  - **Propositions.** Rewriting text into atomic, self-contained statements with a model improves matching for
+    fact-style questions, at the cost of a model call per passage and the risk of rewriting errors. Keep the
+    original text for citations.
+  - **Multi-vector retrieval.** ColBERT-style models keep one vector per token and score late interaction; they
+    reduce the sensitivity to chunk size at a large storage cost. Qdrant supports multivectors (M4).
+  - **Why overlap helps less than you would think.** Overlap rescues facts cut at a boundary, but not chunks that
+    lack context entirely; a header fixes the second problem, which is why the contextual header beat overlap here.
+  - **Evaluating at token level.** Research benchmarks for chunkers score the share of relevant tokens retrieved
+    (token-level recall and precision) instead of whole sections. It needs span-level labels, which cost more to
+    make than Pravah's section labels.
+interview:
+  answer: |
+    I start from the documents. Pravah's manuals and policies have headings and tables, so I chunk by section,
+    split long sections at paragraphs, split tables by rows with the header repeated, and prepend a header with the
+    document, version and section. Then I prove it: fix the labelled questions, the embedding model and k, change
+    one thing at a time, and report recall@5 next to the tokens the top five cost, plus slices for tables, codes
+    and languages. On our 65 questions, structure-aware chunks with headers beat 200-token fixed windows by six to
+    eleven points of recall@5 at similar context cost, and they were the only strategy that returned price rows
+    with their column names.
+  followups:
+    - q: How do you stop bigger chunks winning just by sending more text?
+      a: Compare at a fixed context budget, for example recall when the retrieved text is capped at 1,000 tokens, or plot recall against tokens per question. In our run parent-child had the best recall@5 but fell behind under the budget.
+    - q: When would you use semantic chunking?
+      a: For long text without structure, such as call transcripts, and only if it beats recursive splitting on labelled questions by more than noise, because it costs an embedding per sentence before indexing.
+recall:
+  line: Chunk along the document's own structure, keep tables with their headers, add a context header, and choose sizes by recall at a token budget.
+  cards:
+    - front: What does overlap fix in fixed-size chunking, and what does it cost?
+      back: It keeps facts that straddle a cut whole in at least one chunk. It costs more chunks (200-token windows with 50 tokens of overlap give a third more) and near-duplicate neighbours in the results.
+    - front: What is parent-child retrieval?
+      back: Index small child chunks for precise matching, then return their parent (usually the whole section) for context, removing duplicate parents.
+    - front: Why compare chunking strategies at a fixed token budget?
+      back: Larger chunks raise recall@k simply by sending more text; a fixed budget (or recall plotted against tokens) compares the strategies on equal cost.
+    - front: What is a contextual chunk header?
+      back: Text prepended to a chunk from its metadata, such as document title, version, effective date and section, so the chunk says which document and scooter it is about; it is embedded with the chunk and shown to the model.
+quick:
+  - id: m05-l3-k1
+    type: single
+    q: Pravah's price-list rows came back without their column names under fixed-size chunking. Which change fixes that?
+    options:
+      - text: Split tables by rows and repeat the header row in every piece
+        why: Correct. Each piece then says which column is the Swift price, the Swift Pro price and the labour.
+      - text: Increase the overlap to 100 tokens
+        why: Overlap repeats the neighbouring text, not the header, which may be dozens of rows away.
+      - text: Use semantic chunking
+        why: It cuts by similarity between sentences and knows nothing about table headers; in the worked example it also lost the headers.
+    answer: 0
+  - id: m05-l3-k2
+    type: multi
+    q: Which statements about chunking choices are supported by measurement on your own data? (Choose all that apply.)
+    options:
+      - text: A strategy's recall@5 should be read together with the tokens its top five cost.
+        why: Correct. Otherwise larger chunks look better simply by sending more text.
+      - text: Differences of one or two questions on a 65-question set may be noise.
+        why: Correct. Each question is about 1.5 points of recall.
+      - text: Semantic chunking is always better because it follows meaning.
+        why: It came last on Pravah's structured documents, and a systematic study found no consistent gain for its cost.
+      - text: Slices such as price tables can reveal failures that the overall number hides.
+        why: Correct. Rows without headers showed up only in the price-table slice.
+    answer: [0, 1, 3]
+  - id: m05-l3-k3
+    type: short
+    q: What do you call retrieving small chunks but returning their enclosing section to the model?
+    accept: [parent-child retrieval, parent child, parent-child, small-to-big, small to big, parent document retrieval]
+    why: Parent-child (small-to-big) retrieval matches on children and gives the model the parent for context.
+refs:
+  - title: Docling documentation, Chunking (hierarchical and hybrid chunkers)
+    url: https://docling-project.github.io/docling/concepts/chunking/
+  - title: "Qu, Tu and Bao, Is Semantic Chunking Worth the Computational Cost?"
+    url: https://arxiv.org/abs/2410.13070
+  - title: Anthropic, Introducing Contextual Retrieval
+    url: https://www.anthropic.com/engineering/contextual-retrieval

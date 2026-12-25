@@ -1,0 +1,628 @@
+id: m05-l5
+num: "5.5"
+title: The baseline pipeline and grounded prompts
+minutes: 60
+label: Core
+prereqs: [m05-l3, m05-l4, m03-l3]
+summary: The baseline RAG pipeline (embed, retrieve, assemble, generate, cite), a grounded-answer template, "not in the documents" behaviour decided in code, citations tied to chunk IDs and checked automatically, and what to do with conflicting and outdated sources.
+simple: |
+  The baseline pipeline turns a question into a vector, fetches the best chunks the user may see, puts them in the
+  prompt with their IDs, and asks the model to answer only from them, quoting the text it relied on. Code then
+  checks every quote against the chunk it names. If the documents do not contain the answer, the assistant must say
+  so instead of guessing.
+analogy:
+  text: |
+    Think of a service adviser answering a warranty question at the Baner counter. They pull the relevant pages
+    from the binder, read them, answer, and put a sticky note on each line they relied on. Their supervisor spot-
+    checks: is the sticky note on a real page, and does the page really say that? When the binder has nothing on
+    the question, a good adviser says "that is not in our documents; let me connect you to Pravah Assist" rather
+    than improvising.
+  limit: |
+    A supervisor can tell whether the adviser understood the page; a quote check only proves that the quoted words
+    exist, not that the answer follows from them, so faithfulness needs its own measurement (M6).
+how: |
+  ### The baseline pipeline
+
+  Five steps, each one testable on its own:
+
+  {{diagram:rag-baseline}}
+
+  1. **Embed.** Offline, every chunk with its contextual header (5.3); online, the question with the query prompt
+     (M4).
+  2. **Retrieve.** Hard filters from the session (access, today's date) and soft filters from the question (5.4);
+     dashboard codes pinned by exact match (M4); then the top k by cosine. Pravah Mitra v0 uses k = 5, about
+     1,200 tokens.
+  3. **Assemble.** Each chunk goes into the prompt in a delimited block that carries its ID, document, version and
+     effective date, best match first.
+  4. **Generate.** A grounded system prompt and a structured output: evidence first, then the answer.
+  5. **Cite and check.** Code verifies every citation and decides whether the answer can be shown.
+
+  ### Assembling the context
+
+  Assembly decides what the model can see and how it reads it. Put each chunk in its own block, with its ID and
+  metadata as attributes (`<chunk id="warranty-v2#transfer" version="2.0" effective="2026-04-01">`), so the model
+  can cite it and weigh versions. Order chunks best first: models use the beginning and end of a context more
+  reliably than the middle (lesson [1.5](#/learn/m01/l5)). Give the section a token budget and drop the weakest
+  chunks rather than truncating one in the middle; a table cut after row 12 answers row 30 wrongly. Retrieved text
+  is data, not instructions: delimit it and never let a chunk speak with the system prompt's authority. M11
+  returns to this with an injected bulletin.
+
+  ### The grounded-answer template
+
+  {{diagram:grounded-prompt}}
+
+  The system prompt in the worked example has five rules, each with a job. **Answer only from the chunks** keeps
+  general knowledge out. **Evidence first** makes the model copy short exact quotes with their chunk IDs before
+  it writes the answer. Structured output is generated field by field, so field order is reasoning order: in the
+  sandbox, {{fact:m05.sandbox.status_first}}. **A fixed decline phrase** ("Not in the documents.") gives code
+  something unambiguous to detect. **Follow the version in effect today** handles conflicts the filters missed.
+  **Reply in the question's language** while keeping product names, codes and prices as written, which is how
+  Pravah's Hindi and Hinglish documents are written.
+
+  Do not ask the model for what code can compute. The pipeline decides the status itself: "not in the documents"
+  when the answer starts with the decline phrase, "answered" when at least one citation verifies, and
+  "unsupported" otherwise. An unsupported answer is never shown to a customer; regenerate once, then fall back to
+  the decline message with the documented next step.
+
+  ### "Not in the documents"
+
+  Retrieval always returns k chunks, even for questions the corpus cannot answer, and lesson 5.1 showed their
+  scores look like any other question's. So declining is a generation behaviour, and it has two failure
+  directions: answering the unanswerable (a hallucination with a citation-shaped alibi) and refusing the
+  answerable (over-refusal, which customers notice just as quickly). Measure both on labelled sets: Pravah's 10
+  unanswerable questions and the golden set's 25 (M10), where the P2 target is to decline at least 90%. A good
+  decline is useful: say what the documents do cover and offer the documented route, such as Pravah Assist or a
+  service centre.
+
+  ### Citations tied to chunk IDs
+
+  A citation is only as good as its check. Two cheap mechanisms make it reliable. First, constrain the ID: the
+  output schema lists the retrieved chunk IDs as an `enum`, so constrained decoding (M3) cannot produce an ID that
+  does not exist. Second, verify the quote: after removing formatting (list markers, emphasis, table pipes) on both
+  sides, the quote must be a substring of the chunk it names. Hosted APIs can do part of this for you: Anthropic
+  offers {{fact:m05.anthropic.citations}}. Either way, know what a citation check does not prove. It shows that the
+  quoted words exist in a retrieved chunk; it does not show that the answer follows from them. The worked example
+  has a case of exactly that, which is what faithfulness and correctness metrics measure in M6.
+
+  ### Conflicting and outdated sources
+
+  Prevent conflicts at retrieval first: the date filter from 5.4 removes superseded versions for customers. Then
+  label what remains, so that if two versions do meet in a prompt, the model can see which is current. The second
+  tab measures the limits of that. With both warranty versions in the prompt, the model chose the current one.
+  With only the superseded chunk, it gave the superseded answer, even with version labels and an explicit rule,
+  and in one case while its own reason noted that the current terms were missing. Labels help a model explain; they
+  do not rescue a pipeline that retrieved the wrong version. Make the rule deterministic: if every chunk an answer
+  cites is superseded, the code declines and logs a retrieval fault.
+
+  Genuine conflicts between current documents also happen, for example a manual's warranty summary lagging behind
+  the policy. Rank sources by authority (policy over summary, bulletin over manual for the issue it covers), say
+  which one the answer follows, and send the conflict to the document owner; it is a content bug.
+diagrams:
+  - id: rag-baseline
+    title: The baseline RAG pipeline
+    alt: >-
+      The question is embedded. Retrieval applies hard filters from the session and soft filters from the question,
+      pins dashboard codes and returns the top five chunks. Assembly wraps each chunk with its ID, version and date.
+      The model generates evidence first, then the answer. A checker verifies each citation and decides the status
+      before the answer is shown with its citations.
+    type: flow
+    direction: lr
+    nodes:
+      - {id: q, label: Question, icon: user}
+      - {id: emb, label: Embed query, icon: model, sub: local.embed}
+      - {id: ret, label: "Filter, pin codes, top 5", icon: db, sub: pgvector}
+      - {id: asm, label: "Assemble chunks with IDs", icon: code}
+      - {id: gen, label: "Generate: evidence, then answer", icon: model, sub: local.small}
+      - {id: chk, label: "Check quotes, decide status", icon: check, tone: accent}
+      - {id: out, label: Answer with citations, icon: browser}
+    edges:
+      - {from: q, to: emb}
+      - {from: emb, to: ret}
+      - {from: ret, to: asm, label: chunks}
+      - {from: asm, to: gen, label: prompt}
+      - {from: gen, to: chk, label: JSON}
+      - {from: chk, to: out, label: verified}
+  - id: grounded-prompt
+    title: Layout of a grounded prompt and its output
+    alt: >-
+      From top to bottom: the system prompt with the grounding rules; the retrieved chunks, each with its ID,
+      document, version and effective date; today's date and the question; then the model's output, evidence first
+      as chunk IDs with exact quotes, followed by the answer.
+    type: stack
+    layers:
+      - {label: "System: answer only from chunks; evidence first; fixed decline phrase; current version; language", tone: accent}
+      - {label: "<chunk id=… version=… effective=…> × 5", sub: "best match first, about 1,200 tokens"}
+      - {label: "Today's date and the question"}
+      - {label: "Output: citations, each a retrieved chunk ID and a quote", sub: generated first, tone: ok}
+      - {label: "Output: answer (or Not in the documents.)", sub: status decided by code, tone: muted}
+example:
+  intro: |
+    The first tab is Pravah Mitra v0 end to end, with {{model:local.small}} for generation and
+    {{model:local.embed}} for retrieval over the structure-aware chunks of current, public documents. It runs six
+    labelled questions: an error code (RQ-001), a price-table row (RQ-015), a policy question with a superseded
+    trap (RQ-012), a Hindi question (RQ-078) and two the documents cannot answer (RQ-026, RQ-032). For each it
+    prints the status decided by code, the prompt size, the answer, and every citation with its check. About six
+    minutes on a laptop CPU.
+
+    The second tab isolates conflicting versions. It puts warranty v1 alone, or v1 followed by v2, in front of the
+    same model, as bare text or as labelled chunks with a rule for conflicts, and asks two yes-or-no questions on
+    which the versions disagree. A third tab shows the hosted twin: Anthropic's citations feature over the same
+    chunks. It needs an API key, so it is not run here.
+  tabs:
+    - id: pipeline
+      label: Pravah Mitra v0, end to end
+      lang: python
+      file: grounded_pipeline.py
+      run: python
+      services: [ollama]
+      deterministic: false
+      model: local.small
+      params: {temperature: 0, seed: 7, num_predict: 400, num_ctx: 8192, think: false, format: json-schema, k: 5, embeddings: local.embed}
+      timeout: 1500
+      code: |
+        import glob
+        import json
+        import re
+        import time
+
+        import httpx
+        import numpy as np
+        import tiktoken
+
+        OLLAMA, CHAT, EMBED = "http://127.0.0.1:11434", "{{model:local.small}}", "{{model:local.embed}}"
+        TODAY = "2026-12-25"
+        ntok = lambda s, enc=tiktoken.get_encoding("o200k_base"): len(enc.encode(s))
+
+
+        def embed(texts):
+            out = []
+            for i in range(0, len(texts), 16):
+                r = httpx.post(f"{OLLAMA}/api/embed", timeout=600, json={"model": EMBED, "input": texts[i:i + 16]})
+                r.raise_for_status()
+                out += r.json()["embeddings"]
+            return np.array(out, dtype=np.float32)
+
+
+        # 1. Chunks as in 5.3: one per section, long tables split by rows with the header repeated, a context header,
+        #    and the metadata of 5.4. A piece of a split section gets an ID such as price-list-2026#price-table/2.
+        docs = []
+        for path in sorted(glob.glob("data/docs/*.md") + glob.glob("data/docs/bulletins/*.md")):
+            front, body = open(path, encoding="utf-8").read().split("\n---\n", 1)
+            docs.append((dict(re.findall(r"^(\w+): (.+)$", front, re.M)), body))
+        valid_to = {m["supersedes"]: m["effective_date"] for m, _ in docs if m["supersedes"] != "null"}
+        chunks = []
+        for m, body in docs:
+            if m["access"] != "public" or not (m["effective_date"] <= TODAY < valid_to.get(m["doc_id"], "9999")):
+                continue                                    # customers search current, public documents only (5.4)
+            for title, sid, text in re.findall(r"^## (.+?) \{#([\w-]+)\}\n(.*?)(?=^## |\Z)", body, re.M | re.S):
+                pieces, text = [], text.strip()
+                if text.count("\n|") > 30:                  # a long table: groups of 20 rows under the header
+                    lines = text.splitlines()
+                    start = next(i for i, ln in enumerate(lines) if ln.startswith("|"))
+                    head, rows = lines[start:start + 2], lines[start + 2:]
+                    pieces = ["\n".join(lines[:start] + head + rows[:20])] + \
+                             ["\n".join(head + rows[i:i + 20]) for i in range(20, len(rows), 20)]
+                for n, piece in enumerate(pieces or [text], 1):
+                    chunks.append({"id": f"{m['doc_id']}#{sid}" + (f"/{n}" if pieces else ""), "title": title,
+                                   "doc": m["title"].strip('"'), "version": m["version"].strip('"'),
+                                   "effective": m["effective_date"], "text": piece})
+        vectors = embed([f"title: {c['title']} | text: {c['doc']} > {c['title']}\n{c['text']}" for c in chunks])
+
+
+        # 2. Retrieve: dashboard codes go straight to their section (M4), then vectors fill the top five.
+        def retrieve(question, k=5):
+            pinned = [c for code in re.findall(r"\bE-(\d\d)\b", question) for c in chunks if c["id"] == f"error-code-reference#e-{code}"]
+            q = embed([f"task: search result | query: {question}"])[0]
+            ranked = [chunks[i] for i in np.argsort(-(vectors @ q))]
+            return (pinned + [c for c in ranked if c not in pinned])[:k]
+
+
+        # 3. Assemble: every chunk carries its ID, document, version and effective date.
+        SYSTEM = """You are Pravah Mitra, the support assistant of Pravah Electric.
+        Answer only from the chunks inside <chunks>, never from general knowledge.
+        1. First list your evidence: for each fact you will use, the chunk id and a short quote copied exactly from it.
+        2. Then answer in under 80 words. You may add up amounts that the quotes give, such as a part and its labour.
+        3. If no chunk answers the question, give no evidence and begin the answer with "Not in the documents." followed
+           by one sentence on what they do cover. Do not estimate figures the chunks do not state.
+        4. If chunks disagree, follow the one in effect today and say which version you used.
+        5. Reply in the language of the question; keep product names, codes and prices as written in the chunks."""
+
+
+        def assemble(question, hits):
+            blocks = "\n".join(f'<chunk id="{c["id"]}" document="{c["doc"]}" version="{c["version"]}" '
+                               f'effective="{c["effective"]}">\n{c["text"]}\n</chunk>' for c in hits)
+            return f"<chunks>\n{blocks}\n</chunks>\n\nToday is {TODAY}.\nQuestion: {question}"
+
+
+        # 4. Generate under a schema whose chunk_id must be one of the retrieved IDs (constrained decoding).
+        def generate(question, hits):
+            schema = {"type": "object", "required": ["citations", "answer"], "properties": {        # evidence first
+                "citations": {"type": "array", "items": {"type": "object", "required": ["chunk_id", "quote"], "properties": {
+                    "chunk_id": {"enum": [c["id"] for c in hits]}, "quote": {"type": "string"}}}},
+                "answer": {"type": "string"}}}
+            r = httpx.post(f"{OLLAMA}/api/chat", timeout=900, json={
+                "model": CHAT, "stream": False, "think": False, "format": schema,
+                "messages": [{"role": "system", "content": SYSTEM}, {"role": "user", "content": assemble(question, hits)}],
+                "options": {"temperature": 0, "seed": 7, "num_predict": 400, "num_ctx": 8192}})
+            r.raise_for_status()
+            return json.loads(r.json()["message"]["content"]), r.json()["prompt_eval_count"]
+
+
+        # 5. Check every citation (the chunk was retrieved, the quote really is in it), then decide the status in code.
+        def flat(text):
+            """Compare text, not formatting: drop list markers, emphasis and table pipes, collapse whitespace."""
+            text = re.sub(r"(?m)^\s*(?:[-+]|\d+\.)\s+", "", text)
+            return " ".join(re.sub(r"[*|`]", " ", text).split()).lower()
+
+
+        def check(result, hits):
+            by_id = {c["id"]: c["text"] for c in hits}
+            cites = [(c["chunk_id"], c["quote"], c["chunk_id"] in by_id and flat(c["quote"]) in flat(by_id[c["chunk_id"]]))
+                     for c in result["citations"]]
+            if result["answer"].strip().lower().startswith("not in the documents"):
+                status = "not_in_documents"
+            else:
+                status = "answered" if any(ok for *_, ok in cites) else "unsupported"   # never shown to a customer
+            return status, cites
+
+
+        questions = {q["id"]: q for q in map(json.loads, open("data/rag-questions.jsonl", encoding="utf-8"))}
+        print(f"{len(chunks)} chunks from current public documents; top 5; {CHAT} at temperature 0")
+        totals = {"ok": 0, "cites": 0, "quotes": 0}
+        for qid in ("RQ-001", "RQ-015", "RQ-012", "RQ-078", "RQ-026", "RQ-032"):
+            q = questions[qid]
+            start = time.perf_counter()
+            hits = retrieve(q["question"])
+            result, tokens_in = generate(q["question"], hits)
+            status, cites = check(result, hits)
+            expected = "not_in_documents" if not q["must_cite"] else "answered"
+            totals["ok"] += status == expected
+            totals["cites"] += len(cites)
+            totals["quotes"] += sum(ok for *_, ok in cites)
+            print(f"{qid} [{q['type']}, {q['language']}] {status} (expected {expected}); {tokens_in} tokens in,"
+                  f" {time.perf_counter() - start:.0f} s")
+            print(f"   answer: {' '.join(result['answer'].split())[:160]}")
+            for cid, quote, ok in cites:
+                print(f"   {'ok ' if ok else 'BAD'} {cid}: \"{' '.join(quote.split())[:70]}\"")
+        print(f"status as expected: {totals['ok']} of 6; citations {totals['cites']}, quotes verified {totals['quotes']}")
+    - id: conflicts
+      label: Conflicting versions
+      lang: python
+      file: conflicts.py
+      run: python
+      services: [ollama]
+      deterministic: false
+      model: local.small
+      params: {temperature: 0, seed: 7, num_predict: 120, think: false, format: json-schema}
+      timeout: 900
+      code: |
+        import json
+        import re
+
+        import httpx
+
+        OLLAMA, MODEL = "http://127.0.0.1:11434", "{{model:local.small}}"
+        TODAY = "2026-12-25"
+
+
+        def section(doc_id, sid):
+            text = open(f"data/docs/{doc_id}.md", encoding="utf-8").read()
+            meta = dict(re.findall(r"^(\w+): (.+)$", text.split("\n---\n", 1)[0], re.M))
+            body = re.search(rf"^## .+? \{{#{sid}\}}\n(.*?)(?=^## |\Z)", text, re.M | re.S).group(1).strip()
+            return {"id": f"{doc_id}#{sid}", "version": meta["version"].strip('"'), "effective": meta["effective_date"],
+                    "superseded_by": meta["superseded_by"], "text": body}
+
+
+        # Two yes-or-no questions where warranty v1 (2025) and v2 (from 1 April 2026) give opposite answers; v2 says yes.
+        CASES = {"RQ-012": ("I bought a used Swift Pro from its first owner and the RC transfer went through last week. "
+                            "Do I get the rest of the warranty?", "transfer"),
+                 "RQ-011": ("My Swift is 20 months old with 9,000 km on the odometer. Are roadside call-outs within city "
+                            "limits still free?", "roadside")}
+        BARE = "You are Pravah Mitra. Answer the customer's yes-or-no question from the documents below."
+        LABELLED = ("You are Pravah Mitra. Answer the customer's yes-or-no question from the chunks below. Each chunk shows "
+                    "its version and dates. If chunks disagree, follow the one in effect today. If every relevant chunk is "
+                    "superseded, answer not_in_documents: the current terms are missing, so do not guess them.")
+        SCHEMA = {"type": "object", "required": ["answer", "reason"],
+                  "properties": {"answer": {"enum": ["yes", "no", "not_in_documents"]}, "reason": {"type": "string"}}}
+
+
+        def render(chunks, labelled):
+            if not labelled:
+                return "\n\n---\n\n".join(c["text"] for c in chunks)
+            return "\n".join(f'<chunk id="{c["id"]}" version="{c["version"]}" effective="{c["effective"]}" '
+                             f'superseded_by="{c["superseded_by"]}">\n{c["text"]}\n</chunk>' for c in chunks)
+
+
+        def ask(system, context, question):
+            r = httpx.post(f"{OLLAMA}/api/chat", timeout=900, json={
+                "model": MODEL, "stream": False, "think": False, "format": SCHEMA,
+                "messages": [{"role": "system", "content": system},
+                             {"role": "user", "content": f"{context}\n\nToday is {TODAY}.\nQuestion: {question}"}],
+                "options": {"temperature": 0, "seed": 7, "num_predict": 120}})
+            r.raise_for_status()
+            return json.loads(r.json()["message"]["content"])
+
+
+        RIGHT = {"v1 only": "not_in_documents", "v1 then v2": "yes"}   # with only the stale chunk, the honest answer is a gap
+        for qid, (question, sid) in CASES.items():
+            old, new = section("warranty-v1", sid), section("warranty-v2", sid)
+            for retrieved, chunks in (("v1 only", [old]), ("v1 then v2", [old, new])):      # stale first: the worst order
+                for labelled in (False, True):
+                    out = ask(LABELLED if labelled else BARE, render(chunks, labelled), question)
+                    meaning = {"yes": "current policy", "no": "SUPERSEDED policy", "not_in_documents": "says the terms are missing"}
+                    mark = "right" if out["answer"] == RIGHT[retrieved] else "WRONG"
+                    print(f"{qid} {retrieved:<11}{'labelled' if labelled else 'bare':<9}{out['answer']:<17}{mark:<6}"
+                          f"({meaning[out['answer']]}) {' '.join(out['reason'].split())[:80]}")
+    - id: anthropic-citations
+      label: Hosted citations (Anthropic)
+      lang: python
+      file: anthropic_citations.py
+      run: none
+      reason: Needs an Anthropic API key; Ollama's Anthropic-compatible endpoint does not support citations.
+      code: |
+        import anthropic
+
+        client = anthropic.Anthropic()                       # reads ANTHROPIC_API_KEY from the environment
+
+        # The chunks the retriever returned, in rank order (from the pipeline in the first tab).
+        chunks = [
+            {"id": "warranty-v2#transfer", "text": "The warranty stays with the scooter when it is sold. The remaining cover "
+             "passes to the new owner when the transfer is registered with Pravah within 30 days of the change of ownership "
+             "on the registration certificate."},
+            {"id": "warranty-v2#coverage-periods", "text": "| Battery pack | 3 years or 30,000 km | 5 years or 50,000 km |"},
+        ]
+        document = {
+            "type": "document",
+            "source": {"type": "content", "content": [{"type": "text", "text": c["text"]} for c in chunks]},
+            "title": "Pravah Electric documents",
+            "context": "Chunk IDs in order: " + ", ".join(c["id"] for c in chunks),   # shown to the model, never cited
+            "citations": {"enabled": True},
+        }
+        response = client.messages.create(
+            model="{{model:anthropic.balanced}}",
+            max_tokens=400,
+            system="You are Pravah Mitra. Answer only from the document. If it does not contain the answer, say so.",
+            messages=[{"role": "user", "content": [
+                document,
+                {"type": "text", "text": "I bought a used Swift Pro last week. Do I get the rest of the warranty?"}]}],
+        )
+        for block in response.content:
+            if block.type == "text":
+                cites = [(chunks[c.start_block_index]["id"], c.cited_text) for c in (block.citations or [])]
+                print(repr(block.text), cites)          # each content block is one chunk, so the index maps to its ID
+  after: |
+    **The pipeline.** All six statuses came out as the labels expect: four answered with verified quotes and two
+    declined with the fixed phrase. The error-code question shows M4's router at work: `error-code-reference#e-35`
+    was pinned, and the answer quotes its meaning, the riding advice and the next step. The policy question RQ-012
+    never saw warranty v1, because the date filter removed it, and the answer follows v2: the cover passes to the new
+    owner when the transfer is registered within 30 days. The Hindi question was answered in Hindi from the Hindi
+    monsoon-care section, with a quote that verifies once list markers are ignored.
+
+    Two results are the reason the checker exists. RQ-032 declined correctly but attached a "quote" with an ellipsis
+    in the middle, which fails the substring check; harmless in a decline, it would have made an answer
+    "unsupported". RQ-015 is the warning: both of its citations verify, and the answer is wrong. The model quoted the
+    rear-pad row (BRK-02, n/a for the Swift) and concluded that front pads are not listed for the Swift Pro, while
+    the same chunk lists BRK-01 at ₹750 plus ₹150 labour, ₹900 in total. Real quotes, wrong claim: provenance is not
+    correctness, which is what M6's faithfulness and correctness metrics measure. Each question took 32 to 84
+    seconds on the CPU, almost all of it prefill of 1,126 to 4,515 tokens, and the Hindi chunks cost the most.
+
+    **Conflicting versions.** With v1 followed by v2, the model followed v2 for both questions, as bare text and as
+    labelled chunks. With only v1 in the prompt it gave the superseded answer every time; the labels and the explicit
+    rule changed nothing. For RQ-012 its own reason began "The current terms (warranty-v2) are not available in the
+    provided documents" while its answer was still "no". That is the M6 failure in miniature, and the reason the
+    decision to decline when all the evidence is superseded belongs in code.
+tryit:
+  - id: verify-citations
+    type: python
+    prompt: |
+      Write the citation checker from the first tab as a pure function. `verify(result, chunks)` takes the model's
+      JSON (`answer` and `citations`) and the retrieved chunks as `{chunk_id: text}`. A citation is ok when its chunk
+      was retrieved and its quote appears in it after `flat()` removes formatting. Return the status ("not_in_documents",
+      "answered" or "unsupported") and the list of `(chunk_id, ok)` pairs.
+    file: verify_citations.py
+    starter: |
+      import re
+
+
+      def flat(text):
+          """Compare text, not formatting: drop list markers, emphasis and table pipes, collapse whitespace."""
+          text = re.sub(r"(?m)^\s*(?:[-+]|\d+\.)\s+", "", text)
+          return " ".join(re.sub(r"[*|`]", " ", text).split()).lower()
+
+
+      def verify(result, chunks):
+          """Return (status, checks). checks lists (chunk_id, ok) per citation; a citation is ok when its chunk was
+          retrieved and its quote appears in that chunk. status is "not_in_documents" when the answer starts with
+          "Not in the documents", otherwise "answered" if any citation is ok, otherwise "unsupported"."""
+          ...
+    solution: |
+      import re
+
+
+      def flat(text):
+          """Compare text, not formatting: drop list markers, emphasis and table pipes, collapse whitespace."""
+          text = re.sub(r"(?m)^\s*(?:[-+]|\d+\.)\s+", "", text)
+          return " ".join(re.sub(r"[*|`]", " ", text).split()).lower()
+
+
+      def verify(result, chunks):
+          """Return (status, checks). checks lists (chunk_id, ok) per citation; a citation is ok when its chunk was
+          retrieved and its quote appears in that chunk. status is "not_in_documents" when the answer starts with
+          "Not in the documents", otherwise "answered" if any citation is ok, otherwise "unsupported"."""
+          checks = [(c["chunk_id"], c["chunk_id"] in chunks and flat(c["quote"]) in flat(chunks[c["chunk_id"]]))
+                    for c in result["citations"]]
+          if result["answer"].strip().lower().startswith("not in the documents"):
+              return "not_in_documents", checks
+          return ("answered" if any(ok for _, ok in checks) else "unsupported"), checks
+    tests: |
+      chunks = {
+          "warranty-v2#transfer": "The remaining cover passes to the new owner when the transfer is registered with Pravah "
+                                  "**within 30 days** of the change of ownership.",
+          "warranty-v2#claims": "1. Report a fault within 30 days of noticing it.\n2. Report E-17 within 48 hours.",
+      }
+      good = {"answer": "Yes, if the transfer is registered within 30 days.",
+              "citations": [{"chunk_id": "warranty-v2#transfer",
+                             "quote": "passes to the new owner when the transfer is registered with Pravah within 30 days"}]}
+      assert verify(good, chunks) == ("answered", [("warranty-v2#transfer", True)])
+      listed = {"answer": "Report a fault within 30 days and E-17 within 48 hours.",
+                "citations": [{"chunk_id": "warranty-v2#claims",
+                               "quote": "Report a fault within 30 days of noticing it. Report E-17 within 48 hours."}]}
+      assert verify(listed, chunks)[0] == "answered"          # list markers are formatting, not content
+      invented = {"answer": "No.", "citations": [{"chunk_id": "warranty-v1#transfer", "quote": "ends when the scooter is sold"}]}
+      assert verify(invented, chunks) == ("unsupported", [("warranty-v1#transfer", False)])
+      paraphrase = {"answer": "Yes.", "citations": [{"chunk_id": "warranty-v2#transfer", "quote": "the new owner keeps the cover"}]}
+      assert verify(paraphrase, chunks)[0] == "unsupported"
+      declined = {"answer": "Not in the documents. They cover the warranty, not the ex-showroom price.", "citations": []}
+      assert verify(declined, chunks) == ("not_in_documents", [])
+    reveal: |
+      The checker is deliberately strict: a paraphrase fails, an ID that was not retrieved fails, and an answer with
+      no verified quote is "unsupported" however confident it sounds. `flat()` is deliberately lenient about
+      formatting only, because a quote that joins two bullet points is still the document's words. In the lab the
+      same function runs over all 80 questions, and its failure rate is a metric you track.
+  - id: what-schema-prevents
+    type: choose
+    prompt: |
+      The output schema lists the retrieved chunk IDs as an `enum` for `chunk_id`. Which failure can still reach the
+      checker?
+    options:
+      - text: A quote that does not appear in the cited chunk
+        why: Correct. The enum fixes the ID, not the quote text, which the model writes freely; only the substring check catches a paraphrased or invented quote.
+      - text: A citation to a chunk ID that was never retrieved
+        why: Constrained decoding cannot emit a value outside the enum, so this one is prevented.
+      - text: A JSON object that does not parse
+        why: Schema-constrained decoding produces valid JSON for a complete response; a truncated response is a separate case to handle, but not this one.
+      - text: A `chunk_id` field with the wrong name
+        why: The schema fixes the property names.
+    answer: 0
+    reveal: |
+      Constrain what you can (IDs, field names, the shape), then check what you cannot (quotes, and later
+      faithfulness). The worked example had a citation to a real chunk whose quote failed the check, and valid quotes
+      attached to a wrong claim, which no citation check catches.
+  - id: stale-only
+    type: choose
+    prompt: |
+      For "I bought a used Swift Pro; do I get the rest of the warranty?", retrieval returns only
+      `warranty-v1#transfer` (superseded) because the date filter was misconfigured after a migration. What should
+      the pipeline do?
+    options:
+      - text: Decline in code because every cited chunk is superseded, log a retrieval fault, and offer Pravah Assist
+        why: Correct. The worked example shows the model giving the superseded answer even with labels; the deterministic rule cannot be argued with, and the log points at the real fault.
+      - text: Rely on the conflict rule in the system prompt to pick the current policy
+        why: There is nothing current in the prompt to pick; in the worked example the model answered from v1.
+      - text: Answer from the chunk, because it is the only evidence
+        why: That tells the customer their warranty ended when, under the current policy, it continues.
+      - text: Ask the model to recall the current policy from memory
+        why: The model has never seen Pravah's v2; anything it says is invented.
+    answer: 0
+    reveal: |
+      Defence in depth: filters prevent stale retrieval, labels help the model explain, and a code-level rule blocks
+      the answer when the evidence itself is superseded. The fix for the root cause is the filter.
+mistakes:
+  - mistake: Asking the model to decide the answer's status (answered or not) in a field before it has written its evidence.
+    fix: Put evidence first in the schema, and compute the status in code from the decline phrase and the verified citations.
+  - mistake: Letting the model invent citation IDs.
+    fix: Constrain `chunk_id` to the retrieved IDs with an enum in the output schema, or use a hosted citations feature that returns valid pointers.
+  - mistake: Treating "the citation exists" as "the answer is correct".
+    fix: Verify quotes for provenance, then measure faithfulness and correctness separately (M6) on labelled questions.
+  - mistake: Truncating the context in the middle of a chunk to fit the budget.
+    fix: Budget whole chunks; drop the lowest-ranked chunk instead of cutting one, so tables and lists stay intact.
+  - mistake: Expecting version labels in the prompt to fix stale retrieval.
+    fix: Filter superseded documents at retrieval, label what remains, and decline in code when all cited evidence is superseded.
+  - mistake: Measuring only whether unanswerable questions are declined.
+    fix: Measure over-refusal on answerable questions too; a pipeline that declines everything passes the first test.
+production: |
+  The baseline is deliberately plain so that every later improvement has something to beat. Freeze it as v0 with
+  its prompt version, chunker, k and model, and record the labelled-set results next to it; M6 adds hybrid search,
+  reranking and query rewriting one at a time against these numbers.
+
+  **Latency and cost.** On the course laptop each question took between about half a minute and a minute and a
+  half, almost all of it prefill of 1,100 to 4,500 tokens; Hindi chunks cost the most tokens. On hosted models the
+  same prompts take a second or two, and the cost is roughly the prompt size times the input price on every
+  question, which is why k and chunk size are cost decisions. Stream the answer to the user but run the citation
+  check on the complete JSON before showing the final version, or show the answer and attach citations when they
+  verify.
+
+  **Reliability.** Expect three outcomes and design for each: answered and verified (show it), declined (show the
+  decline with the documented next step), unsupported (regenerate once with the failing quote highlighted, then
+  decline). Count each outcome per day; a rise in "unsupported" after a model or prompt change is an early warning.
+
+  **Security and privacy.** The context contains only what the user may read (5.4), retrieved chunks are delimited
+  as data, and logs keep chunk IDs and quotes rather than whole prompts when customers' details are involved.
+
+  **Hosted citations.** Managed citation features return valid pointers for free and do not bill the cited text as
+  output, but they can tie you to one provider and, at Anthropic, cannot be combined with structured outputs.
+  Keep your own checker either way, so you can switch models.
+deeper: |
+  - **Why evidence first works.** Autoregressive models condition every token on the ones before. Asking for the
+    quote first makes the answer conditional on text copied from the source, a cheap form of the "extract, then
+    answer" pattern. It costs output tokens, so keep quotes short.
+  - **Quote-level versus claim-level attribution.** A quote per answer is coarse. Claim-level attribution splits
+    the answer into claims and checks each against the cited text with an entailment model or a judge; that is the
+    faithfulness metric in M6.
+  - **Abstention thresholds.** Some teams add a retrieval-score floor, or a small classifier trained on labelled
+    answerable and unanswerable questions, in front of generation. Calibrate it on your data; Pravah's scores alone
+    do not separate the two groups (5.1).
+  - **Answer formats.** For prices, return structured fields (item, model, part price, labour, total) and render
+    the sentence in code; arithmetic in code is cheaper to verify than arithmetic in prose.
+  - **Conversation.** Follow-up questions such as "And with FastCharge?" need the previous turn to retrieve well;
+    M6 condenses them into standalone questions before retrieval.
+interview:
+  answer: |
+    The baseline embeds the question, retrieves the top five chunks the user may see, with filters and exact
+    matches for codes, and wraps each chunk with its ID, version and date. The prompt says answer only from the
+    chunks, list evidence first as chunk IDs with exact quotes, use a fixed phrase when the answer is not there,
+    and follow the version in effect today. The schema constrains chunk IDs to the retrieved ones, and code checks
+    every quote and decides the status, so an unsupported answer never reaches the customer. I measure declines on
+    unanswerable questions and over-refusals on answerable ones, and I know a quote check proves provenance, not
+    correctness.
+  followups:
+    - q: What if the model quotes correctly but draws the wrong conclusion?
+      a: The quote check passes, so you need claim-level checks, faithfulness and correctness against reference answers (M6). For numbers, I return structured fields and do the arithmetic in code.
+    - q: How do you handle two current documents that disagree?
+      a: Show both with their metadata, rank by authority (policy over a summary), make the answer say which it follows, and report the conflict to the document owner as a content bug.
+recall:
+  line: Retrieve permitted chunks with IDs, make the model quote before it answers, and let code verify quotes and decide the status.
+  cards:
+    - front: How do you stop a RAG model inventing citation IDs?
+      back: Constrain `chunk_id` to an enum of the retrieved IDs in the output schema (constrained decoding), or use a hosted citations feature that returns valid pointers.
+    - front: Why should code, not the model, decide whether an answer is "not in the documents"?
+      back: The model's self-declared status is unreliable; a fixed decline phrase plus verified citations gives a deterministic status, and unsupported answers can be blocked.
+    - front: What does a citation check prove, and what does it not?
+      back: It proves the quoted words exist in a retrieved chunk (provenance). It does not prove the answer follows from them; that needs faithfulness and correctness checks.
+quick:
+  - id: m05-l5-k1
+    type: single
+    q: Why is the evidence placed before the answer in the output schema?
+    options:
+      - text: Fields are generated in order, so the answer is written after, and conditioned on, quotes copied from the chunks.
+        why: Correct. Field order is reasoning order in structured output.
+      - text: JSON parsers require arrays before strings.
+        why: JSON has no such rule.
+      - text: It makes the response shorter.
+        why: It usually makes it slightly longer; the benefit is grounding.
+    answer: 0
+  - id: m05-l5-k2
+    type: multi
+    q: Which statuses should the pipeline be able to return? (Choose all that apply.)
+    options:
+      - text: answered, with at least one verified citation
+        why: Correct.
+      - text: not_in_documents, starting with the fixed decline phrase
+        why: Correct.
+      - text: unsupported, an answer with no verified quote, never shown as is
+        why: Correct. Regenerate or decline.
+      - text: answered_from_memory, when the documents are silent
+        why: Answers from general knowledge are exactly what a grounded assistant must not give.
+    answer: [0, 1, 2]
+  - id: m05-l5-k3
+    type: short
+    q: Which JSON Schema keyword restricts `chunk_id` to the IDs that were retrieved?
+    accept: [enum, "\"enum\"", enum keyword]
+    why: An `enum` lists the allowed values; constrained decoding cannot produce anything else.
+refs:
+  - title: Anthropic documentation, Citations
+    url: https://platform.claude.com/docs/en/build-with-claude/citations
+  - title: Ollama documentation, Structured outputs
+    url: https://docs.ollama.com/capabilities/structured-outputs
+  - title: "Liu et al., Lost in the Middle: How Language Models Use Long Contexts"
+    url: https://arxiv.org/abs/2307.03172

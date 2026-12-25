@@ -1,0 +1,388 @@
+id: m05
+num: 5
+title: RAG end to end
+phase: 2
+tagline: Builds a grounded assistant whose every answer can be traced to a source.
+story: |
+  Pravah Mitra launches in the Pravah app for customers in Pune, Bengaluru and Hyderabad, answering from the
+  manuals, the warranty policy, the price list and the service bulletins. The launch review sets the bar: every
+  answer cites a section that a checker can verify, staff-only bulletins never reach a customer, the superseded 2025
+  warranty never answers a question, and a question the documents cannot answer gets an honest "not in the
+  documents". This module builds that pipeline and the measurements the review asks for.
+intro: |
+  M4 built the retrieval layer: embeddings, indexes, pgvector, Qdrant and BM25. This module turns it into a grounded
+  assistant. You start with the decision itself (5.1): when retrieval beats long context, fine-tuning or a tool call,
+  and the failure map that every later lesson works through. Then the pipeline, in order: parsing PDFs and scans
+  into clean, versioned sections (5.2); chunking them so the right text can be found and cited (5.3); metadata,
+  filters and permissions enforced by the database rather than the prompt (5.4); the grounded prompt, citations
+  tied to chunk IDs and "not in the documents" behaviour (5.5); and the retrieval metrics that tell you whether any
+  of it works (5.6).
+
+  Every number comes from a real run on Pravah's corpus: 17 documents, 13 PDFs and 80 labelled questions, with
+  {{model:local.embed}} for retrieval, {{model:local.small}} and {{model:local.tiny}} for generation, PostgreSQL with
+  pgvector for filters and row-level security, PyMuPDF for parsing and RapidOCR for scans. You will see a
+  40,000-token prompt take almost eight minutes to prefill and still mix up two scooters, OCR lose every rupee sign,
+  eight chunking strategies compared on the same questions, a prompt rule leak a staff bulletin, and a cited answer
+  that is wrong.
+
+  Lab 5, "Pravah Mitra v0", assembles the pipeline as the first version of portfolio project P2: grounded answers
+  over the manuals, warranty, price list and bulletins, with chunk-level citations, done when recall@5 is at least
+  0.85 on the 80 labelled questions and a checker confirms every cited chunk exists and contains its quoted text.
+  Hybrid search, reranking, query rewriting and generation metrics follow in M6.
+objectives:
+  - Decide between retrieval, long context, fine-tuning and tool calls for a given need, with cost, latency and permission arguments, and classify RAG failures on the failure map.
+  - Parse digital and scanned PDFs into clean, structured, versioned sections, keeping tables whole, dropping running headers and footers, de-duplicating and re-indexing incrementally.
+  - Choose a chunking strategy by measuring recall@k against context tokens on labelled questions, including tables, headers and parent-child retrieval.
+  - Design chunk metadata, read soft filters from questions, and enforce permissions, tenancy and effective dates in the database at query time.
+  - Build a grounded pipeline whose citations are tied to chunk IDs and checked in code, which declines questions the documents cannot answer and handles conflicting versions.
+  - Measure retrieval with hit rate, recall@k, precision@k, MRR and nDCG, choose k, and analyse errors by query type and language with honest intervals.
+summary: |
+  | Decision | What Pravah Mitra v0 does | Evidence from this module |
+  |---|---|---|
+  | Knowledge path | documents through retrieval, bookings through tools, no fine-tuning for facts | whole corpus in the prompt: 42,791 tokens, about 469 s of prefill on the laptop CPU and a tyre answer mixing both scooters; three retrieved sections: about 1,000 tokens, under 3 s, correct |
+  | Parsing | text layer by default, OCR only for pages without text, tables stitched, running headers and footers dropped | an OCR'd price list at 98.5% character similarity lost all 13 rupee signs and two of 58 price rows |
+  | Duplicates and versions | normalised hashes, a manifest diff, validity intervals | 174 distinct bodies in 180 sections; next week's change needs 4 embedding calls instead of 176 |
+  | Chunking | sections up to 400 tokens, tables split by rows with the header repeated, a contextual header | recall@5 0.938 against 0.79 to 0.88 for structure-blind strategies; price rows with their header 6 of 6 against 0 of 6 |
+  | Filters and permissions | role and customer ID from the session through RLS; date and model filters; language only as a hint | a "do not reveal" prompt rule leaked staff details in 2 of 3 answers; filtered retrieval in 0 of 3 |
+  | Generation | evidence first, chunk IDs constrained by an enum, quotes checked, status decided in code | 6 of 6 statuses as labelled; one wrong answer built on valid quotes (RQ-015) |
+  | Measurement | 70 answerable questions, slices, paired bootstrap, k read from the curve | recall@5 0.879 for vectors against 0.779 for BM25 (+0.10, 95% interval +0.03 to +0.18); k = 4 already meets 0.85 |
+
+  Rules you can defend in an interview:
+
+  - Sort the knowledge first: tools for live records, retrieval for documents that change or are permissioned,
+    prompts and tuning for behaviour.
+  - Debug retrieval before generation; most wrong answers start with the wrong chunk, a stale version or a missing
+    filter.
+  - Chunk along the documents' structure, keep table rows with their header, and compare strategies at a fixed token
+    budget.
+  - Hard filters come from the session and live in the database; nothing a user may not read ever enters the prompt.
+  - Constrain what you can (IDs, shape) and verify what you cannot (quotes); a verified citation proves provenance,
+    not correctness.
+  - Report recall@k with its sample size, slices and an interval, and choose k on recall against tokens.
+cheatsheets:
+  - id: cs-chunking-recipes
+    title: Chunking recipes
+    body: |
+      **Measured on Pravah** (65 questions, local embedding model, top 5; lesson 5.3)
+
+      | Strategy | Chunks | recall@5 | Tokens in top 5 | Recall within 1,000 tokens | Price rows with header |
+      |---|---|---|---|---|---|
+      | Fixed 200, no overlap | 195 | 0.831 | 982 | 0.815 | 0 of 6 |
+      | Fixed 200, overlap 50 | 250 | 0.877 | 995 | 0.877 | 0 of 6 |
+      | Fixed 500, overlap 100 | 96 | 0.854 | 2,390 | 0.662 | 0 of 6 |
+      | Recursive, max 300 | 165 | 0.838 | 1,180 | 0.823 | 0 of 6 |
+      | Semantic, 90th percentile | 262 | 0.792 | 1,019 | 0.777 | 0 of 6 |
+      | Sections, max 400 | 209 | 0.915 | 1,050 | 0.885 | 6 of 6 |
+      | **Sections + context header** | 209 | **0.938** | 1,192 | **0.915** | 6 of 6 |
+      | Child 120 to parent section | 445 | 0.946 | 1,743 | 0.715 | 6 of 6 |
+
+      **Recipes by document type** (starting points; measure before you keep them)
+
+      | Document | Recipe |
+      |---|---|
+      | Manuals, policies, bulletins | one chunk per section; split sections over about 400 tokens at blank lines; never split a list from its lead-in |
+      | Long tables (price list) | split by rows, header and separator repeated in every piece; or load into SQL and answer through a tool |
+      | FAQ | one entry per chunk, question and answer together; merge near-duplicates after review |
+      | Error-code reference | one code per chunk, plus an exact-match route for `E-NN` (M4) |
+      | Transcripts, emails (no headings) | recursive splitting, about 300 tokens, 10 to 20% overlap; try semantic only if it measures better |
+      | Hindi and Hinglish | add the danda (।) to sentence separators; count sizes with the embedding model's tokeniser |
+
+      **Contextual header** (prepend to every chunk; embed it and show it to the model)
+
+      ```text
+      {document title} (version {version}, effective {effective_date}) > {section title}
+      Pravah Swift Pro owner's manual (version 3.0, effective 2026-04-01) > Charging
+      ```
+
+      **Parent-child**: children of about 120 tokens for matching; return the unique parent sections in rank order;
+      cap parents by tokens, or make a long table's parent a group of rows.
+
+      **Fixed-window arithmetic**: chunks = ceil((tokens − size) / (size − overlap)) + 1 for a document longer than
+      one window. 6,000 tokens at 200/50 gives 40 chunks; without overlap, 30.
+
+      **The bake-off protocol**
+
+      1. Fix the labelled questions, the embedding model and its prompts, and k.
+      2. Change one thing; re-embed everything.
+      3. Report recall@k with tokens@k, or recall within a fixed token budget.
+      4. Slice: tables, codes, languages, multi-section questions; read the misses.
+      5. Keep the cheapest strategy within noise of the best; store the chunker and its settings with every chunk.
+
+      **Traps**: tutorial chunk sizes copied without measurement; tables split from their header; chunks that do not
+      say which document or scooter they belong to; one chunker for every document type; changing the chunker
+      without re-embedding and re-scoring.
+  - id: cs-retrieval-metrics
+    title: Retrieval metrics
+    body: |
+      **Definitions** (per question, then averaged; `must` = must-cite sections, grades: must-cite 2, other relevant 1)
+
+      | Metric | Formula | Reads as |
+      |---|---|---|
+      | hit rate@k | 1 if any must-cite section is in the top k | did anything required come back? |
+      | recall@k | must-cite sections in the top k ÷ must-cite sections | how much of what is required came back? |
+      | precision@k | relevant sections in the top k ÷ k | how much of what came back is useful (cost)? |
+      | MRR@k | 1 ÷ rank of the first must-cite section, 0 if none in k | how high is the first good result? |
+      | nDCG@k | DCG ÷ ideal DCG, DCG = Σ grade ÷ log₂(rank + 1) | is the best material at the top? |
+
+      **Worked example** (RQ-009, ranking: summary (1), battery care (0), cover periods (2), changes (1), Swift battery
+      care (0)): recall@1 = 0, recall@3 = 1, RR = 1/3, DCG@5 = 1 + 2/log₂4 + 1/log₂5 ≈ 2.431, ideal = 2 + 1/log₂3 +
+      1/log₂4 ≈ 3.131, nDCG@5 ≈ 0.776.
+
+      **Pravah Mitra v0** (70 answerable questions, section level)
+
+      | Retriever | k | hit | recall | precision | MRR | nDCG |
+      |---|---|---|---|---|---|---|
+      | vectors | 5 | 0.900 | 0.879 | 0.309 | 0.840 | 0.831 |
+      | vectors | 10 | 0.971 | 0.957 | 0.179 | 0.849 | 0.865 |
+      | BM25 | 5 | 0.829 | 0.779 | 0.251 | 0.641 | 0.659 |
+
+      **Honest numbers**
+
+      - One question is 100 ÷ N points: 1.4 points at N = 70, 17 points in a slice of six.
+      - Compare systems on the same questions and bootstrap the difference:
+
+      ```python
+      diff = recall_a - recall_b                       # one value per question, same questions
+      rng = np.random.default_rng(0)
+      boot = [diff[rng.integers(0, len(diff), len(diff))].mean() for _ in range(2000)]
+      low, high = np.percentile(boot, [2.5, 97.5])     # if the interval excludes 0, the gap is likely real
+      ```
+
+      - Exclude unanswerable questions from recall; test them at generation (decline rate).
+      - Label sections, not chunks; map chunks to sections before scoring.
+
+      **Choosing k**: plot recall@k against context tokens; take the smallest k that meets the target inside the budget;
+      confirm with answer quality. Pravah: k = 4 gives 0.871 at about 1,340 tokens, k = 5 0.879 at 1,630, k = 8 0.957
+      at 2,420. With a reranker, retrieve 20 to 50 and send the best 5.
+
+      **Always report**: date, labelled-set version, index version (chunker, embedding contract), k, every metric with
+      N, slices by type, language and trap, and the interval on any comparison. Generation metrics (faithfulness,
+      answer relevance, correctness, citation validity, decline rate) are separate (M6).
+refs:
+  - title: "Lewis et al., Retrieval-Augmented Generation for Knowledge-Intensive NLP Tasks"
+    url: https://arxiv.org/abs/2005.11401
+  - title: Anthropic, Introducing Contextual Retrieval
+    url: https://www.anthropic.com/engineering/contextual-retrieval
+  - title: PyMuPDF documentation, OCR
+    url: https://pymupdf.readthedocs.io/en/latest/ocr/index.html
+  - title: PostgreSQL documentation, Row Security Policies
+    url: https://www.postgresql.org/docs/current/ddl-rowsecurity.html
+  - title: "Thakur et al., BEIR: A Heterogenous Benchmark for Zero-shot Evaluation of Information Retrieval Models"
+    url: https://arxiv.org/abs/2104.08663
+quiz:
+  - id: m05-q01
+    type: single
+    q: A product manager proposes fine-tuning a model on Pravah's price list and bulletins "so it knows them". What is the strongest objection?
+    options:
+      - text: Prices and bulletins change monthly, and a tuned model can neither cite the section it learned from nor forget a document a customer may not see.
+        why: Correct. Facts that change, need citations or carry permissions belong in retrieval; tuning is for behaviour.
+      - text: Fine-tuning is impossible for models that run locally.
+        why: Local models can be tuned (M12); the objection is about what tuning is good for.
+      - text: A fine-tuned model cannot answer in Hindi.
+        why: Language ability is not the issue; freshness, provenance and permissions are.
+      - text: Fine-tuning always costs more than retrieval.
+        why: Cost depends on volume; the decisive problems here are staleness and the lack of citations.
+    answer: 0
+  - id: m05-q02
+    type: multi
+    q: Naive retrieval put a superseded warranty-v1 section in the top five for 18 of 70 questions. Which changes address this stale-source failure at its root? (Choose all that apply.)
+    options:
+      - text: A validity interval per document, with customer queries filtered on today's date
+        why: Correct. v1's valid_to is v2's effective date, so it drops out of customer results.
+      - text: Moving superseded documents out of the customer index into an archive in the same transaction that adds the new version
+        why: Correct. The customer index then never contains the stale text.
+      - text: Raising k from 5 to 10
+        why: That adds more chunks, including more stale ones.
+      - text: Putting the version in the contextual header and trusting the model to prefer the newer one
+        why: Labels help when both versions arrive, but with only v1 retrieved the model gave the superseded answer every time (5.5).
+    answer: [0, 1]
+  - id: m05-q03
+    type: single
+    q: An OCR'd price list matches its digital original at 98.5% character similarity. What should happen before it is indexed?
+    options:
+      - text: Check the fields answers depend on, such as every price cell and currency symbol, against a sample or the original
+        why: Correct. In the worked example all 13 rupee signs and two of 58 rows were wrong despite the high similarity.
+      - text: Nothing; 98.5% is above any reasonable threshold
+        why: Errors cluster in digits, symbols and cell boundaries, exactly where price answers come from.
+      - text: Run OCR a second time and keep whichever output is longer
+        why: Length says nothing about accuracy; compare against known values.
+      - text: Translate it to Hindi to double-check
+        why: Translation adds errors and checks nothing about the prices.
+    answer: 0
+  - id: m05-q04
+    type: order
+    q: Put the stages of Pravah's ingestion pipeline in order.
+    items:
+      - Detect whether each page has a usable text layer
+      - Extract the text layer, or OCR the pages that need it
+      - Structure the text into sections and tables, dropping running headers and footers
+      - Label each section with version, dates, model, language and access
+      - De-duplicate exact and near-duplicate content
+      - Diff normalised hashes against the manifest
+      - Chunk, embed and index only what changed
+    why: Routing comes before parsing, structure before metadata, and the manifest diff decides what reaches the (expensive) embedding step.
+  - id: m05-q05
+    type: single
+    q: Pravah's contextual chunk headers include the document version. The price list goes from version 2026.1 to 2026.2 with one changed row. What does the incremental re-index do?
+    options:
+      - text: Re-embeds every chunk of the price list, because the version in each header changed the embedded text
+        why: Correct. Five sections instead of one; usually acceptable, but it should be a deliberate choice.
+      - text: Re-embeds only the changed table piece
+        why: That would be true only if the version were stored as metadata and not embedded.
+      - text: Re-embeds the whole corpus
+        why: The manifest diff limits the work to the changed document.
+      - text: Nothing, because the section IDs did not change
+        why: The content hashes changed, and the hashes, not the IDs, decide what is re-embedded.
+    answer: 0
+  - id: m05-q06
+    type: single
+    q: Fixed 500-token windows reach recall@5 of 0.854 against 0.877 for 200-token windows with overlap, while sending 2,390 tokens per question instead of 995. Which comparison is fair?
+    options:
+      - text: Recall within the same token budget, where the 500-token windows fall to 0.662
+        why: Correct. Larger chunks raise recall@k by sending more text; a fixed budget compares equal cost.
+      - text: recall@5 alone, because k is the same
+        why: The same k means very different amounts of text and cost.
+      - text: The number of chunks, because fewer chunks are cheaper
+        why: Fewer chunks are cheaper to embed once; the recurring cost is the tokens sent per question.
+      - text: Median chunk size, because 400 tokens is the usual optimum
+        why: There is no universal optimum; it has to be measured on your own questions.
+    answer: 0
+  - id: m05-q07
+    type: short
+    q: Which chunking technique indexes small chunks for matching but sends their enclosing section to the model?
+    accept: [parent-child retrieval, parent-child, parent child, small-to-big, small to big, parent document retrieval]
+    why: Parent-child (small-to-big) retrieval; on Pravah it had the best recall@5 but the highest token cost.
+  - id: m05-q08
+    type: match
+    q: Match each retrieval metric to the question it answers.
+    pairs:
+      - {left: hit rate@k, right: "Did anything required come back?"}
+      - {left: recall@k, right: "How much of what is required came back?"}
+      - {left: precision@k, right: "How much of what came back is useful?"}
+      - {left: MRR, right: "How high is the first required result?"}
+      - {left: nDCG@k, right: "Is the best material at the top, by grade?"}
+    why: Recall decides whether the answer reached the prompt; MRR and nDCG describe ranking; precision describes noise and cost.
+  - id: m05-q09
+    type: multi
+    q: Which filter values must come from the authenticated session or the clock, never from the question? (Choose all that apply.)
+    options:
+      - text: The database role (customer or staff)
+        why: Correct. It decides which rows RLS lets through.
+      - text: The customer ID that owns service records
+        why: Correct. A question that claims to be from Kavya is not proof that it is.
+      - text: Today's date for a customer's effective-date filter
+        why: Correct. The clock, not the user, decides which policy is in effect.
+      - text: The scooter model named in the question
+        why: That is a soft filter read from the question; it only narrows the search.
+      - text: The dashboard code in the question
+        why: A code routes to exact matching; it grants nothing.
+    answer: [0, 1, 2]
+  - id: m05-q10
+    type: single
+    q: 'For a customer''s question, the self-querying step returns `{"model": "swift-pro", "access": "staff"}`. What should the service do?'
+    options:
+      - text: Reject the access field, which is not an allowed soft filter, and apply only the model filter under the session's customer role
+        why: Correct. Soft filters pass an allow-list; access comes from the session and RLS enforces it.
+      - text: Apply both, because the model read them from the question
+        why: That lets a sentence in the question grant staff access.
+      - text: Apply the access filter but log it for review
+        why: Logging a privilege escalation does not undo it.
+      - text: Ask the model again until it stops returning access
+        why: The allow-list check is deterministic; retries are not a control.
+    answer: 0
+  - id: m05-q11
+    type: single
+    q: In an early version of the 5.5 pipeline, the output schema began with a `status` field, and the model declined every answerable question. What is the better design?
+    options:
+      - text: Put the evidence (chunk IDs and quotes) first, the answer next, and decide the status in code from the decline phrase and the verified citations
+        why: Correct. Fields are generated in order, so the verdict should not be written before the evidence; code is deterministic.
+      - text: Keep the schema and add "be confident" to the system prompt
+        why: Wording does not change the order in which the model commits to the verdict.
+      - text: Remove structured output and parse free text
+        why: You lose the constrained chunk IDs and a reliable shape to check.
+      - text: Raise the temperature so the status varies
+        why: Variance is not accuracy.
+    answer: 0
+  - id: m05-q12
+    type: single
+    q: Pravah Mitra answered that front brake pads are not listed for the Swift Pro, citing two chunks whose quotes both verify. Which measurement catches this failure?
+    options:
+      - text: Faithfulness or correctness against a reference answer, because the claim does not follow from the chunk
+        why: Correct. The citations prove provenance; the claim is still wrong, which generation metrics in M6 measure.
+      - text: Citation validity
+        why: It passed, because the quotes exist in the retrieved chunks.
+      - text: recall@5
+        why: The right chunk was retrieved; retrieval did its job.
+      - text: The decline rate on unanswerable questions
+        why: This question was answerable and was answered, wrongly.
+    answer: 0
+  - id: m05-q13
+    type: short
+    q: What do you call resampling the questions with replacement thousands of times to put an interval on the difference between two retrievers?
+    accept: [bootstrap, the bootstrap, bootstrapping, paired bootstrap, bootstrap resampling]
+    why: A paired bootstrap; on Pravah the recall@5 difference of +0.10 had a 95% interval of +0.03 to +0.18.
+  - id: m05-q14
+    type: single
+    q: On Pravah, precision@10 is 0.179 while recall@10 is 0.957. How do you read that?
+    options:
+      - text: Most questions have one or two relevant sections, so precision falls with k by construction; it measures the noise and tokens sent, not failure
+        why: Correct. Read precision as cost; recall says whether the answer reached the prompt.
+      - text: Retrieval is failing, because 82% of results are irrelevant
+        why: With one or two relevant sections, ten results can never be mostly relevant.
+      - text: The labels are wrong
+        why: The pattern is exactly what correct labels produce.
+      - text: k = 1 must be best, because precision@1 is highest
+        why: recall@1 is 0.693, far below the target.
+    answer: 0
+review:
+  id: m05-review
+  title: Review — RAG end to end
+  minutes: 60
+  spoken:
+    prompt: |
+      An interviewer says: "Your RAG assistant gives a wrong answer. Debug it step by step." Use Pravah Mitra: a
+      customer was told that front brake pads for the Swift Pro are not listed in the price list, and a second
+      customer was told that her Swift Pro battery is covered for 3 years. Answer aloud for about ten minutes, from
+      the first log you open to the change that stops it happening again, then compare with the points below.
+    points:
+      - Reproduce from the trace, with the question, session role, filters, retrieved chunk IDs and scores, prompt version, model and output
+      - Retrieval first, by checking whether the must-cite section was in the top k; if not, look at chunking, filters, the query and k, and at recall for that slice
+      - Metadata and filters, covering a superseded version (warranty v1), the wrong scooter's manual or a permission boundary
+      - Assembly, meaning table pieces with their header, the budget not cutting chunks, the order and conflicting versions in the prompt
+      - Generation, meaning whether the citations verify and whether the quoted text supports the claim; a valid quote with a wrong claim is a faithfulness failure
+      - Fix at the earliest failing stage, preferring deterministic fixes (filters, arithmetic in code, decline rules), then add the question to the labelled set and re-run the metrics with intervals
+      - Close the loop by correcting the customer's answer, watching the failure category in production and recording the decision
+    model_answer: |
+      I would start from the trace, not from the prompt. Every answer is logged with the question, the session's role,
+      the filters applied, the retrieved chunk IDs with scores, the prompt and model versions and the raw output, so I
+      can reproduce it exactly.
+
+      Take the brake-pad answer first. Retrieval comes first: was the section that answers it, the price table, in
+      the top five? In our case it was, and the chunk carried the header row, so retrieval and chunking did their
+      jobs. Assembly was fine too: the whole table piece was in the prompt. That leaves generation. The citations
+      verified, but the model quoted the rear-pad row and concluded the front pads were not listed. That is a
+      faithfulness failure, which a citation check cannot see. The fix I trust is deterministic: for price
+      questions, return the item, model, part price and labour as structured fields from the table and do the sum in
+      code, or answer prices through a SQL tool. I add the question to the regression set, along with a
+      reference-based correctness check for numeric answers.
+
+      The battery answer is different. "3 years" for the Swift Pro is what the superseded 2025 policy says, so I check
+      the retrieved IDs and find `warranty-v1#coverage-periods`. Either the date filter was not applied, for example
+      after a migration, or v1 was never removed from the customer index. With only v1 in the context, labels and
+      prompt rules do not save you; we measured the model giving the superseded answer every time. The fix is the
+      validity-interval filter at retrieval, a check that v1 is out of the customer index, and a code rule that
+      declines when every cited chunk is superseded.
+
+      If the right section had not been retrieved at all, I would look at the slice: follow-ups need condensing,
+      multi-hop questions need decomposition or a larger k, table rows need hybrid search. The answer is never "tweak
+      the prompt" until retrieval is proven.
+
+      Finally I close the loop: correct the customers' answers, re-run the labelled set and compare recall@5 and the
+      citation checks with a bootstrap interval, and watch the share of stale or unsupported citations in production
+      so that the category shows up on a dashboard before it reaches a customer.
+  focus: |
+    If you were unsure where to start, redo the failure map in [5.1](#/learn/m05/l1). For parsing, tables and versions,
+    revisit [5.2](#/learn/m05/l2); for chunk sizes and table headers, the bake-off in [5.3](#/learn/m05/l3). If
+    filters or permissions were vague, work through [5.4](#/learn/m05/l4) and its `build_where` task. For citations,
+    declines and conflicting versions, re-run the pipeline in [5.5](#/learn/m05/l5); for the metrics, the slices
+    and choosing k, [5.6](#/learn/m05/l6). Then explain Lab 5's recall@5 and citation-check results aloud.

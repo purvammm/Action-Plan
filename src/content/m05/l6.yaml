@@ -1,0 +1,558 @@
+id: m05-l6
+num: "5.6"
+title: Measuring retrieval
+minutes: 60
+label: Core
+prereqs: [m05-l5]
+summary: A labelled query set as the instrument, recall@k, precision@k, MRR, nDCG and hit rate with their formulas, reading small samples honestly, choosing k against a token budget, and error analysis by query type and language.
+simple: |
+  To know whether retrieval works, you need questions whose right answers you already know, written down as the
+  sections that answer them. Then you count: how often the right section is in the top few results, how high it
+  comes, and how much useless text comes with it. Breaking the counts down by kind of question and language tells
+  you what to fix next.
+analogy:
+  text: |
+    A new librarian at a technical college is tested with 70 request slips, each with the shelf mark of the book
+    that answers it. You count how often the right book is among the five they bring back, how far down the pile it
+    is, and how many of the five were useless. Then you sort the failed slips: most of them turn out to be
+    follow-up requests such as "and the other one?", which nobody could answer without the previous slip.
+  limit: |
+    A librarian learns from the slips; a retriever does not, so if you tune it on the same 70 questions you are
+    marking your own homework, and a held-out set is what tells you whether it generalises.
+how: |
+  ### The labelled query set is the instrument
+
+  A **labelled query set** is a list of realistic questions, each with the sections that answer it, written by
+  people with the documents open. Pravah's `rag-questions.jsonl` has 80: 70 answerable and 10 that the documents
+  cannot answer. Each answerable question carries two labels. `must_cite` holds the one or two authoritative
+  sections a complete answer must cite; `relevant` adds other sections that state useful facts. Slices tag the type
+  (factual, numeric, comparison, multi-hop, error-code, policy-date, follow-up), the language and traps such as
+  `superseded-trap` and `price-table`.
+
+  Label at the unit you cite, the section, not the chunk. Chunks change every time you change the chunker; section
+  IDs stay stable, so the labels survive, and a chunk maps back to its section for scoring. Build the set from real
+  traffic where you can (Pravah's pilot logs, support tickets, the FAQ), cover every slice you care about with at
+  least a handful of questions, version it, and keep a held-out part you never look at while tuning. M10 turns
+  this into a golden set with a second annotator.
+
+  ### Five metrics, five questions
+
+  For one question, the retriever returns a ranked list of sections. The labels give the must-cite set and a
+  graded relevant set, in which must-cite sections have gain 2 and other relevant sections gain 1:
+
+  | Metric | Question it answers | For one question | Use it for |
+  |---|---|---|---|
+  | **hit rate@k** | did anything required come back? | 1 if any must-cite section is in the top k, else 0 | a quick health check |
+  | **recall@k** | how much of what is required came back? | must-cite sections in the top k ÷ must-cite sections | the gate: Lab 5 needs 0.85 at k = 5 |
+  | **precision@k** | how much of what came back is useful? | relevant sections in the top k ÷ k | the noise and tokens you send |
+  | **MRR** | how high is the first required section? | `1 / rank` of the first must-cite section, 0 if none within k | small k, answers from the top |
+  | **nDCG@k** | is the best material at the top? | DCG / ideal DCG, with DCG = Σ gain / log₂(rank + 1) | comparing rankings, rerankers (M6) |
+
+  Average each over the questions. They disagree on purpose. Recall@5 says whether the answer is in the prompt;
+  MRR and nDCG say whether it is near the top, which matters because models use the start of a context best and
+  because a reranker (M6) moves items without changing the set. Precision@k always falls as k grows, since most
+  questions have only one or two relevant sections; read it as cost, not quality.
+
+  {{diagram:slice-grid}}
+
+  ### Read small samples honestly
+
+  With 70 questions, one question is 1.4 points of recall; in a slice of six it is 17 points. So report the sample
+  size with every number, compare retrievers on the **same** questions (a paired comparison), and put an interval
+  on the difference. A **bootstrap** resamples the questions with replacement a few thousand times and recomputes
+  the difference each time; the middle 95% of those differences is the interval. In the worked example vectors beat
+  BM25 on recall@5 by 0.10, with an interval that stays above zero, a real difference. Most slice differences are
+  directional at best. M10 covers the statistics properly.
+
+  ### Choosing k
+
+  Recall rises with k, precision falls, and context tokens grow roughly linearly, as do cost and prefill time. Pick
+  the smallest k that meets the recall target inside the token budget, then confirm on answer quality, because a
+  longer context also carries more distractors. On Pravah's index, k = 4 already meets the lab's 0.85 and k = 8
+  reaches about 0.96 for roughly 800 more tokens than k = 5. Two refinements are common: different k per query type
+  (multi-hop questions need more), and retrieving more (20 to 50) for a reranker that sends only the best five to the
+  model (M6).
+
+  ### Error analysis by query type and language
+
+  An overall number tells you whether to worry; slices tell you where. Read every miss and write down its cause.
+  Pravah's misses fall into a few groups, each with its own fix:
+
+  | Group | What went wrong | Where it gets fixed |
+  |---|---|---|
+  | follow-ups ("How do I report it?") | the question is meaningless without the previous turn | condense the conversation into a standalone question (M6) |
+  | multi-hop (a fault and its price) | the second hop, usually the price table, is never retrieved | decomposition, a larger k, hybrid search (M6) |
+  | policy dates | the deciding clause sits in a section the question does not resemble | hybrid search; check the label |
+  | tables | one vector for 20 rows dilutes each row | smaller row groups, BM25 for item names (M6) |
+  | language | BM25 is weak on Hindi; vectors carry cross-lingual retrieval | keep vectors in the mix; translation (M6) |
+
+  Keep the analysis as a log: date, index version, metric values, misses and their causes. The next lesson's
+  improvements are hypotheses against that log, and each is accepted only if the numbers move.
+diagrams:
+  - id: slice-grid
+    title: Recall@5 by question type and language
+    alt: >-
+      A grid of recall@5 by slice for the vector and BM25 retrievers on 70 Pravah questions. Factual (18 questions)
+      1.00 and 1.00; numeric (14) 0.93 and 0.79; comparison (10) 1.00 and 0.65; multi-hop (9) 0.78 and 0.61; error
+      code (8) 1.00 and 1.00; policy date (6) 0.75 and 0.58; follow-up (5) 0.20 and 0.40; English (57) 0.89 and
+      0.80; Hindi (7) 0.86 and 0.57; Hinglish (6) 0.83 and 0.83.
+    type: grid
+    rows: ["Factual (18)", "Numeric (14)", "Comparison (10)", "Multi-hop (9)", "Error code (8)", "Policy date (6)", "Follow-up (5)", "English (57)", "Hindi (7)", "Hinglish (6)"]
+    cols: [Vectors, BM25]
+    values: [[1.00, 1.00], [0.93, 0.79], [1.00, 0.65], [0.78, 0.61], [1.00, 1.00], [0.75, 0.58], [0.20, 0.40], [0.89, 0.80], [0.86, 0.57], [0.83, 0.83]]
+    caption: Questions per slice in brackets.
+example:
+  intro: |
+    Both tabs evaluate Pravah Mitra v0's index from lesson 5.5: current documents, structure-aware chunks with a
+    contextual header, {{model:local.embed}} for vectors, and `rank-bm25` with M4's tokeniser as the lexical
+    baseline. Retrieval runs with staff access so that every labelled question is answerable; permissions have their
+    own tests (5.4). Rankings are collapsed from chunks to unique sections, the unit the labels use.
+
+    The first tab prints hit rate, recall, precision, MRR and nDCG at k = 1, 3, 5 and 10 for both retrievers, a
+    paired bootstrap interval for the recall@5 difference, recall@5 per type and language, and recall against
+    context tokens for k from 1 to 10. The second lists every question that lost recall at k = 5, with the rank of
+    the missing section and what came first instead.
+  tabs:
+    - id: metrics
+      label: Metrics, slices and k
+      lang: python
+      file: retrieval_metrics.py
+      run: python
+      services: [ollama]
+      deterministic: false
+      model: local.embed
+      params: {endpoint: /api/embed, dimensions: 768, bootstrap: 2000}
+      timeout: 900
+      code: |
+        import collections
+        import glob
+        import json
+        import math
+        import re
+
+        import httpx
+        import numpy as np
+        import tiktoken
+        from rank_bm25 import BM25Okapi
+
+        OLLAMA, MODEL = "http://127.0.0.1:11434", "{{model:local.embed}}"
+        TODAY = "2026-12-25"
+
+
+        def embed(texts):
+            out = []
+            for i in range(0, len(texts), 16):
+                r = httpx.post(f"{OLLAMA}/api/embed", timeout=600, json={"model": MODEL, "input": texts[i:i + 16]})
+                r.raise_for_status()
+                out += r.json()["embeddings"]
+            return np.array(out, dtype=np.float32)
+
+
+        # Pravah Mitra v0's index (5.5): current documents, one chunk per section, long tables in groups of 20 rows.
+        # Staff access, so that every labelled question is answerable; permissions are tested separately (5.4).
+        docs = []
+        for path in sorted(glob.glob("data/docs/*.md") + glob.glob("data/docs/bulletins/*.md")):
+            front, body = open(path, encoding="utf-8").read().split("\n---\n", 1)
+            docs.append((dict(re.findall(r"^(\w+): (.+)$", front, re.M)), body))
+        valid_to = {m["supersedes"]: m["effective_date"] for m, _ in docs if m["supersedes"] != "null"}
+        chunks = []
+        for m, body in docs:
+            if not m["effective_date"] <= TODAY < valid_to.get(m["doc_id"], "9999"):
+                continue
+            for title, sid, text in re.findall(r"^## (.+?) \{#([\w-]+)\}\n(.*?)(?=^## |\Z)", body, re.M | re.S):
+                lines, text = text.strip().splitlines(), text.strip()
+                pieces = [text]
+                if text.count("\n|") > 30:
+                    start = next(i for i, ln in enumerate(lines) if ln.startswith("|"))
+                    head, rows = lines[start:start + 2], lines[start + 2:]
+                    pieces = ["\n".join(lines[:start] + head + rows[:20])] + ["\n".join(head + rows[i:i + 20]) for i in range(20, len(rows), 20)]
+                for piece in pieces:
+                    section = f"{m['doc_id'].replace('.hi', '')}#{sid}"     # a Hindi section counts as its source section
+                    chunks.append({"section": section, "text": f"{m['title'].strip(chr(34))} > {title}\n{piece}", "title": title})
+
+        questions = [q for q in map(json.loads, open("data/rag-questions.jsonl", encoding="utf-8")) if q["must_cite"]]
+        key = lambda c: f"{c['doc_id'].replace('.hi', '')}#{c['section_id']}"
+        MUST = [{key(c) for c in q["must_cite"]} for q in questions]
+        GRADE = [{**{key(c): 1 for c in q["relevant"]}, **{key(c): 2 for c in q["must_cite"]}} for q in questions]
+
+
+        def ranked_sections(scores):
+            """Chunks in score order, collapsed to unique sections: the unit we cite and label."""
+            out = []
+            for j in np.argsort(-scores):
+                if chunks[j]["section"] not in out:
+                    out.append(chunks[j]["section"])
+                if len(out) == 10:
+                    return out
+
+
+        def metrics(ranking, must, grade, k):
+            top = ranking[:k]
+            first = next((i for i, s in enumerate(ranking, 1) if s in must), None)
+            dcg = sum(grade.get(s, 0) / math.log2(i + 1) for i, s in enumerate(top, 1))
+            ideal = sum(g / math.log2(i + 1) for i, g in enumerate(sorted(grade.values(), reverse=True)[:k], 1))
+            return {"hit": float(bool(must & set(top))), "recall": len(must & set(top)) / len(must),
+                    "precision": sum(s in grade for s in top) / k, "mrr": 1 / first if first and first <= k else 0.0,
+                    "ndcg": dcg / ideal}
+
+
+        V = embed([f"title: {c['title']} | text: {c['text']}" for c in chunks])
+        Q = embed([f"task: search result | query: {q['question']}" for q in questions])
+        TOKEN = re.compile(r"[a-z]+-\d+|[\w\u0900-\u0963]+")            # keeps E-17 and Devanagari words whole (M4)
+        bm25 = BM25Okapi([TOKEN.findall(c["text"].lower()) for c in chunks])
+        runs = {"vectors": [ranked_sections(Q[i] @ V.T) for i in range(len(questions))],
+                "BM25": [ranked_sections(bm25.get_scores(TOKEN.findall(q["question"].lower()))) for q in questions]}
+
+        print(f"{len(questions)} answerable questions, {len(chunks)} chunks; metrics at section level")
+        print(f"{'retriever':<9}{'k':>3}{'hit':>7}{'recall':>8}{'precision':>10}{'MRR':>7}{'nDCG':>7}")
+        for name, rankings in runs.items():
+            for k in (1, 3, 5, 10):
+                m = [metrics(r, mu, g, k) for r, mu, g in zip(rankings, MUST, GRADE)]
+                print(f"{name:<9}{k:>3}" + "".join(f"{np.mean([x[f] for x in m]):>{w}.3f}"
+                      for f, w in (("hit", 7), ("recall", 8), ("precision", 10), ("mrr", 7), ("ndcg", 7))))
+
+        rng = np.random.default_rng(0)
+        r5 = {n: np.array([metrics(r, mu, g, 5)["recall"] for r, mu, g in zip(rk, MUST, GRADE)]) for n, rk in runs.items()}
+        diff = r5["vectors"] - r5["BM25"]
+        boot = [diff[rng.integers(0, len(diff), len(diff))].mean() for _ in range(2000)]
+        print(f"recall@5 vectors minus BM25: {diff.mean():+.3f}, 95% bootstrap interval {np.percentile(boot, 2.5):+.3f}"
+              f" to {np.percentile(boot, 97.5):+.3f} (paired, {len(diff)} questions)")
+
+        print("recall@5 by slice (vectors | BM25):")
+        for field in ("type", "language"):
+            groups = collections.defaultdict(list)
+            for i, q in enumerate(questions):
+                groups[q[field]].append(i)
+            print("   " + "; ".join(f"{g} ({len(ix)}) {r5['vectors'][ix].mean():.2f} | {r5['BM25'][ix].mean():.2f}"
+                                  for g, ix in sorted(groups.items(), key=lambda kv: -len(kv[1]))))
+
+        enc = tiktoken.get_encoding("o200k_base")                         # a stand-in tokeniser for budgeting
+        tokens = collections.Counter()
+        for c in chunks:
+            tokens[c["section"]] += len(enc.encode(c["text"]))
+        print("choosing k (vectors): recall@k and the o200k tokens of the top k sections")
+        for k in (1, 2, 3, 4, 5, 6, 8, 10):
+            rec = np.mean([metrics(r, mu, g, k)["recall"] for r, mu, g in zip(runs["vectors"], MUST, GRADE)])
+            ctx = np.mean([sum(tokens[s] for s in r[:k]) for r in runs["vectors"]])
+            print(f"   k={k:<3} recall {rec:.3f}  {ctx:>6,.0f} tokens")
+    - id: error-analysis
+      label: Error analysis
+      lang: python
+      file: error_analysis.py
+      run: python
+      services: [ollama]
+      deterministic: false
+      model: local.embed
+      params: {endpoint: /api/embed, dimensions: 768, k: 5}
+      timeout: 900
+      code: |
+        import collections
+        import glob
+        import json
+        import math
+        import re
+
+        import httpx
+        import numpy as np
+        import tiktoken
+        from rank_bm25 import BM25Okapi
+
+        OLLAMA, MODEL = "http://127.0.0.1:11434", "{{model:local.embed}}"
+        TODAY = "2026-12-25"
+
+
+        def embed(texts):
+            out = []
+            for i in range(0, len(texts), 16):
+                r = httpx.post(f"{OLLAMA}/api/embed", timeout=600, json={"model": MODEL, "input": texts[i:i + 16]})
+                r.raise_for_status()
+                out += r.json()["embeddings"]
+            return np.array(out, dtype=np.float32)
+
+
+        # Pravah Mitra v0's index (5.5): current documents, one chunk per section, long tables in groups of 20 rows.
+        # Staff access, so that every labelled question is answerable; permissions are tested separately (5.4).
+        docs = []
+        for path in sorted(glob.glob("data/docs/*.md") + glob.glob("data/docs/bulletins/*.md")):
+            front, body = open(path, encoding="utf-8").read().split("\n---\n", 1)
+            docs.append((dict(re.findall(r"^(\w+): (.+)$", front, re.M)), body))
+        valid_to = {m["supersedes"]: m["effective_date"] for m, _ in docs if m["supersedes"] != "null"}
+        chunks = []
+        for m, body in docs:
+            if not m["effective_date"] <= TODAY < valid_to.get(m["doc_id"], "9999"):
+                continue
+            for title, sid, text in re.findall(r"^## (.+?) \{#([\w-]+)\}\n(.*?)(?=^## |\Z)", body, re.M | re.S):
+                lines, text = text.strip().splitlines(), text.strip()
+                pieces = [text]
+                if text.count("\n|") > 30:
+                    start = next(i for i, ln in enumerate(lines) if ln.startswith("|"))
+                    head, rows = lines[start:start + 2], lines[start + 2:]
+                    pieces = ["\n".join(lines[:start] + head + rows[:20])] + ["\n".join(head + rows[i:i + 20]) for i in range(20, len(rows), 20)]
+                for piece in pieces:
+                    section = f"{m['doc_id'].replace('.hi', '')}#{sid}"     # a Hindi section counts as its source section
+                    chunks.append({"section": section, "text": f"{m['title'].strip(chr(34))} > {title}\n{piece}", "title": title})
+
+        questions = [q for q in map(json.loads, open("data/rag-questions.jsonl", encoding="utf-8")) if q["must_cite"]]
+        key = lambda c: f"{c['doc_id'].replace('.hi', '')}#{c['section_id']}"
+        MUST = [{key(c) for c in q["must_cite"]} for q in questions]
+        GRADE = [{**{key(c): 1 for c in q["relevant"]}, **{key(c): 2 for c in q["must_cite"]}} for q in questions]
+
+
+        def ranked_sections(scores):
+            """Chunks in score order, collapsed to unique sections: the unit we cite and label."""
+            out = []
+            for j in np.argsort(-scores):
+                if chunks[j]["section"] not in out:
+                    out.append(chunks[j]["section"])
+                if len(out) == 10:
+                    return out
+
+
+        def metrics(ranking, must, grade, k):
+            top = ranking[:k]
+            first = next((i for i, s in enumerate(ranking, 1) if s in must), None)
+            dcg = sum(grade.get(s, 0) / math.log2(i + 1) for i, s in enumerate(top, 1))
+            ideal = sum(g / math.log2(i + 1) for i, g in enumerate(sorted(grade.values(), reverse=True)[:k], 1))
+            return {"hit": float(bool(must & set(top))), "recall": len(must & set(top)) / len(must),
+                    "precision": sum(s in grade for s in top) / k, "mrr": 1 / first if first and first <= k else 0.0,
+                    "ndcg": dcg / ideal}
+
+
+        V = embed([f"title: {c['title']} | text: {c['text']}" for c in chunks])
+        Q = embed([f"task: search result | query: {q['question']}" for q in questions])
+        rankings = [ranked_sections(Q[i] @ V.T) for i in range(len(questions))]
+
+        # Every question that lost recall at k = 5: what was missing, where it ranked, and what came first instead.
+        misses = collections.Counter()
+        print(f"{'question':<9}{'type':<13}{'lang':<10}{'R@5':>5}  missing section (rank in top 10)  <- ranked first")
+        for q, ranking, must in zip(questions, rankings, MUST):
+            lost = sorted(must - set(ranking[:5]))
+            if not lost:
+                continue
+            misses[q["type"]] += 1
+            where = ", ".join(f"{s} ({ranking.index(s) + 1 if s in ranking else '>10'})" for s in lost)
+            print(f"{q['id']:<9}{q['type']:<13}{q['language']:<10}{1 - len(lost) / len(must):>5.2f}  {where}  <- {ranking[0]}")
+        print("questions with a miss, by type:", dict(misses))
+  after: |
+    **Metrics.** Vectors reach recall@5 of 0.879, above the lab's 0.85, and BM25 0.779. The paired bootstrap puts the
+    difference at +0.10 with a 95% interval of +0.03 to +0.18: vectors are better on this set, and the interval is
+    wide because 70 questions is a small sample. The other columns tell the same story from other angles. The first
+    must-cite section is ranked first for 80% of questions with vectors and 54% with BM25 (hit@1), and MRR@10 is
+    0.849 against 0.648. Precision falls from 0.886 at k = 1 to 0.179 at k = 10, as it must when most questions have
+    one or two relevant sections. nDCG dips from k = 1 to k = 3 and recovers, because the ideal ordering gains more
+    from the extra positions than the system does.
+
+    **Slices.** Vectors find the must-cite sections of every factual, comparison and error-code question. BM25 trails
+    on comparisons (0.65) and Hindi (0.57), where questions and sections share few words. The weak slices for vectors
+    are follow-ups (0.20), multi-hop questions (0.78) and policy dates (0.75), each a handful of questions, so read them
+    as directions, not rates. BM25's lead on follow-ups (0.40 against 0.20) is one question in five, noise rather
+    than a reason to switch.
+
+    **Choosing k.** Recall climbs steeply to k = 2 (0.821), passes the target at k = 4 (0.871, about 1,340 tokens) and
+    jumps again at k = 8 (0.957, about 2,420 tokens), when the second hop of the multi-hop questions arrives. k = 5
+    costs about 1,630 tokens for 0.879.
+
+    **Error analysis.** Ten questions lost recall at k = 5. Four are follow-ups whose meaning is in the previous turn:
+    RQ-023, "How do I report it?", retrieved the warranty claims section. Three are multi-hop, and in each the missing
+    hop (a price row, a roadside procedure) ranks 6th or beyond 10th. Two are policy-date questions whose deciding
+    clause sits in warranty v2's roadside or scope section, at ranks 8 and 7. The numeric miss, RQ-055 on the
+    temperature at which charging pauses, ranked E-01 (battery over-temperature) first, a plausible neighbour. Seven
+    of the eleven missing sections rank 6th to 8th, which is why k = 8 recovers them; the other four point to M6:
+    condensing follow-ups, hybrid search for table rows and decomposition for multi-hop questions.
+tryit:
+  - id: metric-functions
+    type: python
+    prompt: |
+      Write the three metric functions for one question: `recall_at_k(ranking, must, k)`,
+      `reciprocal_rank(ranking, must, k)` and `ndcg_at_k(ranking, grades, k)`, where `ranking` is a list of section
+      IDs, `must` the must-cite set and `grades` maps relevant sections to gains (2 for must-cite, 1 for other
+      relevant). Use the formulas in the table above.
+    file: retrieval_metrics_task.py
+    starter: |
+      import math
+
+
+      def recall_at_k(ranking, must, k):
+          """Share of the must-cite sections that appear in the top k."""
+          ...
+
+
+      def reciprocal_rank(ranking, must, k):
+          """1 / rank of the first must-cite section within the top k, or 0."""
+          ...
+
+
+      def ndcg_at_k(ranking, grades, k):
+          """DCG of the top k (gain / log2(rank + 1)) divided by the DCG of the ideal ordering of the grades."""
+          ...
+    solution: |
+      import math
+
+
+      def recall_at_k(ranking, must, k):
+          """Share of the must-cite sections that appear in the top k."""
+          return len(set(ranking[:k]) & set(must)) / len(must)
+
+
+      def reciprocal_rank(ranking, must, k):
+          """1 / rank of the first must-cite section within the top k, or 0."""
+          for rank, section in enumerate(ranking[:k], 1):
+              if section in must:
+                  return 1 / rank
+          return 0.0
+
+
+      def ndcg_at_k(ranking, grades, k):
+          """DCG of the top k (gain / log2(rank + 1)) divided by the DCG of the ideal ordering of the grades."""
+          dcg = sum(grades.get(s, 0) / math.log2(rank + 1) for rank, s in enumerate(ranking[:k], 1))
+          ideal = sum(g / math.log2(rank + 1) for rank, g in enumerate(sorted(grades.values(), reverse=True)[:k], 1))
+          return dcg / ideal if ideal else 0.0
+    tests: |
+      # RQ-009: "How does the battery warranty on the Swift Pro compare with the Swift's?"
+      ranking = ["warranty-v2#summary", "manual-swift-pro#battery-care", "warranty-v2#coverage-periods",
+                 "warranty-v2#changes-from-v1", "manual-swift#battery-care"]
+      must = {"warranty-v2#coverage-periods"}
+      grades = {"warranty-v2#coverage-periods": 2, "warranty-v2#summary": 1, "warranty-v2#changes-from-v1": 1}
+      assert recall_at_k(ranking, must, 1) == 0 and recall_at_k(ranking, must, 3) == 1
+      assert abs(reciprocal_rank(ranking, must, 5) - 1 / 3) < 1e-9
+      assert reciprocal_rank(ranking, must, 2) == 0.0           # the first must-cite is below the cut-off
+      assert abs(ndcg_at_k(ranking, grades, 5) - 0.776) < 1e-3
+      assert ndcg_at_k(["warranty-v2#coverage-periods", "warranty-v2#summary", "warranty-v2#changes-from-v1"], grades, 3) == 1.0
+      assert recall_at_k(["a", "b"], {"b", "c"}, 2) == 0.5      # two must-cite sections, one found
+    reveal: |
+      For RQ-009 the must-cite section is third, so recall@1 is 0, recall@3 is 1 and the reciprocal rank is 1/3.
+      nDCG@5 is 0.776: the DCG is 1/log₂2 + 2/log₂4 + 1/log₂5 ≈ 2.431 (the summary at rank 1, the cover table at
+      rank 3, the changes section at rank 4), against an ideal 2 + 1/log₂3 + 1/log₂4 ≈ 3.131. Note the edge cases the
+      tests pin down: an empty ideal list, a cut-off below the first hit, and two must-cite sections of which one was
+      found.
+  - id: mrr
+    type: numeric
+    prompt: |
+      Four questions. The first must-cite section is ranked 1st for the first question, 2nd for the second, not in
+      the top 5 for the third, and 4th for the fourth. What is MRR@5?
+    answer: 0.4375
+    abs_tol: 0.001
+    reveal: |
+      (1 + 1/2 + 0 + 1/4) / 4 = 1.75 / 4 = **0.4375**. The question that missed contributes 0, so MRR punishes a miss
+      and a low rank in the same currency. Hit rate@5 for the same questions is 3/4 = 0.75.
+  - id: choose-k
+    type: choose
+    prompt: |
+      From the worked example's table: recall@4 = 0.871 at about 1,340 tokens, recall@5 = 0.879 at about 1,630 and
+      recall@8 = 0.957 at about 2,420. The lab requires recall@5 of at least 0.85, and hosted generation is billed per
+      input token. Which choice is best defended?
+    options:
+      - text: Ship k = 5 to meet the gate as defined, and test k = 8 on answer quality before deciding whether the extra recall is worth about half as many tokens again
+        why: Correct. The gate is defined at k = 5; the jump at k = 8 is large enough to test, but only answer quality and cost can justify it.
+      - text: Use k = 10 because recall can only help
+        why: Recall at 10 equals recall at 8 here, for more tokens and more distractors.
+      - text: Use k = 2 because precision is highest at small k
+        why: Precision is a cost signal; recall@2 is 0.821, below the gate.
+      - text: Use k = 4 and report it as meeting the k = 5 gate
+        why: Recall@4 does exceed 0.85, but the gate is defined at 5; change the definition openly if you want k = 4, never quietly.
+    answer: 0
+    reveal: |
+      k is a cost and quality decision. Record the curve, pick the cheapest k that meets the target, and confirm with
+      answer metrics (M6), because the model must also use what it is given.
+mistakes:
+  - mistake: Labelling chunks instead of sections or documents.
+    fix: Label the unit you cite and map chunks back to it, so that a chunking change does not invalidate the labels.
+  - mistake: Reporting one overall recall number.
+    fix: Report slices by type, language and trap, with their sizes; the overall number hides follow-ups and multi-hop questions.
+  - mistake: Declaring a winner on a two-point difference over 70 questions.
+    fix: Compare on the same questions and put a bootstrap interval on the difference; treat small slices as directional.
+  - mistake: Reading falling precision@k as worse retrieval.
+    fix: Most questions have one or two relevant sections, so precision falls with k by construction; read it as the noise and tokens you pay for.
+  - mistake: Tuning chunking, k and prompts on the same questions you report.
+    fix: Keep a held-out part of the set, and grow the set from real traffic as the product grows.
+  - mistake: Choosing k from recall alone.
+    fix: Plot recall against context tokens and confirm the choice with answer quality.
+production: |
+  Make the labelled set a regression suite. Every change to the embedding model, chunker, filters, k or index
+  settings re-runs it and records the metrics with the index version; a drop beyond the noise you measured blocks
+  the change. Pravah's CI gate in M10 grows out of exactly this script.
+
+  **Cost.** Scoring retrieval needs no generation, so it is cheap: the whole 70-question run takes under a minute
+  on the course laptop, against several minutes for the generating pipeline. Run it on every change, and run the
+  expensive answer metrics (M6) less often.
+
+  **Monitoring.** Offline metrics drift away from what users ask. Sample production questions every week, label a
+  few dozen (an adviser can do it with the documents open), and track recall on them next to the fixed set. Watch
+  proxy signals continuously: the share of answers that decline, citations that fail the check, and retrieval
+  scores per slice. A new bulletin that nobody can retrieve shows up as declined questions about it.
+
+  **Ownership.** The labelled set is a product asset with an owner, a changelog and a data card: who wrote the
+  questions, how they were labelled, what they do not cover. Pravah's card admits its main bias, that one author
+  wrote both the documents and the questions, so real users will paraphrase more; treat the numbers as an upper
+  bound until real traffic is labelled.
+deeper: |
+  - **Graded relevance and gains.** This lesson uses linear gains (2 and 1). Many benchmarks use exponential gains,
+    2^grade − 1, which reward the top grade more. Pick one, document it and keep it.
+  - **Recall against exact search.** M4 measured an index's recall against brute force; this lesson measures recall
+    against human labels. Both matter: the first isolates the index, the second the whole retrieval design.
+  - **Unanswerable questions in retrieval metrics.** Recall is undefined when nothing is relevant, so those
+    questions are excluded here and tested at generation (5.5), where the right behaviour is to decline.
+  - **Labelling cost and pooling.** Labelling every section for every question is expensive. Benchmarks label the
+    pooled top results of several systems; for a corpus of Pravah's size, full labels by a person with the
+    documents open are affordable and better.
+  - **Synthetic questions.** A model can generate questions from sections, which bootstraps a set fast, but they
+    share the documents' wording and inflate recall. Use them to find gaps, not to report quality (M6).
+interview:
+  answer: |
+    For retrieval I keep a labelled set: realistic questions with the sections that must be cited and those that are
+    merely relevant. I report recall@k at the k we ship, because it says whether the answer reached the prompt; MRR
+    and nDCG for whether it is near the top; and precision@k as the noise and tokens we pay for. On Pravah's 70
+    answerable questions vectors reached recall@5 of 0.88 against 0.78 for BM25, with a bootstrap interval that
+    excludes zero. Then I slice by type and language: follow-ups and multi-hop questions held most of the misses,
+    which pointed to query condensing and hybrid search. Generation needs separate metrics, faithfulness first.
+  followups:
+    - q: Which metrics evaluate generation rather than retrieval?
+      a: Faithfulness (claims supported by the context), answer relevance, correctness against a reference, citation validity and the decline rate on unanswerable questions. M6 builds them; retrieval metrics cannot see a wrong conclusion drawn from the right chunk.
+    - q: How do you choose k?
+      a: Plot recall@k against context tokens on the labelled set, take the smallest k that meets the target inside the budget, confirm with answer quality, and consider a larger first-stage k with a reranker.
+recall:
+  line: Label sections, report recall@k with slices and intervals, read MRR and nDCG for ranking, and choose k on recall against tokens.
+  cards:
+    - front: Define recall@k and precision@k for one question.
+      back: recall@k = must-cite sections in the top k ÷ must-cite sections; precision@k = relevant sections in the top k ÷ k.
+    - front: What does MRR measure?
+      back: The mean, over questions, of 1 ÷ the rank of the first required result (0 if none within the cut-off); it rewards getting a good result to the top.
+    - front: Why compare two retrievers with a paired bootstrap?
+      back: The same questions are scored by both, so resampling questions and recomputing the difference gives an interval that reflects the small sample; if it excludes zero, the difference is likely real.
+    - front: Why label sections rather than chunks?
+      back: Section IDs survive chunking changes; chunks map back to sections for scoring, so the labels stay valid.
+quick:
+  - id: m05-l6-k1
+    type: single
+    q: A reranker reorders the top 20 results without changing which 20 are returned. Which metric can it not change?
+    options:
+      - text: recall@20
+        why: Correct. The set of 20 is the same, so recall at 20 is unchanged; recall@5, MRR and nDCG can move.
+      - text: MRR
+        why: Moving the first relevant result higher raises MRR.
+      - text: nDCG@5
+        why: nDCG depends on the order within the top 5.
+    answer: 0
+  - id: m05-l6-k2
+    type: multi
+    q: Which statements about Pravah's retrieval evaluation are sound? (Choose all that apply.)
+    options:
+      - text: Unanswerable questions are excluded from recall and tested at generation.
+        why: Correct. Recall has no denominator when nothing is relevant.
+      - text: A slice of five follow-up questions gives a directional signal, not a precise number.
+        why: Correct. Each question is 20 points of that slice.
+      - text: Precision@10 is lower than precision@1, so k = 1 is the best setting.
+        why: Precision falls with k by construction; recall@1 is far below the target.
+      - text: Labels are attached to section IDs, so a chunking change does not require relabelling.
+        why: Correct. Chunks map back to their sections.
+    answer: [0, 1, 3]
+  - id: m05-l6-k3
+    type: short
+    q: Which ranking metric divides the discounted cumulative gain by its ideal value?
+    accept: [ndcg, ndcg@k, normalised discounted cumulative gain, normalized discounted cumulative gain, "normalised dcg"]
+    why: nDCG normalises DCG by the DCG of the ideal ordering, so 1.0 means the best possible order.
+refs:
+  - title: scikit-learn documentation, ndcg_score (definition and references, including Järvelin and Kekäläinen 2002)
+    url: https://scikit-learn.org/stable/modules/generated/sklearn.metrics.ndcg_score.html
+  - title: "Thakur et al., BEIR: A Heterogenous Benchmark for Zero-shot Evaluation of Information Retrieval Models"
+    url: https://arxiv.org/abs/2104.08663

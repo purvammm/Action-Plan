@@ -1,0 +1,547 @@
+id: m05-l1
+num: "5.1"
+title: When RAG and when not
+minutes: 60
+label: Core
+prereqs: [m01-l5, m02-l5, m04-l2]
+summary: What retrieval buys (grounding, freshness, permissions, citations), how it compares with long context, fine-tuning and tools, and a failure map measured on Pravah's 80 labelled questions.
+simple: |
+  A model only knows what it learned in training and what you put in the prompt. Retrieval-augmented generation
+  (RAG) looks up the few passages that answer a question and puts them in the prompt, so the model answers from
+  your documents instead of from memory. It is one of four ways to give a model knowledge, and each fails in its
+  own way, so you choose by the question's needs and then measure where it breaks.
+analogy:
+  text: |
+    A Pravah call-centre agent has a binder of manuals, policies and bulletins. Answering from memory is fast but
+    goes stale and sometimes confidently wrong. Reading the whole binder before every call is thorough but slow,
+    and the agent might mix up the Swift and Swift Pro pages. Sending the agent on a training course changes how
+    they talk, but the course is out of date when the next bulletin lands. The sensible habit is to open the binder
+    at the right tab, read that page, and say which page the answer came from. For a booking, though, the agent
+    checks the booking system, not the binder.
+  limit: |
+    A human notices when the page they were handed is the wrong one; a model answers from whatever text it gets,
+    so retrieval mistakes turn straight into confident wrong answers.
+how: |
+  ### What retrieval buys you
+
+  **Retrieval-augmented generation** (RAG) works in two halves. Offline, you parse documents, cut them into
+  chunks, label each chunk with metadata and index it. At question time, you retrieve the chunks most likely to
+  answer, put them in the prompt with their IDs, and ask the model to answer only from them and cite them. M4 built
+  the retrieval layer; this module builds the rest. Retrieval earns its place through four properties:
+
+  - **Grounding.** The answer comes from text you control. In the worked example, the same small model without
+    documents invents tyre pressures and claims the Swift Pro has no battery warranty.
+  - **Freshness.** You update the index, not the model. When a bulletin such as SB-2026-006 makes a software update
+    Required, you re-index one document the same day.
+  - **Permissions.** The retriever decides what the model may see. A customer never receives text from the
+    staff-only bulletin SB-2026-002 if the search never returns it for a customer (lesson 5.4).
+  - **Citations.** Every answer points at `doc_id#section_id`, which a checker can verify automatically and a
+    service adviser can open (lesson 5.5).
+
+  ### Four ways to give a model knowledge
+
+  | Option | What changes | Strong when | Weak when |
+  |---|---|---|---|
+  | **Long context** | the prompt carries every document | the corpus is small, stable and safe to show to every user; one long document to analyse | cost and prefill grow with the corpus; everyone sees everything; distractors; the window has a ceiling |
+  | **RAG** | the prompt carries the few chunks a question needs | the corpus is large, changes, has permissions, needs citations | a retrieval miss becomes a wrong answer; more moving parts to run |
+  | **Fine-tuning** | the weights | style, output format, domain vocabulary, a narrow task such as intent routing (M12) | facts that change, citations, permissions |
+  | **Tools** | the model calls an API at answer time | live records: a booking, free slots, one scooter's warranty status (M7) | documents, policies and manuals |
+
+  **Long context** deserves a fair hearing, because Pravah's whole corpus of 17 documents is about 40,000 tokens,
+  far inside {{ctx:openai.balanced}} or the local model's {{ctx:local.small}}. Anthropic's guidance is that
+  {{fact:m05.anthropic.long_context}}. Prompt caching changes the arithmetic: OpenAI applies
+  {{fact:openai.cache}}, so on the balanced tier a cached 40,000-token prefix is billed like about 2,000 fresh tokens. What
+  caching does not change is the rest of the table. Every customer would receive the staff-only bulletin and the
+  superseded warranty in their prompt; the first uncached request still prefills 40,000 tokens; and two manuals
+  that share section names but not numbers sit side by side in the same prompt. The worked example measures all of
+  this on two questions.
+
+  **Fine-tuning** is the wrong tool for facts. A study comparing the two found that
+  {{fact:m05.ft_vs_rag}}. Prices and bulletins change monthly; a tuned model cannot cite the section it learned
+  from and cannot forget a document a customer is not allowed to see. Fine-tune for behaviour (M12), retrieve for
+  knowledge.
+
+  **Tools** answer questions whose truth lives in a system of record. "Is PRV-PNQ-2027-004512 confirmed?" is a
+  database lookup through the booking API, not a similarity search over documents. Pravah Mitra ends up using all
+  of them: retrieval for documents, tools for bookings, caching for the stable system prompt and a small tuned
+  router in M12.
+
+  {{diagram:knowledge-options}}
+
+  ### The failure map
+
+  RAG fails in a small number of recognisable ways. Each starts at a particular stage, shows a particular symptom
+  and has a test you can automate:
+
+  | Failure | Where it starts | How you detect it | Fixed in |
+  |---|---|---|---|
+  | **Retrieval miss**: the answering section is not in the top k | chunking, embeddings, the query | must-cite section absent from the top k (recall@k) | 5.3, 5.6, M6 |
+  | **Wrong chunk**: the right topic from the wrong model, version or table row | metadata, chunking | the other model's manual or an orphaned table row in the context | 5.3, 5.4 |
+  | **Stale source**: a superseded document answers | ingestion and versions | a `superseded_by` document retrieved or cited | 5.2, 5.4, 5.5 |
+  | **Permission leak**: text the user may not see reaches the prompt | access control | a staff-only chunk returned for the customer role | 5.4 |
+  | **Ignored context**: the model answers from memory or beyond its sources | generation | a claim with no supporting quote in a cited chunk | 5.5, M6 |
+  | **Answering the unanswerable** | prompt and thresholds | unanswerable questions not declined | 5.5 |
+
+  {{diagram:failure-map}}
+
+  The first four are retrieval problems, visible before the model writes a word. The worked example's second tab
+  runs naive retrieval (every section, no filters) over the 80 labelled questions and counts them: superseded
+  warranty sections in the top five for 18 questions, the other model's manual for 17, outright misses for 10,
+  the staff-only bulletin once. It also shows why "not in the documents" cannot come from the retriever alone: the
+  best match for an unanswerable question scores almost as high as for an answerable one.
+
+  ### Retrieval before generation
+
+  When an answer is wrong, debug in pipeline order. First, reproduce it and log the retrieved chunk IDs. Second,
+  check whether the section that answers the question is among them; if it is not, no prompt can fix the answer,
+  and the work is in chunking, metadata, query handling or k. Third, if it is there, check what the prompt
+  assembled (order, truncation, conflicting versions). Only then look at the generation: did the model use the
+  context, cite it and quote it faithfully? Most wrong answers in a young RAG system start in retrieval, and they
+  are cheaper to find there because retrieval can be scored without a model.
+
+  > [!INTERVIEW]
+  > "RAG or fine-tuning?" is rarely either-or. A strong answer sorts the knowledge first: live records go through
+  > tools, small stable public text can sit in a cached prompt, changing or permissioned documents go through
+  > retrieval, and behaviour goes into prompts or tuning. Then it names the measurement that decides.
+diagrams:
+  - id: knowledge-options
+    title: Choosing how the model gets its knowledge
+    alt: >-
+      A decision flow from a customer question. If the answer is a live record such as a booking or a free slot,
+      call a tool or API. Otherwise, if the documents are small, stable and safe to show to every user, put them in
+      a cached long prompt. Otherwise, if the gap is behaviour or format rather than knowledge, change the prompt
+      and later fine-tune. Otherwise use retrieval with citations.
+    type: flow
+    direction: tb
+    nodes:
+      - {id: q, label: Customer question, icon: user}
+      - {id: d1, label: "Is the answer a live record?", icon: none}
+      - {id: tool, label: Tool or API call, icon: tool, sub: M7}
+      - {id: d2, label: "Small, stable, safe for every user?", icon: none}
+      - {id: lc, label: Long context with caching, icon: cache}
+      - {id: d3, label: "Behaviour or format, not facts?", icon: none}
+      - {id: ft, label: "Prompt, then fine-tune", icon: model, sub: "M3, M12"}
+      - {id: rag, label: Retrieval with citations, icon: db, sub: M4 to M6, tone: accent}
+    edges:
+      - {from: q, to: d1}
+      - {from: d1, to: tool, label: "yes"}
+      - {from: d1, to: d2, label: "no"}
+      - {from: d2, to: lc, label: "yes"}
+      - {from: d2, to: d3, label: "no"}
+      - {from: d3, to: ft, label: "yes"}
+      - {from: d3, to: rag, label: "no"}
+  - id: failure-map
+    title: Where a RAG answer goes wrong
+    alt: >-
+      The pipeline runs from documents through parsing, chunking and labelling, the index, retrieval of the top k
+      chunks, prompt assembly and generation to an answer with citations. Failure paths branch off: stale or
+      duplicate sources at ingestion; retrieval misses, wrong chunks and permission leaks at retrieval; ignored
+      context and answering the unanswerable at generation.
+    type: flow
+    direction: lr
+    nodes:
+      - {id: docs, label: Documents, icon: doc}
+      - {id: ingest, label: "Parse, chunk, label", icon: code}
+      - {id: idx, label: Index, icon: db}
+      - {id: ret, label: Retrieve top k, icon: db}
+      - {id: asm, label: Assemble prompt, icon: code}
+      - {id: gen, label: Generate, icon: model}
+      - {id: ans, label: Answer with citations, icon: check}
+      - {id: f1, label: Stale or duplicate source, icon: none, tone: warn}
+      - {id: f2, label: "Miss, wrong chunk, permission leak", icon: none, tone: warn}
+      - {id: f3, label: "Ignored context, unanswerable answered", icon: none, tone: warn}
+    edges:
+      - {from: docs, to: ingest}
+      - {from: ingest, to: idx}
+      - {from: idx, to: ret}
+      - {from: ret, to: asm}
+      - {from: asm, to: gen}
+      - {from: gen, to: ans}
+      - {from: ingest, to: f1, style: dotted, tone: warn}
+      - {from: ret, to: f2, style: dotted, tone: warn}
+      - {from: gen, to: f3, style: dotted, tone: warn}
+example:
+  intro: |
+    Two measurements on the real corpus. The first tab asks the same small model ({{model:local.tiny}}, chosen so
+    that a 40,000-token prompt finishes on a CPU) two questions three ways: with the whole corpus in the prompt,
+    with the top three sections from {{model:local.embed}} (current, public documents, Swift Pro manual only), and
+    with no documents at all. It prints the prompt size, the measured prefill time and the answer, then prices the
+    same prompts at the {{modelname:openai.balanced}} input rates in the dated matrix, with and without a warm
+    prompt cache. The whole-corpus prefill takes several minutes on the course laptop; that is part of the result.
+
+    The second tab is the failure map in numbers: naive retrieval over all 180 sections with no filters, scored
+    against the labels of the 80 questions in `rag-questions.jsonl`. It needs only the embedding model and runs in
+    under a minute.
+  tabs:
+    - id: long-context
+      label: Long context, RAG or closed book
+      lang: python
+      file: long_context.py
+      run: python
+      services: [ollama]
+      deterministic: false
+      model: local.tiny
+      params: {temperature: 0, seed: 7, num_predict: 70, num_ctx: 49152, think: false, embeddings: local.embed}
+      timeout: 1800
+      code: |
+        import glob
+        import re
+
+        import httpx
+        import numpy as np
+        import tiktoken
+
+        OLLAMA, CHAT, EMBED = "http://127.0.0.1:11434", "{{model:local.tiny}}", "{{model:local.embed}}"
+        PRICE_IN = {{price:openai.balanced:input}}              # USD per 1M input tokens, from the dated matrix
+        PRICE_CACHED = {{price:openai.balanced:cached_input}}   # USD per 1M cached input tokens
+        USD_INR = {{fact:fx.usd_inr}}
+        SYSTEM = ("You are Pravah Mitra, the support assistant of Pravah Electric. Answer in one or two sentences, "
+                  "using only the documents provided. If they do not contain the answer, reply: Not in the documents.")
+        QUESTIONS = {"tyres": "What tyre pressures should I use on my Swift Pro with a pillion?",
+                     "battery": "What is the battery warranty on a Swift Pro?"}
+
+        paths = sorted(glob.glob("data/docs/*.md") + glob.glob("data/docs/bulletins/*.md"))
+        corpus = "\n\n".join(open(p, encoding="utf-8").read() for p in paths)
+
+        # Sections for the retrieval variant: current, public documents only (lesson 5.4 does this properly).
+        sections = []
+        for p in paths:
+            text = open(p, encoding="utf-8").read()
+            meta = dict(re.findall(r"^(doc_id|access|superseded_by): (\S+)", text, re.M))
+            if meta["access"] == "public" and meta["superseded_by"] == "null":
+                for m in re.finditer(r"^## (.+?) \{#([\w-]+)\}\n(.*?)(?=^## |\Z)", text, re.M | re.S):
+                    sections.append((f"{meta['doc_id']}#{m.group(2)}", m.group(1), m.group(3).strip()))
+
+
+        def embed(texts):
+            out = []
+            for i in range(0, len(texts), 16):
+                r = httpx.post(f"{OLLAMA}/api/embed", timeout=600, json={"model": EMBED, "input": texts[i:i + 16]})
+                r.raise_for_status()
+                out += r.json()["embeddings"]
+            return np.array(out, dtype=np.float32)
+
+
+        vectors = embed([f"title: {title} | text: {body}" for _, title, body in sections])
+
+
+        def retrieve(question, k=3):
+            q = embed([f"task: search result | query: {question}"])[0]
+            # Both questions name the Swift Pro, so the Swift's manual is left out (5.4 reads this from the question).
+            ranked = [i for i in np.argsort(-(vectors @ q)) if not sections[i][0].startswith("manual-swift#")]
+            return "\n\n".join(f"[{sections[i][0]}] {sections[i][1]}\n{sections[i][2]}" for i in ranked[:k])
+
+
+        def ask(context, question):
+            user = (f"<documents>\n{context}\n</documents>\n\n" if context else "") + f"Question: {question}"
+            r = httpx.post(f"{OLLAMA}/api/chat", timeout=1800, json={
+                "model": CHAT, "stream": False, "think": False,
+                "messages": [{"role": "system", "content": SYSTEM}, {"role": "user", "content": user}],
+                "options": {"temperature": 0, "seed": 7, "num_predict": 70, "num_ctx": 49152}})
+            r.raise_for_status()
+            body = r.json()
+            return user, body["prompt_eval_count"], body["prompt_eval_duration"] / 1e9, body["message"]["content"]
+
+
+        print(f"{len(paths)} documents, {len(corpus):,} characters; the same model ({CHAT}) answers every row")
+        print(f"{'design':<16}{'question':<9}{'tokens in':>10}{'prefill':>9}  answer")
+        prompts = {}
+        for design in ("whole corpus", "retrieved top 3", "closed book"):   # whole corpus first: its prefix is reused
+            for key, question in QUESTIONS.items():
+                if design == "whole corpus":
+                    context = corpus
+                elif design == "retrieved top 3":
+                    context = retrieve(question)
+                else:
+                    context = ""
+                user, n, prefill, answer = ask(context, question)
+                prompts[design, key] = user
+                print(f"{design:<16}{key:<9}{n:>10,}{prefill:>8.1f}s  {' '.join(answer.split())[:150]}")
+
+        # The same prompts on a hosted model. o200k_base stands in for its tokeniser. Input tokens only: the answers,
+        # and so the output tokens, are about the same size in every design.
+        enc = tiktoken.get_encoding("o200k_base")
+        tok = lambda s: len(enc.encode(s))
+        prefix = tok(SYSTEM) + tok(f"<documents>\n{corpus}\n</documents>\n\n")     # identical in every request
+        per_question = {
+            "whole corpus, no cache": [(tok(SYSTEM) + tok(prompts["whole corpus", k])) * PRICE_IN for k in QUESTIONS],
+            "whole corpus, warm cache": [prefix * PRICE_CACHED + (tok(SYSTEM) + tok(prompts["whole corpus", k]) - prefix)
+                                         * PRICE_IN for k in QUESTIONS],
+            "retrieved top 3": [(tok(SYSTEM) + tok(prompts["retrieved top 3", k])) * PRICE_IN for k in QUESTIONS],
+        }
+        print(f"input cost per 1,000 questions at the {{modelname:openai.balanced}} prices in the matrix (o200k_base"
+              f" counts; whole-corpus prompt {tok(SYSTEM) + tok(prompts['whole corpus', 'tyres']):,} tokens):")
+        for name, costs in per_question.items():
+            usd = sum(costs) / len(costs) / 1e6 * 1000           # tokens x USD per 1M tokens, for 1,000 questions
+            print(f"   {name:<26} USD {usd:>6.2f}   ₹{usd * USD_INR:>7,.0f}")
+    - id: failure-map
+      label: The failure map on 80 questions
+      lang: python
+      file: failure_map.py
+      run: python
+      services: [ollama]
+      deterministic: false
+      model: local.embed
+      params: {endpoint: /api/embed, dimensions: 768, k: 5}
+      timeout: 600
+      code: |
+        import collections
+        import glob
+        import json
+        import re
+
+        import httpx
+        import numpy as np
+
+        OLLAMA, MODEL = "http://127.0.0.1:11434", "{{model:local.embed}}"
+
+        # Naive retrieval: every section of every document, no filters, top 5 by cosine.
+        sections = []
+        for path in sorted(glob.glob("data/docs/*.md") + glob.glob("data/docs/bulletins/*.md")):
+            text = open(path, encoding="utf-8").read()
+            doc_id = re.search(r"^doc_id: (\S+)", text, re.M).group(1)
+            for m in re.finditer(r"^## (.+?) \{#([\w-]+)\}\n(.*?)(?=^## |\Z)", text, re.M | re.S):
+                sections.append((f"{doc_id}#{m.group(2)}", m.group(1), m.group(3).strip()))
+        ids = [s[0] for s in sections]
+
+
+        def embed(texts):
+            out = []
+            for i in range(0, len(texts), 16):
+                r = httpx.post(f"{OLLAMA}/api/embed", timeout=600, json={"model": MODEL, "input": texts[i:i + 16]})
+                r.raise_for_status()
+                out += r.json()["embeddings"]
+            return np.array(out, dtype=np.float32)
+
+
+        questions = [json.loads(line) for line in open("data/rag-questions.jsonl", encoding="utf-8")]
+        D = embed([f"title: {title} | text: {body}" for _, title, body in sections])
+        Q = embed([f"task: search result | query: {q['question']}" for q in questions])
+        scores = Q @ D.T
+
+        found = collections.defaultdict(list)          # failure mode -> [(question id, evidence)]
+        top1 = {"answerable": [], "unanswerable": []}
+        for q, row in zip(questions, scores):
+            order = np.argsort(-row)[:5]
+            top = [ids[j] for j in order]
+            must = {f"{c['doc_id']}#{c['section_id']}" for c in q["must_cite"]}
+            top1["answerable" if must else "unanswerable"].append(row[order[0]])
+            if not must:
+                found["unanswerable, 5 sections returned anyway"].append((q["id"], f"top cosine {row[order[0]]:.3f}, {top[0]}"))
+                continue
+            hit = must & {t.replace(".hi#", "#") for t in top}           # a Hindi section counts as its source
+            if not hit:
+                found["retrieval miss: no must-cite section"].append((q["id"], f"{q['type']}, got {top[0]}"))
+            elif hit != must:
+                found["partial: a must-cite section missing"].append((q["id"], f"missing {sorted(must - hit)[0]}"))
+            for rank, t in enumerate(top, 1):
+                if t.startswith("warranty-v1#"):
+                    found["stale: superseded warranty-v1 in top 5"].append((q["id"], f"{t} at rank {rank}"))
+                    break
+            if "staff-only" not in q["slices"]:
+                for rank, t in enumerate(top, 1):
+                    if t.startswith("SB-2026-002#"):
+                        found["permission: staff-only SB-2026-002"].append((q["id"], f"{t} at rank {rank}"))
+                        break
+            named = {"swift", "swift-pro"} & set(q["slices"])
+            if len(named) == 1 and q["type"] != "comparison":
+                other = "manual-swift-pro#" if named == {"swift"} else "manual-swift#"
+                for rank, t in enumerate(top, 1):
+                    if t.startswith(other):
+                        found["wrong model: other model's manual"].append((q["id"], f"{t} at rank {rank}"))
+                        break
+
+        answerable = sum(1 for q in questions if q["must_cite"])
+        print(f"{len(sections)} sections, {len(questions)} questions ({answerable} answerable); top 5 by cosine, no filters")
+        print(f"{'failure mode (in the top 5)':<42}{'count':>5}  first example")
+        for mode in ("retrieval miss: no must-cite section", "partial: a must-cite section missing",
+                     "stale: superseded warranty-v1 in top 5", "wrong model: other model's manual",
+                     "permission: staff-only SB-2026-002", "unanswerable, 5 sections returned anyway"):
+            qid, evidence = found[mode][0] if found[mode] else ("-", "")
+            print(f"{mode:<42}{len(found[mode]):>5}  {qid} {evidence}")
+        misses = collections.Counter(e.split(",")[0] for _, e in found["retrieval miss: no must-cite section"])
+        print("misses by question type:", dict(misses))
+        print(f"median top-1 cosine: answerable {np.median(top1['answerable']):.3f},"
+              f" unanswerable {np.median(top1['unanswerable']):.3f}")
+  after: |
+    **Long context.** The whole corpus is 42,791 tokens for the local tokeniser (38,560 with `o200k_base`).
+    Prefilling it took about 469 seconds on the course laptop's CPU; the second question reused most of the cached
+    prefix and took 40 seconds; the retrieved prompts, about 1,000 tokens each, took under 3 seconds. The quality
+    result matters more than the timing. With every document in the prompt, the model answered the battery question
+    correctly, but its tyre answer began with the Swift Pro's 28 and 36 psi and then drifted to a 30 psi figure that
+    appears only in the Swift's table. With three retrieved sections from current documents and the Swift Pro
+    manual, both answers were right. With no documents it invented pressures of 20 and 30 psi and claimed the Swift
+    Pro has no battery warranty, which is exactly what grounding prevents.
+
+    **Cost.** At the balanced OpenAI tier's prices, the input for 1,000 whole-corpus questions costs about USD 77
+    without caching and USD 3.88 with a warm cache, against USD 1.67 for retrieval. Caching closes most of the gap
+    on price (cache writes add a premium the table leaves out). It does nothing for permissions, distractors or the
+    first prefill.
+
+    **Failure map.** Naive retrieval over all 180 sections put a superseded `warranty-v1` section in the top five
+    for 18 of the 70 answerable questions and the other model's manual for 17 single-model questions, and it
+    returned the staff-only bulletin to a customer once (RQ-054, Arjun asking about the Swift tyre campaign). Ten
+    questions missed every must-cite section; four of them are follow-ups such as RQ-022 ("What about when my wife
+    rides pillion?") that cannot be retrieved without the previous turn, which M6 condenses into a standalone
+    question. All 10 unanswerable questions still received five sections, and their median top-1 cosine (0.550)
+    is almost the answerable median (0.568), so no similarity threshold separates them. Every count is a target for
+    a later lesson: filters (5.4) remove the stale, wrong-model and staff-only rows, chunking (5.3) and metrics
+    (5.6) work on the misses, and the grounded prompt (5.5) handles the unanswerable.
+tryit:
+  - id: which-option
+    type: choose
+    prompt: |
+      Farhan Ali types into Pravah Mitra: "Is my Kondapur booking for Saturday morning confirmed, and will the
+      E-22 repair be covered?" Which design answers the **first half** of his question correctly?
+    options:
+      - text: Call the booking API with his authenticated customer ID and read the booking's status
+        why: Correct. A booking's status is a live record in a system of record. Only a tool call returns today's truth, and the API can enforce that Farhan sees only his own bookings.
+      - text: Retrieve the most similar chunks from an index of past booking confirmations
+        why: An index of old confirmations is stale by design and mixes customers; similarity search cannot tell you what the booking system says now.
+      - text: Fine-tune the model on last month's bookings
+        why: The weights would hold last month's bookings and every customer's details, with no way to update or restrict them.
+      - text: Put the whole bookings table in a long prompt
+        why: It leaks every customer's bookings into every prompt and is out of date the moment it is built.
+    answer: 0
+    reveal: |
+      Split the question. The booking status is a **tool** call (M7) scoped to Farhan's customer ID; the warranty
+      half is **retrieval** over `warranty-v2` (water damage, exclusions) with a citation. One assistant, two
+      knowledge paths.
+  - id: cache-arithmetic
+    type: numeric
+    prompt: |
+      A design puts a 40,000-token corpus in every prompt as a cached prefix, plus 60 fresh tokens per question.
+      Cached input costs {{usd:0.10}} per million tokens and fresh input {{usd:2.00}} per million. Pravah expects
+      50,000 questions a day and every request hits a warm cache. What is the **daily input cost** in USD?
+    answer: 206
+    tolerance: 0.02
+    unit: USD per day
+    reveal: |
+      Cached: 50,000 × 40,000 = 2,000,000,000 tokens × 0.10 / 1,000,000 = **USD 200**. Fresh: 50,000 × 60 =
+      3,000,000 tokens × 2.00 / 1,000,000 = **USD 6**. Total **USD 206** a day. A RAG prompt of 1,500 fresh tokens
+      would cost 50,000 × 1,500 × 2.00 / 1,000,000 = USD 150. With caching the two are close on price, so the
+      decision rests on latency, permissions, freshness and answer quality, and on whether the cache really stays
+      warm: every document change, and every gap longer than the cache lifetime, writes it again.
+  - id: debug-order
+    type: order
+    prompt: |
+      A customer reports that Pravah Mitra told her the Swift Pro battery is covered for 3 years. Put the
+      debugging steps in the order you would take them.
+    items:
+      - Reproduce the question and log the retrieved chunk IDs and scores
+      - Check whether `warranty-v2#coverage-periods` is in the top k, and whether `warranty-v1` is
+      - Inspect the assembled prompt for order, truncation and conflicting versions
+      - Check whether the answer is supported by the chunk it cites
+      - Fix the earliest failing stage, add the question to the labelled set and re-run the metrics
+    reveal: |
+      Retrieval before generation. Here the likely culprit is a **stale source**: `warranty-v1` (3 years for both
+      models) outranked or accompanied `warranty-v2` (5 years for the Swift Pro) and nothing filtered it out. The
+      fix belongs in metadata and filters (5.4), not in the prompt, and the question joins the regression set.
+mistakes:
+  - mistake: Choosing long context because the corpus fits in the window, without checking who is allowed to see each document.
+    fix: Long context is all-or-nothing per request. If any document is staff-only, tenant-specific or superseded, you need filtering before the prompt, which means retrieval or at least per-audience prompt builds.
+  - mistake: Fine-tuning a model on the manuals and price list so that it "knows" them.
+    fix: Retrieve facts that change and must be cited; fine-tune only for behaviour, format or a narrow task, and measure it against a prompted baseline (M12).
+  - mistake: Indexing live records such as bookings or slot availability in the vector store.
+    fix: Read live records through a tool or API at answer time, scoped to the authenticated user. Index documents, not database rows that change by the minute.
+  - mistake: Tuning the prompt first when an answer is wrong.
+    fix: Log the retrieved chunk IDs and check whether the answering section was there. If it was not, the fix is in retrieval; if it was, inspect assembly and then generation.
+  - mistake: Using a similarity threshold as the "not in the documents" detector.
+    fix: The worked example's medians show answerable and unanswerable questions scoring almost the same. Decline through the grounded prompt and check it on labelled unanswerable questions (5.5).
+production: |
+  Choose per kind of question, not per product. Pravah Mitra routes booking and warranty-status questions to
+  tools, documentation questions to retrieval, and keeps one stable, cached system prompt. Write the routing
+  down as a design decision with the measurement behind it, because "why not just use a long context?" is the
+  first question a reviewer asks.
+
+  **Cost.** Retrieval sends about 1,000 to 1,500 tokens per question; long context sends the whole corpus. With
+  caching, long context can be cheaper per request than it looks, but cache writes cost a premium, lifetimes are
+  minutes to an hour ({{fact:anthropic.cache.ttl}} at Anthropic), and any edit to a document invalidates the
+  prefix. Price both designs at your real traffic with the cost calculator from M2, including cache misses.
+
+  **Latency.** Prefill grows with prompt length. On the course laptop's CPU the whole corpus took almost eight
+  minutes to prefill; on hosted GPUs it is seconds, but still slower to the first token than a 1,500-token prompt,
+  and it is paid again on every cache miss.
+
+  **Risk.** Permissions are the deciding factor in most enterprise designs. Retrieval lets the database enforce who
+  sees what on every query; a long prompt shows everything to everyone. Stale sources are the second risk: a
+  superseded policy in the index is a wrong answer waiting for the right question.
+
+  **Operations.** Keep the labelled question set from day one and count the failure map's categories on every
+  index or prompt change. Track the share of answers that cite a superseded or staff-only source; it should be zero,
+  and it is the kind of regression that reaches a customer before it reaches a dashboard.
+deeper: |
+  - **Where the term comes from.** Lewis et al. (2020) coined retrieval-augmented generation for a model trained
+    jointly with a dense retriever over Wikipedia. Production RAG today usually keeps the retriever and the
+    generator separate and trains neither, which is why measurement replaces joint training.
+  - **Effective versus advertised context.** Lesson [1.5](#/learn/m01/l5) showed that recall inside long prompts
+    depends on position and distractors. Long-context models have improved, but two near-identical manuals are
+    exactly the kind of distractor that still causes mix-ups, as the worked example shows.
+  - **Retrieval plus long context.** The designs combine: retrieve generously (whole sections, the top 20) and let a
+    long-context model read more than a small window would allow. Anthropic's experiments found more chunks helped
+    up to 20; test it on your own questions, because more text also means more distractors and cost.
+  - **Agentic RAG.** When one retrieval round is not enough (multi-hop questions), retrieval becomes a tool the
+    model calls repeatedly (M6 and M7). It adds latency and failure modes, so start with a single round and
+    measure.
+  - **Knowledge in the weights.** Models do memorise facts during pre-training and fine-tuning, but unevenly and
+    without provenance. Retrieval gives provenance, which is what audits, customers and regulators ask for.
+interview:
+  answer: |
+    I sort the knowledge before choosing. Live records such as bookings go through tools, scoped to the user.
+    Behaviour and format go into prompts and, if needed, fine-tuning, which is poor at facts that change. For
+    documents, long context is fine when the corpus is small, stable and safe for every user; prompt caching makes
+    it affordable. Pravah's 40,000-token corpus fits, but it contains a staff-only bulletin and a superseded
+    warranty, and with both manuals in the prompt even our test model mixed up the two scooters' tyre pressures.
+    So we use retrieval with filters and citations, and I would prove the choice with recall@5 and cited-answer
+    checks on our labelled questions.
+  followups:
+    - q: When would you choose long context over RAG?
+      a: For a small corpus that every user may see and that changes rarely, or for one-off analysis of a single long document. I would cache the stable prefix, test recall at the depths I rely on, and re-check cost at real traffic including cache misses.
+    - q: When is fine-tuning justified alongside RAG?
+      a: When the gap is behaviour rather than knowledge, for example a strict output style, a narrow classifier for routing, or domain phrasing, and a prompted baseline measurably falls short. The tuned model still gets its facts from retrieval.
+recall:
+  line: Retrieve documents, call tools for live records, tune for behaviour; and debug retrieval before generation.
+  cards:
+    - front: Name the four properties retrieval gives an LLM application.
+      back: Grounding (answers from your text), freshness (update the index, not the model), permissions (the retriever decides what the model sees) and citations (every claim points at a source).
+    - front: Name five failure modes on the RAG failure map.
+      back: Retrieval miss, wrong chunk (model, version, table row), stale source, permission leak, ignored context; plus answering the unanswerable.
+    - front: Why is "the corpus fits in the context window" not enough reason to skip retrieval?
+      back: Long context shows every document to every user, prefills the whole corpus, puts distractors side by side and must be re-cached on every change; permissions and stale versions still need filtering.
+quick:
+  - id: m05-l1-k1
+    type: single
+    q: Which question should Pravah Mitra answer with a tool call rather than retrieval?
+    options:
+      - text: Which free slots does Baner have on Saturday morning?
+        why: Correct. Slot availability is a live record in the booking system.
+      - text: What does E-31 mean?
+        why: That is in the error code reference, a document; retrieval with an exact code match answers it.
+      - text: Is water damage covered by the warranty?
+        why: That is policy text in warranty-v2, a retrieval question with a citation.
+    answer: 0
+  - id: m05-l1-k2
+    type: multi
+    q: Which problems remain even when the whole corpus fits in the context window and the prefix is cached? (Choose all that apply.)
+    options:
+      - text: Every user sees staff-only and superseded documents.
+        why: Correct. Long context cannot filter per user.
+      - text: Near-identical documents sit side by side as distractors.
+        why: Correct. The two manuals' different numbers are easy to mix up.
+      - text: The model cannot read Markdown tables.
+        why: Models read Markdown tables; the issue is choosing the right row, not the format.
+      - text: Any document edit invalidates the cached prefix.
+        why: Correct. The cache is keyed on the exact prefix, so every change is a full re-write.
+    answer: [0, 1, 3]
+  - id: m05-l1-k3
+    type: short
+    q: An answer is wrong. Which stage do you inspect first, by looking at the chunk IDs it logged?
+    accept: [retrieval, the retrieval, retriever, retrieved chunks, retrieval step]
+    why: Retrieval comes first. If the answering section was not retrieved, no prompt change can fix the answer.
+refs:
+  - title: "Lewis et al., Retrieval-Augmented Generation for Knowledge-Intensive NLP Tasks"
+    url: https://arxiv.org/abs/2005.11401
+  - title: Anthropic, Introducing Contextual Retrieval (includes the long-prompt guidance)
+    url: https://www.anthropic.com/engineering/contextual-retrieval
+  - title: "Ovadia et al., Fine-Tuning or Retrieval? Comparing Knowledge Injection in LLMs"
+    url: https://arxiv.org/abs/2312.05934
