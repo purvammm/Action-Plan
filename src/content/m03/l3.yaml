@@ -1,0 +1,597 @@
+id: m03-l3
+num: "3.3"
+title: Structured outputs
+minutes: 60
+label: Core
+prereqs: [m01-l4, m02-l6, m03-l1]
+summary: JSON mode versus schema-constrained decoding at OpenAI, Anthropic, Gemini and Ollama, the portable JSON Schema subset, Pydantic as the single source of truth, refusals, validation and repair loops, and streaming partial JSON.
+simple: |
+  Code cannot act on a paragraph; it needs fields it can trust. Structured outputs make the model's answer follow a
+  JSON Schema by forbidding, token by token, anything that would break it. That guarantees the shape of the answer, not
+  its truth, so you still validate the values in code and send the model its mistakes to fix.
+analogy:
+  text: |
+    A paper booking form at the Hadapsar service centre has a box for every field, tick boxes for the scooter model and
+    a two-digit box for the date. The form makes it impossible to write a paragraph where the date goes. It cannot stop
+    a customer writing the wrong date in the right boxes, so the service adviser still checks the form against the
+    calendar and hands it back when something does not add up.
+  limit: |
+    A paper form constrains the writer only where the boxes are; constrained decoding constrains every token, which can
+    also force the model into an awkward choice when the right answer does not fit the boxes you drew.
+how: |
+  ### JSON mode versus schema-constrained decoding
+
+  **JSON mode** guarantees that the output parses as JSON, nothing more. The keys, the types and the values are
+  whatever the model chose. At OpenAI, for example, it is {{fact:openai.json_mode}}. Ollama's equivalent is
+  `format: "json"`.
+
+  **Schema-constrained decoding** goes further. The provider compiles your JSON Schema into a grammar, a state machine
+  over tokens. At every decoding step it masks the tokens that would break the grammar (lesson 1.4), so the model can
+  only produce output with your keys, your types and your enum values. Three costs come with it: compiling a new
+  schema adds latency to the first request that uses it, each step does a little extra work, and the grammar sometimes
+  forces a token the model did not want: in a sandbox run, the opening quote of a JSON string was forced at a log
+  probability near −11 because the model wanted to start the word directly (lesson 3.4 reads these log probabilities).
+
+  One subtlety decides how well this works: a grammar constrains *what* the model may write, not *what it knows*
+  about each field. Ollama's `format` only masks tokens; the field descriptions reach the model only if you put them
+  in the prompt, which is why Ollama's own documentation tells you to do so. Check what your provider shows the model.
+
+  {{diagram:structured-pipeline}}
+
+  ### The four APIs you will meet
+
+  | API | JSON only | Your schema, enforced |
+  |---|---|---|
+  | OpenAI | `text.format: {type: "json_object"}` | `text.format: {type: "json_schema", strict: true, schema}` (Responses), `response_format` (Chat Completions), or a strict function tool |
+  | Anthropic | none | `output_config.format: {type: "json_schema", schema}`, or `strict: true` on a tool |
+  | Gemini | `response_mime_type: "application/json"` | add `response_json_schema` (`generateContent`) or `response_format` (Interactions) |
+  | Ollama | `format: "json"` | `format: <schema>` on `/api/chat`; `response_format` on `/v1` |
+
+  What the providers document today: OpenAI offers {{fact:openai.structured}}. Anthropic offers
+  {{fact:anthropic.structured}}. Google offers {{fact:google.structured}}. Ollama offers {{fact:ollama.structured}}.
+
+  ### Supported schema subsets: write to the intersection
+
+  No provider accepts all of JSON Schema, and they disagree on what they reject:
+
+  - OpenAI strict mode accepts {{fact:openai.structured.subset}}; it also supports {{fact:m03.openai.keywords}}.
+  - Anthropic accepts {{fact:m03.anthropic.schema_rules}}.
+  - Gemini enforces only a subset and ignores keywords such as `minLength`, `maxLength` and `allOf`.
+  - Ollama enforces more than it documents: we found {{fact:m03.ollama.keywords}}.
+
+  A schema that works on one provider can therefore fail with a 400 on another or, worse, be accepted with a keyword
+  ignored. Pravah's `ServiceRequest` schema uses only the **portable subset**: `type`, `properties`, `required` (every
+  property), `additionalProperties: false`, `items`, `enum`, `title` and `description`. Optional text is
+  `"type": ["string", "null"]`; closed sets carry an explicit `unknown` or `none` member instead of being nullable.
+  There is no `pattern`, `format`, `minimum`, `oneOf` or `$ref`. Everything those keywords would have expressed moves
+  into code.
+
+  ### Pydantic as the single source of truth
+
+  One Pydantic class (`labs/data/pravah/schemas/service_request.py`) defines everything the extractor depends on:
+
+  ```python
+  class ServiceRequest(BaseModel):
+      model_config = ConfigDict(extra="forbid")
+      booking_id: str | None = Field(description="Existing booking ID like PRV-PNQ-2027-004512 ... Null if none.")
+      centre: Literal["PNQ-BNR", "PNQ-HDP", "BLR-HSR", "BLR-WFD", "HYD-GCB", "HYD-KDP", "unknown"]
+      water_ingress: bool
+      urgency: Literal["low", "normal", "high", "critical"]
+
+      @model_validator(mode="after")
+      def _cross_field(self):
+          if self.water_ingress and self.urgency not in ("high", "critical"):
+              raise ValueError("urgency must be high (or critical) for water ingress")
+          return self
+  ```
+
+  From that class come the field names and types, the descriptions (which double as per-field instructions), the
+  validators for formats and cross-field rules, and the JSON Schema, through `export_json_schema()`, which reduces
+  `model_json_schema()` to the portable subset and refuses anything it cannot express. Change the class and every
+  consumer changes with it; there is no second copy of the contract to drift.
+
+  Two design rules come from how decoding works. Make every property required and allow `null`, because optional
+  properties invite omitted or made-up values. And order properties deliberately: keys are generated in schema order,
+  so `symptoms_summary` comes before `issue_category` and `urgency`, and the decisions are written after the evidence.
+
+  Validation context handles rules that depend on the request: `model_validate_json(text,
+  context={"received_at": ...})` lets the date validator reject a `preferred_date` before the email arrived.
+
+  ### What still goes wrong
+
+  - **Right shape, wrong value.** A schema-valid `booking_id` can be "E-17", and a closed set without an `unknown`
+    member makes the model pick a listed value for something that is not on the list.
+  - **Refusals.** At OpenAI a refusal arrives as a `refusal` content item instead of your JSON; at Anthropic,
+    {{fact:m03.anthropic.failures}}. Local models have no refusal channel and may write a refusal into a string field.
+  - **Truncation.** Hitting the output cap leaves incomplete JSON: `status: "incomplete"` at OpenAI, `max_tokens` at
+    Anthropic, `MAX_TOKENS` at Gemini. Thinking tokens count towards the cap.
+  - **Schema drift between providers.** Unsupported keywords return 400 or are ignored; test the exported schema
+    against every provider you route to, in CI.
+
+  ### Validation and repair loops
+
+  Validation turns "the JSON parsed" into "the request is usable". When it fails, a **repair loop** sends the errors
+  back: the failed answer as an assistant turn, then a user turn listing each problem, then the same schema again.
+  Three rules keep the loop safe:
+
+  1. **Bound it.** Two repairs at most, then the email goes to a service adviser with the errors attached.
+  2. **Repair only validation failures.** Retry truncation with a larger cap, and never "repair" a refusal.
+  3. **Write errors as fixes.** "use null when the message does not give a value" works better than "invalid".
+
+  A repair optimises for passing validation, not for being right. To satisfy a cross-field rule the model may change the
+  wrong field, so score repaired items against labels and track the repair rate as a metric.
+
+  ### Streaming partial JSON
+
+  Streaming the JSON lets a UI show the summary while the rest is still being written. You parse the growing buffer
+  with a partial parser: Pydantic provides {{fact:m03.pydantic.partial}}. Two rules apply. Display partial values,
+  never act on them: an unfinished `"E-1` is not E-17. Validate only the complete object. Because keys arrive in schema
+  order, put the fields a screen needs first early in the schema.
+diagrams:
+  - id: structured-pipeline
+    title: From a Pydantic model to a validated request
+    alt: >-
+      The Pydantic model ServiceRequest is exported to a portable JSON Schema. The schema goes to the model API, which
+      decodes under a grammar and returns raw JSON. Pydantic validates the JSON with the received-at context. A valid
+      request goes to the booking system. An invalid one goes to a repair step that sends the error list back to the model,
+      at most twice; after that the email goes to a service adviser. Refusals and cut-off answers skip repair and go to the
+      adviser or a retry.
+    type: flow
+    direction: lr
+    nodes:
+      - {id: model, label: Pydantic model, icon: code, sub: one source of truth}
+      - {id: schema, label: JSON Schema, icon: doc, sub: portable subset}
+      - {id: llm, label: Decode, icon: model, sub: grammar mask}
+      - {id: check, label: Validate, icon: guard, sub: rules and context}
+      - {id: ok, label: Accept, icon: check, sub: booking system}
+      - {id: fix, label: Repair, icon: agent, sub: at most twice}
+      - {id: human, label: Adviser, icon: user, sub: refusal or still invalid}
+    edges:
+      - {from: model, to: schema}
+      - {from: schema, to: llm}
+      - {from: llm, to: check, label: raw JSON}
+      - {from: check, to: ok, label: valid}
+      - {from: check, to: fix, label: invalid, tone: warn}
+      - {from: fix, to: llm, style: dotted}
+      - {from: check, to: human, style: dotted, tone: warn}
+example:
+  intro: |
+    Three development emails go through a real repair loop. The first tab calls Ollama's native API with the exported
+    `ServiceRequest` schema as `format`, checks each answer with `jsonschema` (the shape) and then with Pydantic (the
+    rules), feeds errors back at most twice, and finally scores the result against the gold label. The second tab is the
+    same loop with the OpenAI SDK's Responses API pointed at Ollama's OpenAI-compatible endpoint: with a hosted key you
+    change only the client and the model, and it starts with a check you should never skip. The last three tabs are the
+    hosted versions for OpenAI, Anthropic and Gemini. On a CPU laptop the first tab takes about four minutes and the
+    second about two. Run from a folder where `data` points at `labs/data/pravah`.
+  tabs:
+    - id: repair-loop
+      label: Ollama format + Pydantic repair
+      lang: python
+      file: repair_loop.py
+      run: python
+      services: [ollama]
+      deterministic: false
+      model: local.small
+      params: {temperature: 0, seed: 7, think: false}
+      timeout: 1800
+      code: |
+        import json
+        import sys
+
+        import httpx
+        import jsonschema
+        from pydantic import ValidationError
+
+        sys.path.insert(0, "data/schemas")
+        from service_request import ServiceRequest, export_json_schema, score_fields
+
+        OLLAMA = "http://127.0.0.1:11434/api/chat"
+        MODEL = "{{model:local.small}}"
+        SCHEMA = export_json_schema()             # the Pydantic model, reduced to the portable subset
+        rows = lambda path: [json.loads(line) for line in open(path, encoding="utf-8")]
+        emails = {e["id"]: e for e in rows("data/emails/emails.jsonl")}
+        gold = {r["id"]: r for r in rows("data/emails/labels.jsonl")}
+
+        # `format` masks tokens but never shows the model the descriptions, so the prompt carries them.
+        FIELDS = "\n".join(f"- {name}: {spec['description']}" for name, spec in SCHEMA["properties"].items())
+        SYSTEM = ("You turn one customer email to Pravah Electric into a ServiceRequest JSON object.\n"
+                  "Extract only what the email states. Use null for a missing free-text value and 'unknown' or "
+                  "'none' for a missing choice. Never guess.\n\nFields:\n" + FIELDS)
+        MAX_REPAIRS = 2
+
+        def generate(messages):
+            r = httpx.post(OLLAMA, timeout=900, json={
+                "model": MODEL, "stream": False, "think": False, "format": SCHEMA, "messages": messages,
+                "options": {"temperature": 0, "seed": 7, "num_predict": 800}})
+            return r.json()["message"]["content"]
+
+        def extract(email):
+            messages = [{"role": "system", "content": SYSTEM},
+                        {"role": "user", "content": f'<email received_at="{email["received_at"]}" from="{email["from"]}">\n'
+                                                    f'Subject: {email["subject"]}\n{email["body"]}\n</email>'}]
+            for attempt in range(1, MAX_REPAIRS + 2):
+                raw = generate(messages)
+                shape_errors = list(jsonschema.Draft202012Validator(SCHEMA).iter_errors(json.loads(raw)))
+                try:
+                    request = ServiceRequest.model_validate_json(raw, context={"received_at": email["received_at"]})
+                    print(f"  attempt {attempt}: JSON Schema errors {len(shape_errors)}, Pydantic valid")
+                    return request
+                except ValidationError as err:
+                    problems = [f"{'.'.join(map(str, e['loc'])) or 'request'}: {e['msg'].removeprefix('Value error, ')}"
+                                for e in err.errors()]
+                    print(f"  attempt {attempt}: JSON Schema errors {len(shape_errors)}, Pydantic rejects")
+                    for problem in problems:
+                        print(f"    - {problem[:105]}")
+                    messages += [{"role": "assistant", "content": raw},
+                                 {"role": "user", "content": "Your JSON failed validation:\n- " + "\n- ".join(problems)
+                                                             + "\nReturn the corrected JSON object only."}]
+            return None                                # still invalid: a service adviser takes over
+
+        for eid in ("EM-001", "EM-031", "EM-010"):
+            print(eid, gold[eid]["slices"][:3])
+            request = extract(emails[eid])
+            if request is None:
+                print("  -> human queue, with the errors attached")
+                continue
+            label = gold[eid]["label"]
+            marks = score_fields(request, label, gold[eid]["also_accept"])
+            wrong = [f"{f}={getattr(request, f)!r} (gold {label[f]!r})" for f, ok in marks.items() if not ok]
+            print(f"  -> {sum(marks.values())}/{len(marks)} fields match the gold label"
+                  + (f"; wrong: {', '.join(wrong)}" if wrong else ""))
+    - id: openai-sdk-local
+      label: OpenAI SDK against Ollama
+      lang: python
+      file: openai_sdk_local.py
+      run: python
+      services: [ollama]
+      deterministic: false
+      model: local.small
+      params: {temperature: 0, reasoning: "none"}
+      timeout: 1200
+      code: |
+        import json
+        import sys
+
+        from openai import OpenAI
+        from pydantic import ValidationError
+
+        sys.path.insert(0, "data/schemas")
+        from service_request import ServiceRequest, export_json_schema
+
+        # Local twin of the hosted tab: only the client and the model differ.
+        client = OpenAI(base_url="http://127.0.0.1:11434/v1", api_key="ollama")
+        MODEL = "{{model:local.small}}"
+        SCHEMA = export_json_schema()
+        FIELDS = "\n".join(f"- {name}: {spec['description']}" for name, spec in SCHEMA["properties"].items())
+        RULES = ("You turn one customer email to Pravah Electric into a ServiceRequest JSON object.\n"
+                 "Extract only what the email states. Use null for a missing free-text value and 'unknown' or "
+                 "'none' for a missing choice. Never guess.\n\nFields:\n" + FIELDS)
+        email = next(e for e in map(json.loads, open("data/emails/emails.jsonl", encoding="utf-8")) if e["id"] == "EM-031")
+        user = {"role": "user", "content": f'<email received_at="{email["received_at"]}" from="{email["from"]}">\n'
+                                           f'Subject: {email["subject"]}\n{email["body"]}\n</email>'}
+
+        # Check, do not assume: does this endpoint keep the message that carries your rules?
+        for role in ("developer", "system"):
+            probe = client.responses.create(model=MODEL, input=[{"role": role, "content": RULES}, user],
+                                            max_output_tokens=16, temperature=0, reasoning={"effort": "none"})
+            print(f"rules sent as {role!r}: {probe.usage.input_tokens} input tokens")
+
+        items = [{"role": "system", "content": RULES}, user]
+        for attempt in range(1, 4):
+            response = client.responses.create(
+                model=MODEL, input=items, temperature=0, max_output_tokens=1200, reasoning={"effort": "none"},
+                text={"format": {"type": "json_schema", "name": "ServiceRequest", "strict": True, "schema": SCHEMA}})
+            if response.status != "completed":
+                print("cut off:", response.incomplete_details)           # retry with a larger cap, do not repair
+                break
+            content = next(c for item in response.output if item.type == "message" for c in item.content)
+            if content.type == "refusal":
+                print("refused:", content.refusal)                       # human queue, never repair a refusal
+                break
+            try:
+                request = ServiceRequest.model_validate_json(content.text, context={"received_at": email["received_at"]})
+                print(f"attempt {attempt}: valid ->",
+                      request.model_dump(include={"vehicle_id", "scooter_model", "water_ingress", "urgency"}))
+                break
+            except ValidationError as err:
+                problems = [e["msg"].removeprefix("Value error, ") for e in err.errors()]
+                print(f"attempt {attempt}: invalid -> {problems}")
+                items += [{"role": "assistant", "content": content.text},
+                          {"role": "user", "content": "Your JSON failed validation:\n- " + "\n- ".join(problems)
+                                                      + "\nReturn the corrected JSON object only."}]
+    - id: openai-hosted
+      label: OpenAI (hosted)
+      lang: python
+      file: openai_hosted.py
+      run: none
+      reason: Needs an OpenAI API key and sends the email to a hosted model; the tab before it runs the same code locally.
+      code: |
+        from openai import OpenAI
+
+        # SCHEMA, RULES, email, user and the repair loop as in the local tab; route_to_adviser hands the email to a
+        # person. On OpenAI, rules shared by every request belong in the first developer message, which caches;
+        # Ollama drops that role, so the local tab sends them as system.
+        client = OpenAI()                                  # reads OPENAI_API_KEY
+        items = [{"role": "developer", "content": RULES}, user]
+        response = client.responses.create(
+            model="{{model:openai.low}}", input=items, max_output_tokens=2000, reasoning={"effort": "low"},
+            text={"format": {"type": "json_schema", "name": "ServiceRequest", "strict": True, "schema": SCHEMA}})
+        if response.status == "incomplete":                 # e.g. max_output_tokens: raise the cap and retry
+            raise RuntimeError(response.incomplete_details.reason)
+        content = next(c for item in response.output if item.type == "message" for c in item.content)
+        if content.type == "refusal":
+            route_to_adviser(email, reason=content.refusal)
+        else:
+            request = ServiceRequest.model_validate_json(content.text, context={"received_at": email["received_at"]})
+    - id: anthropic-hosted
+      label: Anthropic (hosted)
+      lang: python
+      file: anthropic_hosted.py
+      run: none
+      reason: Needs an Anthropic API key; Ollama's Anthropic-compatible endpoint ignores output_config.format, so there is no local twin for this exact call.
+      code: |
+        import anthropic
+
+        # SCHEMA, RULES, email and user as in the local tab; route_to_adviser hands the email to a person.
+        client = anthropic.Anthropic()                     # reads ANTHROPIC_API_KEY
+        response = client.messages.create(
+            model="{{model:anthropic.low}}", max_tokens=2000, system=RULES,
+            messages=[{"role": "user", "content": user["content"]}],
+            output_config={"format": {"type": "json_schema", "schema": SCHEMA}})
+        if response.stop_reason == "end_turn":
+            text = next(block.text for block in response.content if block.type == "text")
+            request = ServiceRequest.model_validate_json(text, context={"received_at": email["received_at"]})
+        elif response.stop_reason == "max_tokens":         # cut off: raise max_tokens and retry
+            ...
+        elif response.stop_reason == "schema_enforcement_failed":
+            ...                                            # discard, retry once from your code, then an adviser
+        else:                                              # "refusal" and anything unexpected
+            route_to_adviser(email, reason=response.stop_reason)
+    - id: gemini-hosted
+      label: Gemini (hosted)
+      lang: python
+      file: gemini_hosted.py
+      run: none
+      reason: Needs a Gemini API key; on the free tier Google may use prompts to improve its products, so send only synthetic data such as these emails.
+      code: |
+        from google import genai
+        from google.genai import types
+
+        # SCHEMA, RULES, email and user as in the local tab; route_to_adviser hands the email to a person.
+        client = genai.Client()                            # reads GEMINI_API_KEY
+        response = client.models.generate_content(
+            model="{{model:google.low}}", contents=user["content"],
+            config={"system_instruction": RULES, "response_mime_type": "application/json",
+                    "response_json_schema": SCHEMA, "max_output_tokens": 2000})
+        finish = response.candidates[0].finish_reason
+        if finish == types.FinishReason.STOP:
+            request = ServiceRequest.model_validate_json(response.text, context={"received_at": email["received_at"]})
+        elif finish == types.FinishReason.MAX_TOKENS:      # cut off: raise the cap and retry
+            ...
+        else:                                              # SAFETY, RECITATION and other stops
+            route_to_adviser(email, reason=finish.name)
+  after: |
+    Start with the first tab's JSON Schema column: 0 errors on all five attempts, because constrained decoding cannot
+    produce JSON with the wrong keys, types or enum values. Pydantic still rejected the first answers for EM-031 and
+    EM-010: both reported water ingress with an urgency that the schema allows and the rules forbid, and EM-010 also broke
+    the complaint rule. No portable schema can express those cross-field rules. One repair turn, with each error written
+    as a fix, produced valid requests for both.
+
+    Now read the scores against the gold labels: 14, 12 and 13 of 17 fields. Valid is not the same as right. All three
+    are E-17 emails, so the precedence rule makes them `water_ingress`, yet the model chose `roadside_assistance` for
+    EM-001 (Kavya moved her scooter up the ramp and wants an inspection), `warranty` for EM-031 (it asks about cover) and
+    `complaint` for EM-010. The EM-010 repair is the instructive one: to satisfy "a complaint needs `human_reason`
+    complaint" the model changed `human_reason` instead of the intent, so the record became consistent by changing the
+    field that was not at fault. This extraction prompt carries only the field descriptions; adding the intent
+    definitions and precedence rule from lesson 3.1 is the obvious next change, and lab 3 measures it with field
+    accuracy and the repair rate.
+
+    The second tab starts with a check that pays for itself. Sent as a `developer` message, the rules vanished: 319 input
+    tokens is about the size of the email alone, because Ollama's compatible endpoint dropped the role without an error.
+    Sent as `system`, all 1,320 tokens arrived, and the loop then needed one repair for the same urgency rule. The hosted
+    tabs show where each provider reports refusals and cut-off answers, which a local model never signals.
+tryit:
+  - id: repair
+    type: python
+    prompt: |
+      Write `repair_loop(generate, validate, max_repairs=2)`. `generate(feedback)` returns raw text (it receives `None`
+      first, then the list of error strings from the previous attempt). `validate(text)` returns the parsed object or
+      raises `ValueError` whose arguments are error strings. Return `("valid", obj, attempts)` on success, or
+      `("human", errors, attempts)` once the repairs run out. `attempts` counts calls to `generate`.
+    file: repair_loop.py
+    starter: |
+      def repair_loop(generate, validate, max_repairs=2):
+          raise NotImplementedError
+    solution: |
+      def repair_loop(generate, validate, max_repairs=2):
+          feedback = None
+          for attempt in range(1, max_repairs + 2):
+              text = generate(feedback)
+              try:
+                  return "valid", validate(text), attempt
+              except ValueError as err:
+                  feedback = [str(a) for a in err.args] or ["invalid output"]
+          return "human", feedback, max_repairs + 1
+    tests: |
+      import json
+
+      def validate(text):
+          data = json.loads(text)
+          if data.get("water_ingress") and data.get("urgency") not in ("high", "critical"):
+              raise ValueError("urgency must be high (or critical) for water ingress")
+          return data
+
+      seen = []
+      def improving(feedback):
+          seen.append(feedback)
+          return '{"water_ingress": true, "urgency": "%s"}' % ("normal" if feedback is None else "high")
+
+      assert repair_loop(improving, validate) == ("valid", {"water_ingress": True, "urgency": "high"}, 2)
+      assert seen == [None, ["urgency must be high (or critical) for water ingress"]]
+
+      stuck = lambda feedback: '{"water_ingress": true, "urgency": "low"}'
+      assert repair_loop(stuck, validate) == ("human", ["urgency must be high (or critical) for water ingress"], 3)
+      assert repair_loop(stuck, validate, max_repairs=0)[2] == 1
+      assert repair_loop(lambda f: '{"water_ingress": false, "urgency": "low"}', validate)[0:2] == ("valid", {"water_ingress": False, "urgency": "low"})
+  - id: closed-set
+    type: predict
+    prompt: |
+      A colleague's schema has `centre` as an enum of the four Pune and Bengaluru codes, and `null` is allowed. A
+      customer writes "please book me at Kondapur". With schema-constrained decoding at temperature 0, what is the most
+      likely value of `centre`?
+    options:
+      - text: One of the four listed codes, even though none of them is Kondapur
+        why: Correct. The grammar only allows listed values or null, and small models often prefer a plausible listed value to null. A run in this course's sandbox returned a Pune code for Kondapur.
+      - text: "\"HYD-KDP\", because the model knows the centre codes"
+        why: The grammar masks every token sequence outside the enum, so the model cannot write it.
+      - text: A validation error from the provider
+        why: The output matches the schema, so nothing fails; that is the danger.
+    answer: 0
+    reveal: |
+      Give every closed set an explicit `unknown` member, include every real value (Pravah has six centres), describe
+      when to use `unknown`, and add a validator or a test for values that do not fit the text.
+  - id: rule-home
+    type: choose
+    prompt: |
+      Where should the rule "if `water_ingress` is true, `urgency` must be `high` or `critical`" live?
+    options:
+      - text: In a Pydantic model validator, stated in the prompt as well, with an error message the repair loop can send back
+        why: Correct. The portable subset cannot express cross-field rules, and the prompt makes the first answer more likely to comply.
+      - text: In the JSON Schema with `if`/`then`
+        why: OpenAI strict mode rejects `if`/`then`/`else`, and other providers do not enforce it consistently.
+      - text: Only in the prompt
+        why: Prose rules are followed most of the time, not always; lesson 3.1 showed urgency drifting.
+      - text: Nowhere; set urgency to high in code after the call, silently
+        why: Deriving a value in code can be right for purely mechanical fields, but silently overwriting the model hides disagreements you want to measure.
+    answer: 0
+    reveal: |
+      Shape in the schema, meaning in validators, guidance in the prompt. For fields that are a pure function of other
+      fields, such as `needs_human` from `human_reason`, you can also compute them in code and drop them from the schema.
+  - id: partial
+    type: predict
+    prompt: |
+      A UI streams the extractor's JSON and previews it with Pydantic's partial parser. The buffer so far ends in the
+      middle of the first error code:
+    code: |
+      from pydantic_core import from_json
+
+      buffer = '{"customer_name": "Kavya Joshi", "error_codes": ["E-1'
+      print(from_json(buffer, allow_partial=True))
+      print(from_json(buffer, allow_partial="trailing-strings"))
+    options:
+      - text: "`{'customer_name': 'Kavya Joshi', 'error_codes': []}` then `{'customer_name': 'Kavya Joshi', 'error_codes': ['E-1']}`"
+        why: Correct (run with pydantic 2.14.4). The default partial mode drops the unfinished string; trailing-strings keeps it.
+      - text: A `ValueError` both times, because the JSON is incomplete
+        why: That is what `allow_partial=False`, the default of `from_json`, does.
+      - text: "`{'customer_name': 'Kavya Joshi', 'error_codes': ['E-17']}` both times"
+        why: A parser cannot know which characters come next; it only sees `E-1`.
+    answer: 0
+    reveal: |
+      Partial parsing is for display. With `trailing-strings` the preview shows `E-1`, which is not a Pravah code at all,
+      and a dispatcher acting on it would be wrong. Act only on the complete, validated object.
+mistakes:
+  - mistake: Treating JSON mode as structured outputs.
+    fix: JSON mode guarantees parseable JSON only; use a strict schema when code depends on the keys, types and enums.
+  - mistake: Optional properties for values the email may not contain.
+    fix: Make every property required and allow null (or an explicit unknown); optional properties are omitted or invented.
+  - mistake: Using keywords outside the portable subset (`pattern`, `minimum`, `oneOf`, `format`) and assuming they are enforced.
+    fix: Export to the portable subset, enforce formats in validators, and test the schema against every provider you route to.
+  - mistake: Parsing the JSON without checking for a refusal or a cut-off answer first.
+    fix: Check `status` or `stop_reason` before parsing; route refusals to a person and retry truncation with a larger cap.
+  - mistake: An unbounded repair loop, or one that also "repairs" refusals.
+    fix: Allow at most two repairs, only for validation failures, then hand the email and the errors to a service adviser.
+  - mistake: Assuming an OpenAI-compatible endpoint honours every role and parameter.
+    fix: Probe it; in this lesson Ollama's endpoint silently dropped `developer` messages, which a token count revealed.
+production: |
+  Track four numbers per prompt version and model: the schema-violation rate (zero with strict decoding, and an alarm if
+  it ever is not), the validation-failure rate on first attempts, the repair success rate and the share sent to a person.
+  In P1 the target is zero schema violations over three runs of the 60 emails, with every failure explained.
+
+  Repairs cost a full extra request. The second attempt re-sends the system prompt, the email and the failed answer, so
+  a 1,300-token request becomes about 1,600 tokens plus another 250 output tokens; a stable prefix makes most of that
+  input cacheable on hosted APIs. If more than a few per cent of emails need repair, fix the prompt or the descriptions
+  rather than paying for the loop.
+
+  The schema is an API contract. Version it (`SCHEMA_VERSION = "1.0"`), treat a renamed field or a new enum value as a
+  breaking change for every consumer (the booking system, the Java service desk in M14), and run the provider
+  compatibility test in CI. At Anthropic a change to the output format also invalidates the prompt cache, and every
+  provider adds latency the first time it compiles a new schema.
+
+  Mind what you log. Raw model output contains names, phone numbers and vehicle IDs; store validated records in the
+  system of record, keep raw text only as long as debugging needs, and redact it in traces (M11, M13).
+deeper: |
+  - **How grammars are compiled.** Engines turn the schema into a grammar or regular language, then precompute, for
+    each grammar state, which vocabulary tokens are allowed. Open-source runners such as llama.cpp do this on the
+    fly; hosted providers cache compiled schemas, which is why the first request with a new schema is slower.
+  - **The cost of a forced token.** When the model's preferred token is masked, the next tokens condition on something
+    it would not have written. Usually harmless, sometimes it degrades quality, for example when a grammar forbids the
+    whitespace or casing a model would naturally use. Measure quality with and without constraints on hard fields.
+  - **SDK helpers.** For OpenAI there is {{fact:m03.openai.parse}}; for Anthropic, {{fact:m03.anthropic.parse}}.
+    Against Ollama we verified {{fact:m03.ollama.openai_parse}}. The helpers validate without your `context` and raise
+    before you can read the raw text, so a repair loop is easier to write with `create()` plus your own validation.
+  - **Tool calls use the same machinery.** Strict function tools are schema-constrained decoding applied to the
+    arguments (M7); the portable subset and the validation rules carry over unchanged.
+  - **Recursion and references.** Some providers accept `$ref` and recursive schemas, some do not. Flatten them for
+    portability; `export_json_schema()` refuses nested models for exactly this reason.
+interview:
+  answer: |
+    Structured outputs compile a JSON Schema into a grammar, and at every decoding step the server masks the tokens that
+    would break it, so the output always parses and has the right keys, types and enum values. JSON mode only
+    guarantees valid JSON. What still goes wrong: values can be wrong in the right shape, a closed set without an
+    unknown option forces a guess, providers support different schema subsets, refusals and truncated answers bypass the
+    schema, and business rules cannot be expressed at all. So I define the contract once in Pydantic, export a portable
+    schema, put the field descriptions in the prompt, validate with context, run at most two repair turns, and score
+    field accuracy, because a repaired record can be valid and still wrong.
+  followups:
+    - q: JSON mode or a strict schema - when would you use JSON mode?
+      a: Only when the shape genuinely varies or a provider cannot enforce your schema; otherwise a strict schema removes a whole class of parsing failures at little cost.
+    - q: How do you design the repair loop?
+      a: Send the failed answer and the validator's errors written as fixes, cap it at two repairs, never repair refusals, retry truncation with a bigger cap, and send what still fails to a person with the errors attached; track the repair rate.
+recall:
+  line: The grammar guarantees shape, Pydantic guarantees rules, the repair loop is bounded, and only labels tell you whether it is right.
+  cards:
+    - front: What is the difference between JSON mode and schema-constrained decoding?
+      back: JSON mode guarantees parseable JSON only; schema-constrained decoding compiles your schema into a grammar and masks tokens so the output matches your keys, types and enums.
+    - front: What is the portable JSON Schema subset used by ServiceRequest?
+      back: type, properties, required (every property), additionalProperties false, items, enum, title and description; nullable as a type list with null; explicit unknown members instead of nullable enums.
+    - front: Name four things structured outputs do not protect you from.
+      back: Wrong values in the right shape, forced guesses from closed sets without unknown, refusals and truncation, and business rules the schema cannot express.
+    - front: What three rules keep a repair loop safe?
+      back: Bound it (at most two repairs, then a person), repair only validation failures (not refusals or truncation), and write errors as fixes.
+quick:
+  - id: m03-l3-k1
+    type: single
+    q: The first tab showed 0 JSON Schema errors but Pydantic rejected answers. Why?
+    options:
+      - text: The grammar enforces keys, types and enums, while the rejected rule linked two fields, which the portable subset cannot express.
+        why: Correct. Cross-field and format rules live in validators.
+      - text: Ollama does not enforce the schema.
+        why: It does; every answer matched the schema.
+      - text: Pydantic and jsonschema read JSON differently.
+        why: Both parsed the same JSON; Pydantic simply checks more.
+    answer: 0
+  - id: m03-l3-k2
+    type: multi
+    q: Which keywords are outside the portable subset that ServiceRequest uses? (Choose all that apply.)
+    options:
+      - text: "`pattern`"
+        why: Correct. Enforcement differs by provider, so formats are checked in validators.
+      - text: "`enum`"
+        why: Every provider supports enums; they are central to the subset.
+      - text: "`oneOf`"
+        why: Correct. Anthropic rejects it and others treat it like anyOf.
+      - text: "`minimum`"
+        why: Correct. Anthropic rejects numeric limits and Gemini enforces only some keywords.
+    answer: [0, 2, 3]
+  - id: m03-l3-k3
+    type: short
+    q: At Anthropic, which stop reason tells you that a response did not match your schema and should be discarded?
+    accept: [schema_enforcement_failed, "schema enforcement failed"]
+    why: "`schema_enforcement_failed`: discard the reply, retry once from your code, then send it to a person."
+refs:
+  - title: OpenAI, Structured model outputs
+    url: https://developers.openai.com/api/docs/guides/structured-outputs
+  - title: Anthropic, Structured outputs schema rules
+    url: https://platform.claude.com/docs/en/build-with-claude/structured-outputs/schema-rules
+  - title: Ollama, Structured outputs
+    url: https://docs.ollama.com/capabilities/structured-outputs

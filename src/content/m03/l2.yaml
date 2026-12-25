@@ -1,0 +1,401 @@
+id: m03-l2
+num: "3.2"
+title: Examples and reasoning
+minutes: 60
+label: High priority
+prereqs: [m03-l1]
+summary: Choosing and ordering few-shot examples, dynamic few-shot by similarity and its traps, chain-of-thought for non-reasoning models, what to tune instead on reasoning models, and self-consistency.
+simple: |
+  Examples show the model what a good answer looks like faster than any rule can. Which examples you pick, and the
+  order you put them in, changes the answers, so you choose them deliberately and measure the effect. Reasoning helps
+  on problems with several steps: an ordinary model must be asked for it, while a reasoning model already does it and
+  you tune how much.
+analogy:
+  text: |
+    Training a new service adviser at Hadapsar, you show them a handful of past job cards. You pick cards that cover
+    the tricky cases: the E-17 email that also asks about warranty, the thank-you note with no request, the complaint
+    that mentions a fault code. If every card you show is a water-ingress job, the new adviser starts seeing water in
+    every email.
+  limit: |
+    An adviser learns the reason behind each card; a model also copies surface patterns, such as the label of the card
+    that looks most like the new email, which is why similar examples can mislead it.
+how: |
+  ### What examples do
+
+  A few worked input-output pairs in the prompt, called **few-shot examples**, teach the model the format, the tone,
+  the length and, most usefully, where the boundaries between labels lie. This is in-context learning: no weights
+  change, so the examples cost input tokens on every request and compete for attention with your rules.
+
+  Choosing them is a design task with clear rules:
+
+  - **Cover the boundaries.** One example per confusable pair teaches more than three easy ones: an E-17 email with a
+    coverage question (`water_ingress`, not `warranty`), a billing dispute without a complaint about staff
+    (`billing_payment`), a fixed problem in a thank-you note (`general_enquiry`).
+  - **Balance labels and languages.** Pravah's mail is English, Hindi and Hinglish; examples in one language bias the
+    model towards it, and five water-ingress examples out of twelve bias it towards water.
+  - **Agree with the rules.** An example that contradicts a definition wins more often than the definition does.
+    Review examples against `intents.json` as carefully as code.
+  - **Never use evaluation items.** Golden and test items in a prompt inflate every score you report. Draw examples
+    from the training or development split only, and check overlap.
+  - **Format them as data.** Wrap each one in tags such as `<example><ticket>…</ticket><intent>…</intent></example>`,
+    after the rules; Anthropic's guide recommends {{fact:m03.anthropic.examples}}.
+
+  **Order** matters too. Models are pulled towards the label of the last example (recency) and towards the most
+  frequent label in the block (majority). Interleave labels, keep counts balanced, and when you compare two example
+  sets, keep everything else fixed.
+
+  ### Dynamic few-shot by similarity
+
+  Instead of a fixed set, you can choose examples per request: embed a labelled pool once, embed each incoming ticket,
+  and insert its nearest neighbours.
+
+  {{diagram:dynamic-fewshot}}
+
+  It pays when the pool is large, clean and covers the same ways of asking that production traffic uses, or when the
+  hard part is format (odd invoice layouts, forwarded threads) rather than meaning. It has four traps:
+
+  - **Similar words, different label.** At intent boundaries, the nearest neighbours share the topic but not the
+    decision. Two tickets that both mention E-17 can be `water_ingress` and `general_enquiry`, and the model tends to
+    copy the label of the closest one.
+  - **Copied noise.** A mislabelled neighbour is now an instruction. Pravah's training tickets contain 36 deliberate
+    flips (`label-noise.jsonl`); a real pool contains accidental ones.
+  - **Lost caching.** Examples that change per request break the identical prefix that caching needs (lesson 3.5).
+    Put them after every stable part.
+  - **Harder debugging.** Every request has a different prompt. Log the ids of the examples you inserted.
+
+  Common fixes: mix a fixed curated set with two or three retrieved examples, retrieve per label (the nearest example
+  of each candidate label), or add diversity so that the neighbours are not near-duplicates of each other. Whatever you
+  choose, compare it with the fixed set on a held-out split; the worked example does exactly that.
+
+  ### Chain-of-thought for non-reasoning models
+
+  A non-reasoning model writes its answer token by token with no hidden scratchpad. Asking it to write short reasoning
+  *before* the answer gives it tokens to work with, which helps on multi-step problems: resolving "parso" against
+  `received_at`, or checking a warranty claim against three conditions. It helps little on single-step classification,
+  and it costs output tokens and latency on every request.
+
+  Three rules keep it honest. Reasoning comes before the answer; an answer followed by a justification is a snap
+  judgement plus a rationalisation. In a schema, that means a short `evidence` field first and the decision after it
+  (lesson 3.3). And the reasoning is not a faithful explanation of what the model "really" did, so never show it to
+  customers or treat it as an audit trail.
+
+  ### Reasoning models: tune effort, not wording
+
+  Reasoning models already spend thinking tokens before they answer (lesson 1.5). OpenAI's guidance for them is
+  {{fact:m03.openai.reasoning_prompting}}. "Think step by step" is redundant at best. What you tune instead:
+
+  - **Effort.** OpenAI exposes {{fact:openai.reasoning.effort}}; Anthropic exposes {{fact:anthropic.effort}}. Use the
+    lowest level that passes your evaluation set.
+  - **Decomposition.** Split a hard task into steps in code (extract, then validate, then decide), so that each call is
+    small, testable and cheaper, and only the hard step gets a reasoning model.
+  - **Verification.** Check results with code (validators, arithmetic, look-ups) or a second, narrow check call,
+    rather than asking for more thinking.
+  - **Success criteria.** Say what a complete answer contains; reasoning models use it to decide when to stop.
+
+  Do not add a "reasoning" property to a schema for a reasoning model: it duplicates hidden thinking you already pay
+  for, and {{fact:m03.anthropic.reasoning_field}}.
+
+  ### Self-consistency
+
+  **Self-consistency** samples the same prompt several times at a temperature above 0 and takes the majority answer.
+  It works for closed answers (a label, a date, a number), not for free text, and its agreement rate is a useful
+  confidence signal (lesson 3.4). The cost is linear: five samples cost five times the output tokens and, unless the
+  prompt is cached, five times the input. Use it for decisions where a mistake is expensive, such as a warranty
+  decision draft, not for every ticket.
+
+  > [!SIMPLIFIED]
+  > "Non-reasoning" and "reasoning" are ends of a spectrum: many current models expose an effort setting that ranges
+  > from no thinking to a lot. The rules above apply to whichever end you configure.
+diagrams:
+  - id: dynamic-fewshot
+    title: Dynamic few-shot by similarity
+    alt: >-
+      A new ticket is embedded. The vector is compared with a pool of embedded, labelled training tickets, with known
+      mislabels removed, and the six nearest are returned. The prompt is assembled from the stable system rules, then
+      those six examples, then the ticket. The model returns an intent, and the ids of the chosen examples are logged
+      next to the answer.
+    type: flow
+    direction: lr
+    nodes:
+      - {id: t, label: New ticket, icon: mail}
+      - {id: e, label: Embed, icon: model, sub: local.embed}
+      - {id: pool, label: Labelled pool, icon: db, sub: "train split, noise removed"}
+      - {id: asm, label: Assemble prompt, icon: code, sub: "rules, then examples, then ticket"}
+      - {id: llm, label: Classify, icon: model, sub: local.small}
+      - {id: log, label: Log answer and example ids, icon: chart}
+    edges:
+      - {from: t, to: e}
+      - {from: e, to: pool, label: nearest 6}
+      - {from: pool, to: asm, label: examples}
+      - {from: asm, to: llm}
+      - {from: llm, to: log, label: intent}
+example:
+  intro: |
+    We classify 24 validation tickets (two per intent) three ways with {{model:local.small}}: label names only, the
+    12 curated English examples from `intents.json`, and the 6 training tickets most similar to each ticket, found with
+    {{model:local.embed}}. Validation tickets come from template families that training never shows, which is what new
+    production phrasing looks like. The pool is 600 training tickets with the 36 deliberate mislabels removed. The
+    script reports accuracy, prompt tokens, the share of prompt tokens served from Ollama's prefix cache, and how often a
+    plain vote of the 6 neighbours would have been right. Expect about six minutes on a CPU laptop. Needs NumPy and
+    `httpx` (both in the course environment).
+  tabs:
+    - id: fewshot
+      label: Three example strategies
+      lang: python
+      file: fewshot.py
+      run: python
+      services: [ollama]
+      deterministic: false
+      model: local.small
+      params: {temperature: 0, seed: 7, think: false}
+      timeout: 1800
+      code: |
+        import collections
+        import json
+        import random
+
+        import httpx
+        import numpy as np
+
+        OLLAMA = "http://127.0.0.1:11434"
+        MODEL, EMBED = "{{model:local.small}}", "{{model:local.embed}}"
+        rows = lambda path: [json.loads(line) for line in open(path, encoding="utf-8")]
+        intents = json.load(open("data/schemas/intents.json", encoding="utf-8"))
+        LABELS = [i["id"] for i in intents["intents"]]
+
+        noisy = {r["id"] for r in rows("data/tickets/label-noise.jsonl")}    # deliberate mislabels
+        rng = random.Random(7)
+        pool = rng.sample([t for t in rows("data/tickets/train.jsonl") if t["id"] not in noisy], 600)
+        by_intent = collections.defaultdict(list)
+        for t in rows("data/tickets/validation.jsonl"):
+            by_intent[t["intent"]].append(t)
+        tests = [t for label in LABELS for t in rng.sample(by_intent[label], 2)]
+
+        def embed(texts):
+            vectors = []
+            for i in range(0, len(texts), 64):
+                r = httpx.post(f"{OLLAMA}/api/embed", timeout=600,
+                               json={"model": EMBED, "input": texts[i:i + 64]})
+                vectors += r.json()["embeddings"]
+            v = np.array(vectors)
+            return v / np.linalg.norm(v, axis=1, keepdims=True)
+
+        pool_vecs, test_vecs = embed([t["text"] for t in pool]), embed([t["text"] for t in tests])
+        # Nearest six per ticket, most similar last (closest to the question).
+        neighbours = [[pool[j] for j in np.argsort(-(pool_vecs @ q))[:6][::-1]] for q in test_vecs]
+
+        SYSTEM = ("Classify the Pravah Electric customer ticket into one intent: " + ", ".join(LABELS) +
+                  ". If a ticket fits several, prefer the earlier intent in that list. Reply with the intent only.")
+        curated = [(ex["text"], i["id"]) for i in intents["intents"] for ex in i["examples"]
+                   if ex["language"] == "en"]
+
+        def classify(text, examples):
+            messages = [{"role": "system", "content": SYSTEM}]
+            if examples:   # examples go after the stable rules
+                block = "\n".join(f"<example><ticket>{x}</ticket><intent>{y}</intent></example>"
+                                  for x, y in examples)
+                messages.append({"role": "system", "content": "Examples:\n" + block})
+            messages.append({"role": "user", "content": f"<ticket>{text}</ticket>"})
+            r = httpx.post(f"{OLLAMA}/api/chat", timeout=600, json={
+                "model": MODEL, "stream": False, "think": False, "messages": messages,
+                "format": {"type": "string", "enum": LABELS},
+                "options": {"temperature": 0, "seed": 7, "num_predict": 12}}).json()
+            return json.loads(r["message"]["content"]), r["prompt_eval_count"], r.get("prompt_eval_cached_count", 0)
+
+        print(f"{'examples':<22}{'accuracy':>9}{'prompt tokens':>15}{'cached':>8}")
+        for name in ("labels only", "12 curated", "6 nearest neighbours"):
+            correct = tokens = cached = 0
+            for t, near in zip(tests, neighbours):
+                examples = {"labels only": [], "12 curated": curated,
+                            "6 nearest neighbours": [(n["text"], n["intent"]) for n in near]}[name]
+                predicted, n_prompt, n_cached = classify(t["text"], examples)
+                correct += predicted == t["intent"]
+                tokens += n_prompt
+                cached += n_cached
+            print(f"{name:<22}{correct:>6}/{len(tests)}{tokens / len(tests):>13.0f}{cached / tokens:>9.0%}")
+        votes = sum(collections.Counter(n["intent"] for n in near).most_common(1)[0][0] == t["intent"]
+                    for t, near in zip(tests, neighbours))
+        print(f"majority label of the 6 neighbours is right for {votes}/{len(tests)} tickets")
+  after: |
+    Read the accuracy column first. Label names alone got 14 of 24 right; the 12 curated examples, one clear example per
+    intent, raised that to 19. The six nearest neighbours, chosen per ticket by embedding similarity from a larger and
+    cleaned pool, got only 14, no better than no examples at all. The last line explains why: a plain vote of those
+    neighbours names the right intent for only 9 of 24 tickets. The validation tickets are new ways of asking, so their
+    closest training tickets share the topic (an error code, a booking, a bill) but often not the intent, and the model
+    copies the neighbours. Similar text is not the same label.
+
+    The two example strategies cost the same: about 570 prompt tokens per ticket against 144 for labels only. The cache
+    column is small for both (15% and 14%) because these prompts are short and the local hybrid model can resume only
+    from saved checkpoints; on hosted APIs a 571-token prompt is below most providers' minimum cacheable length, so
+    caching would not separate them either. It starts to matter with long stable prefixes, which lesson 3.5 measures.
+    With 24 tickets each one is worth about four points, so treat the gap as a reason to test on the full validation
+    split, not as a final number. The practical conclusion for lab 3: start from a small curated set that covers the
+    boundaries, and adopt dynamic examples only if they beat it on held-out data.
+tryit:
+  - id: pick-set
+    type: choose
+    prompt: |
+      You may add 12 examples to the ticket classifier's prompt. Which set do you start with?
+    options:
+      - text: One per intent, mixing English, Hindi and Hinglish, including the E-17-plus-warranty and billing-dispute boundary cases
+        why: Correct. Balanced labels and languages, and the boundary cases are where examples teach the most.
+      - text: Twelve water-ingress emails, because the monsoon backlog is mostly water ingress
+        why: The model will start answering `water_ingress` for everything; examples set priors.
+      - text: The twelve test tickets the model currently gets wrong
+        why: That leaks the test set into the prompt; every score you report afterwards is inflated.
+      - text: Twelve tickets chosen at random from the training split
+        why: Random picks usually miss the boundaries and may include mislabelled rows.
+    answer: 0
+    reveal: |
+      Curate examples like test cases: cover the boundaries, balance labels and languages, keep them consistent with the
+      definitions, and keep evaluation items out.
+  - id: sc-cost
+    type: numeric
+    prompt: |
+      Pravah classifies 1,00,000 tickets a day with a 600-token prompt. You switch to self-consistency with 5 samples
+      per ticket and no prompt caching. How many **million input tokens** a day does classification now send?
+    answer: 300
+    tolerance: 0.02
+    unit: million input tokens
+    reveal: |
+      5 × 600 × 1,00,000 = 30,00,00,000 tokens, which is 300 million a day instead of 60 million. Output tokens grow five
+      times too. With a cached 600-token prefix, the input cost of the extra samples falls sharply, but the decode time
+      does not; keep self-consistency for decisions where a mistake is expensive.
+  - id: vote
+    type: python
+    prompt: |
+      Write `vote(answers, precedence)` for self-consistency. It returns `(label, agreement)`: the most common answer
+      and the share of samples that gave it. Break ties by the order of `precedence` (earlier wins), as the intent
+      rule does.
+    file: vote.py
+    starter: |
+      def vote(answers, precedence):
+          """Majority answer and its agreement; ties go to the label that comes first in precedence."""
+          raise NotImplementedError
+    solution: |
+      from collections import Counter
+
+
+      def vote(answers, precedence):
+          """Majority answer and its agreement; ties go to the label that comes first in precedence."""
+          if not answers:
+              raise ValueError("no answers to vote on")
+          counts = Counter(answers)
+          best = max(counts.values())
+          tied = [label for label, n in counts.items() if n == best]
+          label = min(tied, key=precedence.index)
+          return label, best / len(answers)
+    tests: |
+      LABELS = ["roadside_assistance", "water_ingress", "complaint", "billing_payment", "warranty"]
+      assert vote(["water_ingress", "warranty", "water_ingress"], LABELS) == ("water_ingress", 2 / 3)
+      assert vote(["warranty", "water_ingress"], LABELS) == ("water_ingress", 0.5)
+      assert vote(["complaint"] * 5, LABELS) == ("complaint", 1.0)
+      assert vote(["billing_payment", "warranty", "warranty", "billing_payment", "complaint"], LABELS) == ("billing_payment", 0.4)
+      try:
+          vote([], LABELS)
+          raise AssertionError("an empty list must raise")
+      except ValueError:
+          pass
+mistakes:
+  - mistake: Using golden-set or test tickets as few-shot examples.
+    fix: Draw examples from the training or development split only, and check that no example is close to an evaluation item.
+  - mistake: Examples that all share one label or one language.
+    fix: Balance labels and languages, interleave them, and include the `unknown` or "no request" case.
+  - mistake: An example whose label contradicts a written definition.
+    fix: Review every example against the definitions; the model follows the example more often than the rule.
+  - mistake: Assuming dynamic few-shot beats a fixed set because the examples are "more relevant".
+    fix: Compare both on a held-out split, check how often the neighbours' own labels are right, and log the chosen example ids.
+  - mistake: Telling a reasoning model to "think step by step", or adding a reasoning field to its schema.
+    fix: Tune the effort setting, split the task into steps in code, and verify results with code or a narrow check call.
+  - mistake: Putting the answer before the reasoning in the output.
+    fix: Put a short evidence field first and the decision after it, so the decision can use the evidence.
+production: |
+  Examples are part of the prompt, so they are versioned, reviewed and tested with it (lesson 3.6). A change to one
+  example is a prompt change: it gets a changelog entry and a regression run.
+
+  Count their cost. Twelve short examples add about 430 tokens to every request in the worked example. At 1 lakh tickets
+  a day that is about 43 million input tokens a day. Caching discounts them only inside a long enough stable prefix,
+  and each provider sets its own minimum: OpenAI has {{fact:openai.cache}}; Anthropic needs {{fact:anthropic.cache.min}};
+  Google offers {{fact:google.cache}}. Dynamic examples also add an embedding call and a vector search to every request,
+  plus a pool that has to be kept clean, refreshed and free of personal data.
+
+  Refresh examples from production with care. The monsoon brings new phrasing ("scooty paani mein band"), Diwali brings
+  booking rushes, and a firmware update brings new codes. Feed reviewed, consented and redacted production items into the
+  pool or the curated set, never straight from logs, and re-run the evaluation each time.
+
+  Spend reasoning where it pays. For Pravah, routine triage runs with no reasoning; a warranty-decision draft that weighs
+  the E-17 report time, the submersion level and the policy version gets a reasoning model at moderate effort, and a
+  person signs it off. Self-consistency is a tool for a handful of high-stakes decisions, not a default.
+deeper: |
+  - **A nearest-neighbour baseline.** The worked example's last line is a k-nearest-neighbour classifier with no
+    language model at all. If such a vote ever beats your prompt, you have learnt something cheap about your data; if it
+    is far worse, as here, similarity alone does not carry the label.
+  - **Label-balanced retrieval.** Retrieve the nearest example *of each candidate label* rather than the nearest examples
+    overall; the model then sees a contrast instead of six copies of one guess.
+  - **Many-shot in-context learning.** Long context windows allow hundreds of examples. With prompt caching the input
+    cost can be acceptable, but attention to any single example weakens; compare it with fine-tuning (M12) on the same
+    split.
+  - **Automated selection.** DSPy's optimisers search for examples and instructions against a metric (lesson 3.6). They
+    need the same held-out discipline: an optimiser can overfit a small development set as easily as a person can.
+  - **Faithfulness of chain-of-thought.** Research shows that written reasoning often omits the factor that actually
+    drove an answer. Use it as a performance aid, not as an explanation for auditors.
+interview:
+  answer: |
+    I pick few-shot examples like test cases: one per confusable pair of labels, balanced across labels and languages,
+    consistent with the written definitions, and never taken from the evaluation set. I keep their order mixed because
+    models lean towards the last and the most common label. Dynamic examples by embedding similarity sound better, but
+    I measure them: on our held-out tickets twelve curated examples got 19 of 24 right and the six nearest neighbours only
+    14, because similar wording often carries a different intent, and changing examples also break prompt caching. For
+    reasoning, I ask non-reasoning models for short evidence before the answer; for reasoning models I tune effort,
+    decompose the task in code and verify with checks.
+  followups:
+    - q: When does self-consistency make sense?
+      a: For closed answers where a mistake is expensive, such as a warranty decision draft; it multiplies cost by the number of samples, and its agreement rate doubles as a confidence signal.
+    - q: Why is "think step by step" a bad idea for a reasoning model?
+      a: The model already reasons internally and you pay for those tokens; the instruction adds nothing or makes it worse, and on some APIs a reasoning field in the schema can even trigger a refusal. Tune effort and success criteria instead.
+recall:
+  line: Curate examples like test cases, measure dynamic few-shot before trusting it, ask non-reasoning models for evidence before the answer, and tune effort instead of wording on reasoning models.
+  cards:
+    - front: Name four rules for choosing few-shot examples.
+      back: Cover the label boundaries, balance labels and languages, keep examples consistent with the definitions, and never use evaluation items.
+    - front: What are the main risks of dynamic few-shot by similarity?
+      back: Neighbours share words but not labels at boundaries, mislabelled pool items get copied, changing examples break prompt caching, and every request's prompt differs, so log the example ids.
+    - front: What do you tune on a reasoning model instead of adding "think step by step"?
+      back: The effort setting, decomposition of the task in code, verification with checks, and clear success criteria.
+quick:
+  - id: m03-l2-k1
+    type: single
+    q: In the worked example, why did the six nearest neighbours do worse than twelve curated examples?
+    options:
+      - text: The neighbours shared topics with the ticket but often had a different intent, and the model copied them.
+        why: Correct. Their own majority vote was right for only 9 of 24 tickets.
+      - text: The neighbour prompts were much longer.
+        why: Both strategies sent about the same number of prompt tokens.
+      - text: The embedding model cannot read Hindi.
+        why: The embedding model is multilingual; the problem was label boundaries, not language.
+    answer: 0
+  - id: m03-l2-k2
+    type: multi
+    q: Which steps make chain-of-thought useful and safe on a non-reasoning model? (Choose all that apply.)
+    options:
+      - text: Ask for short reasoning before the answer, not after it
+        why: Correct. The answer can then use the reasoning.
+      - text: Use it for multi-step problems such as resolving relative dates
+        why: Correct. Single-step classification gains little.
+      - text: Show the reasoning to customers as an explanation
+        why: Written reasoning is not a faithful account of how the answer was reached.
+      - text: Budget the extra output tokens and latency
+        why: Correct. Every request pays for them.
+    answer: [0, 1, 3]
+  - id: m03-l2-k3
+    type: short
+    q: What is the technique called that samples several answers at a temperature above 0 and takes the majority?
+    accept: [self-consistency, "self consistency", selfconsistency, majority voting, "majority vote"]
+    why: Self-consistency; its agreement rate is also a confidence signal.
+refs:
+  - title: OpenAI, Reasoning best practices
+    url: https://developers.openai.com/api/docs/guides/reasoning-best-practices
+  - title: "Wang et al., Self-Consistency Improves Chain of Thought Reasoning in Language Models"
+    url: https://arxiv.org/abs/2203.11171
+  - title: "Liu et al., What Makes Good In-Context Examples for GPT-3?"
+    url: https://arxiv.org/abs/2101.06804

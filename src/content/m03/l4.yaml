@@ -1,0 +1,409 @@
+id: m03-l4
+num: "3.4"
+title: Extraction, classification and summarisation
+minutes: 60
+label: High priority
+prereqs: [m03-l3]
+summary: Field extraction from emails and PDFs, label definitions with an explicit unknown option, logprob-based versus self-reported confidence, map-reduce summaries of long documents, and faithfulness checks.
+simple: |
+  Most production work with language models turns messy text into something a system can use: fields from an email,
+  a label for a ticket, a short note from a long document. Each job needs precise definitions, a way to say "I don't
+  know", a confidence score you can act on, and a check that the output really comes from the source. Confidence that
+  the model reports in words is mostly decoration; the probabilities behind its tokens are a better signal.
+analogy:
+  text: |
+    A senior service adviser at Baner sorts the morning's emails into trays (water ingress, billing, bookings), copies
+    the details onto job cards and writes a one-line note for the technician. She also flags the emails she is unsure
+    about for a second look. You learn to rely on her flags only after checking, over a few weeks, how often the
+    unflagged ones turned out wrong.
+  limit: |
+    An adviser's doubt comes from understanding the case; a model's probabilities are only useful after you have measured
+    them against labelled outcomes, and the confidence it states in words usually tells you nothing.
+how: |
+  ### Extraction: fields from emails and PDFs
+
+  An extraction pipeline has four steps: prepare the text, extract into the schema (lesson 3.3), validate, and score
+  every field against labels. Preparation decides more than people expect:
+
+  - **Mark what is not the sender's own text.** Replies quote earlier messages and forwards carry other people's words.
+    In EM-007 a son forwards his father's Hinglish message: the customer is the father, the phone number and the reply
+    language (English) are the son's. Wrap quoted or forwarded parts in their own tags (`<forwarded>…</forwarded>`) and
+    say which fields may come from them.
+  - **Keep signatures and sign-offs.** They often hold the name and the phone number, and sometimes a number you must
+    not use first: EM-006 gives her husband's number, then her own and "call me first", which is exactly what the
+    schema's rule ("the number the customer asks you to use, else the first") decides.
+  - **PDFs have two kinds of page.** A text layer extracts in milliseconds with a library such as PyMuPDF; a scanned
+    page needs OCR and is slower and noisier (M5 covers parsing). Keep the page and section a value came from, so an
+    adviser can check it.
+
+  Score extraction **per field**, not per email. Field accuracy (exact match after normalisation, with accepted variants
+  such as a name in Devanagari) shows which fields are weak. Track one error type separately: a value where the gold
+  label is `null`. An invented booking ID or phone number does more damage than a missing one, because a person may act
+  on it.
+
+  ### Classification: definitions, boundaries and "unknown"
+
+  A classifier is only as good as its label definitions. Pravah's `intents.json` gives each of the 12 intents a
+  definition, a "not this" note naming the nearest wrong intent, and a precedence number for messages that fit two.
+  Two more rules matter:
+
+  - **Give the model a way out.** A closed set without an `unknown`, `unclear` or catch-all option forces a guess, and
+    constrained decoding guarantees the guess looks legitimate (lesson 3.3). `general_enquiry` is Pravah's catch-all for
+    intents; `unclear_request` is the escape hatch for `human_reason`.
+  - **Evaluate with a confusion matrix.** Overall accuracy hides which pairs are confused. On Pravah's data the
+    expensive confusion is `water_ingress` read as `warranty` or `charging_problem`, because a missed E-17 can cost the
+    customer the 48-hour reporting window in warranty v2.
+
+  ### Confidence: log probabilities versus self-reported numbers
+
+  You want a number that says when to trust a label, so that confident answers go straight through and the rest go to
+  an adviser. There are two ways to get one from a single call.
+
+  **Self-reported confidence** asks the model to output a number ("confidence from 0 to 1"). It is easy and portable, but
+  models are not trained to report calibrated probabilities in text, and they tend to repeat a favourite value. The
+  worked example shows how little it carries.
+
+  **Log-probability confidence** reads the probability the model assigned to the label's tokens. Locally, Ollama offers
+  {{fact:m03.ollama.logprobs}}. Hosted support varies: OpenAI's changelog lists {{fact:m03.openai.logprobs}}.
+  Reading it correctly takes care:
+
+  1. Find the token where the label is decided: the first token of the label's value, not the opening quote that the
+     grammar forces.
+  2. Renormalise over the tokens that can start a valid label. Ollama reports probabilities from before the grammar mask,
+     so some probability sits on tokens the model was never allowed to write.
+  3. Watch multi-token labels that share a first token; the first-token probability is then a lower bound for the
+     group, not for one label.
+
+  {{diagram:confidence-routing}}
+
+  Either number is useful only after **calibration**: on labelled development data, check how often answers at each
+  confidence level are right, choose the threshold that gives the accuracy you need, and confirm it once on the test
+  split. Recheck after every model or prompt change, because calibration moves with them. Other signals combine well
+  with it: agreement across samples (self-consistency, lesson 3.2), validation failures and repairs (lesson 3.3), or two
+  prompts that disagree. Hosted services also sell calibrated decisions directly; Google, for example, offers
+  {{fact:m03.gemini.decisions}}.
+
+  ### Summarisation: map-reduce and faithfulness
+
+  A summary needs a reader and a purpose. "Summarise this" produces generic prose; "for the technician: the fault,
+  the codes, what the customer already tried, in two sentences of English" produces the `symptoms_summary` field.
+
+  Long documents do not fit one call, especially locally, where Ollama has {{fact:m03.ollama.context}}. **Map-reduce**
+  splits the document into sections that fit the budget, summarises each section with the same instructions (map), and
+  then summarises the section summaries (reduce). A **refine** chain instead walks through the sections, updating one
+  running summary; it keeps more cross-section context but cannot run in parallel. Split on the document's own
+  structure (the Swift Pro manual has stable section ids), never through the middle of a table.
+
+  A summary is **faithful** when every claim in it is supported by the source. Check that in layers:
+
+  - **Deterministic checks first.** Every error code, rupee amount, date, booking ID and phone number in the summary must
+    appear in the source. This catches the most damaging inventions for almost no cost; the try-it builds the check.
+  - **A judge for meaning.** A second model checks each sentence against the source (M10 shows how to calibrate it).
+  - **People on a sample.** Service advisers review a weekly sample, and their corrections become test items.
+
+  > [!WATCH]
+  > A summary can be faithful and still useless (it left out the E-17 code), or fluent and unfaithful (it says
+  > "covered under warranty" when the email only asked). Check both coverage of required facts and support for every
+  > claim.
+diagrams:
+  - id: confidence-routing
+    title: Routing on calibrated confidence
+    alt: >-
+      A ticket is classified with log probabilities. The probability of the chosen intent, renormalised over valid label
+      tokens, is compared with a threshold chosen on labelled development data. Above it, the ticket goes straight to the
+      matching queue; below it, a service adviser checks it. The adviser's decisions become labels that are used to
+      recalibrate the threshold.
+    type: flow
+    direction: lr
+    nodes:
+      - {id: t, label: Ticket, icon: mail}
+      - {id: c, label: Classify, icon: model, sub: with logprobs}
+      - {id: p, label: P(intent), icon: chart, sub: renormalised}
+      - {id: auto, label: Intent queue, icon: check, sub: above threshold}
+      - {id: human, label: Adviser, icon: user, sub: below threshold}
+      - {id: cal, label: Recalibrate, icon: code, sub: sets the threshold}
+    edges:
+      - {from: t, to: c}
+      - {from: c, to: p}
+      - {from: p, to: auto, label: high}
+      - {from: p, to: human, label: low, tone: warn}
+      - {from: human, to: cal, label: labels, style: dotted}
+example:
+  intro: |
+    One call per ticket gives us both signals. We ask {{model:local.tiny}} for a JSON object with an `intent` (constrained
+    to the 12 intents) and a self-reported `confidence`, with `logprobs` switched on. The script reads the intent's
+    probability from the token where the label starts, renormalised over the tokens that can begin a label, and compares
+    the two signals on 60 validation tickets (five per intent). We use the tiny model on purpose: it makes enough mistakes
+    to study confidence. About three minutes on a CPU laptop.
+  tabs:
+    - id: confidence
+      label: Logprob versus self-reported confidence
+      lang: python
+      file: confidence.py
+      run: python
+      services: [ollama]
+      deterministic: false
+      model: local.tiny
+      params: {temperature: 0, seed: 7, think: false, top_logprobs: 20}
+      timeout: 1500
+      code: |
+        import collections
+        import json
+        import math
+        import random
+        import re
+
+        import httpx
+
+        OLLAMA = "http://127.0.0.1:11434/api/chat"
+        MODEL = "{{model:local.tiny}}"
+        rows = lambda path: [json.loads(line) for line in open(path, encoding="utf-8")]
+        intents = json.load(open("data/schemas/intents.json", encoding="utf-8"))
+        LABELS = [i["id"] for i in intents["intents"]]
+        rng = random.Random(11)
+        by_intent = collections.defaultdict(list)
+        for t in rows("data/tickets/validation.jsonl"):
+            by_intent[t["intent"]].append(t)
+        tickets = [t for label in LABELS for t in rng.sample(by_intent[label], 5)]
+
+        SYSTEM = (f"Classify the Pravah Electric customer ticket into one intent.\nRule: {intents['rule']}\n"
+                  + "\n".join(f"- {i['id']}: {i['definition']}" for i in intents["intents"])
+                  + "\nAlso give your confidence that the intent is right, from 0 to 1.")
+        SCHEMA = {"type": "object", "required": ["intent", "confidence"],
+                  "properties": {"intent": {"type": "string", "enum": LABELS}, "confidence": {"type": "number"}}}
+
+        def label_probability(logprobs, chosen):
+            """P(chosen label) at its first token, renormalised over tokens that can start a label."""
+            text = ""
+            for lp in logprobs:
+                if re.search(r'"intent"\s*:\s*"$', text):          # the next token starts the label
+                    mass = collections.Counter()
+                    for alt in lp["top_logprobs"]:
+                        if alt["token"] and any(label.startswith(alt["token"]) for label in LABELS):
+                            mass[alt["token"]] += math.exp(alt["logprob"])
+                    return mass[lp["token"]] / sum(mass.values())
+                text += lp["token"]
+            raise ValueError("intent value not found in the token stream")
+
+        results = []   # (correct, logprob confidence, self-reported confidence)
+        for t in tickets:
+            r = httpx.post(OLLAMA, timeout=600, json={
+                "model": MODEL, "stream": False, "think": False, "format": SCHEMA,
+                "logprobs": True, "top_logprobs": 20,
+                "messages": [{"role": "system", "content": SYSTEM},
+                             {"role": "user", "content": f"<ticket>{t['text']}</ticket>"}],
+                "options": {"temperature": 0, "seed": 7, "num_predict": 40}}).json()
+            out = json.loads(r["message"]["content"])
+            results.append((out["intent"] == t["intent"], label_probability(r["logprobs"], out["intent"]),
+                            float(out["confidence"])))
+
+        n, errors = len(results), sum(not ok for ok, _, _ in results)
+        print(f"{n} validation tickets: {n - errors} right, {errors} wrong")
+        print(f"{'signal':<14}{'mean if right':>14}{'mean if wrong':>14}{'errors in lowest 25%':>23}")
+        for name, i in (("logprob", 1), ("self-reported", 2)):
+            right = [r[i] for r in results if r[0]]
+            wrong = [r[i] for r in results if not r[0]]
+            lowest = sorted(results, key=lambda r: r[i])[: n // 4]
+            print(f"{name:<14}{sum(right) / len(right):>14.2f}{sum(wrong) / len(wrong):>14.2f}"
+                  f"{sum(not r[0] for r in lowest):>15} of {errors}")
+        print("self-reported values seen:", dict(collections.Counter(round(r[2], 2) for r in results).most_common(4)))
+        for threshold in (0.5, 0.8):
+            kept = [ok for ok, p, _ in results if p >= threshold]
+            print(f"auto-accept when logprob >= {threshold}: {len(kept)}/{n} tickets, {sum(kept) / len(kept):.0%} right")
+  after: |
+    The tiny model got 33 of 60 tickets right, which gives 27 errors to study. Compare the two rows. The log-probability
+    signal is clearly higher on right answers than on wrong ones (0.81 against 0.62), and the quarter of tickets it was
+    least sure about holds 12 of the 27 errors, almost twice what a random quarter would hold. The self-reported number
+    barely moves (0.93 against 0.92), and its lowest quarter holds 6 of the 27 errors, no better than chance. The model
+    wrote 0.95 for 35 of the 60 tickets: it learnt what a confident answer looks like, not how confident to be.
+
+    The last two lines turn the signal into a routing decision. Accepting every answer with a log probability of at least
+    0.8 would auto-route 25 tickets, of which 84% are right, against 55% overall; the other 35 go to an adviser. Whether
+    84% is good enough depends on the cost of a wrong queue, and with 25 tickets the estimate is rough. In production you
+    would calibrate the threshold on the full development split, confirm it once on test, and recheck it after any model
+    or prompt change. A stronger model gives higher accuracy and fewer errors to catch, but the self-reported number
+    behaves the same way.
+tryit:
+  - id: unsupported
+    type: python
+    prompt: |
+      Write `unsupported_facts(summary, source)`, a cheap faithfulness check. Return a sorted list of the error codes
+      (`E-17`), rupee amounts (`₹4,500`), ISO dates (`2026-07-07`) and Pravah booking IDs (`PRV-PNQ-2027-004512`) that
+      appear in the summary but not in the source. Treat `E17` and `E-17` as the same code, and `₹ 899` as `₹899`.
+    file: faithfulness.py
+    starter: |
+      import re
+
+
+      def unsupported_facts(summary, source):
+          raise NotImplementedError
+    solution: |
+      import re
+
+      PATTERNS = [
+          (re.compile(r"\bE\s?-?\s?(\d{2})\b"), lambda m: f"E-{m.group(1)}"),
+          (re.compile(r"₹\s?(\d[\d,]*)"), lambda m: "₹" + m.group(1).rstrip(",")),
+          (re.compile(r"\b(\d{4}-\d{2}-\d{2})\b"), lambda m: m.group(1)),
+          (re.compile(r"\b(PRV-(?:PNQ|BLR|HYD)-\d{4}-\d{6})\b"), lambda m: m.group(1)),
+      ]
+
+
+      def facts(text):
+          found = set()
+          for pattern, canon in PATTERNS:
+              found.update(canon(m) for m in pattern.finditer(text))
+          return found
+
+
+      def unsupported_facts(summary, source):
+          return sorted(facts(summary) - facts(source))
+    tests: |
+      email = ("My Swift Pro showed E17 after the rain. Booking PRV-PNQ-2027-004512 is for 2026-07-07. "
+               "Last service cost ₹ 899.")
+      assert unsupported_facts("E-17 shown; booked for 2026-07-07 (PRV-PNQ-2027-004512).", email) == []
+      assert unsupported_facts("E-17 and E-22 shown; service cost ₹899.", email) == ["E-22"]
+      assert unsupported_facts("Charger replaced for ₹4,500 on 2026-07-08.", email) == ["2026-07-08", "₹4,500"]
+      assert unsupported_facts("Booking PRV-BLR-2027-000001 moved.", email) == ["PRV-BLR-2027-000001"]
+      assert unsupported_facts("No request.", email) == []
+  - id: threshold
+    type: numeric
+    prompt: |
+      On 1,000 development emails, answers with a log probability of at least 0.8 cover 420 emails and 95% of those are
+      right; the rest go to advisers. If you deploy that threshold, how many wrong labels per 1,000 emails do you expect
+      to pass **without** any human review?
+    answer: 21
+    abs_tol: 0.5
+    unit: emails
+    reveal: |
+      420 × 5% = 21 wrong labels auto-routed per 1,000 emails, while 580 emails go to advisers. Raising the threshold
+      lowers the 21 and raises the 580; the right point depends on what a wrong queue costs compared with an adviser's
+      minute. Confirm the numbers on the test split before you trust them.
+  - id: mapreduce
+    type: selfcheck
+    prompt: |
+      Design a summary of the 28 KB Swift Pro owner's manual for service advisers ("what changes on the Pro"), to run on a
+      local model with a 4,096-token context. Write the steps, then compare with the checklist.
+    checklist:
+      - Splits on the manual's own sections and keeps each chunk well under the context, leaving room for instructions and output
+      - Uses the same map instructions for every section, with a reader, a purpose and a length limit
+      - Has a reduce step that merges section summaries and removes duplicates, staying within the budget (or reduces in rounds)
+      - Keeps section ids with each partial summary so claims can be traced back
+      - Runs a deterministic check that every code, price and figure in the result appears in the manual
+      - Plans a human or judge review of a sample before advisers rely on it
+    model_answer: |
+      1. Split the Markdown on `##` sections (stable ids), merging tiny sections and splitting long ones on `###`, so each
+         chunk is at most about 2,000 tokens.
+      2. Map: for each chunk, "For a service adviser, list what this section says that differs from the Swift, in at most
+         five bullets, each ending with the section id." Run chunks in parallel.
+      3. Reduce: concatenate the bullets (about 1,500 tokens), then "Merge these bullets, remove duplicates, keep the
+         section ids, at most 12 bullets." If the bullets do not fit, reduce in two rounds.
+      4. Check: extract codes, prices, distances and times from the result and confirm each appears in the manual; flag
+         any that do not.
+      5. Review: an adviser checks the 12 bullets against the manual once; the result is versioned with the manual.
+    reveal: |
+      The common failure is a reduce step that silently overflows the context: Ollama truncates the prompt from the front,
+      so the first sections vanish without an error. Count tokens before each call.
+mistakes:
+  - mistake: Using the confidence the model writes in words to decide what to auto-route.
+    fix: Use token log probabilities (or sample agreement), calibrated on labelled development data; self-reported numbers barely separate right from wrong.
+  - mistake: Reading the log probability of the first generated token when the grammar forced it.
+    fix: Find the token where the label value starts and renormalise over the tokens that can start a valid label.
+  - mistake: Choosing a threshold once and never rechecking it.
+    fix: Recalibrate after every model, prompt or schema change, and monitor the share of items routed to people.
+  - mistake: A closed label set with no escape option.
+    fix: Add an explicit unknown or catch-all value and define when to use it; otherwise constrained decoding turns guesses into legitimate-looking labels.
+  - mistake: Summaries without a reader, purpose or length.
+    fix: State who reads it, what it is for and how long it may be, and test coverage of the facts that reader needs.
+  - mistake: Map-reduce chunks or reduce prompts that exceed the local context.
+    fix: Count tokens before each call and split or reduce in rounds; a local server may truncate the front of the prompt without an error.
+production: |
+  Route on measured confidence, and price the mistakes. For Pravah, a water-ingress email routed to the general queue
+  can cost the customer the 48-hour E-17 reporting window, so the `water_ingress` threshold is stricter than the one
+  for `general_enquiry`, and any message containing "E-17" or "E17" goes to an adviser if the classifier disagrees with
+  the code. Per-label thresholds are normal; set them where an adviser's minute costs less than a wrong queue.
+
+  Confidence costs almost nothing locally: log probabilities come back with the same call. On hosted APIs, check model
+  support before you design around them; for models that do not return them, sample agreement or a second, cheaper
+  checking call are the alternatives, at extra cost. Calibrated decision services are a third option, at the price of
+  another vendor and another data-processing agreement.
+
+  Summaries are a quiet source of risk. A summary that says "covered under warranty" becomes a promise once a customer
+  reads it. Keep customer-facing summaries out of this pipeline, write internal summaries for a named reader, run the
+  deterministic fact check on every one, and keep contact details out of them (the `symptoms_summary` rule).
+
+  At scale, extraction is a batch job. A 5,000-email backfill (the P1 stretch goal) belongs on a batch API at about half
+  price (lesson 2.5), with the same validator and scoring code as the online path, so that both report comparable field
+  accuracy.
+deeper: |
+  - **Measuring calibration.** A reliability table groups answers by confidence (0.5 to 0.6, 0.6 to 0.7, …) and compares
+    each group's accuracy with its average confidence; the weighted gap is the expected calibration error. With 60 items
+    the bins are noisy; use the full development split.
+  - **Temperature scaling.** Dividing logits by a constant fitted on development data often calibrates a classifier well
+    without changing its predictions; with log probabilities from an API you can fit the same constant on log-odds.
+  - **Conformal prediction.** Instead of one label, return the smallest set of labels whose total probability passes a
+    threshold calibrated for, say, 95% coverage; a set with one label is auto-routed and a set with three goes to a person.
+  - **Hybrid extraction.** IDs, phone numbers and codes have strict formats, so a regular expression finds candidates
+    reliably and the model decides which candidate is the customer's; the validators in `service_request.py` already
+    normalise the formats.
+  - **Faithfulness beyond numbers.** Natural-language inference models and LLM judges check whether each summary
+    sentence is entailed by the source; M10 covers judges, their biases and calibrating them against human labels.
+interview:
+  answer: |
+    I do not trust the confidence a model writes in words. On our validation tickets the tiny model reported 0.95 for
+    most answers, right or wrong, and its lowest-confidence quarter held no more errors than chance. Token log
+    probabilities did much better: the probability of the chosen intent, read at the token where the label starts and
+    renormalised over valid labels, was 0.81 on right answers and 0.62 on wrong ones, and its least confident quarter held
+    12 of 27 errors. I calibrate a threshold on labelled development data, confirm it on test, route everything below it to
+    a person, and recheck after any model or prompt change. Where an API has no log probabilities, I use agreement across
+    samples or a second checking call.
+  followups:
+    - q: How do you check that a summary is faithful?
+      a: In layers - a deterministic check that every code, amount, date and ID in the summary appears in the source, a calibrated judge for meaning, and human review of a sample whose corrections become test items.
+    - q: The document is longer than the context window. What do you do?
+      a: Map-reduce along the document's own structure - summarise each section with the same instructions, then merge the summaries, in rounds if needed - keeping section ids for traceability and counting tokens before every call.
+recall:
+  line: Extract per field and score per field, give every label set an escape option, route on calibrated log-probability confidence rather than self-reported numbers, and check every fact in a summary against its source.
+  cards:
+    - front: Why is self-reported confidence a poor routing signal?
+      back: Models are not trained to report calibrated probabilities in text; they repeat a favourite value (0.95 for 35 of 60 tickets in the worked example), so it barely separates right from wrong.
+    - front: How do you read a label's probability from log probabilities under constrained decoding?
+      back: Take the token where the label value starts (not a forced quote) and renormalise over the tokens that can start a valid label; then calibrate on labelled data.
+    - front: What is map-reduce summarisation?
+      back: Summarise each section of a long document with the same instructions (map), then summarise the summaries (reduce), in rounds if needed, staying inside the context budget.
+quick:
+  - id: m03-l4-k1
+    type: single
+    q: In the worked example, which statement about the two confidence signals is supported by the numbers?
+    options:
+      - text: The log-probability signal separated right from wrong answers; the self-reported one did not.
+        why: Correct. 0.81 against 0.62 for log probabilities, 0.93 against 0.92 for the self-reported number.
+      - text: Both signals were equally useful.
+        why: The self-reported number's lowest quarter held no more errors than a random quarter.
+      - text: Self-reported confidence was better because it is closer to 1.
+        why: Being high is not being calibrated; it was high for wrong answers too.
+    answer: 0
+  - id: m03-l4-k2
+    type: multi
+    q: Which checks belong in a layered faithfulness check for internal summaries? (Choose all that apply.)
+    options:
+      - text: Every code, amount, date and ID in the summary appears in the source
+        why: Correct. Cheap, deterministic and catches the most damaging inventions.
+      - text: A judge model checks each sentence against the source
+        why: Correct. It catches unsupported meaning that a pattern check cannot.
+      - text: The summary is under a fixed length
+        why: Length is a format rule, not faithfulness.
+      - text: Advisers review a weekly sample and their corrections become test items
+        why: Correct. People catch what both automated checks miss.
+    answer: [0, 1, 3]
+  - id: m03-l4-k3
+    type: short
+    q: What do you call the process of checking, on labelled data, how often answers at each confidence level are right, and choosing a threshold from it?
+    accept: [calibration, calibrating, "confidence calibration"]
+    why: Calibration; repeat it after every model or prompt change.
+refs:
+  - title: Ollama API, chat (logprobs and top_logprobs)
+    url: https://docs.ollama.com/api/chat
+  - title: "Guo et al., On Calibration of Modern Neural Networks"
+    url: https://arxiv.org/abs/1706.04599
+  - title: Google, Decisions API (calibrated probabilities)
+    url: https://aistudio.google.com/docs/decisions-api
