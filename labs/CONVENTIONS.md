@@ -70,7 +70,7 @@ Early labs (M1 to M4) give more scaffolding; later labs give less.
    start containers, and Spring Boot reads the connection details from the
    standard environment variables (`SPRING_DATASOURCE_URL`,
    `SPRING_DATA_REDIS_HOST`/`PORT`, `SPRING_KAFKA_BOOTSTRAP_SERVERS`). In the
-   build sandbox, `tools/sandbox/with-services.sh pg,valkey,kafka -- labs/m05-inventory-service/verify.sh solution`
+   build sandbox, `tools/sandbox/with-services.sh pg,valkey,kafka -- labs/m05-inventory/verify.sh solution`
    provides them from local binaries.
 
 The test configuration that starts containers must back off when services are
