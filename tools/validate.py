@@ -334,7 +334,7 @@ def check_tokens(rep, where, text, data, models, allow_retired=False):
             rep.err(where, f"retired name {m.group(0)!r} outside changed.yaml (use {{{{changed:<id>}}}})")
 
 
-def check_prose(rep, where, text, models, is_code=False):
+def check_prose(rep, where, text, models, is_code=False, spelling=True):
     """Model IDs, rate limits, token prices and US spellings in prose."""
     if is_code:
         model_ids = {str(m.get("id")) for m in models.values()}
@@ -351,7 +351,7 @@ def check_prose(rep, where, text, models, is_code=False):
         rep.err(where, f"hard-coded token price {m.group(0)!r} (use {{{{price:...}}}})")
     if PLACEHOLDER_RE.search(text):
         rep.err(where, f"placeholder text: {PLACEHOLDER_RE.search(text).group(0)!r}")
-    for rx, uk in US_SPELLINGS.items():
+    for rx, uk in (US_SPELLINGS.items() if spelling else ()):
         m = re.search(rx, prose, flags=re.IGNORECASE)
         if m:
             rep.warn(where, f"US spelling {m.group(0)!r} (use {uk})")
@@ -372,7 +372,10 @@ def walk_text(rep, where, obj, data, models, allow_retired=False):
             pass  # reported by check_prose
         if not is_code:
             check_fences(rep, loc, s)
-        check_prose(rep, loc, s, models, is_code=is_code)
+        # Titles of external references are proper names (e.g. "Direct Preference Optimization"):
+        # keep the model-ID/price/placeholder checks but skip the British-spelling advice.
+        is_ref_title = last == "title" and ("refs" in parts or "references" in parts)
+        check_prose(rep, loc, s, models, is_code=is_code, spelling=not is_ref_title)
 
 
 def check_lesson(rep, path, L, mid, all_lessons, data, models, strict, qids):
