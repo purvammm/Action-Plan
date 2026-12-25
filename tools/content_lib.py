@@ -151,9 +151,16 @@ def matrix_models(matrix) -> dict:
     return out
 
 
-def substitute_code_tokens(text: str, matrix) -> str:
-    """Resolve {{model:key}} (and {{modelname:key}}) inside code before it runs."""
+def substitute_code_tokens(text: str, matrix, facts: dict | None = None) -> str:
+    """Resolve tokens inside code before it runs or is shown.
+
+    {{model:key}} -> model ID; {{modelname:key}} -> marketing name;
+    {{price:key:input|cached_input|output}} -> the dated USD price per 1M tokens as a plain number;
+    {{fact:key}} -> the fact's `number` when it has one (e.g. fx.usd_inr), else its value;
+    {{usd:x}} -> x. Unknown tokens are left as they are (the validator reports them).
+    """
     models = matrix_models(matrix)
+    facts = facts or {}
 
     def rep(m):
         kind, arg = m.group(1), m.group(2).strip()
@@ -161,6 +168,16 @@ def substitute_code_tokens(text: str, matrix) -> str:
             return str(models[arg].get("id"))
         if kind == "modelname" and arg in models:
             return str(models[arg].get("name"))
+        if kind == "price":
+            key, _, field = arg.partition(":")
+            v = ((models.get(key) or {}).get("price") or {}).get(field or "input")
+            if v is not None:
+                return f"{float(v):g}"
+        if kind == "fact" and arg in facts:
+            f = facts[arg]
+            return f"{f['number']:g}" if isinstance(f.get("number"), (int, float)) else str(f.get("value"))
+        if kind == "usd":
+            return arg
         return m.group(0)
 
     return TOKEN_RE.sub(rep, text)

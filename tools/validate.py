@@ -49,7 +49,7 @@ MODEL_ID_RE = re.compile(
     r"nomic-embed-text|qwen3-embedding|mxbai-embed-large|all-minilm)[\w.\-]*:[\w.\-]+|"
     r"(?:Qwen|google|meta-llama|mistralai|microsoft|BAAI|intfloat|sentence-transformers|cross-encoder|"
     r"HuggingFaceTB|openai|deepseek-ai|ibm-granite|nomic-ai|jinaai|Alibaba-NLP|unsloth|meta|protectai|"
-    r"mixedbread-ai|Snowflake|nvidia|ProsusAI|lakera|deepset)/[\w.\-]+)")
+    r"mixedbread-ai|Snowflake|nvidia|ProsusAI|lakera|deepset)/(?!v\d+\b)[\w.\-]+)")
 RATE_RE = re.compile(r"\b\d[\d,.]*\s*(RPM|RPD|TPM|requests per (minute|day))\b", re.IGNORECASE)
 TOKEN_PRICE_RE = re.compile(r"(USD|\$|US\$)\s?\d[\d.,]*\s*(per|/)\s*(1M|1 ?million|million|1K|thousand)\s+"
                             r"(input |output |cached )?tokens", re.IGNORECASE)

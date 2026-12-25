@@ -96,7 +96,7 @@ def collect(data, modules=None, lessons=None):
     return jobs
 
 
-def run_job(kind, lid, tab, matrix, timeout_default=180):
+def run_job(kind, lid, tab, matrix, timeout_default=180, facts=None):
     tmp = Path(tempfile.mkdtemp(prefix="ex-"))
     try:
         data_dir = LABS / "data" / "pravah"
@@ -107,19 +107,19 @@ def run_job(kind, lid, tab, matrix, timeout_default=180):
         env["PRAVAH_DATA"] = str(data_dir)
         env.setdefault("OLLAMA_HOST", "http://127.0.0.1:11434")
         if kind == "tryit":
-            code = substitute_code_tokens(tab.get("solution", ""), matrix) + "\n\n" + tab.get("tests", "") + \
+            code = substitute_code_tokens(tab.get("solution", ""), matrix, facts) + "\n\n" + tab.get("tests", "") + \
                 "\nprint('all tests passed')\n"
             f = tmp / (tab.get("file") or "task.py")
             f.write_text(code, encoding="utf-8")
             cmd = [PY, f.name]
         else:
             run = tab["run"]
-            code = substitute_code_tokens(tab.get("code", ""), matrix)
+            code = substitute_code_tokens(tab.get("code", ""), matrix, facts)
             fname = tab.get("file") or DEFAULT_FILES.get(run if run != "shell" else "shell", "example.txt")
             for extra in tab.get("files") or []:
                 p = tmp / extra["name"]
                 p.parent.mkdir(parents=True, exist_ok=True)
-                p.write_text(substitute_code_tokens(extra.get("content", ""), matrix), encoding="utf-8")
+                p.write_text(substitute_code_tokens(extra.get("content", ""), matrix, facts), encoding="utf-8")
             f = tmp / fname
             f.write_text(code, encoding="utf-8")
             if run == "python":
@@ -177,7 +177,7 @@ def main():
             if p.exists():
                 rec = json.loads(p.read_text())
                 code = tab.get("code", "") if kind == "example" else tab.get("solution", "")
-                src = substitute_code_tokens(code, matrix)
+                src = substitute_code_tokens(code, matrix, data["facts"])
                 if kind == "tryit":
                     src = src + "\n\n" + tab.get("tests", "") + "\nprint('all tests passed')\n"
                 if rec.get("code_sha") == hashlib.sha256(src.encode()).hexdigest()[:16] and rec.get("rc") == 0:
@@ -206,7 +206,7 @@ def main():
     failures = 0
     for kind, lid, tab in jobs:
         tid = tab.get("id")
-        res = run_job(kind, lid, tab, matrix)
+        res = run_job(kind, lid, tab, matrix, facts=data["facts"])
         path = example_output_path(lid, tid)
         label = f"{lid}/{tid}"
         ok_run = res["rc"] == 0

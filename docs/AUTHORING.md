@@ -379,6 +379,10 @@ code. They use tokens that the build resolves from dated data:
 
 In **code**, tokens are substituted at build time before the example runs, so
 `model="{{model:local.small}}"` runs as `model="qwen3.5:4b"`.
+Prices and numeric facts work in code too: `{{price:openai.balanced:input}}` becomes the dated
+USD price per 1M tokens as a bare number (for example `2`), `{{fact:fx.usd_inr}}` becomes the
+fact's `number` field (for example `92.8311`) and `{{usd:1.25}}` becomes `1.25`. So a cost
+example writes `PRICE_IN = {{price:openai.balanced:input}}` instead of a literal price.
 
 **Model keys** (values filled by research; local ones are fixed now):
 

@@ -358,7 +358,7 @@ def tryit_html(ctx, t, matrix):
             r["options"] = [{"text_html": render_md(ctx, o.get("text", ""), inline=True),
                              "why_html": render_md(ctx, o.get("why", ""), inline=True)} for o in v or []]
         elif k in ("code", "starter", "solution", "tests"):
-            r[k] = substitute_code_tokens(str(v), matrix)
+            r[k] = substitute_code_tokens(str(v), matrix, ctx.facts)
         elif k == "items":
             r["items"] = [render_md(ctx, str(x), inline=True) for x in v or []]
         elif k == "checklist":
@@ -381,9 +381,9 @@ def lesson_out(ctx, mid, L, matrix):
     tabs = []
     for t in ex.get("tabs") or []:
         tt = {k: v for k, v in t.items() if k not in ("code", "files")}
-        tt["code"] = substitute_code_tokens(str(t.get("code", "")), matrix)
+        tt["code"] = substitute_code_tokens(str(t.get("code", "")), matrix, ctx.facts)
         if t.get("files"):
-            tt["files"] = [{"name": f.get("name"), "content": substitute_code_tokens(str(f.get("content", "")), matrix)}
+            tt["files"] = [{"name": f.get("name"), "content": substitute_code_tokens(str(f.get("content", "")), matrix, ctx.facts)}
                            for f in t["files"]]
         if t.get("reason"):
             tt["reason_html"] = render_md(ctx, t["reason"], inline=True)
@@ -509,7 +509,7 @@ def rich_any(ctx, obj, scope=""):
             if k in ("q", "term", "title"):
                 out[k] = token_plain(ctx, v)
         elif isinstance(v, str) and k in ("code", "starter", "solution", "tests", "template"):
-            out[k] = substitute_code_tokens(v, ctx.data["matrix"] or {"models": []})
+            out[k] = substitute_code_tokens(v, ctx.data["matrix"] or {"models": []}, ctx.facts)
         elif isinstance(v, str) and k not in PLAIN_KEYS:
             out[k + "_html"] = render_md(ctx, v, inline=len(v) < 200 and "\n" not in v.strip(), scope=scope)
         elif isinstance(v, (dict, list)):
