@@ -1,0 +1,148 @@
+id: m02-lab1
+num: Lab 2
+title: One client, four back ends
+project: P1
+minutes: 60
+dir: labs/m02-llmkit
+goal: |
+  Build `llmkit`, the provider-neutral client Pravah Mitra uses from now on: one `Client` over the OpenAI Responses
+  API, Anthropic Messages, Gemini `generateContent` and Ollama, with streaming, retries that honour `Retry-After`,
+  timeouts, an ordered fallback chain, a daily token budget and a JSONL cost log. You complete six numbered steps in
+  the starter; one pytest suite checks them against recorded fixtures and a real local model.
+done_when: |
+  `./verify.sh --starter` prints **PASS**: the whole suite (39 tests) passes offline against the fixtures and your
+  local Ollama. The project's "done" bar from the syllabus adds one live run against a free hosted tier:
+  `./verify.sh --live` with a Gemini key in `.env`.
+cost: |
+  The offline suite is free: no API key, no internet, about 2 seconds of local-model time per run with
+  {{model:local.tiny}}. The optional live run sends one tiny prompt (about 40 input and at most 16 output tokens) to each
+  provider that has a key in `.env`: nothing on the Gemini free tier, a small fraction of a US cent on paid tiers. Keep
+  the course-wide cap: USD 10 of prepaid credit with auto-recharge off.
+setup: |
+  You need `uv`, Ollama and the lab folder (download it below, or clone the repository). On Windows 11 run everything
+  in the Ubuntu terminal (WSL 2), with the code under `~/pravah`.
+
+  ```console
+  $ cd ~/pravah/labs/m02-llmkit
+  $ ollama pull {{model:local.tiny}}
+  $ uv sync
+  $ ./verify.sh
+  ```
+
+  The last command runs the reference solution and must print `PASS (solution)` before you start; it proves that
+  Python, the packages and Ollama work. If you use the Windows Ollama app instead of Ollama inside WSL, turn on WSL
+  mirrored networking so that WSL reaches `localhost:11434` (lesson 2.6).
+steps:
+  - title: Read the shape of the package
+    body: |
+      Open `starter/src/llmkit/`. `types.py` holds the canonical request (`LLMRequest`) and result (`Result` with a
+      normalised `stop` of `complete`, `truncated`, `refused`, `tool_call` or `error`, and `Usage`). Each file in
+      `adapters/` translates that request into one provider's wire format and parses its answers; `client.py` adds
+      retries, fallbacks, the budget and the cost log around them. Run the starter once to see the honest failures:
+
+      ```console
+      $ ./verify.sh --starter
+      ```
+
+      Each failing test is named after the behaviour it checks. Work through the steps in order.
+  - title: "Step 1: the Ollama adapter"
+    body: |
+      Complete `OllamaAdapter.body()` and `OllamaAdapter.parse()` in `adapters/ollama.py`. Fold the request's `system`
+      text and any `developer` messages into one leading `system` message (lesson 2.3 showed that Ollama's compatible
+      endpoints silently drop `developer`), put `num_predict`, `temperature`, `top_p`, `seed` and `stop` under
+      `options`, set `think` from `effort`, and pass a JSON Schema through `format`. In `parse()`, map `done_reason`
+      with the `STOP` table and read usage from `prompt_eval_count` and `eval_count`.
+
+      ```console
+      $ ./verify.sh --starter 2>&1 | grep ollama
+      ```
+  - title: "Step 2: normalise Anthropic usage and stop reasons"
+    body: |
+      In `adapters/anthropic.py`, complete `usage()` and `parse()`. Anthropic's `input_tokens` excludes cache reads and
+      cache writes, so llmkit's `input` is the sum of all three, with `cached_input` and `cache_write` kept separately
+      because they are priced differently (lesson 2.5). Map `stop_reason` with the `STOP` table: `max_tokens` and
+      `model_context_window_exceeded` are `truncated`, `refusal` is `refused`, `tool_use` is `tool_call`.
+  - title: "Step 3: retries that listen to the server"
+    body: |
+      In `retry.py`, complete `backoff_delay()` and `call_with_retries()`. If the error carries a server hint
+      (`retry-after-ms` or `Retry-After`, already parsed into `retry_after`), wait exactly that long, capped at
+      `max_retry_after`. Otherwise use full jitter: a random delay between zero and
+      `min(max_delay, base_delay × 2^(attempt − 1))`. Stop at `max_attempts`, never retry an error whose
+      `retryable` is false, and stop when the server sent `x-should-retry: false`. The tests inject `sleep` and
+      `rand`, so they run instantly and deterministically.
+  - title: "Step 4: a daily token budget with a hard stop"
+    body: |
+      In `budget.py`, complete `Budget.check()` and `Budget.add()`. `check()` runs before a call with an estimate
+      (prompt characters ÷ 4 plus the whole output allowance) and raises `BudgetExceeded` if the day would go over;
+      nothing is sent. `add()` records the real usage afterwards and saves `{day, used}` when a path is set. Both roll
+      over at midnight. A budget that only warns is not a budget.
+  - title: "Step 5: money from tokens"
+    body: |
+      In `costlog.py`, complete `PriceTable.cost()`: fresh input tokens (input minus cached minus cache writes) at the
+      input price, cached tokens at the cached price, cache writes at their own price when the table has one, output at
+      the output price, all per million tokens. Return `None` for a model missing from the table: an unknown cost is
+      not a zero cost. `prices.json` is dated; the cost log stores that date next to every line, so last month's costs
+      can be recomputed when prices change.
+  - title: "Step 6: the fallback chain"
+    body: |
+      In `client.py`, complete `Client.complete()`. Try each route in order, each with its own retries
+      (`call_with_retries(lambda: self._send_once(route, req), ...)`). Re-raise `BudgetExceeded` and
+      `UnsupportedParameter` at once: they are decisions, not outages. Remember every other error and move on; on
+      success set `attempts`, add a warning that says which routes failed, call `self._account()` (budget, cost, log)
+      and return. If every route fails, raise `AllBackendsFailed` with the list of errors.
+  - title: Run the whole suite, then try it for real
+    body: |
+      ```console
+      $ ./verify.sh --starter
+      ```
+
+      When it passes, call your client from a Python prompt and read the cost log it writes:
+
+      ```console
+      $ PYTHONPATH=starter/src uv run python -c "from llmkit import Client; c = Client('ollama:{{model:local.tiny}}', prices='prices.json', cost_log='costs.jsonl'); r = c.complete('What is Pravah Mitra?', max_output_tokens=40); print(r.stop, r.usage, r.cost_usd)"
+      $ tail -n 1 costs.jsonl
+      ```
+expected_output: |
+  llmkit from solution/, local model {{model:local.tiny}} at http://127.0.0.1:11434
+  .........................ss..............                                [100%]
+  39 passed, 2 skipped
+  PASS (solution)
+verify: |
+  `./verify.sh` (macOS, Linux, WSL) or `./verify.ps1` (Windows PowerShell) runs the reference solution;
+  `--starter` / `-Starter` runs yours; `--live` / `-Live` adds the hosted tests. The script first checks that Ollama
+  answers at `OLLAMA_HOST` (default `http://127.0.0.1:11434`), then runs the suite: contract tests for each back end
+  (request shape, roles, dropped parameters, stop reasons, usage), resilience tests (429 with `Retry-After`,
+  `retry-after-ms`, 503 and 529 with backoff, `x-should-retry: false`, timeouts, a stream cut mid-answer, fallbacks),
+  budget and cost tests, and three live tests against your local model (complete, stream, structured output). It
+  prints `PASS` or `FAIL`; the two skipped tests are the hosted ones.
+
+  Built and run in the course build sandbox on 25 December 2026: the solution passes (bash and PowerShell 7), the
+  untouched starter fails 35 of 39 tests, and the local tests ran against {{model:local.tiny}} through Ollama. The
+  hosted live tests were not run there (no keys); the hosted contract tests use shape fixtures written from the API
+  references, labelled as such in `fixtures/README.md`.
+troubleshooting:
+  - problem: "`FAIL: Ollama is not reachable at http://127.0.0.1:11434`"
+    fix: |
+      Start Ollama (`ollama serve` in WSL, or the Ollama app) and pull the model. With the Windows app and the code in
+      WSL, enable mirrored networking (`networkingMode=mirrored` under `[wsl2]` in `%UserProfile%\.wslconfig`, then
+      `wsl --shutdown`) or set `OLLAMA_HOST` to the Windows host's address.
+  - problem: The local tests fail with a timeout or `model ... is not pulled`
+    fix: |
+      Run `ollama pull {{model:local.tiny}}`. The first call loads the model into memory, which can take 10 to 30 seconds
+      on a laptop; run `./verify.sh` again. Set `LLMKIT_TEST_MODEL` to use another local model.
+  - problem: "`ModuleNotFoundError: No module named 'llmkit'`, or tests use the wrong version of your code"
+    fix: |
+      Run the suite through `verify.sh`, which sets `PYTHONPATH` to `starter/src` or `solution/src`. Do not
+      `pip install` llmkit into the lab's environment; later labs install `solution/` as a path dependency.
+cleanup: |
+  Delete `costs.jsonl`, `budget.json` and `.venv` if you like. Nothing runs in the cloud. If you used hosted keys for
+  `--live`, keep `.env` out of git (it is in `.gitignore`) and check the provider's usage page: the run should show a
+  handful of tokens.
+reflection: Which of the six behaviours (adapters, usage normalisation, retries, budget, cost, fallback) would have caused the most expensive production incident if it were missing, and why?
+checklist:
+  - The reference solution printed PASS on my machine before I started
+  - "My starter passes: `./verify.sh --starter` prints PASS"
+  - I can explain why llmkit never sends a parameter a model ignores
+  - I can explain why streaming never falls back to another provider after the first token
+  - My cost log shows tokens, latency and a dated price for each call
+  - (Optional) `./verify.sh --live` passed with a free Gemini key
