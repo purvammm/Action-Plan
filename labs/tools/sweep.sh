@@ -64,7 +64,7 @@ region_enabled() {
 }
 
 # Tagged resources, except those tagged keep=true and those already on their way out
-# (KMS keys pending deletion, secrets scheduled for deletion), which cost nothing more.
+# (terminated instances, KMS keys pending deletion, secrets scheduled for deletion).
 tagged() {
   local region=$1 out rc=0 arn n=0
   out=$(aws --region "$region" resourcegroupstaggingapi get-resources --tag-filters Key=project,Values=kiranaloop \
@@ -75,6 +75,10 @@ tagged() {
     case "$arn" in
       arn:aws:kms:*:key/*)
         [ "$(aws --region "$region" kms describe-key --key-id "$arn" --query KeyMetadata.KeyState --output text 2>/dev/null)" = "PendingDeletion" ] && continue ;;
+      arn:aws:ec2:*:instance/*)
+        case "$(aws --region "$region" ec2 describe-instances --instance-ids "${arn##*/}" --query 'Reservations[0].Instances[0].State.Name' --output text 2>/dev/null)" in
+          terminated|shutting-down|None|"") continue ;;   # gone, or no longer found (the EC2 check covers live ones)
+        esac ;;
       arn:aws:secretsmanager:*)
         [ "$(aws --region "$region" secretsmanager describe-secret --secret-id "$arn" --query DeletedDate --output text 2>/dev/null)" != "None" ] && continue ;;
     esac
