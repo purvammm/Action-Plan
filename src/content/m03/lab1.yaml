@@ -1,0 +1,196 @@
+id: m03-lab1
+num: Lab 3
+title: Service-request extractor
+project: P1
+minutes: 60
+dir: labs/m03-extractor
+goal: |
+  Build the P1 service-request extractor: the 60 labelled Pravah emails in English, Hindi and Hinglish become validated
+  `ServiceRequest` records that a service adviser can trust. The reference uses a versioned prompt (`extractor.v3`:
+  a field guide generated from the Pydantic model, three dev emails as worked examples and a calendar),
+  schema-constrained output through your lab 2 `llmkit`, policy rules in code, a bounded repair loop and an `unknown`
+  path that hands an email to a person instead of guessing. You complete five steps in the starter; one offline test suite
+  checks them against answers recorded from {{model:local.small}}, and a live run measures your code on your machine.
+done_when: |
+  `./verify.sh --starter` prints **PASS**. First your package must pass the 37 offline tests, one of which replays the
+  answers recorded from {{model:local.small}} through your code and must reach at least 90% field accuracy over the 57
+  scored emails (the 60 minus the three worked examples) with zero schema violations. Then a live run of your
+  extractor on the 20 test emails must let no invalid record through and reach 85%: twenty emails are 340 field
+  decisions, the reference itself scored 89.7% on them, and another CPU can change a few answers. The syllabus bar,
+  at least 90% with zero schema violations measured by `make eval`, is met by the reference at 92.0% over the 57
+  emails.
+cost: |
+  Local and free. A live run on the 20 test emails sends about 70,000 input and 4,000 output tokens to
+  {{model:local.small}} on your machine; `make eval` over all 57 scored emails sends about 200,000 and 12,000. The
+  same tokens at hosted list prices, before prompt caching, would cost about USD 1.56 per 1,000 emails with
+  {{modelname:google.low}} ({{price:google.low:input}}, {{price:google.low:output}}) and USD 0.45 with
+  {{modelname:openai.low}}; the 3,000-token prefix of rules and examples is identical for every email, so caching would
+  cut that further. The optional `./verify.sh --live` sends the 20 test emails to a hosted model with your own key:
+  20 to 60 calls and a few US cents at paid prices, or nothing on the Gemini free tier, which allows
+  {{fact:free.gemini.flashlite}}. These emails are synthetic, which matters because {{fact:free.gemini.datause}}.
+setup: |
+  You need lab 2's `llmkit` (`labs/m02-llmkit/solution`, installed as a uv path dependency), the course data in
+  `labs/data/pravah`, `uv`, Ollama and `make`. Clone the course repository: the app's download of this folder leaves
+  out `solution/`, and the lab needs its neighbours. On Windows 11 work in the Ubuntu terminal (WSL 2) under
+  `~/pravah`, and install `make` with `sudo apt install make` if it is missing; with the Windows Ollama app instead of
+  Ollama in WSL, turn on mirrored networking (lesson 2.6).
+
+  ```console
+  $ cd ~/pravah/labs/m03-extractor
+  $ uv sync
+  $ ollama pull {{model:local.small}}
+  $ ./verify.sh
+  ```
+
+  The last command runs the reference offline, from recorded answers, and must print `PASS (solution)` before you
+  start. `make test PKG=starter` then shows 27 failing tests; their names and messages point to the step.
+steps:
+  - title: Read the prompts, their history and one recorded run
+    body: |
+      Open `prompts/extractor.v1.md` to `v3.md` and `prompts/CHANGELOG.md`. Each prompt file has front matter (id,
+      version, worked examples, calendar) and a template whose `{field_guide}` line is filled from the field
+      descriptions of `ServiceRequest`, so the schema stays the single source of truth. Replay the recorded runs that
+      the changelog quotes:
+
+      ```console
+      $ make replay PROMPT=v1 SPLIT=dev LIMIT=10
+      $ make replay PROMPT=v2 SPLIT=dev LIMIT=10
+      $ make replay PROMPT=v3 SPLIT=dev LIMIT=10
+      ```
+
+      Version 2 added five clarifications and scored no better than version 1 on the same ten emails (86.5% against
+      87.6%): its urgency rule worked and its complaint rule did not. Version 3's worked examples did what the
+      sentences could not (94.1%), at 2.5 times the input tokens.
+  - title: "Step 1: give the model a calendar"
+    body: |
+      Without help, a 4B model mis-resolves weekday names: on the first ten dev emails, all three weekday dates in the
+      v1 run came out one day late. Complete `calendar()` in `starter/extractor/prompt.py`: `Calendar:` and then eight lines from the
+      received date, `Mon 06 Jul 2026 = 2026-07-06 (received)`, `Tue 07 Jul 2026 = 2026-07-07 (tomorrow)` and so on.
+      The docstring shows the exact text; `_day()` writes the date part in English whatever your locale.
+
+      ```console
+      $ make test PKG=starter K=step1
+      ```
+  - title: "Step 2: send dev emails as worked examples"
+    body: |
+      Complete `messages()`: for each id in the prompt's `examples`, a user turn with `render_email(...)` and an
+      assistant turn with that email's gold label as `json.dumps(label, ensure_ascii=False)`, without the two fields
+      that `rules.py` sets (`language`, `needs_human`); then the email to extract. The test
+      `test_step2_rendered_request_is_byte_identical_to_the_recorded_one` hashes your EM-001 request and compares it with
+      the `request_sha` stored next to the recorded answer, so the replay measures exactly your prompt. Another test
+      checks that every example in every prompt file is a dev email: an example from the test split would inflate
+      every number you report.
+  - title: "Step 3: the repair loop"
+    body: |
+      Complete `extract_one()` in `starter/extractor/extract.py`. A completed answer goes through `validate()`, which
+      applies the code rules and then `ServiceRequest.model_validate(..., context={"received_at": ...})`. When it
+      fails, append the failed answer as an assistant message and `repair_message(error_lines(exc))` as a user message,
+      and ask again, at most twice. A cut-off answer (`stop == "truncated"`) is not a validation failure: ask again
+      with twice the `max_output_tokens` and no repair turn. A refusal is never repaired. The recorded run needed two
+      real repairs: EM-022's first answer invented the phone number `+91 00000 00000` and EM-047's dropped a digit
+      from the vehicle ID.
+  - title: "Step 4: the unknown path"
+    body: |
+      Complete `fallback_request()`: when the attempts run out, return a valid `ServiceRequest` with nothing guessed
+      (every ID and contact field `null`, every closed set `unknown`, `needs_human` true with `unclear_request`) and a
+      summary that tells the adviser to read the email. With {{model:local.tiny}}, two test emails needed it: the model
+      put a booking ID and a registration number into `vehicle_id` and repeated the mistake after both repair turns.
+  - title: "Step 5: three policy rules in code"
+    body: |
+      Complete `vehicle_decides_model()`, `water_ingress_rules()` and `needs_human_rule()` in
+      `starter/extractor/rules.py`: a valid vehicle ID decides `scooter_model`; E-17 means water ingress, which means at
+      least `high` urgency and the `water_ingress` intent unless the customer needs roadside help; `needs_human` is
+      true exactly when `human_reason` is not `none`. Rules that are certain belong in code, around the model, not in
+      the prompt. A test checks that your rules leave every dev gold label unchanged.
+
+      ```console
+      $ make test PKG=starter
+      $ make replay PKG=starter
+      ```
+
+      The replay must print 92.0% over 57 emails, 0 schema violations and 2 repairs, the numbers of the recording.
+  - title: Run your extractor live
+    body: |
+      ```console
+      $ ./verify.sh --starter
+      ```
+
+      After the offline tests, the script checks that Ollama answers and that {{model:local.small}} is pulled, then
+      runs your extractor on the 20 test emails, one line per email. The build sandbox needed about 35 seconds per
+      email on 8 CPU cores, so plan on 12 minutes and up to twice that on a slower laptop. Predictions and a summary
+      go to `out/`. For the full measurement, run `make eval PKG=starter` over all 57 emails (about 35 minutes) while
+      you read the next step.
+  - title: Read the errors, not only the score
+    body: |
+      Open the `out/extractor.v3-test-*.predictions.jsonl` file your live run wrote: each row lists the wrong fields.
+      The reference's weakest fields are `human_reason`, `issue_category` and `needs_human`, mostly boundary errors
+      such as a warranty question read as `none`. Then compare the per-split line of `make replay`: 93.2% on the dev emails the prompt was
+      tuned on, 89.7% on the held-out test emails. The changelog's next version starts from the dev errors only.
+expected_output: |
+  Lab 3 verification: tests on solution/ (offline, no model calls)
+  .....................................                                    [100%]
+  37 passed in 0.22s
+  Replay of the recorded run in fixtures/responses.jsonl (no model calls)
+  extractor.v3 on all (57 emails, {{model:local.small}}, replay of responses.jsonl): field accuracy 92.0% (dev 93.2%, test 89.7%)
+  answers 59: schema violations 0 | invalid results passed on 0 | first answers invalid 2 | repaired 2 | unknown path 0 | sent to a person 28%
+  per language: en 92.4%, hi 92.1%, hinglish 91.5%
+  weakest fields: human_reason 67%, issue_category 72%, needs_human 72%, preferred_date 82%
+  latency per email p50 34.8 s, p95 50.0 s; tokens per email 3515 in, 203 out
+  USD per 1,000 emails at hosted list prices for the same tokens, no caching: gemini:{{model:google.low}} 1.56, openai:{{model:openai.low}} 0.45 (prices checked 2026-12-25)
+  check passed: field accuracy 92.0% against a bar of 90%, schema violations 0, invalid results 0
+  PASS (solution)
+verify: |
+  `./verify.sh` (macOS, Linux, WSL) or `./verify.ps1` (PowerShell 7) runs three ways:
+
+  - **No option:** the 37 tests on `solution/`, then a replay of `extractor.v3` over the 57 scored emails from
+    `fixtures/responses.jsonl`. No model and no network; a few seconds. It prints the summary above and `PASS` when
+    field accuracy reaches 90% with zero schema violations and nothing invalid passed on.
+  - **`--starter` (`-Starter`):** the same tests on your package. If they pass, a live run of your extractor on the 20
+    test emails with {{model:local.small}}; `PASS` at 85% field accuracy with nothing invalid. Set `MODEL` or `PROMPT`
+    in `.env` to try another local model or your own prompt version.
+  - **`--live` (`-Live`):** the tests, then the 20 test emails against `LIVE_MODEL` from `.env` (default
+    {{modelname:google.low}}, `gemini:{{model:google.low}}`), with the measured cost per 1,000 emails.
+
+  Schema violations are measured, not assumed: every raw answer is checked against the JSON Schema with `jsonschema`
+  and every final record against the Pydantic validators.
+
+  Run in the course build sandbox on 25 December 2026 (Ollama 0.40.25, CPU only): the solution passes in bash and
+  PowerShell 7; the untouched starter fails 27 of 37 tests; a completed starter passed the tests and ran live on the 20
+  test emails with {{model:local.tiny}}, reproducing the recorded 72.7% exactly and failing the 85% bar as expected.
+  The recordings themselves are real runs of {{model:local.small}} and {{model:local.tiny}}. The `--live` path was
+  written but not run there, because the sandbox has no API keys.
+troubleshooting:
+  - problem: "`StaleRecording: ... was recorded for a different request`, or the step 2 fingerprint test fails"
+    fix: |
+      Your request differs from the recorded one by at least one byte, so the recorded answers do not measure it.
+      Compare your output with the docstrings: `json.dumps(label, ensure_ascii=False)` (without it, Hindi becomes
+      `\u` escapes), examples in front-matter order, the calendar's exact spacing and tags, and the repair turn built
+      with `repair_message(error_lines(exc))`. If you changed a prompt on purpose, record new answers with
+      `make record PROMPT=v4 SPLIT=dev`.
+  - problem: "`FAIL: Ollama is not reachable`, `... is not pulled`, or the live run times out"
+    fix: |
+      Start Ollama (`ollama serve` in WSL, or the app) and run `ollama pull {{model:local.small}}`. The first call loads
+      about 3.4 GB into memory; on an 8 GB laptop close other applications first. The client waits up to 900 seconds
+      per call, so a timeout means the machine is swapping. To check the plumbing quickly, run
+      `MODEL={{model:local.tiny}} ./verify.sh --starter`: it is several times faster and fails the 85% bar (72.7%).
+  - problem: The live run passes nothing invalid but scores below 85%, or differs from the recording
+    fix: |
+      Temperature 0 with a fixed seed repeats answers on one machine, not across CPUs, GPUs or Ollama versions. Check
+      first that the offline replay of your code gives 92.0%; if it does, your code is right and the model's answers
+      differ. Look at `out/*.predictions.jsonl` for cut-off answers: the v3 prompt is about 3,500 tokens before the
+      answer, and Ollama has {{fact:m03.ollama.context}}; the lab works only because `GEN` sets `num_ctx` to 8192 on
+      the native API, which the OpenAI-compatible endpoint does not take.
+cleanup: |
+  `make clean` removes `out/`. Delete `.venv` to reclaim disk. Keep {{model:local.small}}: later labs use it (remove it
+  with `ollama rm` only at the end of the course). Nothing runs in the cloud. If you tried `--live`, keep `.env` out
+  of git and check the provider's usage page: the run should show at most 60 small requests.
+reflection: The held-out test emails scored 89.7% against 93.2% on the dev emails the prompt was tuned on; how much of that gap would you put down to tuning and how much to 20 emails being a small sample, and what would you need before you promised 90% to the service-desk manager?
+checklist:
+  - The reference printed PASS (solution) on my machine before I started
+  - "`make test PKG=starter` passes all 37 tests, including the fingerprint of my EM-001 request"
+  - "`make replay PKG=starter` reports 92.0% over the 57 scored emails with 0 schema violations"
+  - "`./verify.sh --starter` printed PASS after a live run on the 20 test emails"
+  - I can explain why a cut-off answer is retried without a repair turn and a refusal is never repaired
+  - I can say which fields `rules.py` sets in code and why the model is not asked for them
+  - I can explain from the changelog why v2 did not beat v1 on the same ten emails
+  - "(Optional) `./verify.sh --live` passed against a free hosted tier"
