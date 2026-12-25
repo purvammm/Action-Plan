@@ -73,7 +73,7 @@
   };
   const DIAGRAM = {
     id: 'dev-sample', kind: 'arch', title: 'Cache-aside read path', alt: 'A client calls the menu service, which reads Valkey first and PostgreSQL on a miss.',
-    nodes: [{ id: 'c', type: 'client', label: 'App', col: 0, row: 0 }, { id: 's', type: 'service', label: 'Menu service', col: 1, row: 0 }, { id: 'k', type: 'cache', label: 'Valkey', col: 2, row: 0 }, { id: 'd', type: 'db', label: 'PostgreSQL', col: 2, row: 1 }],
+    nodes: [{ id: 'c', type: 'client', label: 'App', at: [0, 0] }, { id: 's', type: 'service', label: 'Menu service', at: [1, 0] }, { id: 'k', type: 'cache', label: 'Valkey', at: [2, 0] }, { id: 'd', type: 'db', label: 'PostgreSQL', at: [2, 1] }],
     edges: [{ from: 'c', to: 's', label: '50k QPS' }, { from: 's', to: 'k', label: 'GET' }, { from: 's', to: 'd', label: 'miss', tone: 'muted' }],
   };
 

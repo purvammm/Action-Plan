@@ -70,7 +70,7 @@ export function checkDiagrams(ctx) {
       res = { v: [], r: [] };
       if (hasValidate) {
         try {
-          const out = sh.call('SDDiagram.validate', d);
+          const out = sh.call('SDDiagram.validate', d, { warnings: true });
           res.v = (Array.isArray(out) ? out : out ? [out] : []).map((x) => (typeof x === 'string' ? { msg: x } : isObj(x) ? { msg: String(x.msg || x.message || JSON.stringify(x)), level: x.level } : { msg: String(x) }));
         } catch (e) { res.v = [{ msg: `SDDiagram.validate threw: ${e.message}` }]; }
       }

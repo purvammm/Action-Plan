@@ -83,7 +83,7 @@
     if (!D || typeof D.render !== 'function') { box.innerHTML = String(diagramFallback(spec)); return; }
     let last = 0;
     const draw = () => {
-      const w = Math.round(scroller.clientWidth || el.clientWidth || 640);
+      const w = Math.round(box.clientWidth || scroller.clientWidth || el.clientWidth || 640);
       if (last && Math.abs(w - last) < 8) return;
       last = w;
       try {

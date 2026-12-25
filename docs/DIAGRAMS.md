@@ -259,14 +259,55 @@ Rows may have several segments: `segments: [{ start, end, label, tone }]` instea
 
 ## 13. Renderer API (`src/shared/diagram.js`)
 
+One classic script that defines `globalThis.SDDiagram`; no DOM, no randomness, no clock: the same spec and width always give the same string. In Node, `await import('src/shared/diagram.js')` and read `globalThis.SDDiagram` (the validator loads it in a `vm` context the same way).
+
 ```js
-SDDiagram.render(spec, { width })   // → SVG markup string; width = available CSS px (for `narrow`)
-SDDiagram.validate(spec)            // → [] or ["m01-l7-hld: edge 3 points to missing node 'x'", …]
-SDDiagram.kinds                     // the supported kinds
-SDDiagram.nodeTypes                 // the arch node types (canvas palette)
-SDDiagram.shape(type, x, y, w, h, { label, sub, tone })   // SVG for one node (used by the canvas)
-SDDiagram.arrow(x1, y1, x2, y2, { kind, label, tone })    // SVG for one edge (used by the canvas)
-SDDiagram.measure(text, fontSizePx, weight)               // text width estimate, deterministic (no DOM)
+SDDiagram.render(spec, { width, uid, title })   // → SVG markup string (throws only for a non-object spec, an unknown kind or unsafe raw SVG)
+SDDiagram.validate(spec, { warnings })           // → [] or ["m01-l7-hld: edge 3 (api → dbx) points to missing node \"dbx\"", …]
+SDDiagram.kinds                                  // the 11 kinds
+SDDiagram.tones                                  // default, accent, muted, hot, ok, warn
+SDDiagram.nodeTypes                              // { client: { type, name, desc, group, w, h }, … } (canvas palette); also SDDiagram.shapes
+SDDiagram.shape(type, x, y, w, h, { label, sub, tone, badge })      // SVG for one node in box (x, y, w, h); text that cannot fit ends in …
+SDDiagram.arrow(x1, y1, x2, y2, { kind, label, tone, dir, step })   // SVG for one straight edge with its label pill
+SDDiagram.defs(prefix)                           // one <defs>: the style, arrow and UML markers, grid and hatch patterns
+SDDiagram.nodeSize(type, { label, sub })         // natural { w, h } of a node with that label (lesson layout)
+SDDiagram.measure(text, fontSizePx, weight)      // text width estimate in px, deterministic and slightly pessimistic
 ```
 
-The SVG has `role="img"`, `<title>` and `<desc>`, a `viewBox`, `width="100%"` and a `max-width` of its natural size. Minimum effective text size is 11 CSS px: when a diagram would shrink below it, `narrow` applies (transpose or horizontal scroll inside the diagram container, never page-level scrolling). The validator checks: required fields, known kinds and types, references, overlapping nodes, labels that do not fit, edges whose labels collide with nodes, and that `raw` SVG is clean.
+**`render(spec, opts)`**
+
+- `width`: the CSS px available to the SVG itself (the content box of the diagram container, without its padding; default 960). Layouts are computed for that width, so text keeps its nominal size: 13.5 px for node labels, 12 px for everything else.
+- `uid`: optional suffix for element ids when the same diagram appears twice on one page (ids are `<specId>-title`, `<specId>-desc`, `<specId>-grid`…, or `<specId>-<uid>-…`).
+- `title: true`: also draws the title inside the SVG with class `d-title` (for exported files; the page hides its own title above the figure when it finds one).
+- The root element: `<svg xmlns=… class="sdd sdd-<kind>" viewBox=… width="100%" style="max-width:<natural>px" role="img" aria-labelledby="<id>-title <id>-desc" data-kind data-min-width data-layout>`, then `<title>`, `<desc>` (the `alt`), a `<style>` and the drawing. Colours come only from the `--d-*` variables of §1, through classes defined in that `<style>`; every `var()` carries the light-theme value as a fallback so an exported SVG file still renders. The canvas puts `SDDiagram.defs(prefix)` once in its own SVG to get the same classes for `shape()` and `arrow()` fragments.
+- `data-min-width`: the width in CSS px below which text would drop under the 11 px floor. When it is larger than the container, set it as the SVG's `min-width` and let the container scroll sideways (the page never scrolls).
+- `data-layout`: which layout was chosen, for tests and debugging (`wide`, `compact`, `tight`, `… transposed`, `stacked`, `columns`, `tidy`, `tidy compact`, `indented`, `hex`, `square`, `ring`, `stack`).
+
+**Responsive layouts.** Each kind has layouts in order of preference; `render` takes the first that fits the width with at most 6% shrinking (and text at 11 px or more), else the one that needs the least shrinking, with `data-min-width` set for scrolling.
+
+| Kind | Layouts, in order |
+|---|---|
+| `arch`, `state`, `class` | wide, compact, tight (labels wrap to two lines, sub-labels to two lines, smaller gutters); then the same transposed (columns and rows swapped, `port` sides and `via` cells mapped). Below 560 px transposition comes before the tight layout. `narrow: scroll` never transposes. |
+| `seq` | message labels up to 330, 170 or 104 px wide; the tight layout also moves `time` annotations under the arrows instead of a column on the left |
+| `bars`, `timeline` | label column on the left; below 520 px, when labels are long, each label goes above its bar (`stacked`) |
+| `tree` | tidy top-down layout, a compact one, then an indented outline (`narrow: scroll` keeps the top-down layout) |
+| `grid`, `ring`, `stack` | one layout that sizes cells, the radius and the stack to the width |
+
+**Drawing conventions** (BRIEF A11). Node types as in §2: `service` rounded rectangle; `gateway` rounded rectangle with a shield badge; `dns`, `worker`, `scheduler`, `search` rounded rectangles with a globe, gear, clock or magnifier badge on the top-left corner; `cache` tinted cylinder with a bolt; `db` cylinder; `objstore` bucket; `lb` funnel; `cdn` cloud; `queue` box with message bars; `log` box with offset bars; `client` devices and `user` person (pictograms with the label underneath); `external` dashed grey rectangle; `box` plain rectangle; `note` sticky note with a folded corner. Edges: `call` solid with a filled head, `event` dashed with a filled head, `return` thin dashed with an open head, `data` plain line; labels sit in a background pill on the line (beside it when the line is too short), and `step` badges are blueprint-blue circles before the label. Tones colour strokes, text and tints; `accent` and `hot` edges are thicker. Never colour alone: `hot` items get a dashed outline and a "!" marker, `warn` items a "!" marker, edge labels with `hot` or `warn` a dashed pill border, and legends name every tone. Groups are tinted rounded rectangles with the label inside the top-left corner; a group inside another group is tinted a little darker; `tone: warn` or `hot` dashes the border. `state`: an initial state gets a filled dot with an arrow on a free side; final states a double outline; self-loops sit on the side with the fewest edges. `class`: the header shows the stereotype (`«interface»`…) and the name (italic for `abstract`); fields and methods in a monospace font; empty compartments are left out; multiplicities sit beside the line ends.
+
+**Optional fields** added to §1–§12 (all backward-compatible):
+
+| Field | Kinds | Meaning |
+|---|---|---|
+| `legend: [{ tone, label }]` | all | legend under the drawing (grid already had it); `ring` adds its groups automatically |
+| `grid: true` | `arch`, `state`, `class` | faint blueprint grid behind the drawing (off by default) |
+| `walk: false` | `ring` | hides the dotted clockwise arrow from each key to the node that owns it |
+| `tone` | `seq` notes, `seq` frames, arch `notes` | tints the note; colours the frame |
+| `hex` grids | `grid` | odd rows shift right by half a cell; only listed cells are drawn (square grids draw unlisted cells faintly) |
+| `x-…`, `_…` | all | ignored by validation (comments, build metadata) |
+
+Rings: `at` is degrees clockwise from the top; each node owns the arc from the previous node up to itself, shaded with its group's tone (`accent`, `ok`, `warn`, `hot`, `muted` in order of first appearance, or the node's `tone`). Stacks: side arrows whose layer ranges overlap get separate lanes, lanes alternate between the right and the left of the stack, and arrows that only meet at a layer share a lane. Timeline segment labels that do not fit inside or beside their segment go under the bar on up to three staggered lines with short leaders.
+
+**`validate(spec, { warnings })`** returns error strings that start with the spec id and name the item and the fix (`node 2 (b) overlaps node "a" at [0, 0]`, `edge 1 (a → b) has an unknown field "lable" (did you mean "label"?)`, `step 1.1 (a → zz) points to missing actor "zz"`). It checks required fields; known kinds, node types, edge kinds, tones, frames, stereotypes and relation kinds; unknown fields; the spec id (lower case letters, digits and hyphens) and unique ids in each list; references to nodes, actors, states and classes; positions (`at` present and valid, duplicates, overlapping spans, waypoints on occupied cells, cells outside the grid); labels that do not fit in two lines even at 12 px; edge labels longer than three short lines; numbers and ranges (`labelAt` and `curve` 0–1, ring angles 0–360, timeline `end` after `start`, positive values on log scales, `values` matching `series`); raw SVG safety (no `<script>`, `on…=` attributes, `<foreignObject>`, embedding elements, `href`/`xlink:href` other than `#…`, `url(…)` other than `url(#…)`, `@import`) and raw colours other than `var(--d-…)`. It then lays the diagram out at 960, 640 (a lesson column) and 360 px and reports layout problems: edge labels that collide with nodes, groups that cover nodes that are not theirs, groups that overlap partly, timeline labels with no room. With `{ warnings: true }` it also returns advice as `{ msg, level: 'warn' }` objects: diagrams that must scroll sideways in a 640 px lesson column or on a 360 px phone, and an `alt` longer than four sentences.
+
+**Gallery.** `node tools/diagram-gallery.mjs --page m03-l4` renders a page's diagrams in Chromium with the page's figure markup and theme tokens, and writes `<id>--1280-light.png`, `--1280-dark`, `--360-light` and `--360-dark` to `/projects/sandbox/.work/diagrams/m03-l4/` (1280 px uses a 680 px lesson column; `--column 1200` shows a wide one). It prints validation messages and flags overlapping text, text outside the drawing and text wider than its estimate. Without arguments it renders `tests/unit/diagram-fixtures.yaml`; `--spec file.yaml` renders any list of specs.
