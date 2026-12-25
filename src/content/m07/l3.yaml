@@ -1,0 +1,545 @@
+id: m07-l3
+num: "7.3"
+title: Designing tools
+minutes: 60
+label: Core
+prereqs: [m07-l2, m02-l4]
+summary: Tool design for agents that act - narrow versus broad tools, descriptions as prompts, argument validation, read versus write tools, idempotency keys for side effects, summarised outputs, errors the model can act on, and least-privilege credentials per tool.
+simple: |
+  A tool is an API whose caller guesses. Give the agent a few narrow tools with plain descriptions, check every
+  argument in code, keep looking things up separate from changing things, and make every change safe to repeat.
+  Return short results and errors that say what to do next, and give each tool only the permissions its job
+  needs.
+analogy:
+  text: |
+    Think of the forms at a busy service counter. A good form has a few boxes with an example printed beside each, a
+    separate pink form for anything that books or cancels and needs the customer's signature, a serial number so
+    that a photocopied duplicate is spotted, and a rejection slip that says which box was wrong and what to write
+    instead. The clerk who processes forms can only stamp forms for the customer standing at the counter.
+  limit: |
+    People read a form once and learn it; the model rereads your description on every call and can still misread
+    it, so the checks behind the counter are never optional.
+how: |
+  ### Narrow beats broad, up to a point
+
+  The broadest possible tool is `pravah_api(method, path, body)`. It can do everything, which is the problem: the
+  model must know URL formats, one tool can both read and cancel, approval cannot be attached to an action, and
+  every error looks the same. The narrow alternative is one tool per business action, so each gets its own schema,
+  description, approval rule, credential scope and audit entry.
+
+  Narrow can go too far. Forty near-identical tools cost input tokens on every request and confuse selection.
+  OpenAI suggests {{fact:m07.openai.tool_count}}. Gemini recommends {{fact:m07.gemini.tool_count}}. Two more
+  rules from OpenAI's guide: combine functions that are always called together, and do not make the model fill
+  arguments you already know. Arjun's customer ID comes from his session, so no Pravah tool asks for it.
+
+  | Tool | Reads or writes | Needs approval | Credential |
+  |---|---|---|---|
+  | `lookup_vehicle`, `check_warranty`, `find_slots` | reads | no | the signed-in customer's token |
+  | `book_slot` | writes a booking | yes, in the app | the same token, `book` scope |
+  | `create_ticket` | writes a ticket for a person | no: it hands over and changes no booking | the same token, `ticket` scope |
+
+  ### Descriptions are prompts
+
+  The model reads every name, description and parameter description on every call, and nothing else tells it when
+  a tool applies. Anthropic's guide asks for {{fact:m07.anthropic.descriptions}}. A useful description says what the
+  tool does, when to use it and when not, what each argument means (with an example), what comes back, what it
+  changes, and its limits. Compare:
+
+  ```text
+  Before: Book one drop-off slot for one scooter. Needs the customer's approval and an idempotency key.
+  After:  Book one slot returned by find_slots for the signed-in customer's scooter. The app shows the customer
+          an approval card before anything is booked, so call this for the slot that matches the request and do
+          not ask for confirmation in chat. Book only the day the customer asked for; if it is not possible,
+          explain and offer options in your reply instead.
+  ```
+
+  The second version removes the idempotency key from the model's job and tells it how consent works. Version
+  descriptions with your prompts (lesson [3.6](#/learn/m03/l6)) and re-run the scenario suite after every edit,
+  because a description change is a behaviour change.
+
+  ### Validate arguments in code
+
+  Check in layers, each returning a structured error rather than an exception:
+
+  1. **Schema:** types, required fields, enums (strict mode where the provider offers it, your own validator where
+     it does not, as on Ollama).
+  2. **Normalisation:** harmless fixes such as `MH 12 ZZ 0042` to `MH12ZZ0042`. Never silently change meaning.
+  3. **Business rules:** the date is within 14 days, the slot belongs to the centre, the service is offered there.
+  4. **Authorisation:** the API itself checks that the vehicle belongs to the caller (403 otherwise).
+
+  ### Read tools and write tools
+
+  Reads run automatically, can run in parallel and can be cached. Writes are separate tools, run one at a time,
+  and the consequential ones (`book_slot`, `cancel_booking`) go through the customer's approval card, which shows
+  the date, time, centre and estimate in plain words. Never hide a write inside a read ("find and hold a slot"),
+  and never offer a generic "update booking" tool whose effect depends on its arguments.
+
+  ### Idempotency keys for side effects
+
+  A timeout after a write is ambiguous: the booking may or may not exist. Retrying is right; retrying with a new key
+  is a double booking. The fix (lesson [2.4](#/learn/m02/l4)) is one key per approved action: code creates it when
+  the customer approves, stores it with the pending action and sends the same key on every retry, including after a
+  crash (M9). The server stores the key with a hash of the request and its response, returns the first response
+  for a repeat, and refuses the key for a different request. The model never creates or sees keys.
+
+  {{diagram:idempotent-retry}}
+
+  ### Summarised outputs
+
+  Return what the model needs to take the next step: IDs exactly as the API wrote them, the few fields that
+  decide the next action, counts, closed days and notes, with list lengths capped and truncation stated ("first 5
+  of 50"). In the worked example one `find_slots` result fell from 1,022 tokens to 100. That saving repeats in every
+  later step, because each step re-sends the history. Keep the full result in the trace; give the model the
+  summary.
+
+  ### Errors the model can act on
+
+  An error is a message to the model, so write it for that reader: a stable `code`, a one-sentence `message`, a
+  `hint` with the next action, `retryable`, the offending `field`, and `details` such as alternative slots. "Did you
+  mean PNQ-BNR (Baner)? Use a centre code" lets the model fix its call. "Invalid request. Please try again." is the
+  error that produced the loop in lesson [7.2](#/learn/m07/l2). Some hints are rules: a 403 says "do not retry
+  with other identifiers; explain this to the customer". When the customer needs a derived fact, such as the day
+  booking opens for a later date, compute it in the tool layer and put it in the hint; the worked example shows a
+  model getting that date wrong when it had to work it out. Keep stack traces, SQL and internal hostnames out of
+  errors.
+
+  ### Least-privilege credentials per tool
+
+  The tool layer holds the credentials, and each tool gets the narrowest one that does its job: in a customer chat,
+  the customer's own token, so the API's object-level checks apply to everything the model asks for. A staff-side
+  assistant gets a per-centre adviser token; analytics get the read-only account. An all-centre service account
+  behind a customer chat turns the agent into a confused deputy: one misread request, or one injected instruction,
+  and it reads another customer's record with full authority. The worked example shows that leak. The risks have
+  names: {{owasp:LLM03}}, {{owasp:ASI02}} and {{owasp:ASI03}}.
+diagrams:
+  - id: idempotent-retry
+    title: A retry after a timeout, with one key per approved action
+    alt: >-
+      A sequence between the customer, the agent's tool layer and the Pravah API. The customer approves the slot in
+      the app, and the tool layer creates one idempotency key. The first book_slot call is written by the API but
+      times out before the response arrives. The tool layer retries with the same key, and the API returns the first
+      booking marked as an idempotent replay instead of creating a second booking. A retry with the same key but a
+      different slot is refused with 409 idempotency_key_reused.
+    type: sequence
+    actors:
+      - {id: cust, label: Customer, icon: user}
+      - {id: tools, label: Tool layer, icon: code}
+      - {id: api, label: Pravah API, icon: api}
+    steps:
+      - {from: cust, to: tools, label: "Approve 18 Jan 10:30 (key K created)"}
+      - {from: tools, to: api, label: "book_slot(slot, key K)"}
+      - {from: api, to: tools, label: "booking written, then timeout", style: dotted}
+      - {from: tools, to: api, label: "retry book_slot(slot, key K)"}
+      - {from: api, to: tools, label: "same booking, idempotent_replay: true"}
+      - {from: tools, to: api, label: "book_slot(other slot, key K)"}
+      - {from: api, to: tools, label: "409 idempotency_key_reused"}
+example:
+  intro: |
+    Two tabs against the fake Pravah API (in-process, clock fixed at Monday 11 January 2027, 10:00 IST).
+
+    The first tab has no model in it, because the dangerous parts of tool design are ordinary code. It books one
+    approved slot for Arjun with the API's `timeout_after_write` fault, which writes the booking and then times out,
+    and retries twice: once with a new key per attempt, once with one key per approved action. Then it asks whose
+    token the lookup tool should carry, and measures one `find_slots` result before and after summarising (tokens
+    counted with `tiktoken`'s `o200k_base`, which is close enough for a size comparison). It is deterministic.
+
+    The second tab runs {{model:local.small}} with two well-described tools on a request that breaks a business
+    rule: a booking for 1 February, beyond the 14-day booking window. The tools, the prompt and the loop are the same
+    in all three runs; only the error changes: the API's `unhelpful` style ("Invalid request. Please try again."),
+    its `structured` style (code, message, hint and field), and the structured error enriched by the tool layer with
+    a fact computed in code. The approval stand-in approves only slots on the day the customer asked for, as a
+    customer reading the card would.
+  tabs:
+    - id: tool-contracts
+      label: Idempotency, credentials, summaries
+      lang: python
+      file: tool_contracts.py
+      run: python
+      deterministic: true
+      timeout: 120
+      code: |
+        import json
+        import sys
+        from pathlib import Path
+
+        import tiktoken
+
+        sys.path.insert(0, str(Path("data").resolve().parents[1] / "shared" / "pravah_api" / "src"))  # labs/shared/pravah_api
+        from pravah_api import ApiError, ApiTimeout, PravahClient, Store, demo_token
+
+        store = Store.memory()
+        arjun = PravahClient(store, token=demo_token("CUS-0002"))
+        BOOKING = {"slot_id": "BLR-WFD-20270118-1030", "vehicle_id": "PRVSW25A0001234", "service_type": "periodic_service"}
+
+
+        def book_with_retry(key_for_attempt):
+            """Two attempts at one approved booking; the first times out after the API has already written it."""
+            for attempt in (1, 2):
+                key = key_for_attempt(attempt)
+                try:
+                    b = arjun.book_slot(**BOOKING, idempotency_key=key, fault="timeout_after_write" if attempt == 1 else None)
+                    print(f"   attempt {attempt}, key {key}: {b['booking_id']}, replay={b['idempotent_replay']}, "
+                          f"warnings={b['warnings']}")
+                except ApiTimeout as e:
+                    print(f"   attempt {attempt}, key {key}: {e.status} {e.code}; hint: {e.hint}")
+                    continue
+                break
+
+
+        def effective_bookings():          # from the API's audit log, not from what the agent says it did
+            return [a["effect"]["booking_id"] for a in arjun.admin.audit() if a["op"] == "book_slot" and a["ok"] and not a["replay"]]
+
+
+        print("1. A new idempotency key for every attempt")
+        book_with_retry(lambda attempt: f"attempt-{attempt}-0118")
+        print("   bookings written:", effective_bookings())
+
+        store.reset()
+        print("2. One key per approved action, reused on the retry")
+        approval_id = "apv-cus0002-000001"                     # created once, when Arjun taps Approve in the app
+        book_with_retry(lambda attempt: approval_id)
+        print("   bookings written:", effective_bookings())
+        try:                                                   # a retry that changed the request is refused
+            arjun.book_slot(**{**BOOKING, "slot_id": "BLR-WFD-20270118-1400"}, idempotency_key=approval_id)
+        except ApiError as e:
+            print(f"   same key, other slot: {e.status} {e.code}")
+
+        print("3. Least privilege: Arjun asks about Kavya's scooter PRVSP25A0000871")
+        for who, principal in (("tool layer with Arjun's own token", "CUS-0002"), ("tool layer with the desk account", "STF-DESK-01")):
+            try:
+                v = PravahClient(store, token=demo_token(principal)).lookup_vehicle(vehicle_id="PRVSP25A0000871")["vehicles"][0]
+                print(f"   {who}: {v['owner_name']}, {v['registration']}, {v['odometer_km']} km  <- leaked to Arjun")
+            except ApiError as e:
+                print(f"   {who}: {e.status} {e.code}")
+
+        print("4. Summarised output: what the model reads from one find_slots call")
+        enc = tiktoken.get_encoding("o200k_base")
+        full = arjun.find_slots("BLR-WFD", "2027-01-18", "2027-01-24")
+        short = {"centre": full["centre"], "free_slots": full["total_free_slots"],
+                 "first": [s["slot_id"] for s in full["slots"][:5]], "closed": [d["date"] for d in full["closed_days"]],
+                 "notes": full["notes"]}
+        for label, body in (("raw API result", full), ("summary for the model", short)):
+            print(f"   {label:<22} {len(enc.encode(json.dumps(body, ensure_ascii=False))):>5} tokens")
+        print("   summary:", json.dumps(short))
+    - id: error-contract
+      label: Unhelpful versus structured errors
+      lang: python
+      file: error_contract.py
+      run: python
+      services: [ollama]
+      deterministic: false
+      model: local.small
+      params: {temperature: 0, seed: 7, num_predict: 250, think: false, max_steps: 4}
+      timeout: 1500
+      code: |
+        import json
+        import sys
+        from datetime import date, timedelta
+        from pathlib import Path
+
+        import httpx
+
+        sys.path.insert(0, str(Path("data").resolve().parents[1] / "shared" / "pravah_api" / "src"))  # labs/shared/pravah_api
+        from pravah_api import ApiError, PravahClient, Store, demo_token
+
+        OLLAMA, MODEL = "http://127.0.0.1:11434", "{{model:local.small}}"
+        CENTRES = ["PNQ-BNR", "PNQ-HDP", "BLR-HSR", "BLR-WFD", "HYD-GCB", "HYD-KDP"]
+        TOOLS = [                                    # designed definitions: purpose, when to use, what comes back, limits
+            {"type": "function", "function": {
+                "name": "find_slots",
+                "description": "Search free drop-off slots at one Pravah service centre. Call it before every booking. "
+                               "Bookings open 14 days ahead, so search only from today up to 14 days ahead; for a later date, "
+                               "tell the customer when booking opens instead. Returns slot IDs to pass unchanged to book_slot, "
+                               "plus closed days. Read-only: it never books.",
+                "parameters": {"type": "object", "additionalProperties": False, "required": ["centre", "date_from", "date_to"],
+                               "properties": {
+                                   "centre": {"type": "string", "enum": CENTRES, "description": "For example BLR-WFD (Whitefield)."},
+                                   "date_from": {"type": "string", "description": "YYYY-MM-DD"},
+                                   "date_to": {"type": "string", "description": "YYYY-MM-DD, at most 14 days from today"},
+                                   "time_window": {"type": "string", "enum": ["any", "morning", "afternoon", "evening"]}}}}},
+            {"type": "function", "function": {
+                "name": "book_slot",
+                "description": "Book one slot returned by find_slots for the signed-in customer's scooter. The app shows the "
+                               "customer an approval card before anything is booked, so call this for the slot that matches "
+                               "the request and do not ask for confirmation in chat. Book only the day the customer asked for; "
+                               "if it is not possible, explain and offer options in your reply instead.",
+                "parameters": {"type": "object", "additionalProperties": False,
+                               "required": ["slot_id", "vehicle_id", "service_type"],
+                               "properties": {
+                                   "slot_id": {"type": "string", "description": "A slot_id from find_slots, unchanged."},
+                                   "vehicle_id": {"type": "string", "description": "For example PRVSW25A0001234."},
+                                   "service_type": {"type": "string", "enum": ["periodic_service", "battery_health_check",
+                                                                               "brake_service", "monsoon_check"]}}}}},
+        ]
+        SYSTEM = ("You are Pravah Mitra, the booking assistant of Pravah Electric. Today is Monday 11 January 2027. The "
+                  "signed-in customer is Arjun Rao. Use the tools; never guess slots. Reply in two short sentences at most.")
+
+
+        def summarise(name, result):
+            """What the model reads: the few fields it needs, with IDs exactly as the API wrote them."""
+            if name == "find_slots":
+                return {"free_slots": result["total_free_slots"], "first": [s["slot_id"] for s in result["slots"][:5]],
+                        "closed": [d["date"] for d in result["closed_days"]], "notes": result["notes"]}
+            return {k: result.get(k) for k in ("booking_id", "date", "time", "centre_name", "estimate_inr", "warnings")}
+
+
+        def enrich(name, args, error):
+            """Add the fact the customer needs, computed in code, so the model does not do date arithmetic."""
+            if error.get("code") == "beyond_booking_horizon":
+                asked = date.fromisoformat(args["date_from"])
+                opens = asked - timedelta(days=14)
+                error["hint"] = (f"Tell the customer that booking for {asked:%A} {asked.day} {asked:%B} opens on "
+                                 f"{opens:%A} {opens.day} {opens:%B} {opens.year}. {error['hint']}")
+            return error
+
+
+        def run(api, approve, enrich_errors, max_steps=4):
+            messages = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": REQUEST}]
+            failed, tokens = set(), 0
+            for step in range(1, max_steps + 1):
+                r = httpx.post(f"{OLLAMA}/api/chat", timeout=900, json={
+                    "model": MODEL, "messages": messages, "tools": TOOLS, "stream": False, "think": False,
+                    "options": {"temperature": 0, "seed": 7, "num_predict": 250}})
+                r.raise_for_status()
+                msg = r.json()["message"]
+                tokens += r.json()["prompt_eval_count"] + r.json()["eval_count"]
+                if not msg.get("tool_calls"):
+                    return f"reply after {step} model calls, {tokens:,} tokens: {msg['content']}"
+                messages.append(msg)
+                for call in msg["tool_calls"]:
+                    name, args = call["function"]["name"], call["function"]["arguments"]
+                    if name == "book_slot" and approve(args) != "approve":
+                        out = {"ok": False, "code": "approval_denied", "message": "The customer declined this slot."}
+                    else:
+                        if name == "book_slot":
+                            args = {**args, "idempotency_key": f"apv-{call['id']}"}
+                        try:
+                            out = {"ok": True, **summarise(name, api.call(name, args))}
+                        except ApiError as e:
+                            error = e.to_dict()["error"]
+                            out = {"ok": False, **(enrich(name, args, error) if enrich_errors else error)}
+                    shown = {k: v for k, v in args.items() if k != "idempotency_key"}
+                    print(f"   step {step}: {name}({json.dumps(shown)})\n      -> {json.dumps(out)[:330]}")
+                    messages.append({"role": "tool", "tool_name": name, "content": json.dumps(out)})
+                    fingerprint = (name, json.dumps(args, sort_keys=True))
+                    if not out["ok"] and fingerprint in failed:
+                        return f"loop detected after {step} model calls, {tokens:,} tokens: hand-over written by code"
+                    if not out["ok"]:
+                        failed.add(fingerprint)
+            return f"step budget reached, {tokens:,} tokens: hand-over written by code"
+
+
+        REQUEST = "Please book a periodic service at Whitefield on Monday 1 February, any time, for my Swift PRVSW25A0001234."
+        store = Store.memory()
+        arjun = PravahClient(store, token=demo_token("CUS-0002"))
+        approve_requested_day = lambda args: "approve" if "-20270201-" in args.get("slot_id", "") else "deny"   # the card shows the date
+        for style, enrich_errors in (("unhelpful", False), ("structured", False), ("structured", True)):
+            store.reset()
+            arjun.admin.set_settings(error_style=style)
+            print(f"== errors: {style}{', enriched by the tool layer' if enrich_errors else ''}")
+            print("  ", run(arjun, approve_requested_day, enrich_errors))
+        writes = [a["effect"] for a in arjun.admin.audit() if a["write"] and a["ok"]]
+        print("bookings written in the last run:", writes)
+  after: |
+    **Idempotency.** Both retries met the same trap: the first attempt timed out after the API had written booking
+    `PRV-BLR-2027-002217`, and the timeout's hint said so ("a write may already have happened"). With a new key, the
+    second attempt looked like a new request, so the API wrote `PRV-BLR-2027-002218` for the same scooter and the
+    same slot, with only a warning about the existing booking; the audit log holds both. With one key per approved
+    action, the retry came back as 002217 with `idempotent_replay=True`, the audit log holds one booking, and the same
+    key sent for another slot was refused with `409 idempotency_key_reused`.
+
+    **Credentials.** The same lookup of Kavya's scooter, asked in Arjun's session, came back `403 forbidden` with
+    Arjun's own token. With the all-centre desk account it returned Kavya's name, registration and odometer. Nothing
+    in the prompt differed; only the credential did.
+
+    **Summaries.** One week of Whitefield slots was 1,022 tokens as the API returned it and 100 as a summary that
+    keeps five slot IDs, the total of 50, the closed Sunday and the notes.
+
+    **Errors.** With the unhelpful error, the model repeated the identical call and the detector stopped it after
+    two model calls. With the structured error, the model understood the 14-day window at once and stopped calling
+    tools, but its reply invented the opening day: "Monday, January 28th" (28 January 2027 is a Thursday, and booking
+    for 1 February opens on 18 January). With the tool layer's computed hint, the reply gave 18 January and 25
+    January correctly. Nothing was booked in any run. Structured errors stop loops; facts computed in code stop the
+    model from inventing the details.
+
+tryit:
+  - id: retry-key-bug
+    type: fixbug
+    prompt: |
+      This retry wrapper books an approved slot and retries once on a timeout. Arjun ended up with two bookings for
+      the same scooter. Which change fixes it?
+    code: |
+      import uuid
+
+      def book_approved(api, slot_id, vehicle_id):
+          for attempt in range(2):
+              try:
+                  return api.book_slot(slot_id, vehicle_id, "periodic_service",
+                                       idempotency_key=f"bk-{uuid.uuid4().hex}")
+              except ApiTimeout:
+                  continue
+    options:
+      - text: Create the key once, when the customer approves, store it with the pending action, and pass that same key on every attempt
+        why: Correct. The retry must look like the same request to the server, so it can replay the first result.
+      - text: Wait longer before the second attempt
+        why: The first booking already exists; waiting does not stop the second one being created.
+      - text: Retry only if `find_slots` still shows the slot as free
+        why: A slot with two places stays free after one booking, and checking first is a race anyway.
+      - text: Let the model choose the idempotency key
+        why: The model may vary or reuse keys unpredictably; keys are code's job.
+    answer: 0
+    solution: |
+      def book_approved(api, approval, slot_id, vehicle_id):
+          key = approval["idempotency_key"]          # created once when the customer approved, stored with it
+          for attempt in range(2):
+              try:
+                  return api.book_slot(slot_id, vehicle_id, "periodic_service", idempotency_key=key)
+              except ApiTimeout:
+                  continue
+    reveal: |
+      The worked example shows both outcomes: a new key per attempt wrote `PRV-BLR-2027-002217` and
+      `PRV-BLR-2027-002218`; one key per approved action returned 002217 again with `idempotent_replay=True`.
+  - id: credential-choice
+    type: choose
+    prompt: |
+      Pravah Mitra's customer chat needs `lookup_vehicle`. Which credential should its tool layer send?
+    options:
+      - text: The signed-in customer's own token
+        why: Correct. The API then refuses anything that is not theirs, whatever the model asks for.
+      - text: The all-centre desk service account, so lookups never fail
+        why: That is the confused-deputy design; the worked example shows it returning Kavya's record to Arjun.
+      - text: The admin token, for the audit log
+        why: Admin is for harness controls; it is the widest credential in the system.
+      - text: A read-only staff token
+        why: Read-only stops writes, but it can still read every customer's data.
+    answer: 0
+    reveal: |
+      Least privilege is per tool and per session: the narrowest identity that can do the job, held by code and
+      never shown to the model. Read-only accounts suit analytics, not a customer's chat.
+  - id: describe-ticket
+    type: selfcheck
+    prompt: |
+      Rewrite the description of `create_ticket` ("Raise a support ticket for a human adviser.") as a prompt for the
+      model. Then compare with the checklist.
+    checklist:
+      - Says what it does (hands the case to a human adviser) and that it changes no booking
+      - Says when to use it (the request cannot be completed, a safety issue, a complaint, a tool keeps failing) and when not
+      - Explains the key arguments (category from the fixed list, a summary with no contact details, urgency)
+      - Says what comes back (a ticket ID to give the customer) and what the customer should expect next
+      - Mentions the E-17 rule (a water-ingress ticket with E-17 counts as reporting it)
+    model_answer: |
+      Hand the case to a human service adviser when you cannot complete the request yourself: a tool keeps failing,
+      the customer reports a safety problem or makes a complaint, or they ask for a person. It changes no booking and
+      needs no approval. Choose `category` from the list; write a `summary` of 10 to 400 characters with the facts
+      (scooter, error codes, what was tried) and no phone numbers or e-mail addresses. The API raises the urgency
+      itself for water ingress (high) and for E-11, E-12, E-33 and E-34 (critical). A `water_ingress` ticket with
+      E-17 counts as reporting E-17 for the warranty's 48-hour rule. Returns a ticket ID; give it to the customer and say an
+      adviser will contact them.
+    reveal: |
+      Long descriptions cost input tokens on every request, so keep them dense; the payoff is fewer wrong calls,
+      which cost far more.
+mistakes:
+  - mistake: Exposing one generic tool over the whole API (method, path, body).
+    fix: One narrow tool per business action, each with its own schema, description, approval rule and credential scope.
+  - mistake: Generating a new idempotency key on every attempt, or letting the model invent keys.
+    fix: Create one key per approved action in code, persist it with the approval, and reuse it on every retry.
+  - mistake: Passing raw API responses to the model.
+    fix: Summarise to the fields the next step needs, keep IDs exact, cap lists, say what was truncated and keep the full result in the trace.
+  - mistake: Returning "Invalid request" or a stack trace as the error.
+    fix: Return a stable code, a message, a hint with the next action, `retryable` and the field, and keep internals out.
+  - mistake: Running a customer's chat on a service account "so tools never fail".
+    fix: Send the signed-in customer's own token so the API's object-level checks apply; per-centre tokens for staff tools.
+  - mistake: Describing what a tool does but not when to use it, or which inputs it rejects.
+    fix: Write descriptions as prompts - purpose, when and when not, arguments with examples, results, side effects and limits - and re-run the scenario suite after edits.
+production: |
+  Treat the tool layer as a public API with the strictest client you will ever have. Review tool designs like API
+  designs: a schema per action, a description reviewed by someone who did not write it ("the intern test" in
+  OpenAI's guide), the approval rule, the credential scope, the error contract and the summary written down per
+  tool. Version tools. Renaming an argument or changing what a tool does breaks the prompts and evaluations built on
+  it, and changing the list changes cached prefixes, so add a new tool and retire the old one deliberately.
+
+  Instrument every tool: call counts, error rate by code, validation failures by field, latency, and output size in
+  tokens. A spike in `invalid_date` errors usually means a description or prompt change; a spike in `slot_full`
+  before Diwali means the agent needs to offer alternatives sooner. Rate-limit tools per customer as well as the
+  API behind them, so that one runaway conversation cannot fill a centre's calendar.
+
+  Idempotency needs storage and expiry. Keep keys with the request hash and the response for at least as long as
+  any retry can happen (a day is common), and include the customer in the key's scope so two customers cannot
+  collide. Writes that leave the system (an SMS, a PaySetu payment) need the same treatment from their providers.
+
+  Least privilege is also blast-radius control for prompt injection (M11). When an e-mail or a bulletin convinces
+  the model to do something it should not, the damage is bounded by what the tool's credential allows. That makes
+  credential choice the cheapest defence in the whole system.
+deeper: |
+  - **Exactly once is not on offer.** Networks give you at most once or at least once. Idempotent receivers turn at
+    least once into effectively once, which is why the key belongs to the action and the server stores the
+    response.
+  - **Request fingerprints.** Hash a canonical form of the request (sorted keys, normalised IDs) so that a retry
+    that differs only in formatting is still recognised, while a retry for another slot is refused.
+  - **Tool results carry injection.** A ticket note or a bulletin returned by a tool is untrusted text. Summarising
+    to fields also strips most of the room an attacker has to hide instructions in.
+  - **Namespaces and MCP.** The same design rules carry over to MCP servers (M8): one server per system, narrow
+    tools, clear descriptions, scopes per tool. Anthropic's engineering post on writing tools for agents adds
+    evaluating tools with agents and returning meaningful context over opaque IDs.
+  - **Asking instead of failing.** When an argument is missing, a hint such as "ask the customer which centre" is
+    better than a default the model will pick silently.
+interview:
+  answer: |
+    I design tools for a caller that guesses. One narrow tool per business action - find slots, book a slot, raise a
+    ticket - with descriptions written as prompts: when to use it, when not, what comes back. Arguments are checked
+    in code in layers, schema, normalisation, business rules, then the API's own authorisation. Reads run freely;
+    writes are separate, run one at a time and need the customer's approval in the app. Every write carries one
+    idempotency key per approved action, created by code and reused on retries, so a timeout cannot double-book.
+    Results are summarised to what the next step needs, errors carry a code and a hint the model can act on, and
+    each tool runs with the narrowest credential, the customer's own token.
+  followups:
+    - q: Why not let the model generate the idempotency key?
+      a: Because it may change the key between retries or reuse one for a different booking, and either breaks the guarantee. The key represents the customer's approved action, so code creates it at approval time and stores it with that action.
+    - q: How do you know a tool description is good?
+      a: Measure it. I run the scripted scenarios before and after the change and compare tool-selection errors, argument errors and steps per task; a description that reads well but raises argument errors is worse.
+recall:
+  line: Narrow tools, descriptions as prompts, validation in code, approved writes with one idempotency key per action, short results, actionable errors, and the narrowest credential per tool.
+  cards:
+    - front: Why does a retry after a timeout double-book, and what prevents it?
+      back: The first attempt may have written the booking before timing out; a retry with a new key looks like a new request. One key per approved action, reused on every retry, makes the server replay the first result.
+    - front: What should a tool error contain for a model?
+      back: A stable code, a short message, a hint with the next action, whether it is retryable, the offending field, and details such as alternatives; no stack traces.
+    - front: What is the confused-deputy risk in an agent's tool layer?
+      back: A tool running on a broad service account does whatever the model asks with that account's authority, so a confused or injected model can read or change other customers' data. Use the customer's own token.
+quick:
+  - id: m07-l3-k1
+    type: single
+    q: The same idempotency key arrives with the same request after a timeout. What should the server return?
+    options:
+      - text: The original response, marked as a replay, without writing again
+        why: Correct. That is what makes the retry safe.
+      - text: A new booking with a warning
+        why: That is the double booking the key exists to prevent.
+      - text: 409 idempotency_key_reused
+        why: That answer is for the same key with a different request.
+    answer: 0
+  - id: m07-l3-k2
+    type: multi
+    q: Which belong in a tool error meant for a model? (Choose all that apply.)
+    options:
+      - text: A stable machine-readable code
+        why: Correct. Code and tests can branch on it.
+      - text: A hint that says what to do next
+        why: Correct. It is what lets the model fix its call instead of looping.
+      - text: The stack trace, for debugging
+        why: Keep it in your logs; it helps no model and can leak internals.
+      - text: Whether the error is retryable
+        why: Correct. The loop's retry policy needs it.
+    answer: [0, 1, 3]
+  - id: m07-l3-k3
+    type: short
+    q: Name the security risk where a tool acting with broad authority is steered into acting for someone who lacks it.
+    accept: [confused deputy, "confused deputy problem", "confused-deputy"]
+    why: The confused deputy; least-privilege credentials per tool and session bound it.
+refs:
+  - title: Anthropic, Writing effective tools for agents
+    url: https://www.anthropic.com/engineering/writing-tools-for-agents
+  - title: OpenAI, Function calling guide (best practices for defining functions)
+    url: https://developers.openai.com/api/docs/guides/function-calling
+  - title: OWASP, Top 10 for LLM Applications 2026
+    url: https://genai.owasp.org/top-10-for-llm-applications-2026/

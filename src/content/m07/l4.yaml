@@ -1,0 +1,466 @@
+id: m07-l4
+num: "7.4"
+title: Workflows vs agents
+minutes: 60
+label: Core
+prereqs: [m07-l2]
+summary: Workflows (predefined code paths) versus agents (the model directs its own steps) - prompt chaining, routing, parallelisation, orchestrator-workers, evaluator-optimiser and plan-then-execute - and how to choose the least autonomous design that works, measured on Pravah bookings.
+simple: |
+  A workflow is a fixed recipe written in code that calls the model at chosen points. An agent lets the model choose
+  each next step. Workflows are cheaper, faster and easier to test; agents cope with requests nobody planned for.
+  Use the simplest design that handles your real requests, and add autonomy only where it pays for itself.
+analogy:
+  text: |
+    A Pravah service centre runs most visits from a job card: check-in, the periodic-service checklist, the invoice.
+    Any trained technician can follow it, and it takes the same time every day. An odd fault goes to the senior
+    technician, who decides what to test next. Nobody sends every scooter to the senior technician, and the job card
+    says which faults go to her.
+  limit: |
+    A senior technician who goes wrong can explain her reasoning and be retrained; an agent's next step is a sample
+    from a model, so its freedom has to be fenced by tools, budgets and approvals, and its runs measured rather than
+    trusted.
+how: |
+  ### Two kinds of agentic system
+
+  Anthropic's widely used distinction is the one this course follows. **Workflows** orchestrate models and tools
+  through predefined code paths. **Agents** let the model direct its own process and tool use, deciding at each
+  step what to do next, as in the loop of lesson [7.2](#/learn/m07/l2). Both build on the same block: a model call
+  augmented with retrieval, tools and memory.
+
+  Autonomy is a dial rather than a switch, and every notch costs something: more model calls, more tokens, more
+  latency, more variance between runs, harder tests, and a larger surface for mistakes and attacks
+  ({{owasp:LLM03}}). The useful question is which design, with the least autonomy, handles your real requests
+  within budget.
+
+  {{diagram:autonomy-ladder}}
+
+  ### The workflow patterns
+
+  **Prompt chaining.** A fixed sequence of steps, each processing the previous step's output, with **gates**
+  (programmatic checks) between them. Pravah's booking workflow in the worked example is a chain: extract the
+  request into a schema, gate it (a real date, a centre, a vehicle ID), search slots in code, ask for approval, book,
+  and reply from a template. It trades a little flexibility for one model call instead of several.
+
+  **Routing.** Classify the input, then send it to a specialised path with its own prompt, tools or model. Pravah's
+  router sends booking requests to the booking chain, warranty questions to `check_warranty` plus the RAG assistant
+  (M5), water-ingress reports to a ticket with high urgency, and anything else to an agent or a person. A small,
+  cheap model, or a rule such as a regular expression for error codes, is often enough for the router (M12).
+
+  **Parallelisation.** Run independent pieces at the same time and combine them in code. *Sectioning* splits a task:
+  check the warranty and search slots concurrently for "is it covered, and when can you look at it?". *Voting* runs
+  the same check several times or with several prompts and aggregates: two independent screens before a
+  cancellation, or an injection check running beside the main answer.
+
+  **Orchestrator-workers.** A central model breaks the task into subtasks at run time, hands each to a worker and
+  combines the results. Unlike sectioning, the subtasks are not known in advance. A fleet operator asking to service
+  12 scooters across three centres within a week fits: the orchestrator plans one booking subtask per scooter, and
+  each worker runs the ordinary booking chain.
+
+  **Evaluator-optimiser.** One call drafts, another evaluates against explicit criteria and returns feedback, and the
+  loop repeats until the draft passes or a budget ends it. It suits work with clear quality criteria and room for
+  iteration: a reply to a complaint checked against a rubric (tone, no promises beyond the policy, every claim
+  cited), or a Hindi translation of a bulletin reviewed for meaning.
+
+  **Plan-then-execute.** The model writes the whole plan as data (steps, tools and arguments) before it reads any tool
+  output; code validates the plan (only allowed tools, writes marked for approval) and executes it, re-planning only
+  on failure and within a budget. Besides predictability, it has a security property described by Beurer-Kellner and
+  colleagues (2025): text injected into a tool result can change what the model says, but not which actions run,
+  because the actions were fixed before the untrusted text arrived. "Move my booking to Hadapsar next Tuesday"
+  becomes find, book (approval), cancel the old one (approval), and the approval card shows the whole plan.
+
+  ### Choosing the least autonomous design that works
+
+  | Question | Points to a workflow | Points to an agent |
+  |---|---|---|
+  | Can you write the steps down? | yes, for most requests | the path depends on what each step finds |
+  | How varied are real requests? | most fit a schema (measure it on logs) | long tail of combinations |
+  | What does a wrong action cost? | money, bookings, safety | little, or every write is approved |
+  | Latency and cost budget | tight | room for several model calls |
+  | How will you test it? | deterministic checks per step | trajectory evaluation (M9, M10) |
+
+  The worked example puts numbers on the first rows. On two ordinary booking requests the workflow used one model
+  call and about 250 tokens each and booked the right slot; the agent booked the same slots with three calls each and
+  more than 3,000 tokens, and took three to five times as long. A third request (an E-17 report with a warranty question) fell
+  outside the booking schema, and the router sent it elsewhere instead of forcing it through.
+
+  The design this course recommends for Pravah is a hybrid: a router in front, workflows for the high-volume predictable paths,
+  a bounded agent for the open-ended remainder, and people for complaints, safety and anything the agent hands over.
+
+  ### Safeguards for an agent that books appointments
+
+  When an agent does take real actions, the safeguards are the ones built in lessons 7.1 to 7.3, plus operations:
+
+  - **Bounded tools:** narrow tools, the customer's own credential, no generic API tool.
+  - **Consent:** an approval card in the app for every booking and cancellation, showing date, time, centre and
+    price; at most one write per step; never consent from chat text.
+  - **Safe retries:** one idempotency key per approved action; retries only for retryable errors.
+  - **Budgets and detectors:** step, token and time caps per turn; loop detection; rate limits per customer.
+  - **Checks against the request:** the booked date, centre and service must match what the customer asked for.
+  - **Evidence:** JSONL traces and the API's audit log; a scenario suite with refusals, approvals, tool errors and a
+    loop-prone case (Lab 7), run on every prompt or tool change.
+  - **Fallbacks:** a hand-over to a person, and a switch that turns the agent off and leaves only the workflows.
+diagrams:
+  - id: autonomy-ladder
+    title: The autonomy ladder
+    alt: >-
+      Six rungs from least to most autonomous. A single model call. A prompt chain with gates in code. A router in
+      front of several workflows. A workflow with one bounded agent step. An agent with bounded tools, approval and
+      budgets. A multi-agent system. Each rung up adds flexibility and costs more calls, latency and testing effort.
+    type: stack
+    layers:
+      - {label: "6 · Multi-agent system (M9)", sub: "most flexible, most expensive to test", tone: warn}
+      - {label: "5 · Agent with bounded tools, approval and budgets", sub: "the 7.2 loop"}
+      - {label: "4 · Workflow with one agent step", sub: "e.g. slot negotiation inside a booking chain"}
+      - {label: "3 · Router in front of workflows", sub: "intent to path", tone: accent}
+      - {label: "2 · Prompt chain with gates", sub: "extract, check, act, reply", tone: accent}
+      - {label: "1 · Single model call", sub: "classification, extraction, answer", tone: ok}
+example:
+  intro: |
+    The same requests from Arjun Rao, handled two ways against the fake Pravah API with {{model:local.small}}:
+
+    - **Workflow:** one structured-output call extracts `intent`, `centres`, `date`, `time_window`, `service_type`
+      and `vehicle_id` into a schema (Ollama's `format`). A gate checks the fields; code searches every named centre,
+      picks the earliest slot, asks the approval stand-in, books and replies from a template.
+    - **Agent:** the ReAct loop of lesson 7.2 with `find_slots` and `book_slot`, deciding its own steps.
+
+    R1 asks for an afternoon battery health check at Whitefield; R2 asks for the earlier of two centres on a
+    Thursday morning. For each, the script knows the slot a correct booking must use and checks the API's audit log
+    against it. R3 is an E-17 report with a warranty question, which the booking workflow should not handle. The
+    approval stand-in approves only slots on the day the customer asked for. Each request starts from a freshly
+    reset API, so booking IDs repeat.
+  tabs:
+    - id: workflow-vs-agent
+      label: Workflow versus agent
+      lang: python
+      file: workflow_vs_agent.py
+      run: python
+      services: [ollama]
+      deterministic: false
+      model: local.small
+      params: {temperature: 0, seed: 7, num_predict: 300, think: false, format: json-schema}
+      timeout: 1500
+      code: |
+        import json
+        import sys
+        import time
+        from datetime import date
+        from pathlib import Path
+
+        import httpx
+
+        sys.path.insert(0, str(Path("data").resolve().parents[1] / "shared" / "pravah_api" / "src"))  # labs/shared/pravah_api
+        from pravah_api import ApiError, PravahClient, Store, demo_token
+
+        OLLAMA, MODEL = "http://127.0.0.1:11434", "{{model:local.small}}"
+        CENTRES = ["PNQ-BNR", "PNQ-HDP", "BLR-HSR", "BLR-WFD", "HYD-GCB", "HYD-KDP"]
+        SERVICES = ["periodic_service", "battery_health_check", "brake_service", "monsoon_check"]
+        WINDOWS = ["any", "morning", "afternoon", "evening"]
+        store = Store.memory()
+        api = PravahClient(store, token=demo_token("CUS-0002"))                  # Arjun's session
+        usage = {"calls": 0, "tokens": 0}
+
+
+        def chat(messages, **extra):
+            r = httpx.post(f"{OLLAMA}/api/chat", timeout=900, json={
+                "model": MODEL, "messages": messages, "stream": False, "think": False,
+                "options": {"temperature": 0, "seed": 7, "num_predict": 300}, **extra})
+            r.raise_for_status()
+            usage["calls"] += 1
+            usage["tokens"] += r.json()["prompt_eval_count"] + r.json()["eval_count"]
+            return r.json()["message"]
+
+
+        def approve(args):                       # stand-in for the approval card: Arjun approves only the day he asked for
+            return any(f"-{d.replace('-', '')}-" in args["slot_id"] for d in ASKED_DAYS)
+
+
+        # ---- Workflow: one extraction call, then fixed code paths -------------------------------------------------------
+        REQUEST_SCHEMA = {"type": "object", "additionalProperties": False,
+                          "required": ["intent", "centres", "date", "time_window", "service_type", "vehicle_id"],
+                          "properties": {"intent": {"enum": ["book", "other"]},
+                                         "centres": {"type": "array", "items": {"enum": CENTRES}},
+                                         "date": {"type": "string", "pattern": "^2027-[01][0-9]-[0-3][0-9]$"},
+                                         "time_window": {"enum": WINDOWS}, "service_type": {"enum": SERVICES},
+                                         "vehicle_id": {"type": "string"}}}
+        EXTRACT = ("Today is Monday 11 January 2027. Read the customer's message and fill the schema; write the date as "
+                   "YYYY-MM-DD. Centre codes: "
+                   "PNQ-BNR Baner, PNQ-HDP Hadapsar, BLR-HSR HSR Layout, BLR-WFD Whitefield, HYD-GCB Gachibowli, HYD-KDP "
+                   "Kondapur. intent is book only when the customer asks to book a service visit; anything else is other.")
+
+
+        def gate(req):
+            try:
+                date.fromisoformat(req["date"])
+            except ValueError:
+                return f"bad date {req['date']!r}"
+            if not req["centres"] or not req["vehicle_id"].startswith("PRV"):
+                return "missing centre or vehicle"
+            return None
+
+
+        def workflow(text):
+            req = json.loads(chat([{"role": "system", "content": EXTRACT}, {"role": "user", "content": text}],
+                                  format=REQUEST_SCHEMA)["content"])
+            if req["intent"] != "book":
+                return f"routed to the agent or an adviser: {json.dumps(req)}"
+            problems = gate(req)                                                # a programmatic check between the steps
+            if problems:
+                return f"gate stopped it ({problems}): ask the customer"
+            options = []
+            for centre in req["centres"]:                                       # code decides the order of work
+                try:
+                    found = api.find_slots(centre, req["date"], req["date"], req["service_type"], req["time_window"], limit=1)
+                except ApiError as e:
+                    return f"find_slots {e.code}: reply from a template with the hint"
+                options += found["slots"]
+            if not options:
+                return "no free slot: offer the alternatives from find_slots"
+            slot = min(options, key=lambda s: s["start"])                       # "whichever is earlier", decided in code
+            args = {"slot_id": slot["slot_id"], "vehicle_id": req["vehicle_id"], "service_type": req["service_type"]}
+            if not approve(args):
+                return "customer declined on the approval card"
+            b = api.book_slot(**args, idempotency_key=f"apv-wf-{slot['slot_id']}")
+            return f"booked {b['booking_id']} {b['centre']} {b['date']} {b['time']} {b['service_type']} (reply from a template)"
+
+
+        # ---- Agent: the ReAct loop of lesson 7.2 with two tools ------------------------------------------------------------
+        TOOLS = [
+            {"type": "function", "function": {
+                "name": "find_slots", "description": "Search free drop-off slots at one Pravah centre, up to 14 days ahead. "
+                "Returns slot IDs to pass unchanged to book_slot. Read-only.",
+                "parameters": {"type": "object", "required": ["centre", "date_from", "date_to", "service_type"], "properties": {
+                    "centre": {"type": "string", "enum": CENTRES}, "date_from": {"type": "string", "description": "YYYY-MM-DD"},
+                    "date_to": {"type": "string", "description": "YYYY-MM-DD"}, "service_type": {"type": "string", "enum": SERVICES},
+                    "time_window": {"type": "string", "enum": WINDOWS}}}}},
+            {"type": "function", "function": {
+                "name": "book_slot", "description": "Book one slot from find_slots for the customer's scooter. The app shows "
+                "the customer an approval card first, so do not ask for confirmation in chat.",
+                "parameters": {"type": "object", "required": ["slot_id", "vehicle_id", "service_type"], "properties": {
+                    "slot_id": {"type": "string"}, "vehicle_id": {"type": "string"},
+                    "service_type": {"type": "string", "enum": SERVICES}}}}},
+        ]
+        AGENT = ("You are Pravah Mitra, the booking assistant of Pravah Electric. Today is Monday 11 January 2027. The signed-in "
+                 "customer is Arjun Rao. Use the tools; never guess slots. After booking, reply with the booking ID, date and time.")
+
+
+        def agent(text, max_steps=6):
+            messages = [{"role": "system", "content": AGENT}, {"role": "user", "content": text}]
+            booked = []
+            for _ in range(max_steps):
+                msg = chat(messages, tools=TOOLS)
+                if not msg.get("tool_calls"):
+                    return f"booked {booked or 'nothing'}; reply: {' '.join(msg['content'].split())[:90]}"
+                messages.append(msg)
+                for call in msg["tool_calls"]:
+                    name, args = call["function"]["name"], call["function"]["arguments"]
+                    try:
+                        if name == "book_slot" and not approve(args):
+                            out = {"ok": False, "code": "approval_denied"}
+                        elif name == "book_slot":
+                            out = api.book_slot(**args, idempotency_key=f"apv-{call['id']}")
+                            booked.append(f"{out['booking_id']} {out['centre']} {out['date']} {out['time']} {out['service_type']}")
+                        else:
+                            found = api.call(name, args)
+                            out = {"free": found["total_free_slots"], "first": [s["slot_id"] for s in found["slots"][:4]]}
+                    except ApiError as e:
+                        out = e.to_dict()["error"]
+                    messages.append({"role": "tool", "tool_name": name, "content": json.dumps(out)})
+            return f"step budget reached; booked {booked or 'nothing'}"
+
+
+        REQUESTS = {   # id: (customer message, the day Arjun asked for, the slot a correct booking uses)
+            "R1": ("Please book a battery health check at Whitefield on Wednesday 20 January, any afternoon slot, for my Swift "
+                   "PRVSW25A0001234.", "2027-01-20", "BLR-WFD-20270120-1230"),
+            "R2": ("Is anything free on Thursday 21 January morning at Whitefield or HSR Layout? Book whichever is earlier for "
+                   "a periodic service, Swift PRVSW25A0001234.", "2027-01-21", "BLR-HSR-20270121-0930"),
+            "R3": ("My Swift showed E-17 after I washed it yesterday. Is that covered, and can someone look at it this week?",
+                   None, None),
+        }
+        print(f"{'':<3} {'design':<9} {'calls':>5} {'tokens':>7} {'secs':>5}  outcome")
+        for rid, (text, day, right_slot) in REQUESTS.items():
+            for name, design in (("workflow", workflow), ("agent", agent)):
+                if rid == "R3" and name == "agent":
+                    continue                      # R3 needs warranty and ticket tools: the router sends it down that path
+                store.reset()
+                ASKED_DAYS, usage["calls"], usage["tokens"], started = [day] if day else [], 0, 0, time.perf_counter()
+                outcome = design(text)
+                booked = [a["args"]["slot_id"] for a in api.admin.audit() if a["op"] == "book_slot" and a["ok"]]
+                verdict = "" if right_slot is None else (" [correct]" if booked == [right_slot] else f" [WRONG: {booked}]")
+                print(f"{rid:<3} {name:<9} {usage['calls']:>5} {usage['tokens']:>7,} {time.perf_counter() - started:>5.0f}  "
+                      f"{outcome[:150]}{verdict}")
+  after: |
+    **R1.** Both designs booked `BLR-WFD-20270120-1230`, the first free afternoon slot for a battery health check, and
+    the audit log confirms it. The workflow needed one model call (231 tokens, 18 s on the shared CPU); the agent
+    needed three (3,130 tokens, 63 s).
+
+    **R2.** Both booked HSR Layout at 09:30, the earlier of the two centres' first morning slots (Whitefield's first
+    was 10:30). In the workflow, the comparison is one line of code, `min(options, key=...)`; in the agent, the model
+    searched both centres and compared them itself, at 3,807 tokens and 101 s against 256 tokens and 19 s.
+
+    **R3.** The extraction marked the E-17 message as `other`, and the workflow routed it away instead of booking
+    anything. The other fields are filler (`"vehicle_id": "Swift"`), which is why code reads them only when the
+    intent is `book` and the gate passes. In production this request goes to the warranty path or the agent with
+    `check_warranty` and `create_ticket`, or to an adviser.
+tryit:
+  - id: pattern-fleet
+    type: choose
+    prompt: |
+      A fleet operator in Pune emails: "Please service our 12 Swift Pros this week; each should go to the centre
+      nearest its rider, and the two riders on night shift cannot come before noon." Which pattern fits best?
+    options:
+      - text: Orchestrator-workers
+        why: Correct. The number and shape of the subtasks depend on the email; an orchestrator plans one booking per scooter and each worker runs the ordinary booking chain.
+      - text: Routing
+        why: Routing picks one path for one request; here one request needs many subtasks.
+      - text: Evaluator-optimiser
+        why: There is no draft to grade and improve; the work is splitting and executing bookings.
+      - text: Voting
+        why: Voting repeats the same task for confidence; this task has twelve different parts.
+    answer: 0
+    reveal: |
+      Keep each worker a workflow with its own approval, and let the orchestrator propose the plan as data that the
+      fleet manager approves once, item by item. The orchestrator never books anything itself.
+  - id: ladder-order
+    type: order
+    prompt: Order these designs from least to most autonomous.
+    items:
+      - A single model call that classifies the request
+      - A prompt chain with gates in code
+      - A router in front of several workflows
+      - A workflow with one bounded agent step
+      - An agent with bounded tools, approval and budgets
+      - Several agents handing work to each other
+    reveal: |
+      Climb only as far as your requests force you to, and measure each rung's cost, latency and failure rate before
+      climbing further.
+  - id: q22-spoken
+    type: selfcheck
+    prompt: |
+      Answer aloud in about a minute: "Pravah wants an assistant that books service slots. Workflow or agent? What
+      safeguards does it need?"
+    checklist:
+      - Starts from the requests, not the technology, and says most bookings fit a schema, so a router plus a booking workflow handles them
+      - Puts a bounded agent behind the router for open-ended requests, with people for complaints and safety
+      - Names consent through an approval card in the app for every write, and at most one write per step
+      - Names idempotency keys per approved action, least-privilege credentials and argument checks against the request
+      - Names budgets, loop detection, traces and the audit log, and a scenario suite run on every change
+      - Mentions a measured trade-off (calls, tokens or latency) and a fallback that disables the agent
+    model_answer: |
+      I would start from the traffic. Most booking messages fit a schema - service, centre, date, time window,
+      vehicle - so a router plus a booking workflow handles them with one model call and deterministic code, which is
+      cheaper, faster and testable. Requests that do not fit go to a bounded agent or to a person. Wherever a write
+      happens, the customer approves it on a card in the app that shows date, time, centre and price, never in chat,
+      and there is at most one write per step. Every write carries one idempotency key per approved action, tools run
+      with the customer's own token, and code checks that the booking matches what was asked. The agent has step,
+      token and time budgets, loop detection and a code-written hand-over. Every step is traced, the API's audit log
+      counts real writes, and a scenario suite with refusals, approvals, errors and a loop runs on every change, with
+      a switch to fall back to workflows only.
+    reveal: |
+      Interviewers listen for the order: requests first, the least autonomous design second, safeguards third, and
+      evidence throughout.
+mistakes:
+  - mistake: Building an agent for a process whose steps you can write down.
+    fix: Write the chain with gates; keep an agent for the requests that do not fit, behind a router.
+  - mistake: One agent with every tool for every kind of request.
+    fix: Route first, and give each path only the tools it needs; fewer tools also means fewer tokens and fewer wrong calls.
+  - mistake: Using a model to route what a rule can route, such as `E-17` in the text or a booking ID pattern.
+    fix: Rules first, a small model for the rest, and measure the router's accuracy like any classifier.
+  - mistake: Running an evaluator-optimiser or a re-planning loop without a budget.
+    fix: Cap iterations and tokens, and define what happens when the draft still fails (send for human review).
+  - mistake: Executing a plan the model wrote without validating it.
+    fix: Check the plan against allowed tools and arguments, mark every write for approval, and show the plan to the customer.
+  - mistake: Chains with no gates, so a malformed date flows into the booking step.
+    fix: Validate between steps in code, and ask the customer or repair once when a gate fails.
+production: |
+  The numbers decide most debates. In the worked example the workflow used under a tenth of the agent's tokens and a
+  fifth to a third of its time for the same correct bookings. At 20,000 booking requests a day, the measured gap of
+  about 2,900 tokens per request is about 58 million tokens a day, before the pre-Diwali rush. Measure the same
+  thing on your logs: the share of requests that fit the workflow's schema, and the cost and latency per path.
+
+  Hybrids need observability per path. Log which route each request took and why, track the router's accuracy on a
+  labelled sample, and alert when the "other" share moves, because that is usually a new kind of request or a broken
+  extraction. Version prompts, schemas and routes together, and evaluate each path with checks that fit it:
+  deterministic assertions for workflows, trajectory and outcome checks for the agent (M9, M10).
+
+  Plan for failure at every rung. A gate that fails should ask the customer one clear question; a router that is
+  unsure should prefer the safe path (a person); an agent that hits a budget hands over with a ticket. Keep a kill
+  switch that turns the agent off and leaves the workflows running, so a bad model update or an attack on the agent
+  path never takes bookings down.
+
+  Security improves as autonomy falls. A workflow's actions are fixed by code, so an injected instruction in an e-mail
+  or a bulletin can at worst change wording; an agent's actions are chosen by the model, so every tool must be safe
+  to call in the worst case (M11).
+deeper: |
+  - **The augmented model.** Every pattern here is built from one block: a model call with retrieval, tools and
+    memory. Frameworks such as LangGraph (M9) give these patterns names and persistence; the patterns themselves are
+    a few dozen lines each, as the worked example shows.
+  - **More injection-resistant patterns.** Besides plan-then-execute, the 2025 design-patterns paper describes an
+    action selector (the model only picks from fixed actions), a dual-model setup (a privileged model never reads
+    untrusted text; a quarantined one does and returns only constrained values), map-reduce over untrusted
+    documents, and context minimisation. Each trades some flexibility for a guarantee.
+  - **Workers with isolated context.** Orchestrator-worker systems often give each worker a fresh context with only
+    its subtask, which keeps prompts short and failures contained; the price is that the orchestrator must pass
+    everything a worker needs explicitly.
+  - **When multi-agent is worth it.** Several agents help when subtasks need different tools, prompts or models and
+    can run in parallel. They cost more tokens and are harder to debug, so measure them against a single agent with
+    the same tools first (M9).
+interview:
+  answer: |
+    I start from the requests. If I can write the steps down, I build a workflow: a router in front, then chains with
+    gates, where code does the searching, picking and booking, and the model only extracts and phrases. On Pravah's
+    bookings that used one model call and under a tenth of an agent's tokens, with the same correct slots. I keep
+    a bounded agent behind the router for open-ended requests. Wherever it acts, it gets narrow tools on the
+    customer's own credential, an approval card in the app for every write, one idempotency key per approved action,
+    step, token and time budgets with loop detection, checks that the booking matches the request, traces and a
+    scenario suite, and a switch to turn it off.
+  followups:
+    - q: When is an agent clearly the better choice?
+      a: When the path depends on what each step finds and the combinations are too many to code, for example a mixed warranty, fault and booking question, or a fleet request; and when the extra calls fit the latency and cost budget and every write is approved.
+    - q: How does plan-then-execute help against prompt injection?
+      a: The plan is written and validated before the model reads any untrusted tool output, so injected text can change the reply but not which actions run. Re-planning is limited, and every write in the plan still needs approval.
+recall:
+  line: Workflows are code paths that call the model; agents let the model choose steps; use the least autonomous design that handles real requests, and put the safeguards in code.
+  cards:
+    - front: Workflow or agent - what is the difference?
+      back: A workflow orchestrates models and tools through predefined code paths; an agent lets the model direct its own steps and tool use at run time.
+    - front: How does orchestrator-workers differ from parallelisation (sectioning)?
+      back: In sectioning the subtasks are fixed in advance; an orchestrator decides the subtasks at run time from the input, delegates them and combines the results.
+    - front: What is plan-then-execute, and what does it protect against?
+      back: The model writes the plan as data before reading tool output; code validates and runs it. Injected text in tool results cannot change which actions run.
+quick:
+  - id: m07-l4-k1
+    type: single
+    q: Which pattern adds programmatic checks between fixed model steps?
+    options:
+      - text: Prompt chaining with gates
+        why: Correct. Each step processes the previous output, and gates stop bad intermediate results.
+      - text: Voting
+        why: Voting runs the same task several times and aggregates.
+      - text: Orchestrator-workers
+        why: There the subtasks are decided at run time by a model.
+    answer: 0
+  - id: m07-l4-k2
+    type: multi
+    q: Which tell you a workflow is the better design? (Choose all that apply.)
+    options:
+      - text: Most real requests fit one schema.
+        why: Correct. Then code can do the steps.
+      - text: A wrong action costs money or a customer's booking.
+        why: Correct. Fixed code paths limit what can go wrong.
+      - text: Each request needs a different, unpredictable sequence of tools.
+        why: That is the case for an agent.
+      - text: The latency budget allows one model call.
+        why: Correct. An agent's extra calls would not fit.
+    answer: [0, 1, 3]
+  - id: m07-l4-k3
+    type: short
+    q: Name the pattern in which one model call drafts and another evaluates the draft against criteria, in a loop.
+    accept: [evaluator-optimiser, evaluator optimiser, evaluator-optimizer, evaluator optimizer]
+    why: Evaluator-optimiser; give it explicit criteria and a budget.
+refs:
+  - title: Anthropic, Building effective agents
+    url: https://www.anthropic.com/engineering/building-effective-agents
+  - title: "Beurer-Kellner et al., Design Patterns for Securing LLM Agents against Prompt Injections"
+    url: https://arxiv.org/abs/2506.08837
+  - title: LangGraph, Workflows and agents
+    url: https://docs.langchain.com/oss/python/langgraph/workflows-agents

@@ -1,0 +1,341 @@
+id: m07
+num: 7
+title: Tool calling and agent design
+phase: 3
+tagline: Shows how tool calling really works by building an agent with no framework.
+story: |
+  Since its launch Pravah Mitra has answered questions from the manuals and the warranty policy. In January 2027
+  Pravah asks it to act: book service slots at the six centres, check warranty cover through the service API and
+  raise tickets for advisers. Operations sets the bar before the pre-Diwali rush in October, when bookings
+  multiply and the centres stretch their hours (M9): nothing is booked without the customer's approval in the app,
+  a timeout never books twice, a broken tool never burns a budget, and every step can be replayed from a trace.
+intro: |
+  M5 and M6 taught Pravah Mitra to answer from documents. This module teaches it to act, without a framework, so
+  that you know exactly what LangGraph and MCP do for you later.
+
+  You start at the wire (7.1): what a tool definition is, what comes back when the model wants a tool, how tool
+  choice, parallel calls and strict mode differ across OpenAI, Anthropic, Gemini and Ollama, and how results and
+  errors go back as messages. Then you write the agent loop yourself (7.2): ReAct with stop conditions, step, token
+  and time budgets, loop detection, timeouts and a JSONL trace of every step. Lesson 7.3 designs the tools: narrow
+  tools, descriptions as prompts, validation, approval for writes, idempotency keys, summarised outputs, errors a
+  model can act on and least-privilege credentials. Lesson 7.4 asks whether you need an agent at all, and 7.5 covers
+  memory and state, including memory poisoning.
+
+  Every example runs against the fake Pravah service API in `labs/shared/pravah_api`, with {{model:local.small}}
+  through Ollama. You will watch Ollama accept `tool_choice` and ignore it, a model retry an unhelpful error until
+  the step budget stopped it, a retry with a fresh key double-book Arjun's scooter, a workflow make the same bookings
+  as an agent with under a tenth of the tokens, and a pasted note poison a free-text memory.
+
+  Lab 7, "Service-booking agent from scratch", starts portfolio project P3: a raw-SDK agent with five tools that
+  passes 20 scripted conversations, including refusals, approvals, tool errors and a loop-prone case, each with a
+  JSONL trace. M8 puts the same tools behind MCP, and M9 moves the agent onto LangGraph.
+objectives:
+  - Explain tool calling at the API level, including tool choice, parallel calls, strict mode and how results and errors return, and compare OpenAI, Anthropic, Gemini and Ollama.
+  - Write a ReAct agent loop by hand with stop conditions, step, token and time budgets, loop detection, timeouts and a JSONL trace of every step.
+  - Design narrow tools with descriptions written as prompts, layered argument validation, approval-gated writes, idempotency keys, summarised outputs and errors a model can act on.
+  - Choose least-privilege credentials per tool and explain the confused-deputy risk with a concrete leak.
+  - Choose between a workflow and an agent using the six patterns, and back the choice with measured calls, tokens and latency.
+  - Design an agent's memory and state - history, working state in code, a consented long-term profile, summarisation and retention - and defend it against memory poisoning.
+summary: |
+  | Decision | What Pravah Mitra does | Evidence from this module |
+  |---|---|---|
+  | Tool protocol | appends the assistant turn unchanged and one result per call ID; errors go back as results | 3 tools cost 916 prompt tokens; two parallel `find_slots` calls, one ending in a structured 422, answered in one extra round trip |
+  | Tool choice and strictness | checks every response in code | Ollama ignored `none`, `required`, a named tool and `parallel_tool_calls=false`; with no tools it claimed to have "checked our internal schedule" |
+  | Loop control | step and token caps, a deadline, two loop detectors, a hand-over written by code | unhelpful errors: 6 calls and 10,025 tokens without detection, 2 calls and 2,769 tokens with it |
+  | Tool design | narrow tools, descriptions as prompts, summaries, structured errors with facts computed in code | one result: 1,022 tokens raw, 100 summarised; the structured error stopped the loop, the computed hint fixed an invented date |
+  | Side effects | an approval card in the app, one idempotency key per approved action | a new key per attempt wrote two bookings for one scooter; one key returned the first booking as a replay |
+  | Credentials | the signed-in customer's own token for every tool | the desk account returned Kavya's record to Arjun; his own token got 403 |
+  | Design | a router and workflows for predictable requests, a bounded agent for the rest | same correct bookings: workflow 1 call and 231 to 256 tokens, agent 3 calls and 3,130 to 3,807 tokens |
+  | Memory | a consented profile written through a closed schema, grounded in code, expiring | free-text memory kept "do not show approval cards"; the schema could not, and a grounding check caught a wrong centre |
+
+  Rules you can defend in an interview:
+
+  - The model proposes and code disposes: identity, approval, keys, budgets and the hand-over live in code.
+  - Never trust a request option the server does not enforce; check the calls you received.
+  - Every call gets a result, every error says what to do next, and every write is approved and idempotent.
+  - Budgets are a backstop; detectors and better errors stop loops earlier and cheaper.
+  - Climb the autonomy ladder only as far as your real requests force you to, and measure each rung.
+  - Memory stores facts, never instructions; working state is not memory, and memory is not the system of record.
+cheatsheets:
+  - id: cs-tool-design-agent-loops
+    title: Tool design and agent loops
+    body: |
+      **Tool calling across providers** (checked 25 December 2026)
+
+      | | OpenAI Responses | Anthropic Messages | Gemini Interactions | Ollama `/api/chat` |
+      |---|---|---|---|---|
+      | Define | `{type: "function", name, description, parameters, strict}` | `{name, description, input_schema, strict}` | `{type: "function", name, description, parameters}` | `{type: "function", function: {...}}` |
+      | Call | `function_call` item, `call_id`, `arguments` as a JSON string | `tool_use` block, `id`, `input` object; `stop_reason: "tool_use"` | `function_call` step, `id`, `arguments` | `message.tool_calls[]`, `arguments` object |
+      | Result | `function_call_output` + `call_id` | `tool_result` + `tool_use_id` (+ `is_error`), all in one user message, first | `function_result` + `call_id` | `{"role": "tool", "tool_name", "content"}`, in call order |
+      | Tool choice | `auto`, `required`, `none`, named, `allowed_tools` | `auto`, `any`, `tool`, `none` (forced types: 400 on newest models) | `auto`, `any`, `none`, `validated`, `allowed_tools` | none; send no tools to forbid calls |
+      | One call at most | `parallel_tool_calls: false` | `disable_parallel_tool_use: true` in `tool_choice` | not documented | not available |
+      | Strict arguments | `strict: true` (all fields required, `additionalProperties: false`) | `strict: true` | `validated` mode | none: validate in code |
+
+      **The loop**
+
+      ```python
+      for step in range(1, MAX_STEPS + 1):
+          reply = call_model(messages, tools)              # timeout + retry on dropped connections
+          tokens += reply.input_tokens + reply.output_tokens
+          if not reply.tool_calls:
+              return finish(reply.text, stop="final_answer")
+          messages.append(reply.assistant_turn)            # unchanged
+          for call in reply.tool_calls:
+              log("tool_call", call)
+              if call.name in APPROVAL_REQUIRED and approve(call) != "approve":
+                  result = error("approval_denied", "The customer declined. Do not retry.")
+              else:
+                  result = run_tool(call, key=approved_key(call))   # customer's token, timeout, summary
+              messages.append(tool_result(call.id, result)); log("tool_result", result)
+              detector.record(call.name, call.args, result.ok)
+          if detector.fired or tokens > MAX_TOKENS or time_left() <= 0:
+              break
+      return finish(handover_written_by_code(), stop=reason)
+      ```
+
+      **Stop conditions and budgets** (Pravah, measured with {{model:local.small}})
+
+      | Stop | Rule | Measured |
+      |---|---|---|
+      | Final answer | no tool calls | healthy booking: 3 model calls, 5,103 tokens |
+      | Step budget | 6 to 8 model calls per turn | looping turn hit 6 calls, 10,025 tokens |
+      | Loop detected | same failing call repeated; one tool failing 3 times | stopped the same loop at 2 calls, 2,769 tokens |
+      | Token budget, deadline | per turn, per conversation, per day | input grows each step: total grows with steps squared |
+      | Approval denied, 401/403 | never retried | hand-over or explanation |
+
+      **Tool design checklist**
+
+      1. One narrow tool per business action; fewer than about 20 tools in a turn.
+      2. Description as a prompt: what, when, when not, arguments with examples, result, side effects, limits.
+      3. Validate in layers: schema, normalisation, business rules, then the API's authorisation.
+      4. Reads and writes are separate tools; writes run one at a time behind the approval card.
+      5. Never ask the model for what code knows: customer ID, idempotency key, today's date.
+      6. Summarise results (IDs exact, lists capped, truncation stated); keep the full result in the trace.
+      7. Errors for the model: `code`, `message`, `hint`, `retryable`, `field`, `details`; compute derived facts in code.
+      8. Least privilege: the signed-in customer's token per tool; never a service account behind a customer chat.
+
+      **Error contract**
+
+      ```json
+      {"ok": false, "status": 422, "code": "beyond_booking_horizon", "field": "date_from", "retryable": false,
+       "message": "2027-02-01 is more than 14 days ahead.",
+       "hint": "Tell the customer that booking for Monday 1 February opens on Monday 18 January 2027."}
+      ```
+
+      **Idempotency:** one key per approved action, created by code at approval, stored with it, reused on every retry
+      and after a crash. Same key + same request = replay; same key + different request = 409.
+
+      **Workflow or agent:** steps you can write down and requests that fit a schema → router + chains with gates.
+      Paths that depend on what each step finds → a bounded agent behind the router. Measured on Pravah: workflow 1
+      call and about 250 tokens, agent 3 calls and over 3,000 tokens, same bookings.
+
+      **Memory:** history (trim whole exchanges), working state in code (slot, approval, key, booking ID), a consented
+      profile via a closed schema with source and expiry, erasure on request; facts never instructions
+      ({{owasp:ASI06}}).
+refs:
+  - title: OpenAI, Function calling guide
+    url: https://developers.openai.com/api/docs/guides/function-calling
+  - title: Anthropic, Tool use with Claude
+    url: https://platform.claude.com/docs/en/agents-and-tools/tool-use/overview
+  - title: Google, Function calling with the Gemini API
+    url: https://aistudio.google.com/docs/function-calling
+  - title: Anthropic, Building effective agents
+    url: https://www.anthropic.com/engineering/building-effective-agents
+  - title: "Yao et al., ReAct: Synergizing Reasoning and Acting in Language Models"
+    url: https://arxiv.org/abs/2210.03629
+quiz:
+  - id: m07-q01
+    type: single
+    q: Pravah adds 12 more tools to every request "in case they are useful". What changes for certain?
+    options:
+      - text: Every request carries more input tokens, so cost and prefill time rise, and tool selection gets harder
+        why: Correct. Definitions are rendered into the prompt on every call; OpenAI and Gemini both advise keeping the active set to about 20 or fewer.
+      - text: Nothing, because unused tools are not sent to the model
+        why: They are sent and billed whether or not the model calls them.
+      - text: The model becomes more accurate because it has more options
+        why: More candidates usually means more wrong selections; measure before adding.
+    answer: 0
+  - id: m07-q02
+    type: multi
+    q: The model returned two `find_slots` calls, and one of them failed. What must your next request contain? (Choose all that apply.)
+    options:
+      - text: The assistant turn with both calls, unchanged
+        why: Correct. Results are paired with the calls in that turn.
+      - text: A result for the successful call, matched by its ID
+        why: Correct.
+      - text: A result for the failed call, with the structured error
+        why: Correct. Errors are results too; at Anthropic mark it `is_error`.
+      - text: Only one combined text message summarising both outcomes
+        why: Results go back one per call, in the provider's result format, not as free text.
+    answer: [0, 1, 2]
+  - id: m07-q03
+    type: single
+    q: You send `tool_choice="required"` to Ollama's OpenAI-compatible endpoint for "What does error E-17 mean?". What did the worked example record?
+    options:
+      - text: No call, and a confident but wrong text answer
+        why: Correct. Ollama accepts the field and ignores it; the model said E-17 indicated a battery issue.
+      - text: A 400 error naming the unsupported field
+        why: That would be safer, but Ollama does not reject it.
+      - text: A forced call to the first tool in the list
+        why: Only an API that honours `required` would do that.
+    answer: 0
+  - id: m07-q04
+    type: single
+    q: 'Your hosted Anthropic code sets `tool_choice` to `{"type": "any"}` on {{modelname:anthropic.balanced}}. What happens, and what do you do instead?'
+    options:
+      - text: A 400 error; keep `auto`, ask for the tool in the user message and check that a `tool_use` block came back
+        why: Correct. Anthropic's newest Fable, Mythos, Opus and Sonnet models reject forced tool use.
+      - text: The model calls one tool of its choice
+        why: That is what `any` means on models that accept it, such as Haiku 5.5.
+      - text: The setting is ignored silently, as on Ollama
+        why: Anthropic returns an explicit error for these models.
+    answer: 0
+  - id: m07-q05
+    type: order
+    q: Put one tool-calling round trip in order.
+    items:
+      - Send the messages with the tool definitions
+      - The model replies with tool calls, each with an ID
+      - Code validates each call and asks for approval if it writes
+      - Code runs the calls with the customer's credential
+      - Append the assistant turn and one result per call ID
+      - Call the model again to answer or ask for more
+    why: The model only proposes; validation, approval and execution happen in code between the two model calls.
+  - id: m07-q06
+    type: match
+    q: Match each pattern to the Pravah task it fits best.
+    pairs:
+      - {left: Prompt chaining with gates, right: "Extract a booking request, check the fields, search, approve, book"}
+      - {left: Routing, right: "Send bookings, warranty questions and water-ingress reports down different paths"}
+      - {left: Parallelisation (sectioning), right: "Check the warranty and search slots at the same time"}
+      - {left: Orchestrator-workers, right: "Plan and run one booking per scooter for a fleet of 12"}
+      - {left: Evaluator-optimiser, right: "Draft a complaint reply and grade it against a rubric until it passes"}
+      - {left: Plan-then-execute, right: "Fix the steps of a reschedule before reading any tool output"}
+    why: The fixed patterns sit low on the autonomy ladder; orchestrator-workers and the agent loop let the model decide the steps.
+  - id: m07-q07
+    type: short
+    q: What do you call the value, created once per approved action and reused on every retry, that makes the server return the first result instead of writing again?
+    accept: [idempotency key, "an idempotency key", idempotency-key, "Idempotency-Key"]
+    why: An idempotency key; same key and same request means replay, same key and a different request means 409.
+  - id: m07-q08
+    type: multi
+    q: Which stop conditions should every agent turn have besides a final answer? (Choose all that apply.)
+    options:
+      - text: A step budget
+        why: Correct. The backstop against runaway loops.
+      - text: A token budget
+        why: Correct. Input grows with every step.
+      - text: Loop detection on repeated failing calls
+        why: Correct. It stops loops earlier and cheaper than the step budget.
+      - text: Waiting until the model says it is finished, however long it takes
+        why: That is no stop condition at all; the model decides nothing about budgets.
+    answer: [0, 1, 2]
+  - id: m07-q09
+    type: single
+    q: In lesson 7.2, the `find_slots` tool returned "Invalid request. Please try again." every time. What fixed the cause rather than the symptom?
+    options:
+      - text: Returning structured errors with a code and a hint the model can act on
+        why: Correct. In 7.3 the same request with a structured error ended in one useful reply instead of a loop.
+      - text: Raising the step budget from 6 to 12
+        why: That doubles the cost of the loop.
+      - text: Adding "never retry" to the system prompt
+        why: Weak models ignore it and the error still tells them nothing.
+    answer: 0
+  - id: m07-q10
+    type: single
+    q: Which credential should the `lookup_vehicle` tool use in Arjun's chat?
+    options:
+      - text: Arjun's own token, so the API refuses anything that is not his
+        why: Correct. With it, the lookup of Kavya's scooter returned 403.
+      - text: The all-centre desk account, so lookups never fail
+        why: That is the confused deputy; it returned Kavya's record to Arjun.
+      - text: A read-only staff token
+        why: It cannot write, but it can read every customer's data.
+    answer: 0
+  - id: m07-q11
+    type: multi
+    q: Which measures defend an agent's long-term memory against poisoning? (Choose all that apply.)
+    options:
+      - text: Writing memory through closed schema fields
+        why: Correct. An instruction has no field to live in.
+      - text: Checking each field against what the customer actually said
+        why: Correct. It also caught a wrong centre in the worked example.
+      - text: Storing the model's free-text notes, then asking it to ignore instructions in them
+        why: Free-text memory stored the attack in the worked example; a prompt rule cannot reliably undo that.
+      - text: Enforcing the approval card in the app, whatever memory says
+        why: Correct. Policy in code survives a poisoned memory.
+    answer: [0, 1, 3]
+  - id: m07-q12
+    type: short
+    q: Which OWASP Top 10 for LLM Applications 2026 ID covers tools with more functionality, permissions or autonomy than the task needs?
+    accept: [LLM03, "llm 03", "llm03:2026", LLM03 Excessive Agency, excessive agency]
+    why: LLM03:2026 Excessive Agency (it was LLM06 in 2025).
+  - id: m07-q13
+    type: single
+    q: On two ordinary booking requests the workflow and the agent booked the same correct slots. What did the measurements show?
+    options:
+      - text: The workflow used one model call and under a tenth of the agent's tokens
+        why: Correct. 231 to 256 tokens against 3,130 to 3,807, and a fraction of the time.
+      - text: The agent was faster because it needed no extraction step
+        why: The agent made three model calls per request; the workflow made one.
+      - text: They cost about the same, so the choice does not matter
+        why: The difference was more than tenfold in tokens.
+    answer: 0
+  - id: m07-q14
+    type: single
+    q: What does strict mode guarantee for tool arguments?
+    options:
+      - text: That they match the schema's types, required fields and enums
+        why: Correct. Constrained decoding enforces the shape.
+      - text: That the values are what the customer asked for
+        why: A valid date can still be the wrong date; check business rules in code.
+      - text: That the tool call will succeed
+        why: The API can still reject it for business or authorisation reasons.
+    answer: 0
+review:
+  id: m07-review
+  title: Review — tool calling and agent design
+  minutes: 60
+  spoken:
+    prompt: |
+      An interviewer asks: "Pravah wants its assistant to book service appointments. Walk me through how tool calling
+      works at the API level, including parallel calls. Then tell me whether you would build a workflow or an agent,
+      and what safeguards an agent that books appointments needs." Answer aloud for about ten minutes, using your own
+      numbers from this module, then compare with the points below.
+    points:
+      - Tool definitions are JSON Schema sent with every request (input tokens); the model returns calls with IDs; code runs them and returns the assistant turn plus one result per call, errors included
+      - Parallel calls are several calls in one response; reads run concurrently, writes one at a time; switches differ by provider and some servers ignore tool choice, so code checks responses
+      - The loop owns the budgets - steps, tokens, time - plus loop detection, timeouts, retries only for retryable errors, and a hand-over written by code
+      - Tool design - narrow tools, descriptions as prompts, layered validation, summarised results, errors with hints and computed facts, the customer's own credential
+      - Workflow first for predictable requests behind a router, a bounded agent for the rest, chosen with measured calls, tokens and latency
+      - Safeguards for bookings - approval card in the app, one idempotency key per approved action, one write per step, checks against the request, traces, audit log, scenario suite, kill switch
+      - Memory - working state in code, a consented profile through a closed schema, and no instruction ever stored as memory
+    model_answer: |
+      Tool calling is structured output plus a protocol. With each request I send tool definitions: a name, a
+      description and a JSON Schema for the arguments. The provider renders them into the prompt, so they cost input
+      tokens every time; three Pravah tools cost about 900 tokens on our local model. When the model needs a tool it
+      returns calls, each with an ID. My code validates and runs them, then sends back the assistant turn unchanged and
+      one result per call ID, including structured errors. A parallel call is several calls in one response, such as
+      slots at Baner and Hadapsar: I run independent reads concurrently and writes one at a time. Tool choice and
+      parallel switches differ by provider, and Ollama accepted them and ignored them, so I check every response in
+      code.
+
+      For the design I start from the traffic. Most booking messages fit a schema, so a router plus a booking workflow
+      handles them: one extraction call, a gate, then code searches, picks and books. On our tests that used one model
+      call and under a tenth of an agent's tokens for the same correct slots. Requests that do not fit go to a bounded
+      agent or a person.
+
+      Where the agent acts, the safeguards are in code. Tools are narrow, described as prompts, and run with the
+      customer's own token; with a shared desk account the same lookup leaked another customer's record. Every booking
+      goes through an approval card in the app, never chat, with one idempotency key per approved action; a fresh key
+      per retry double-booked a scooter in our test. The loop has step, token and time budgets and loop detection: an
+      unhelpful error cost six calls without detection and two with it, and structured errors removed the loop. Every
+      step goes to a JSONL trace, the API's audit log counts real writes, a scenario suite runs on every change, and a
+      switch turns the agent off. Memory is a consented profile written through a closed schema, so a pasted
+      instruction cannot become a memory.
+  focus: |
+    If the protocol part was shaky, redo the result-message task in [7.1](#/learn/m07/l1) and its provider table. If
+    budgets or loops were vague, rerun the three runs of [7.2](#/learn/m07/l2) and explain each stop reason. If tool
+    design or idempotency was weak, revisit [7.3](#/learn/m07/l3) and its double-booking output. If the workflow
+    argument lacked numbers, use the table from [7.4](#/learn/m07/l4). If memory was missing, practise the memory
+    policy task in [7.5](#/learn/m07/l5).

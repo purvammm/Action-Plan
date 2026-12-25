@@ -1,0 +1,591 @@
+id: m07-l1
+num: "7.1"
+title: Tool-calling mechanics
+minutes: 60
+label: Core
+prereqs: [m02-l3, m03-l3]
+summary: How a model asks your code to run a function, at the API level - tool definitions as JSON Schema, tool choice (auto, required, none, named), parallel calls, strict mode, results and errors as messages, and what differs between OpenAI, Anthropic, Gemini and Ollama.
+simple: |
+  A language model cannot look up a booking or run code. With tool calling you describe a few functions to it, and
+  when it needs one it replies with a structured request: the function's name and the arguments. Your code runs the
+  function and sends the result back as a message, and the model uses it to answer or to ask for another call. The
+  model only ever writes requests; your code decides whether they run.
+analogy:
+  text: |
+    A Pravah service adviser on the phone cannot see the workshop calendar, but she can fill in request slips for the
+    back office: "free slots, Baner, 18 January". The back office runs each slip and passes back a note, and she reads
+    the note to the customer. If she needs two things, she hands over two slips at once. The slips have fixed boxes,
+    so the back office can send a slip back with "box 3 must be a date within 14 days" written on it.
+  limit: |
+    The adviser knows when a slip makes no sense; the model only predicts a plausible slip, so it can fill every box
+    neatly with a wrong value, and nothing reaches the back office unless your code decides to run it.
+how: |
+  ### What happens on the wire
+
+  Tool calling is structured output with a protocol around it. Four steps repeat:
+
+  1. **You send tools with the messages.** Each tool has a name, a description and a JSON Schema for its arguments.
+     The provider renders the definitions into the prompt in the format the model was trained on. At OpenAI,
+     function definitions are {{fact:m07.openai.tool_tokens}}. In the worked example, three Pravah tools, a two-line
+     system prompt and one short question cost 916 prompt tokens on {{model:local.small}}.
+  2. **The model replies with calls instead of, or as well as, text.** Each call has an ID, a tool name and
+     arguments. The stop reason says so: `finish_reason: "tool_calls"` in Chat Completions, `stop_reason: "tool_use"`
+     in Anthropic's Messages API, `function_call` items in OpenAI's Responses API and `function_call` steps in
+     Gemini's Interactions API.
+  3. **Your code validates and runs each call**, then appends two things to the conversation: the assistant turn
+     with its calls, unchanged, and one result per call, linked by the call's ID.
+  4. **You call the model again.** It reads the results and answers, or asks for more calls. Doing this in a loop,
+     with budgets and logs, is lesson [7.2](#/learn/m07/l2).
+
+  {{diagram:tool-call-sequence}}
+
+  The model never touches the Pravah API. It writes text that the server parses into a call; your code holds the
+  customer's credentials, decides whether the call runs, and chooses what the model sees of the result.
+
+  ### Tool definitions are JSON Schema
+
+  The arguments schema uses the portable subset from lesson [3.3](#/learn/m03/l3): `type`, `properties`,
+  `required`, `enum`, `items`, `description` and `additionalProperties: false`. Enums close sets that code must be
+  able to trust, such as the six centre codes:
+
+  ```json
+  {"name": "find_slots",
+   "description": "Find free drop-off slots at one centre between two dates (at most 14 days ahead).",
+   "parameters": {"type": "object", "additionalProperties": false, "required": ["centre"],
+     "properties": {
+       "centre": {"type": "string", "enum": ["PNQ-BNR", "PNQ-HDP", "BLR-HSR", "BLR-WFD", "HYD-GCB", "HYD-KDP"]},
+       "date_from": {"type": "string", "description": "YYYY-MM-DD; default today."},
+       "time_window": {"type": "string", "enum": ["any", "morning", "afternoon", "evening"]}}}}
+  ```
+
+  The name and description are read by the model as instructions about when and how to call the tool. Lesson
+  [7.3](#/learn/m07/l3) treats them as the prompt they are.
+
+  ### Tool choice: auto, required, none, named
+
+  `tool_choice` tells the model whether it may, must or must not call a tool:
+
+  | Intent | OpenAI | Anthropic | Gemini | Ollama |
+  |---|---|---|---|---|
+  | Model decides (default) | `auto` | `auto` | `auto` | the only behaviour |
+  | Must call some tool | `required` | `any` | `any` | not available |
+  | Must not call tools | `none` | `none` | `none` | send no tools |
+  | Must call this tool | `{"type": "function", "name": ...}` | `{"type": "tool", "name": ...}` | `allowed_tools` with one name | not available |
+
+  OpenAI accepts {{fact:m07.openai.tool_choice}}. Anthropic offers {{fact:m07.anthropic.tool_choice}}.
+  One trap is new: {{fact:m07.anthropic.forced}}. Gemini has {{fact:m07.gemini.tool_choice}}. Ollama has
+  {{fact:m07.ollama.tool_choice}}. In the sandbox, {{fact:m07.sandbox.ignored}}.
+
+  Use `auto` for conversations. Use `required` or a named tool for a step whose whole job is to produce arguments,
+  such as a router or an extraction step. Use `none` for a final step that must summarise without acting: it keeps
+  the same tool list, so the cached prefix survives (lesson [2.5](#/learn/m02/l5)). Whatever you ask for, check
+  what came back in code, because a server that ignores the option still returns a normal-looking response.
+
+  ### Parallel calls
+
+  One response can carry several calls, for example `find_slots` for Baner and for Hadapsar. Run independent reads
+  concurrently and anything with side effects one at a time; a booking agent should allow at most one write per
+  step. Return exactly one result per call. OpenAI allows {{fact:m07.openai.parallel}}. Anthropic has
+  {{fact:m07.anthropic.parallel}}. Gemini supports {{fact:m07.gemini.parallel}}. Ollama returns whatever the model
+  emits; with {{model:local.small}} we saw {{fact:m07.sandbox.parallel}}.
+
+  Results are matched to calls by ID (`call_id` at OpenAI and Gemini, `tool_use_id` at Anthropic). Ollama's native
+  format matches them by position and `tool_name`, so keep results in call order. Parallel calls save model round
+  trips, and each round trip is a full prefill plus decode.
+
+  ### Strict mode
+
+  Without strict mode, arguments are best effort: a number sent as `"2"`, a missing required field, a centre called
+  `"Baner"` instead of `PNQ-BNR`. Strict mode compiles the schema into a grammar and constrains decoding of the
+  arguments, the same machinery as structured outputs (lessons [1.4](#/learn/m01/l4) and [3.3](#/learn/m03/l3)).
+  OpenAI uses {{fact:m07.openai.strict}}. Anthropic has {{fact:anthropic.structured}}. Gemini's equivalent is the
+  `validated` mode. Ollama parses the model's text into a call without constraining it, so validate in code.
+
+  > [!WATCH]
+  > Strict mode guarantees shape, not meaning. A schema-valid `date_from` can still be a day the customer never
+  > mentioned, and a valid slot ID can belong to the wrong centre.
+
+  ### Results and errors are messages too
+
+  A result is whatever text you choose, usually compact JSON. Send errors back the same way, as data the model can
+  act on: a status, a stable code, a message and a hint. Anthropic adds a flag: the recommended pattern is
+  {{fact:m07.anthropic.is_error}}. Every call needs a result, including calls you decided not to run (approval
+  denied, budget spent): return "not executed" and the reason. A missing result makes the next request fail at
+  Anthropic and OpenAI, and on a lenient server it invites the model to invent the outcome.
+
+  Tool output is untrusted input. A ticket note or an e-mail returned by a tool can carry instructions (M11), so it
+  goes in the tool-result slot, capped in size, never in the system prompt.
+
+  ### The same idea, four shapes
+
+  | | OpenAI Responses | Anthropic Messages | Gemini Interactions | Ollama `/api/chat` |
+  |---|---|---|---|---|
+  | Define | `{type: "function", name, description, parameters, strict}` | `{name, description, input_schema, strict}` | `{type: "function", name, description, parameters}` | `{type: "function", function: {name, description, parameters}}` |
+  | Call arrives as | `function_call` item; `arguments` is a JSON string | `tool_use` block; `input` is an object | `function_call` step; `arguments` | `message.tool_calls[]`; `arguments` is an object |
+  | Result goes back as | `function_call_output` with `call_id` | `tool_result` with `tool_use_id`, all in one user message | `function_result` with `call_id` | `role: "tool"` message with `tool_name` |
+  | One call at most | `parallel_tool_calls: false` | `disable_parallel_tool_use: true` | not documented | not available |
+
+  OpenAI's older Chat Completions API is {{fact:openai.chat_completions}}. A provider-neutral client such as
+  `llmkit` from Lab 2 hides these shapes behind one call type, so the agent code in this module is written once.
+diagrams:
+  - id: tool-call-sequence
+    title: One tool-calling round trip
+    alt: >-
+      A sequence between the customer, the Pravah Mitra app, the model and the Pravah API. The customer asks for
+      free slots at two centres. The app sends the messages and three tool definitions to the model. The model
+      replies with two find_slots calls, each with an ID. The app runs both calls against the Pravah API with the
+      customer's token and gets one result and one structured error. The app appends the assistant turn and both
+      results, matched by ID, and calls the model again. The model answers in text, and the app shows the answer.
+    type: sequence
+    actors:
+      - {id: user, label: Customer, icon: user}
+      - {id: app, label: Pravah Mitra app, icon: code}
+      - {id: model, label: Model, icon: model}
+      - {id: api, label: Pravah API, icon: api}
+    steps:
+      - {from: user, to: app, label: "Slots at Baner and Hadapsar?"}
+      - {from: app, to: model, label: "messages + 3 tool schemas"}
+      - {from: model, to: app, label: "2 x find_slots(call ID, arguments)"}
+      - {from: app, to: api, label: "run each call with the customer's token"}
+      - {from: api, to: app, label: "result + structured error"}
+      - {from: app, to: model, label: "assistant turn + 1 result per call ID"}
+      - {from: model, to: app, label: "text answer", style: dashed}
+      - {from: app, to: user, label: answer}
+example:
+  intro: |
+    Two runnable tabs against {{model:local.small}} through Ollama, and two hosted tabs that show the same flow on
+    OpenAI and Anthropic. All four use the fake Pravah service API from `labs/shared/pravah_api` in-process (the code
+    puts its `src` folder on the path; in your own project, `uv pip install -e labs/shared/pravah_api` and drop that
+    line). The API's clock is fixed at Monday 11 January 2027, 10:00 IST, and it accepts bookings up to 14 days ahead.
+
+    The first tab uses Ollama's native `/api/chat`. Kavya asks about two centres in one message; the script prints
+    every call the model makes, the result or structured error each call gets, and the final answer. The second tab
+    sends five variants of a request through the OpenAI SDK to Ollama's OpenAI-compatible endpoint, each with a
+    different `tool_choice` or `parallel_tool_calls`, and checks in code whether the server honoured it. The hosted
+    tabs need API keys and are not run here; the Anthropic loop did run in the sandbox against Ollama's
+    Anthropic-compatible endpoint (`base_url="http://127.0.0.1:11434"`), where `tool_choice` has no effect.
+  tabs:
+    - id: native-parallel
+      label: Ollama native, parallel calls
+      lang: python
+      file: native_tools.py
+      run: python
+      services: [ollama]
+      deterministic: false
+      model: local.small
+      params: {temperature: 0, seed: 7, num_predict: 300, think: false}
+      timeout: 1200
+      code: |
+        import json
+        import sys
+        from pathlib import Path
+
+        import httpx
+
+        sys.path.insert(0, str(Path("data").resolve().parents[1] / "shared" / "pravah_api" / "src"))  # labs/shared/pravah_api
+        from pravah_api import ApiError, PravahClient, Store, demo_token, tool_schemas
+
+        OLLAMA, MODEL = "http://127.0.0.1:11434", "{{model:local.small}}"
+        api = PravahClient(Store.memory(), token=demo_token("CUS-0001"))   # Kavya's session: the token stays in code
+
+        # 1. Tool definitions: name, description and a JSON Schema for the arguments (Ollama wraps them in "function").
+        TOOLS = [{"type": "function", "function": {"name": t["name"], "description": t["description"],
+                                                   "parameters": t["parameters"]}}
+                 for t in tool_schemas(names=["lookup_vehicle", "check_warranty", "find_slots"])]
+        messages = [
+            {"role": "system", "content": "You are Pravah Mitra, the assistant of Pravah Electric. Today is Monday 11 "
+                                          "January 2027. Use the tools for slots and warranty questions; never guess them."},
+            {"role": "user", "content": "Which periodic service slots are free at Baner on Monday 18 January, and at "
+                                        "Hadapsar on Monday 1 February?"},
+        ]
+
+
+        def chat():
+            r = httpx.post(f"{OLLAMA}/api/chat", timeout=900, json={
+                "model": MODEL, "messages": messages, "tools": TOOLS, "stream": False, "think": False,
+                "options": {"temperature": 0, "seed": 7, "num_predict": 300}})
+            r.raise_for_status()
+            return r.json()
+
+
+        def run_tool(name, args):
+            """Run one call; return what the model will read: a short result or the API's structured error."""
+            try:
+                result = api.call(name, args)
+            except ApiError as e:
+                return {"ok": False, **e.to_dict()["error"]}
+            if name == "find_slots":              # the model needs a few slot IDs, not all 838 tokens (lesson 7.3)
+                result = {"centre": result["centre_name"], "free_slots": result["total_free_slots"],
+                          "first_slots": [s["slot_id"] for s in result["slots"][:4]]}
+            return {"ok": True, "result": result}
+
+
+        reply = chat()                            # model call 1: the model asks for tools
+        msg = reply["message"]
+        print(f"model call 1: {reply['prompt_eval_count']} tokens in, {len(msg.get('tool_calls') or [])} tool calls")
+        print("first call as returned:", json.dumps(msg["tool_calls"][0]))
+        messages.append(msg)                      # 2. the assistant turn with its calls goes back unchanged
+        for call in msg["tool_calls"]:            # 3. one result per call, in call order
+            fn = call["function"]
+            out = run_tool(fn["name"], fn["arguments"])
+            print(f"  {fn['name']}({json.dumps(fn['arguments'])})")
+            print(f"    -> {json.dumps(out, ensure_ascii=False)[:230]}")
+            messages.append({"role": "tool", "tool_name": fn["name"], "content": json.dumps(out, ensure_ascii=False)})
+
+        reply = chat()                            # model call 2: the model reads both results
+        print(f"model call 2: {reply['prompt_eval_count']} tokens in, "
+              f"{len(reply['message'].get('tool_calls') or [])} tool calls")
+        print("answer:", reply["message"]["content"])
+    - id: compat-choice
+      label: OpenAI SDK on Ollama, tool choice
+      lang: python
+      file: tool_choice_check.py
+      run: python
+      services: [ollama]
+      deterministic: false
+      model: local.small
+      params: {temperature: 0, seed: 7, max_tokens: 300, reasoning_effort: none, endpoint: /v1/chat/completions}
+      timeout: 1500
+      code: |
+        import sys
+        from pathlib import Path
+
+        from openai import OpenAI
+
+        sys.path.insert(0, str(Path("data").resolve().parents[1] / "shared" / "pravah_api" / "src"))
+        from pravah_api import tool_schemas
+
+        client = OpenAI(base_url="http://127.0.0.1:11434/v1", api_key="ollama")   # hosted: change base_url and model
+        TOOLS = [{"type": "function", "function": {"name": t["name"], "description": t["description"],
+                                                   "parameters": t["parameters"]}}
+                 for t in tool_schemas(names=["lookup_vehicle", "check_warranty", "find_slots"])]
+        SYSTEM = "You are Pravah Mitra, the assistant of Pravah Electric. Today is Monday 11 January 2027."
+        TWO_CENTRES = "Which periodic service slots are free at Baner and at Hadapsar on Monday 18 January?"
+        NO_TOOL_FITS = "What does error E-17 mean?"
+
+
+        def ask(question, tools=TOOLS, **options):
+            extra = {"tools": tools} if tools else {}
+            r = client.chat.completions.create(
+                model="{{model:local.small}}", temperature=0, seed=7, max_tokens=300, reasoning_effort="none",
+                messages=[{"role": "system", "content": SYSTEM}, {"role": "user", "content": question}],
+                **extra, **options)
+            m = r.choices[0].message
+            return [c.function.name for c in m.tool_calls or []], " ".join((m.content or "").split())
+
+
+        # (label, question, request options, the check an API that honours the option must pass)
+        CASES = [
+            ("auto (default)", TWO_CENTRES, {}, lambda calls: True),
+            ("parallel_tool_calls=False", TWO_CENTRES, {"parallel_tool_calls": False}, lambda calls: len(calls) <= 1),
+            ('tool_choice="none"', TWO_CENTRES, {"tool_choice": "none"}, lambda calls: not calls),
+            ('tool_choice="required"', NO_TOOL_FITS, {"tool_choice": "required"}, lambda calls: len(calls) >= 1),
+            ("tool_choice=check_warranty", NO_TOOL_FITS,
+             {"tool_choice": {"type": "function", "function": {"name": "check_warranty"}}},
+             lambda calls: calls == ["check_warranty"]),
+        ]
+        for label, question, options, honoured in CASES:
+            calls, text = ask(question, **options)
+            verdict = "honoured" if honoured(calls) else "IGNORED"
+            print(f"{label:<27} {verdict:<9} calls={calls}" + (f" text={text[:80]!r}" if text else ""))
+
+        # The only "none" that holds on this server: send no tools at all.
+        calls, text = ask(TWO_CENTRES, tools=None)
+        print(f"{'no tools sent':<27} {'-':<9} calls={calls} text={text[:200]!r}")
+    - id: hosted-openai
+      label: OpenAI Responses (hosted)
+      lang: python
+      file: responses_tools.py
+      run: none
+      reason: Needs an OpenAI API key. The Chat Completions tab above is its local twin.
+      code: |
+        import json
+        import sys
+        from pathlib import Path
+
+        from openai import OpenAI
+
+        sys.path.insert(0, str(Path("data").resolve().parents[1] / "shared" / "pravah_api" / "src"))
+        from pravah_api import ApiError, PravahClient, Store, demo_token
+
+        client = OpenAI()                                        # reads OPENAI_API_KEY
+        api = PravahClient(Store.memory(), token=demo_token("CUS-0001"))
+        FIND_SLOTS = {
+            "type": "function", "name": "find_slots", "strict": True,
+            "description": "Find free drop-off slots at one Pravah service centre between two dates (at most 14 days ahead).",
+            "parameters": {
+                "type": "object", "additionalProperties": False,
+                "required": ["centre", "date_from", "date_to", "time_window"],   # strict: every property is required
+                "properties": {
+                    "centre": {"type": "string", "enum": ["PNQ-BNR", "PNQ-HDP", "BLR-HSR", "BLR-WFD", "HYD-GCB", "HYD-KDP"]},
+                    "date_from": {"type": "string", "description": "YYYY-MM-DD"},
+                    "date_to": {"type": "string", "description": "YYYY-MM-DD"},
+                    "time_window": {"type": ["string", "null"], "enum": ["morning", "afternoon", "evening", None]}}}}
+        items = [{"role": "user", "content": "Which periodic service slots are free at Baner and at Hadapsar on "
+                                             "Monday 18 January?"}]
+        response = client.responses.create(
+            model="{{model:openai.balanced}}", instructions="You are Pravah Mitra. Today is Monday 11 January 2027.",
+            input=items, tools=[FIND_SLOTS], tool_choice="auto", parallel_tool_calls=True)
+        items += response.output                                 # keep every output item, reasoning included, in order
+        for item in response.output:
+            if item.type == "function_call":
+                args = json.loads(item.arguments)                # a JSON string here; an object in Ollama and Anthropic
+                try:
+                    out = {"ok": True, "result": api.call(item.name, {k: v for k, v in args.items() if v is not None})}
+                except ApiError as e:
+                    out = {"ok": False, **e.to_dict()["error"]}
+                items.append({"type": "function_call_output", "call_id": item.call_id, "output": json.dumps(out)[:2000]})
+        final = client.responses.create(                         # same tools, so the cached prefix survives;
+            model="{{model:openai.balanced}}", input=items,      # "none" forbids further calls in this step
+            instructions="You are Pravah Mitra. Today is Monday 11 January 2027.", tools=[FIND_SLOTS], tool_choice="none")
+        print(final.output_text)
+    - id: hosted-anthropic
+      label: Anthropic Messages (hosted)
+      lang: python
+      file: messages_tools.py
+      run: none
+      reason: Needs an Anthropic API key. The same loop ran in the sandbox against Ollama's Anthropic-compatible endpoint.
+      code: |
+        import json
+        import sys
+        from pathlib import Path
+
+        import anthropic
+
+        sys.path.insert(0, str(Path("data").resolve().parents[1] / "shared" / "pravah_api" / "src"))
+        from pravah_api import ApiError, PravahClient, Store, demo_token, tool_schemas
+
+        client = anthropic.Anthropic()                           # reads ANTHROPIC_API_KEY
+        api = PravahClient(Store.memory(), token=demo_token("CUS-0001"))
+        tools = [{"name": t["name"], "description": t["description"], "input_schema": t["parameters"], "strict": True}
+                 for t in tool_schemas(names=["lookup_vehicle", "check_warranty", "find_slots"])]
+        messages = [{"role": "user", "content": "Is the battery of my Swift Pro PRVSP25A0000871 still under warranty?"}]
+        for step in range(5):                                    # a hard cap; lesson 7.2 adds the other budgets
+            response = client.messages.create(
+                model="{{model:anthropic.balanced}}", max_tokens=1024, tools=tools, messages=messages,
+                system="You are Pravah Mitra, the assistant of Pravah Electric. Today is Monday 11 January 2027.",
+                tool_choice={"type": "auto", "disable_parallel_tool_use": False})   # "any" or "tool" is a 400 here
+            if response.stop_reason != "tool_use":
+                break
+            messages.append({"role": "assistant", "content": response.content})    # the turn goes back unchanged
+            results = []
+            for block in response.content:
+                if block.type == "tool_use":
+                    try:
+                        out, failed = api.call(block.name, block.input), False
+                    except ApiError as e:
+                        out, failed = e.to_dict()["error"], True
+                    results.append({"type": "tool_result", "tool_use_id": block.id,
+                                    "content": json.dumps(out)[:2000], "is_error": failed})
+            messages.append({"role": "user", "content": results})   # every result in ONE user message, before any text
+        print("".join(b.text for b in response.content if b.type == "text"))
+  after: |
+    **Native API.** The first model call cost 916 prompt tokens, most of them the three tool definitions. The
+    model answered the two-centre question with two `find_slots` calls in one reply. Each call came back with an `id`,
+    an `index` and `arguments` as a JSON object, not a string. Baner on 18 January returned 12 free slots. Hadapsar
+    on 1 February came back as a structured error: `422 beyond_booking_horizon`, with a hint naming Monday 25 January
+    as the last bookable day. That error went back as an ordinary tool message. The second call read both results
+    (1,318 prompt tokens, no new calls) and answered from them. It listed the Baner times and explained the 14-day
+    limit, naming 25 January, which it could only know from the hint.
+
+    **Tool choice on the compatible endpoint.** Ollama accepted every variant without an error and enforced none of
+    them. With `parallel_tool_calls=False` and with `tool_choice="none"`, the model still made two `find_slots`
+    calls. With `required` and with a named `check_warranty`, it made no call and wrote a confident text answer
+    instead: E-17 "typically indicates an issue with the battery", which is wrong for Pravah, where E-17 means water
+    ingress at the charging port or battery connector. Sending no tools was the only "none" that held, and the
+    result is a warning of its own: the model claimed it had "checked our internal schedule" (it had checked
+    nothing) and called Monday 18 January 2027 a Saturday. So check every response in code: count the calls, refuse
+    extra writes, and never let a text answer stand in for a lookup that was required.
+tryit:
+  - id: results-message
+    type: python
+    prompt: |
+      Write `tool_results(content, outcomes)` for Anthropic's Messages API. `content` is the assistant turn: a list
+      of blocks, some with `"type": "tool_use"` and an `"id"`. `outcomes` maps a tool-use ID to `("ok", data)` or
+      `("error", data)`; a call your code chose not to run has no entry. Return the user message that goes back: one
+      `tool_result` block per `tool_use` block, in the same order, `is_error: True` for errors and for calls that
+      were not run (content `"Not executed: ..."`), and `content` as a JSON string otherwise.
+    file: tool_results.py
+    starter: |
+      import json
+
+
+      def tool_results(content, outcomes):
+          """Return {"role": "user", "content": [tool_result blocks]} with one block per tool_use block."""
+          ...
+    solution: |
+      import json
+
+
+      def tool_results(content, outcomes):
+          """Return {"role": "user", "content": [tool_result blocks]} with one block per tool_use block."""
+          blocks = []
+          for block in content:
+              if block.get("type") != "tool_use":
+                  continue
+              if block["id"] not in outcomes:                  # skipped by your code: still answer the call
+                  blocks.append({"type": "tool_result", "tool_use_id": block["id"], "is_error": True,
+                                 "content": "Not executed: an earlier call in this step failed."})
+                  continue
+              kind, data = outcomes[block["id"]]
+              blocks.append({"type": "tool_result", "tool_use_id": block["id"], "content": json.dumps(data),
+                             "is_error": kind != "ok"})
+          return {"role": "user", "content": blocks}
+    tests: |
+      content = [
+          {"type": "text", "text": "I'll check both centres."},
+          {"type": "tool_use", "id": "toolu_1", "name": "find_slots", "input": {"centre": "PNQ-BNR"}},
+          {"type": "tool_use", "id": "toolu_2", "name": "find_slots", "input": {"centre": "PNQ-HDP"}},
+          {"type": "tool_use", "id": "toolu_3", "name": "book_slot", "input": {"slot_id": "PNQ-BNR-20270118-0930"}},
+      ]
+      outcomes = {"toolu_1": ("ok", {"free_slots": 12}), "toolu_2": ("error", {"code": "beyond_booking_horizon"})}
+      msg = tool_results(content, outcomes)
+      assert msg["role"] == "user"
+      assert [b["tool_use_id"] for b in msg["content"]] == ["toolu_1", "toolu_2", "toolu_3"]
+      assert all(b["type"] == "tool_result" for b in msg["content"])
+      assert msg["content"][0]["is_error"] is False and json.loads(msg["content"][0]["content"]) == {"free_slots": 12}
+      assert msg["content"][1]["is_error"] is True
+      assert msg["content"][2]["is_error"] is True and msg["content"][2]["content"].startswith("Not executed")
+      assert tool_results([{"type": "text", "text": "hi"}], {}) == {"role": "user", "content": []}
+  - id: predict-none
+    type: predict
+    prompt: |
+      You send the two-centre question to Ollama's OpenAI-compatible endpoint with `tool_choice="none"` and the same
+      three tools. What comes back?
+    options:
+      - text: The same two `find_slots` calls as with `auto`
+        why: Correct. Ollama lists `tool_choice` as unsupported and ignores it without an error; the worked example recorded exactly this.
+      - text: A text answer with no calls
+        why: That is what an API that honours `none` returns. Ollama does not.
+      - text: A 400 error naming the unsupported field
+        why: That would be safer, but Ollama accepts the field silently.
+    answer: 0
+    reveal: |
+      Treat every request option as a wish until you have seen the server enforce it. Locally, the only reliable
+      "no tools" is to send no tools; on any server, check the calls you got before you run them.
+  - id: choose-final-step
+    type: choose
+    prompt: |
+      On OpenAI, the slot results are already in the input and the next call should only write the reply to Kavya.
+      You want no further calls and you want to keep the prompt-cache hit on the long tool list. What do you send?
+    options:
+      - text: The same `tools` with `tool_choice="none"`
+        why: Correct. The prefix (tools first) stays byte-identical, and `none` forbids calls in this step.
+      - text: No `tools` at all
+        why: That also prevents calls, but it changes the prompt prefix, so the cached tokens are lost.
+      - text: "`tool_choice=\"required\"` with a `reply_to_customer` tool"
+        why: It works, but it adds a tool and changes the prefix; it is a heavier fix for the same goal.
+      - text: The same request with `parallel_tool_calls=false`
+        why: That still allows one call; it does not forbid calls.
+    answer: 0
+    reveal: |
+      `allowed_tools` is the same idea for "only these tools now": restrict calls without changing the cached list.
+      At Anthropic, changing `tool_choice` itself invalidates the cached messages, though tools and system stay cached.
+mistakes:
+  - mistake: Appending the tool results without first appending the assistant turn that contained the calls.
+    fix: Append the assistant message (or the Responses output items) unchanged, then one result per call; the API pairs results with calls by ID.
+  - mistake: Dropping the result of a call your code refused or skipped, so the next request fails or the model guesses the outcome.
+    fix: Return a result for every call, with an error such as "Not executed - the customer declined" and `is_error` where the API has it.
+  - mistake: Treating `arguments` the same everywhere and crashing on `json.loads` of a dict, or on `.get` of a string.
+    fix: Normalise in one adapter; OpenAI sends a JSON string, Anthropic and Ollama an object.
+  - mistake: Relying on `tool_choice` or `parallel_tool_calls` against a local or OpenAI-compatible server.
+    fix: Check what the server documents and what it returned; enforce one write per step, required calls and no-call steps in your own code.
+  - mistake: Raising an exception when a tool fails, which kills the turn, or returning a bare "failed", which makes the model guess.
+    fix: Return a structured error (status, code, message, hint, retryable) as the tool result, and let the loop's budgets decide when to stop.
+  - mistake: Calling strict mode "validation" and skipping the business checks.
+    fix: Strict mode guarantees the schema; dates, ownership, slot-centre consistency and approval still need code.
+production: |
+  Tool definitions are a fixed cost on every request. Three Pravah tools took about 900 prompt tokens here; twenty
+  verbose tools can take several thousand, billed each time and prefilled before the first token. Send only the
+  tools a route needs, keep their order and serialisation fixed so the prefix caches (M2), and prefer `allowed_tools`
+  or `tool_choice` over editing the list when one step needs fewer tools. At Anthropic, changing `tool_choice`
+  between requests costs the cached messages, so do it rarely.
+
+  Every tool round trip is another model call: another prefill of the whole conversation and another decode. On
+  Pravah's laptop CPU that was tens of seconds per step; hosted models are much faster, but the steps still add up,
+  and each one adds the tool's own latency. Parallel calls remove round trips, and running independent reads concurrently
+  (`asyncio.gather` with a semaphore, lesson [2.1](#/learn/m02/l1)) removes waiting. Writes stay sequential.
+
+  Security follows from the mechanism. Arguments are model output, so validate them like any untrusted input before
+  they reach an API. The customer's token lives in the tool layer and never appears in the prompt, so the model
+  cannot leak it or swap it. Results are untrusted input too: cap their size, keep them in the tool-result slot and
+  never let them change the system prompt (M11).
+
+  Finally, log every call and every result with its ID. When a customer says "it booked the wrong day", the trace of
+  calls and arguments answers the question in a minute; without it, nobody can say whether the model, the tool or the
+  API was at fault (lesson 7.2).
+deeper: |
+  - **How the call is produced.** The server renders the tool definitions into the prompt with the model's own chat
+    format, and the model emits the call as text in a format it learned in training (special tokens or tags). A
+    parser turns that text back into JSON. `ollama show` lists `tools` among a model's capabilities and names the
+    renderer and parser it uses; a model without tool training can still be prompted to emit JSON, but less reliably.
+  - **Streaming calls.** Arguments stream as fragments of JSON (`input_json_delta` at Anthropic, argument deltas at
+    OpenAI and Gemini). Show "checking slots..." early, but parse and run a call only when its block is complete
+    (lesson [2.4](#/learn/m02/l4)).
+  - **Large tool sets.** OpenAI suggests {{fact:m07.openai.tool_count}}; Gemini recommends {{fact:m07.gemini.tool_count}}.
+    Deferred loading sends only names and descriptions until the model asks for a schema.
+  - **Server tools.** Web search or code execution can run at the provider. They return results in the same response,
+    have their own rules inside parallel batches, and are billed per use on top of tokens.
+  - **Forcing a tool for structured output.** Before native structured outputs, a forced tool was the usual way to
+    get JSON. Today use the structured-output feature for final answers and tools for actions; on Anthropic's newest
+    models forcing is not even available.
+interview:
+  answer: |
+    Tool calling is structured output plus a protocol. I send tool definitions with the messages: a name, a
+    description and a JSON Schema for the arguments. The provider renders them into the prompt, so they cost input
+    tokens every time. When the model needs a tool it returns calls, each with an ID, a name and arguments. My code
+    validates and runs them, appends the assistant turn unchanged and one result per call ID, errors included as
+    structured results, then calls the model again. Parallel calls are several calls in one response: independent
+    reads run concurrently, writes one at a time. Tool choice forces or forbids calls, and strict mode constrains
+    arguments to the schema, but I check both in code, because some servers silently ignore them.
+  followups:
+    - q: What actually differs between OpenAI and Anthropic here?
+      a: Shapes and switches. OpenAI's Responses API returns `function_call` items with JSON-string arguments and takes `function_call_output` items; Anthropic returns `tool_use` blocks with object inputs and takes `tool_result` blocks, all in one user message, with `is_error`. Parallel calls are on by default in both. Anthropic's newest models also reject forced tool choice, so there I ask for the tool in the prompt and check the response.
+    - q: How do you make sure the model answers without calling a tool in the last step?
+      a: On a hosted API I keep the same tools and set `tool_choice` to none, which keeps the cached prefix. On a server that ignores it, such as Ollama, I send no tools for that call, and in both cases my code checks that no call came back before it shows the text.
+recall:
+  line: Tools are schemas in the prompt; the model returns calls with IDs; your code runs them, returns one result or structured error per call, and enforces tool choice itself where the server does not.
+  cards:
+    - front: What goes back to the model after it asks for tools?
+      back: The assistant turn with its calls, unchanged, then one result per call matched by ID (at Anthropic, all `tool_result` blocks in one user message, before any text). Errors and skipped calls get results too.
+    - front: How do you allow at most one tool call per response at OpenAI and at Anthropic?
+      back: "`parallel_tool_calls: false` (OpenAI); `disable_parallel_tool_use: true` inside `tool_choice` (Anthropic). Ollama has no switch, so enforce it in code."
+    - front: What does strict mode guarantee for tool arguments, and what not?
+      back: That they match the schema (types, required fields, enums). Not that they are right; dates, ownership and consistency still need checks in code.
+quick:
+  - id: m07-l1-k1
+    type: single
+    q: In OpenAI's Responses API, how do you return the result of a function call?
+    options:
+      - text: A `function_call_output` item with the same `call_id`
+        why: Correct. One output item per `function_call` item, matched by `call_id`.
+      - text: A `role` "tool" message with `tool_name`
+        why: That is Ollama's native format.
+      - text: A `tool_result` block inside a user message
+        why: That is Anthropic's Messages API.
+    answer: 0
+  - id: m07-l1-k2
+    type: multi
+    q: Which statements about parallel tool calls are true? (Choose all that apply.)
+    options:
+      - text: One model response can contain several calls.
+        why: Correct. For example two `find_slots` calls for two centres.
+      - text: Every call needs its own result, even a call you decided not to run.
+        why: Correct. Return "not executed" with the reason.
+      - text: Booking calls in the same batch should run concurrently to save time.
+        why: Writes run one at a time, each behind its approval; only independent reads run concurrently.
+      - text: Ollama's `/v1/chat/completions` honours `parallel_tool_calls=false`.
+        why: It accepts the field and ignores it, as the worked example recorded.
+    answer: [0, 1]
+  - id: m07-l1-k3
+    type: short
+    q: Which Anthropic `tool_choice` type makes the model call one of the tools while letting it pick which?
+    accept: [any, "type any", "\"any\""]
+    why: "`any` (and `tool` names one tool); both return a 400 on Anthropic's newest Opus and Sonnet models."
+refs:
+  - title: OpenAI, Function calling guide
+    url: https://developers.openai.com/api/docs/guides/function-calling
+  - title: Anthropic, Define tools and parallel tool use
+    url: https://platform.claude.com/docs/en/agents-and-tools/tool-use/define-tools
+  - title: Ollama, Tool calling
+    url: https://docs.ollama.com/capabilities/tool-calling

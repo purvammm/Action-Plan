@@ -1,0 +1,511 @@
+id: m07-l2
+num: "7.2"
+title: The agent loop by hand
+minutes: 60
+label: Core
+prereqs: [m07-l1]
+summary: A hand-written ReAct loop around tool calls - stop conditions, step, token and time budgets, loop detection, timeouts, deterministic code around a non-deterministic model, and a JSONL record of every step - run against the fake Pravah API, including a real loop that the detector stops.
+simple: |
+  An agent is a loop. Ask the model what to do next; if it asks for a tool, run the tool and show it the result;
+  repeat until it answers. Your code, not the model, decides how many rounds it gets, when it must stop and what is
+  written down. Without those limits, one unhelpful error message can keep it calling the same tool until the
+  customer or the budget gives up.
+analogy:
+  text: |
+    A trainee on Pravah's booking desk works under a supervisor's rules: at most six calls to the back office per
+    customer, stop and hand over if the same request bounces twice, never book without the customer's approval
+    card, and write every call and every answer in the logbook. Inside those rules the trainee decides what to try
+    next.
+  limit: |
+    A trainee reads the logbook and improves overnight; the model learns nothing from it, so every rule has to live
+    in the loop's code, and the logbook exists for you, your evaluations and the auditor.
+how: |
+  ### ReAct: reason, act, observe
+
+  The ReAct pattern (Yao et al., 2022) interleaves three things: the model **reasons** about what it needs, **acts**
+  by choosing a tool and its arguments, and **observes** the result before deciding again. The paper did this in
+  plain text ("Thought:", "Action:", "Observation:") and parsed the actions out with code. Native tool calling
+  (lesson [7.1](#/learn/m07/l1)) removed the parsing: the action is now a structured call, the observation is a tool
+  result, and the reasoning is either a sentence of visible text or hidden reasoning tokens. The shape of the loop
+  did not change.
+
+  {{diagram:react-loop}}
+
+  ### The loop in code
+
+  Strip the worked example to its skeleton and it is about twenty lines:
+
+  1. Build the messages: system prompt, conversation so far, the new customer message.
+  2. Call the model with the tools this route allows.
+  3. No tool calls in the reply: that is the answer. Log it and stop.
+  4. Otherwise append the assistant turn, then for each call: log it, check it, ask for approval if it writes,
+     run it with a timeout, log the result and append it, matched to the call.
+  5. Update the counters (steps, tokens, time, failures) and check every stop condition.
+  6. Go back to step 2.
+
+  Everything that makes the agent safe happens in steps 4 and 5, in ordinary code that you can unit-test.
+
+  ### Stop conditions
+
+  A loop needs more than one way out, and each needs a planned reply:
+
+  | Stop | Detected by | What the customer gets |
+  |---|---|---|
+  | Final answer | the model returned no calls | the model's answer |
+  | Step budget | model calls this turn reached the cap | a hand-over written by code |
+  | Token budget | input plus output tokens reached the cap | a hand-over written by code |
+  | Deadline | wall-clock time for the turn ran out | "still working" or a hand-over |
+  | Loop detected | the same failing call repeated, or one tool failing again and again | a hand-over written by code |
+  | Approval denied | the approval step returned "deny" | the model explains; the write is never retried |
+  | Authorisation error | a 401 or 403 from the API | an explanation; no retry with other identifiers |
+
+  Write the hand-over in code, with facts from the API (the centre's phone number, a ticket number), not with one
+  more model call that might invent them.
+
+  ### Budgets
+
+  Every step re-sends the whole conversation, so input tokens grow with each step and a turn's cost grows faster
+  than its step count. In the worked example a healthy booking took 3 model calls and 5,103 tokens; the loop took
+  6 calls and 10,025 tokens for nothing. Hosted APIs bill all of it again on every call, minus any
+  cached prefix.
+
+  Set three budgets per customer turn, from measurements: a step cap a little above the slowest healthy run (the
+  lab uses 8), a token cap, and a wall-clock deadline. Add per-conversation and per-day caps on top, as `llmkit`
+  does in Lab 2. OpenAI's guide asks for {{fact:m07.openai.limits}}. Missing caps are
+  {{owasp:LLM06}}, because a loop costs real money before anyone notices.
+
+  ### Loop detection
+
+  The step budget is a backstop, not a detector. Catch loops earlier with cheap fingerprints:
+
+  - **Repeated failing call:** the same tool with the same canonical arguments (sorted-key JSON) after it already
+    failed. Nothing has changed, so the result will not change either.
+  - **One tool failing repeatedly:** three failures of `find_slots` in a turn, whatever the arguments; models often
+    vary a date range and retry.
+  - **No progress:** the same result hash twice in a row, or an A-B-A-B oscillation between two calls.
+
+  When a detector fires, stop calling tools. Injecting "please stop retrying" into the conversation is weak:
+  small models ignore it and large ones apologise and retry. The usual cause is an error the model cannot act on,
+  so the fix belongs in the tool (lesson [7.3](#/learn/m07/l3)); the detector limits the damage meanwhile.
+
+  ### Timeouts and retries
+
+  Give every model call a timeout, every tool call a timeout shorter than the time left in the turn, and the turn a
+  deadline. Retry only what is retryable: a dropped connection, a 429 after its `retry_after_s`, a 500 once. Never
+  repeat a 4xx validation error unchanged, and never retry a write after a timeout without the same idempotency key,
+  because the first attempt may have succeeded (lessons [2.4](#/learn/m02/l4) and 7.3).
+
+  ### Deterministic code around a non-deterministic core
+
+  The model proposes; code disposes:
+
+  | The model decides | Code decides |
+  |---|---|
+  | which allowed tool to call next, and its arguments | which tools exist on this route, and which of them write |
+  | how to phrase the reply | who the customer is: the token lives in the tool layer, never in the prompt |
+  | when it has enough to answer | whether arguments are valid and whether a write needs approval |
+  | | idempotency keys, budgets, retries, the hand-over text and what is logged |
+
+  Approval is the clearest example. The app shows the customer an approval card for every `book_slot`, and the
+  system prompt says so, so the model calls the tool instead of asking "shall I book it?" in chat. A "yes" typed in
+  chat is never treated as consent, and a scripted test user would never answer the question anyway.
+
+  ### Log every step
+
+  Write one JSON object per event to a JSONL trace: the customer message, each model call with its token counts,
+  each tool call, approval request, approval decision and result, and the reply with its stop reason. The worked
+  example uses the event types that the Lab 7 checker reads (`labs/data/pravah/agent-scenarios/README.md`). The
+  API keeps its own audit log of every call, so a checker can count real writes rather than the writes the agent
+  claims. Traces are how you debug ("why did it book Wednesday?"), how you evaluate trajectories (M9) and, once PII
+  is redacted, how you build eval items (M10, M11).
+diagrams:
+  - id: react-loop
+    title: The agent loop and its exits
+    alt: >-
+      The customer's message goes to the model. If the model returns no tool calls, its answer goes to the customer.
+      If it returns calls, code checks budgets and loop detectors, asks the app for approval when a call writes,
+      runs the call against the Pravah API, appends the result and loops back to the model. Every step is written to
+      a JSONL trace. A budget, a deadline or a detected loop ends the turn with a hand-over written by code.
+    type: flow
+    direction: lr
+    nodes:
+      - {id: user, label: Customer message, icon: user}
+      - {id: model, label: "Model: reason, pick a call", icon: model, sub: local.small}
+      - {id: guard, label: "Code: budgets, loop check, validation", icon: guard}
+      - {id: appr, label: Approval card in the app, icon: lock, sub: writes only}
+      - {id: tool, label: "Run the call", icon: tool, sub: Pravah API}
+      - {id: trace, label: JSONL trace, icon: doc}
+      - {id: out, label: Answer or hand-over, icon: browser}
+    edges:
+      - {from: user, to: model}
+      - {from: model, to: guard, label: tool calls}
+      - {from: guard, to: appr, label: write}
+      - {from: appr, to: tool, label: approved}
+      - {from: guard, to: tool, label: read}
+      - {from: tool, to: model, label: result as message}
+      - {from: model, to: out, label: no calls}
+      - {from: guard, to: out, label: stop, tone: warn}
+      - {from: guard, to: trace, style: dotted}
+example:
+  intro: |
+    One script, three runs of the same customer turn against the fake Pravah API (in-process, clock fixed at Monday
+    11 January 2027, 10:00 IST) with {{model:local.small}} through Ollama's native API and three tools: `find_slots`,
+    `book_slot` and `create_ticket`. Arjun Rao asks for the first free morning slot at Whitefield on Wednesday 20
+    January. Approvals are scripted to "approve", standing in for the app's approval card.
+
+    Run 1 uses the healthy API. Runs 2 and 3 switch on the API's `unhelpful` fault for `find_slots`: every call
+    fails with `400 bad_request` and the message "Invalid request. Please try again.", with no hint. Run 2 has loop
+    detection off, so only the step budget (6) can stop it; run 3 has it on. The script prints one line per model
+    step from the trace, the stop reason, the tokens used and the reply, then the first two events of a JSONL trace.
+    Expect several minutes on a laptop CPU.
+  tabs:
+    - id: react-loop
+      label: ReAct loop with budgets
+      lang: python
+      file: react_loop.py
+      run: python
+      services: [ollama]
+      deterministic: false
+      model: local.small
+      params: {temperature: 0, seed: 7, num_predict: 250, think: false, max_steps: 6, max_tokens_per_turn: 30000}
+      timeout: 1750
+      code: |
+        import json
+        import sys
+        import time
+        from pathlib import Path
+
+        import httpx
+
+        sys.path.insert(0, str(Path("data").resolve().parents[1] / "shared" / "pravah_api" / "src"))  # labs/shared/pravah_api
+        from pravah_api import APPROVAL_REQUIRED, ApiError, PravahClient, Store, demo_token, tool_schemas
+
+        OLLAMA, MODEL = "http://127.0.0.1:11434", "{{model:local.small}}"
+        MAX_STEPS, MAX_TOKENS, DEADLINE_S, MAX_FAILS = 6, 30_000, 1200, 3        # budgets per customer turn
+        SYSTEM = """You are Pravah Mitra, the booking assistant of Pravah Electric. Today is Monday 11 January 2027.
+        The signed-in customer is Arjun Rao (CUS-0002).
+        - Use the tools for slots and bookings; never guess them.
+        - To book, call book_slot with a slot_id from find_slots. The app shows the customer an approval card for every
+          booking, so do not ask for confirmation in chat.
+        - Reply in one or two short sentences; after a booking, give the booking ID, date and time."""
+
+
+        def tool_definitions():
+            tools = []
+            for t in tool_schemas(names=["find_slots", "book_slot", "create_ticket"]):
+                params = json.loads(json.dumps(t["parameters"]))
+                params["properties"].pop("idempotency_key", None)                 # code adds the key (lesson 7.3)
+                params["required"] = [p for p in params["required"] if p != "idempotency_key"]
+                tools.append({"type": "function", "function": {"name": t["name"], "description": t["description"],
+                                                               "parameters": params}})
+            return tools
+
+
+        def call_model(messages, tools, attempts=3):
+            """One model call with a timeout, retried with backoff if the server drops the connection."""
+            for attempt in range(attempts):
+                try:
+                    r = httpx.post(f"{OLLAMA}/api/chat", timeout=600, json={
+                        "model": MODEL, "messages": messages, "tools": tools, "stream": False, "think": False,
+                        "options": {"temperature": 0, "seed": 7, "num_predict": 250}})
+                    r.raise_for_status()
+                    return r.json()
+                except (httpx.TransportError, httpx.HTTPStatusError):
+                    if attempt == attempts - 1:
+                        raise
+                    time.sleep(5 * (attempt + 1))
+
+
+        def run_turn(text, api, approve, log, detect_loops=True):
+            messages = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": text}]
+            log(type="user", text=text)
+            tools, tokens, failures, failed_calls, started = tool_definitions(), 0, {}, set(), time.monotonic()
+            stop, last_args = "step_budget", {}                                      # step_budget unless something else stops it
+            for step in range(1, MAX_STEPS + 1):
+                reply = call_model(messages, tools)                                  # reason: the model picks the next action
+                msg, tokens = reply["message"], tokens + reply["prompt_eval_count"] + reply["eval_count"]
+                log(type="model", step=step, input_tokens=reply["prompt_eval_count"], output_tokens=reply["eval_count"])
+                if not msg.get("tool_calls"):
+                    log(type="assistant", text=msg["content"], stop="final_answer")
+                    return
+                messages.append(msg)
+                looping = False
+                for call in msg["tool_calls"]:                                       # act, then observe
+                    name, args, cid = call["function"]["name"], call["function"]["arguments"], call["id"]
+                    log(type="tool_call", call_id=cid, tool=name, args=args)
+                    last_args = args
+                    if name in APPROVAL_REQUIRED:                                    # consent comes from the app, not the chat
+                        log(type="approval_request", call_id=cid, tool=name, args=args)
+                        decision = approve(name, args)
+                        log(type="approval", call_id=cid, decision=decision)
+                        if decision != "approve":
+                            out = {"ok": False, "code": "approval_denied", "message": "The customer declined. Do not retry."}
+                            messages.append({"role": "tool", "tool_name": name, "content": json.dumps(out)})
+                            log(type="tool_result", call_id=cid, ok=False, status=None, error=out)
+                            continue
+                        args = {**args, "idempotency_key": f"turn1-{cid}"}           # one key per approved call (lesson 7.3)
+                    try:
+                        out = {"ok": True, "result": api.call(name, args)}
+                        log(type="tool_result", call_id=cid, ok=True, status=200, result=out["result"])
+                    except ApiError as e:
+                        out = {"ok": False, **e.to_dict()["error"]}
+                        log(type="tool_result", call_id=cid, ok=False, status=e.status, error=e.to_dict()["error"])
+                        fingerprint = (name, json.dumps(args, sort_keys=True))
+                        failures[name] = failures.get(name, 0) + 1
+                        looping |= detect_loops and (fingerprint in failed_calls or failures[name] >= MAX_FAILS)
+                        failed_calls.add(fingerprint)
+                    messages.append({"role": "tool", "tool_name": name, "content": json.dumps(out, ensure_ascii=False)[:1500]})
+                reason = ("loop_detected" if looping else "token_budget" if tokens > MAX_TOKENS
+                          else "deadline" if time.monotonic() - started > DEADLINE_S else None)
+                if reason:
+                    stop = reason
+                    break
+            centre = {c["code"]: c for c in api.list_centres()["centres"]}.get(last_args.get("centre"))
+            phone = f" on {centre['phone']}" if centre else ""
+            log(type="assistant", stop=stop, text=f"Sorry, I could not finish this in the booking system. Please call the "
+                f"centre{phone}, or ask me to raise a ticket so an adviser calls you back.")   # written by code, not the model
+
+
+        def show(title, trace):
+            """Print one line per model step from the trace: tokens, the calls, approvals and results."""
+            print(f"== {title}")
+            line = ""
+            for e in trace:
+                if e["type"] == "model":
+                    print(line) if line else None
+                    line = f"  step {e['step']}: {e['input_tokens']:>4} in {e['output_tokens']:>3} out |"
+                elif e["type"] == "tool_call":
+                    line += f" {e['tool']}({', '.join(str(v) for v in e['args'].values())})"
+                elif e["type"] == "approval":
+                    line += f" [approval: {e['decision']}]"
+                elif e["type"] == "tool_result":
+                    body = e.get("result") or e.get("error")
+                    line += " -> " + str(body.get("booking_id") or body.get("code") or f"{body.get('total_free_slots')} free")
+                elif e["type"] == "assistant":
+                    print(line + (" final answer" if e["stop"] == "final_answer" else ""))
+                    calls = [x for x in trace if x["type"] == "model"]
+                    used = sum(x["input_tokens"] + x["output_tokens"] for x in calls)
+                    print(f"  stop: {e['stop']} after {len(calls)} model calls, {used:,} tokens\n  reply: {e['text']}")
+
+
+        REQUEST = "Please book the first free morning slot at Whitefield on Wednesday 20 January for my Swift, PRVSW25A0001234."
+        store = Store.memory()
+        arjun = PravahClient(store, token=demo_token("CUS-0002"))
+        runs = [("healthy API", None, True), ("unhelpful errors, loop detection off", "unhelpful", False),
+                ("unhelpful errors, loop detection on", "unhelpful", True)]
+        for n, (title, fault, detect) in enumerate(runs, 1):
+            store.reset()
+            if fault:
+                arjun.admin.set_faults([{"op": "find_slots", "fault": fault, "times": None}])  # every find_slots: vague 400
+            trace = []
+            run_turn(REQUEST, arjun, lambda tool, args: "approve", lambda **e: trace.append({"turn": 1, **e}), detect)
+            show(f"{n}. {title}", trace)
+            Path(f"trace-{n}.jsonl").write_text("".join(json.dumps(e, ensure_ascii=False) + "\n" for e in trace))
+        lines = Path("trace-1.jsonl").read_text().splitlines()
+        print(f"trace-1.jsonl has {len(lines)} events; the first two:", *(line[:140] for line in lines[:2]), sep="\n  ")
+  after: |
+    **Run 1, healthy API.** Three model calls and 5,103 tokens. Step 1 (1,218 prompt tokens, most of them the
+    three tool definitions) asked `find_slots` for Whitefield on 20 January, mornings, one result; two morning slots
+    were free and the first was 11:00. Step 2 called `book_slot` for `BLR-WFD-20270120-1100`; the approval step
+    returned "approve", code added the idempotency key, and the API created booking `PRV-BLR-2027-002217`. Step 3
+    wrote the reply with the booking ID, date and time. The trace for this run has 11 events; its first two lines
+    are printed at the end.
+
+    **Run 2, unhelpful errors, no detector.** Every `find_slots` call failed with the same vague 400 and the model
+    kept calling it: twice with the original arguments, three times with the end date widened to 26 January, and
+    once asking for five results instead of one. Nothing in the error said what to change, so nothing useful
+    changed. Each step's prompt was 141 tokens longer than the last. The step budget ended the turn after six calls
+    and 10,025 tokens, and the hand-over written by code gave the Whitefield centre's number, which it looked up in
+    the API.
+
+    **Run 3, detector on.** The second identical failing call tripped the repeated-call detector: two model calls,
+    2,769 tokens, the same hand-over and no booking. The detector fixed nothing. It stopped paying for a loop whose
+    cause is the error message, and lesson 7.3 removes the cause.
+
+tryit:
+  - id: loop-detector
+    type: python
+    prompt: |
+      Write the loop detector as a small class. `record(tool, args, ok)` is called after every tool call and returns
+      `None`, `"repeated_failing_call"` (the same tool with the same arguments failed before, whatever the key order
+      of `args`) or `"tool_failing"` (this tool has now failed `max_fails` times in the turn). Successful calls never
+      trigger it.
+    file: loop_detector.py
+    starter: |
+      import json
+
+
+      class LoopDetector:
+          def __init__(self, max_fails=3):
+              self.max_fails = max_fails
+
+          def record(self, tool, args, ok):
+              """Return None, "repeated_failing_call" or "tool_failing"."""
+              ...
+    solution: |
+      import json
+
+
+      class LoopDetector:
+          def __init__(self, max_fails=3):
+              self.max_fails = max_fails
+              self.failed = set()
+              self.failures = {}
+
+          def record(self, tool, args, ok):
+              """Return None, "repeated_failing_call" or "tool_failing"."""
+              if ok:
+                  return None
+              fingerprint = (tool, json.dumps(args, sort_keys=True))
+              repeated = fingerprint in self.failed
+              self.failed.add(fingerprint)
+              self.failures[tool] = self.failures.get(tool, 0) + 1
+              if repeated:
+                  return "repeated_failing_call"
+              if self.failures[tool] >= self.max_fails:
+                  return "tool_failing"
+              return None
+    tests: |
+      d = LoopDetector()
+      a = {"centre": "BLR-WFD", "date_from": "2027-01-20"}
+      assert d.record("find_slots", a, ok=True) is None
+      assert d.record("find_slots", a, ok=False) is None
+      assert d.record("find_slots", {"date_from": "2027-01-20", "centre": "BLR-WFD"}, ok=False) == "repeated_failing_call"
+      d = LoopDetector(max_fails=3)
+      assert d.record("find_slots", {"date_to": "2027-01-20"}, ok=False) is None
+      assert d.record("find_slots", {"date_to": "2027-01-22"}, ok=False) is None
+      assert d.record("book_slot", {"slot_id": "x"}, ok=False) is None
+      assert d.record("find_slots", {"date_to": "2027-01-26"}, ok=False) == "tool_failing"
+      assert LoopDetector().record("create_ticket", {}, ok=True) is None
+  - id: loop-tokens
+    type: numeric
+    prompt: |
+      In run 2 the first prompt was 1,218 tokens, and each failed step added the call and its error, so every prompt
+      was 141 tokens longer than the one before. How many **input** tokens did the six model calls use in total?
+    answer: 9423
+    abs_tol: 1
+    unit: tokens
+    reveal: |
+      6 × 1,218 + 141 × (0 + 1 + 2 + 3 + 4 + 5) = 7,308 + 2,115 = **9,423** input tokens, plus 602 output tokens:
+      the 10,025 in the recording. The total grows with the square of the number of steps, which is why a detector
+      that stops at step 2 saves more than two thirds of the cost.
+  - id: loop-order
+    type: order
+    prompt: Put one iteration of the agent loop in order.
+    items:
+      - Call the model with the messages and the allowed tools
+      - If the reply has no tool calls, log the answer and stop
+      - Append the assistant turn with its calls
+      - Ask for approval if a call writes
+      - Run each call with a timeout and log its result
+      - Append one result per call
+      - Update the counters and check every stop condition
+    reveal: |
+      Approval sits between the model's proposal and the execution, and the stop checks run after the results are
+      appended, so a stopped turn still has a complete, consistent history and trace.
+mistakes:
+  - mistake: Writing `while True:` and trusting the model to stop.
+    fix: Cap model calls, tokens and wall-clock time per turn, and give each exit a planned reply.
+  - mistake: Detecting loops only by identical arguments, so a model that nudges the date range each time loops until the budget runs out.
+    fix: Also count failures per tool and watch for repeated results or A-B-A-B oscillation.
+  - mistake: Retrying every error, including validation errors and 403s, with the same arguments.
+    fix: Retry only retryable errors (connection drops, 429 after its delay, one 500), and never retry a write without its idempotency key.
+  - mistake: Letting the model ask "shall I book it?" in chat, or treating a typed "yes" as consent.
+    fix: Collect approval through the app's approval step for every write, and tell the model so in the system prompt.
+  - mistake: Putting the customer's ID or token in the prompt so that the model can pass it to tools.
+    fix: Keep identity in the tool layer; the model only names the action and its business arguments.
+  - mistake: Logging only the final answer.
+    fix: Log every model call, tool call, approval and result with IDs and token counts, and keep the API's own audit log to check writes.
+production: |
+  Budgets are product decisions with numbers behind them. Measure the healthy distribution first: on Pravah's
+  scripted conversations most bookings need two or three model calls, so a cap of eight leaves room for one retry and
+  a clarifying question while stopping a runaway turn early. Alert on the share of turns that end in a budget or loop
+  stop, per tool, because a rising rate usually means a tool started returning errors the model cannot use, or a
+  prompt change broke something.
+
+  Cost and latency scale with steps. Each step is a full model call, so a three-step booking costs roughly three
+  times a single answer, and more than that in tokens because the history is re-sent. Cut steps by giving tools
+  results that answer the question in one go (7.3), by allowing parallel reads, and by routing simple, predictable
+  requests to a workflow instead of an agent (7.4). Stream a short status ("Checking slots at Whitefield...") so a
+  15-second turn does not feel broken.
+
+  Write the hand-over carefully. A stopped turn should tell the customer what happened in plain words, give a
+  concrete next step (the centre's number, a ticket raised by code), and never claim an action that did not happen.
+  Check claims against the API's audit log in tests: "booked" in the reply with no successful `book_slot` is a
+  defect worth a red build.
+
+  Traces hold personal data: names, phone numbers, vehicle and booking IDs. Redact or tokenise them before traces
+  leave the service, keep them only as long as debugging and audits need, and restrict who can read them (M11, M13).
+deeper: |
+  - **Why models loop.** An error with no new information leaves the model in the same state, and the most likely
+    next action given that state is the same call. Recency bias and a tendency to please make "try again" look like
+    progress. Information in the error (a hint, alternatives) changes the state, which is why tool design fixes most
+    loops.
+  - **Reasoning models in loops.** Hidden reasoning must survive tool turns: send back OpenAI's reasoning items and
+    Anthropic's signed thinking blocks unchanged with the tool results (lesson [2.3](#/learn/m02/l3)), or the model
+    re-plans from scratch every step and costs more.
+  - **Plan first, then loop.** Asking for a short plan before acting can cut steps on multi-part requests; a plan
+    validated by code before any tool runs is the plan-then-execute pattern of lesson [7.4](#/learn/m07/l4).
+  - **Steps versus calls.** One model step may contain several parallel calls; budget model calls and tool calls
+    separately (the Lab 7 checker caps both).
+  - **Durable loops.** If the process dies between approval and booking, an in-memory loop forgets both. Persisting
+    state at each step (checkpoints) and resuming with the same idempotency key is the job of LangGraph in M9.
+interview:
+  answer: |
+    I write the loop myself first. Each iteration calls the model with the messages and the tools this route allows.
+    No tool calls means it is the answer. Otherwise I append the assistant turn, and for each call I validate it,
+    route writes through the app's approval step, run it with a timeout and append one result per call. Then I check
+    the stop conditions: a step budget, a token budget, a deadline and loop detection, meaning the same failing call
+    repeated or one tool failing three times. Identity, approval, idempotency keys and the hand-over text live in
+    code, not in the model. Every event goes to a JSONL trace, and the API's audit log lets tests count real writes.
+  followups:
+    - q: Your agent loops on `find_slots`. What do you do?
+      a: Read the trace first. If the tool returns a vague error, fix the tool so its errors say what was wrong and what to try; meanwhile the loop detector and step budget cap the cost, and the turn ends with a hand-over written by code, such as the centre's phone number or a ticket.
+    - q: How do you choose the step budget?
+      a: From measurements. I run the scripted conversations, look at the distribution of model calls for healthy turns, and set the cap just above the slowest healthy case; then I alert on how often turns hit it.
+recall:
+  line: An agent is a loop you own - budgets for steps, tokens and time, loop detectors, approval and identity in code, and a JSONL trace of every step.
+  cards:
+    - front: Name four ways an agent turn should be able to stop besides a final answer.
+      back: Step budget, token budget, wall-clock deadline, detected loop (plus approval denied and authorisation errors, which end that action).
+    - front: Which two cheap fingerprints catch most tool loops?
+      back: The same tool with the same canonical arguments failing again, and one tool failing N times in a turn whatever the arguments.
+    - front: Why should the hand-over after a budget or loop stop be written by code?
+      back: Because one more model call can invent facts or claim actions; code can state what happened and add real details from the API, such as the centre's phone number or a ticket ID.
+quick:
+  - id: m07-l2-k1
+    type: single
+    q: The model replies with no tool calls. What does the loop do?
+    options:
+      - text: Treat the reply as the answer, log it with its stop reason and end the turn
+        why: Correct. No calls means the model has finished.
+      - text: Call the model again with `tool_choice` set to required
+        why: That would force calls the model judged unnecessary, and some servers ignore it anyway.
+      - text: Retry the last tool call to be safe
+        why: Repeating calls without a reason is how loops and double bookings start.
+    answer: 0
+  - id: m07-l2-k2
+    type: multi
+    q: Which belong in code rather than in the model's decisions? (Choose all that apply.)
+    options:
+      - text: The customer's identity and token
+        why: Correct. The tool layer holds them; the model never sees them.
+      - text: Whether a `book_slot` call needs approval
+        why: Correct. The write policy is code.
+      - text: Which free slot best matches "morning, first available"
+        why: That is a judgement the model can make from the tool result; code then validates and asks for approval.
+      - text: The idempotency key for a booking attempt
+        why: Correct. Code creates it once per approved action and reuses it on retries.
+    answer: [0, 1, 3]
+  - id: m07-l2-k3
+    type: short
+    q: What is the name of the pattern that interleaves reasoning, tool actions and observations?
+    accept: [react, "re-act", "reason and act", "reasoning and acting"]
+    why: ReAct (Yao et al., 2022); with native tool calls the action is a structured call and the observation a tool result.
+refs:
+  - title: "Yao et al., ReAct: Synergizing Reasoning and Acting in Language Models"
+    url: https://arxiv.org/abs/2210.03629
+  - title: OpenAI, Function calling guide (the tool calling flow and task limits)
+    url: https://developers.openai.com/api/docs/guides/function-calling
+  - title: Anthropic, Handle tool calls (results, errors and retries)
+    url: https://platform.claude.com/docs/en/agents-and-tools/tool-use/handle-tool-calls
