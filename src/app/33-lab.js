@@ -15,7 +15,9 @@
   function usd(v) {   // money in tables: two decimals from 0.10, more digits for small amounts
     var a = Math.abs(v);
     var txt = a === 0 ? '0.00' : a >= 0.1 ? v.toFixed(2) : a >= 0.001 ? v.toFixed(4) : v.toFixed(5);
-    return 'USD ' + txt.replace(/\B(?=(\d{3})+(?!\d))/g, function (m, i, str) { return str.indexOf('.') > i || str.indexOf('.') < 0 ? ',' : ''; });
+    var parts = txt.split('.');
+    parts[0] = parts[0].replace(/\B(?=(?:\d{3})+$)/g, ',');
+    return 'USD ' + parts.join('.');
   }
 
   // Returns { rows, totals } where every row has hourly and once amounts in USD.
