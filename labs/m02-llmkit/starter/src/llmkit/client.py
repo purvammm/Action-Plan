@@ -82,6 +82,8 @@ class Client:
         if adapter.needs_key() and not adapter.api_key:
             raise AuthError(f"{adapter.provider}: no API key in {' or '.join(KEYS[adapter.provider])}", provider=adapter.provider)
         warnings: list[str] = []
+        if req.options and adapter.provider != "ollama":
+            warnings.append(f"options {sorted(req.options)} not sent: only the Ollama adapter takes provider options")
         params = allowed_params(req, self.capabilities.lookup(adapter.provider, model), self.on_unsupported, warnings)
         return adapter, model, adapter.body(req, model, stream, params), warnings
 

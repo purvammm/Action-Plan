@@ -39,6 +39,7 @@ class OllamaAdapter(Adapter):
                 options[k] = params[k]
         if req.stop:
             options["stop"] = req.stop
+        options.update(req.options)          # for example num_ctx: Ollama's default context is only 4,096 tokens
         effort = params.get("effort")
         think: bool | str = False if effort in (None, "none") else (effort if model.startswith("gpt-oss") else True)
         body: dict[str, Any] = {"model": model, "messages": msgs, "stream": stream, "think": think, "options": options}

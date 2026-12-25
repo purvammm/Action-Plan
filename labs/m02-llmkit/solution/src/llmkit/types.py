@@ -28,6 +28,7 @@ class LLMRequest(BaseModel):
     json_schema: dict[str, Any] | None = None  # structured output: a JSON Schema for the answer
     schema_name: str = "answer"
     stop: list[str] | None = None
+    options: dict[str, Any] = Field(default_factory=dict)  # provider-specific extras, e.g. Ollama {"num_ctx": 8192}
     feature: str = "default"                  # for cost reporting per feature
     tenant: str = "pravah"                    # for cost reporting per tenant
 

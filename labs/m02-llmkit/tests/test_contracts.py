@@ -138,3 +138,9 @@ def test_ollama_stream_replays_recorded_lines():
     handle = client.stream("x")
     text = "".join(handle)
     assert text and handle.result.text == text and handle.result.usage.output > 0
+
+
+def test_ollama_provider_options_reach_the_request():
+    client, rec, _ = mock_client("ollama:qwen3.5:0.8b", json_response(fixture_json("ollama/chat-complete.json")["response"]))
+    client.complete(REQ.model_copy(update={"options": {"num_ctx": 8192}}))
+    assert rec.body()["options"]["num_ctx"] == 8192
