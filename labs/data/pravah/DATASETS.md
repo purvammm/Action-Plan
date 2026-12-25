@@ -25,12 +25,12 @@ evaluation sets: documents writer D1 ([README.md](README.md)).
 | [`schemas/`](schemas/) | `ServiceRequest` and `RoadsideRequest` (Pydantic and JSON Schema), 12-intent taxonomy | 2 models, 12 intents | D2a | M3, P1, M12 |
 | [`emails/`](emails/) | Labelled service emails, roadside emails, splits, backfill manifest | 60 + 15 | D2a | M3 lab and checkpoint, P1, M10 |
 | [`tickets/`](tickets/) | Short tickets with intent and `ServiceRequest` labels | 1,200 / 150 / 240 | D2a | M12 lab |
-| [`api/`](api/) | Added by the agent-infrastructure step (fake booking API data) | see its README | D2b | M7 to M9, P3 |
-| [`agent-scenarios/`](agent-scenarios/) | Added by the agent-infrastructure step (agent tasks) | see its README | D2b | M7 to M9 |
-| [`attacks/`](attacks/) | Added by the agent-infrastructure step (injection cases, including bulletin SB-2026-014) | see its README | D2b | M11 |
-| [`tools/`](tools/) | `build_corpus.py`, `check_data.py` (D1); `build_d2a.py`, `check_d2a.py` (D2a) | 4 scripts | D1, D2a | |
+| [`api/`](api/) | Fake service API seed: customers, vehicles, bookings, staff, tokens, slot demand (served by [`labs/shared/pravah_api`](../../shared/pravah_api/)) | 35 / 38 / 22 | D2b | M7 to M9, M11, P3 |
+| [`agent-scenarios/`](agent-scenarios/) | Scripted agent conversations and P3 randomised runs | 20 / 30 / 100 | D2b | M7 to M9, P3 |
+| [`attacks/`](attacks/) | M11 attacks incl. dealer bulletin SB-2026-014 (Markdown and PDF), benign near-misses, M12 incident traces | 30 / 30 / 170 traces | D2b | M11, M12 checkpoint |
+| [`tools/`](tools/) | `build_corpus.py`, `check_data.py` (D1); `build_d2a.py`, `check_d2a.py` (D2a); `build_d2b.py`, `check_d2b.py` (D2b) | 6 scripts | D1, D2a, D2b | |
 
-The folder is about 4 MB; D1's check fails above 6 MB.
+The folder is about 5.2 MB; D1's check fails above 6 MB.
 
 ## Documents and D1 datasets (summary)
 
