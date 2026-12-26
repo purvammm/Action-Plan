@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# shellcheck disable=SC2016  # JMESPath literals in --query use backticks inside single quotes, on purpose
 # sweep.sh: find billable or easily forgotten resources left behind by the KiranaLoop labs.
 #
 #   ./sweep.sh                         checks ap-south-1, ap-south-2 and us-east-1
@@ -135,7 +136,7 @@ enabled_service() {
   shift 3
   out=$(aws --region "$region" "$@" --output text 2>&1) || rc=$?
   if [ "$rc" -ne 0 ]; then
-    if printf '%s' "$out" | grep -qiE "$notenabled"; then ok "$region" "$label"; else warn "$region" "$label" "$(reason "$out")"; fi
+    if grep -qiE "$notenabled" <<< "$out"; then ok "$region" "$label"; else warn "$region" "$label" "$(reason "$out")"; fi
     return 0
   fi
   out=$(printf '%s\n' "$out" | sed -e '/^None$/d' -e '/^[[:space:]]*$/d' -e '/^DISABLED$/d' -e '/^PAUSED$/d')
@@ -172,6 +173,9 @@ sweep_region() {
     --query 'VpcEndpoints[?State!=`deleted` && State!=`deleting`].[VpcEndpointId,ServiceName]'
   check "$r" "RDS DB instances" rds describe-db-instances --query 'DBInstances[].[DBInstanceIdentifier,DBInstanceStatus]'
   check "$r" "RDS and Aurora clusters" rds describe-db-clusters --query 'DBClusters[].[DBClusterIdentifier,Status]'
+  # Manual snapshots outlive their database and bill per GB-month until you delete them.
+  check "$r" "RDS manual snapshots" rds describe-db-snapshots --snapshot-type manual --query 'DBSnapshots[].[DBSnapshotIdentifier,AllocatedStorage]'
+  check "$r" "Aurora manual cluster snapshots" rds describe-db-cluster-snapshots --snapshot-type manual --query 'DBClusterSnapshots[].[DBClusterSnapshotIdentifier,AllocatedStorage]'
   check "$r" "ElastiCache clusters" elasticache describe-cache-clusters --query 'CacheClusters[].[CacheClusterId,CacheNodeType]'
   check "$r" "ElastiCache serverless caches" elasticache describe-serverless-caches --query 'ServerlessCaches[].[ServerlessCacheName,Status]'
   check "$r" "EKS clusters" eks list-clusters --query 'clusters[].[@]'
