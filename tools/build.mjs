@@ -6,14 +6,22 @@
 //   node tools/build.mjs --final    strict validation, fail on any error
 //   node tools/build.mjs --no-validate
 //   node tools/build.mjs --out .work/check.html   write the page somewhere else (for checks while others build)
+//   node tools/build.mjs --plain                  scripts as plain inline <script> blocks instead of the compressed
+//                                                 bundle (larger file; handy for reading the output)
+// By default every script (app, widgets, content, outputs, lab files) goes into one bundle: a JSON array of
+// [name, source] pairs, compressed with raw DEFLATE and base64-encoded in <script id="kl-bundle">. The page
+// decodes it synchronously with src/boot/inflate.js and src/boot/loader.js runs each source as its own
+// inline <script>, in the same order as before, so a broken content file still cannot stop the others.
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
+import zlib from 'node:zlib';
 import { ROOT, contentFiles, loadContent, loadOutputs } from './load-content.mjs';
 import { generateLabDocs } from './gen-labs.mjs';
 
 const args = process.argv.slice(2);
 const FINAL = args.includes('--final');
+const PLAIN = args.includes('--plain');
 const outArg = args.indexOf('--out') >= 0 ? args[args.indexOf('--out') + 1] : null;
 const OUT = outArg ? path.resolve(outArg) : path.join(ROOT, 'aws-cloud-course.html');
 if (outArg) fs.mkdirSync(path.dirname(OUT), { recursive: true });
@@ -69,21 +77,41 @@ const scriptFiles = appFiles.concat(cFiles);
 const outputs = loadOutputs();
 const safe = (code) => code.replace(/<\/script/gi, '<\\/script').replace(/<!--/g, '<\\!--');
 const appJs = appFiles.map((f) => `/* ---- ${path.relative(ROOT, f)} ---- */\n${read(f)}`).join('\n\n');
-const contentScripts = cFiles.map((f) => {
+const contentEntries = cFiles.map((f) => {
   const rel = path.relative(ROOT, f);
   // Widget files define globals with var/function at top level, so they are not wrapped in a block.
   const body = rel.startsWith('src/content/') ? `try {\n${read(f)}\n} catch (e) { (window.__contentErrors = window.__contentErrors || []).push({ file: ${JSON.stringify(rel)}, message: String(e && e.message || e) }); if (window.console) console.error('${rel}', e); }` : read(f);
-  return `<script>\n/* ---- ${rel} ---- */\n${body}\n</script>`;
+  return [rel, `/* ---- ${rel} ---- */\n${body}`];
 });
 const tail = [
   `/* ---- generated: example outputs ---- */\nCOURSE.addOutputs(${JSON.stringify(outputs)});`,
   `/* ---- generated: lab files ---- */\nCOURSE.addLabFiles(${JSON.stringify(labFiles)});`,
-  `/* ---- generated: build info ---- */\nCOURSE.setMeta({ build: ${JSON.stringify({ at: new Date().toISOString(), files: scriptFiles.length, labFiles: Object.keys(labFiles).length })} });`,
+  `/* ---- generated: build info ---- */\nCOURSE.setMeta({ build: ${JSON.stringify({ at: new Date().toISOString(), files: scriptFiles.length, labFiles: Object.keys(labFiles).length, compressed: !PLAIN })} });`,
   'window.addEventListener("error", function (e) { if (e && e.filename === "" && e.message && /SyntaxError/.test(e.message)) (window.__contentErrors = window.__contentErrors || []).push({ file: "inline script", message: e.message }); });',
   'if (typeof App !== "undefined" && App.boot) { if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", function () { App.boot(); }); else App.boot(); }'
 ].join('\n\n');
-const scriptsHtml = [`<script>\n${safe(appJs)}\n</script>`].concat(contentScripts.map((c) => c.replace(/^<script>\n([\s\S]*)\n<\/script>$/, (all, body) => `<script>\n${safe(body)}\n</script>`))).concat([`<script>\n${safe(tail)}\n</script>`]).join('\n');
-const js = appJs + contentScripts.join('') + tail;
+const entries = [['src/app (core)', appJs]].concat(contentEntries).concat([['generated', tail]]);
+const js = entries.map((e) => e[1]).join('');
+let scriptsHtml;
+let bundleInfo = '';
+if (PLAIN) {
+  scriptsHtml = entries.map((e) => `<script>\n${safe(e[1])}\n</script>`).join('\n');
+} else {
+  const raw = Buffer.from(JSON.stringify(entries), 'utf8');
+  const z = zlib.deflateRawSync(raw, { level: 9, memLevel: 9 });
+  const b64 = z.toString('base64');
+  // Check the round trip with the same decoder the page uses before writing anything.
+  const { createRequire } = await import('node:module');
+  const Inflate = createRequire(import.meta.url)('../src/boot/inflate.js');
+  const back = Buffer.from(Inflate.inflateRaw(Inflate.fromBase64(b64), raw.length));
+  if (!back.equals(raw)) { console.error('Bundle round trip failed: src/boot/inflate.js does not reproduce the input'); process.exit(1); }
+  scriptsHtml = [
+    `<script>\n${safe(read(path.join(ROOT, 'src/boot/inflate.js')))}\n</script>`,
+    `<script type="application/octet-stream" id="kl-bundle" data-size="${raw.length}" data-encoding="deflate-raw base64">${b64}</script>`,
+    `<script>\n${safe(read(path.join(ROOT, 'src/boot/loader.js')))}\n</script>`
+  ].join('\n');
+  bundleInfo = `, bundle ${(raw.length / 1024).toFixed(0)} KB → ${(z.length / 1024).toFixed(0)} KB deflated, ${(b64.length / 1024).toFixed(0)} KB as base64`;
+}
 
 // 4. styles
 const css = list(path.join(ROOT, 'src/styles'), '.css').map((f) => `/* ---- ${path.relative(ROOT, f)} ---- */\n${read(f)}`).join('\n\n');
@@ -97,5 +125,5 @@ html = html.replace('<!-- @styles -->', () => `<style>\n${css}\n</style>`).repla
 fs.writeFileSync(OUT, html);
 
 const kb = (n) => `${(n / 1024).toFixed(0)} KB`;
-console.log(`Built ${path.relative(ROOT, OUT)}: ${kb(Buffer.byteLength(html))} (scripts ${kb(Buffer.byteLength(js))}, styles ${kb(Buffer.byteLength(css))}, lab files ${Object.keys(labFiles).length} = ${kb(labBytes)}, outputs ${Object.keys(outputs).length}, lab docs ${labDocs.length})`);
+console.log(`Built ${path.relative(ROOT, OUT)}: ${kb(Buffer.byteLength(html))} (scripts ${kb(Buffer.byteLength(js))}${bundleInfo}, styles ${kb(Buffer.byteLength(css))}, lab files ${Object.keys(labFiles).length} = ${kb(labBytes)}, outputs ${Object.keys(outputs).length}, lab docs ${labDocs.length})`);
 if (Buffer.byteLength(html) > 8 * 1024 * 1024) { console.error('Output exceeds 8 MB'); process.exit(1); }

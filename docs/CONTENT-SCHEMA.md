@@ -22,6 +22,8 @@ docs/                        this contract, screenshots
 
 Browser load order (one inline `<script>`): `src/lib/*.js` → `src/widgets/*.js` → `src/app/*.js` → `src/content/*.js` → generated outputs and lab files → `App.boot()`.
 
+The build compresses every script into one bundle (`<script id="kl-bundle">`: base64 of raw DEFLATE of a JSON array of `[name, source]` pairs). `src/boot/inflate.js` decodes it synchronously and `src/boot/loader.js` runs each source as its own inline `<script>` in the order above, so the page stays one small file and a broken content file still cannot stop the others. `node tools/build.mjs --plain` writes plain `<script>` blocks instead (larger; handy for reading the output).
+
 Content file names (they sort into load order):
 
 | File | Owner | Holds |
