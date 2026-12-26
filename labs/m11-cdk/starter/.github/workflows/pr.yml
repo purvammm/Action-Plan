@@ -1,0 +1,83 @@
+# Every pull request to main: the unit tests of kl-place-order and of the CDK app (assertions, snapshot, cdk-nag),
+# cdk synth (cdk-nag runs again, Maven builds the function), and a read-only cdk diff that fails on destructive changes.
+# The diff job uses kl-github-readonly; no job here can deploy. Label a pull request allow-destructive to let an
+# intended replacement through after you have read it.
+name: pr-checks
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, labeled, unlabeled]
+permissions:
+  contents: read
+concurrency:
+  group: pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+env:
+  AWS_REGION: ap-south-1
+  CDK_CLI_VERSION: 2.1152.0
+jobs:
+  verify:
+    name: Unit tests, cdk-nag and synth
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: corretto
+          java-version: '25'
+          cache: maven
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '26'
+      - run: npm install --global "aws-cdk@${CDK_CLI_VERSION}"
+      - name: Unit tests of kl-place-order
+        run: mvn -B -q -f assets/place-order/pom.xml test
+      - name: Unit tests of the CDK app (assertions, snapshot, cdk-nag)
+        run: mvn -B -q test
+      - name: Synthesise every stack (cdk-nag runs here too)
+        run: cdk synth --all -q
+  diff:
+    name: cdk diff against the deployed stacks
+    needs: verify
+    # Forks get no OIDC token, so skip the job for them instead of failing.
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: corretto
+          java-version: '25'
+          cache: maven
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '26'
+      - run: npm install --global "aws-cdk@${CDK_CLI_VERSION}"
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ vars.KL_READONLY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          allowed-account-ids: ${{ vars.KL_ACCOUNT_ID }}
+          role-session-name: pr-${{ github.event.pull_request.number }}-diff
+      - name: cdk diff (template method, lookup role only)
+        shell: bash
+        env:
+          FAIL_ON: ${{ contains(github.event.pull_request.labels.*.name, 'allow-destructive') && 'never' || 'destructive' }}
+        run: |
+          set +e
+          cdk diff --all --method=template --fail-on "$FAIL_ON" > diff.txt 2>&1
+          status=$?
+          set -e
+          { echo "### cdk diff (fail-on $FAIL_ON, exit $status)"; echo '```text'; cat diff.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: cdk-diff
+          path: diff.txt
+          retention-days: 14

@@ -1,0 +1,93 @@
+# Every push to main: test and synthesise once, show what will change, wait for a reviewer to approve the production
+# environment, then deploy exactly that cloud assembly through the OIDC deploy role kl-github-deploy.
+# No AWS keys are stored anywhere: each job that needs AWS asks GitHub for a token and exchanges it with STS.
+name: deploy
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+env:
+  AWS_REGION: ap-south-1
+  CDK_CLI_VERSION: 2.1152.0
+jobs:
+  build:
+    name: Test and synthesise once
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: corretto
+          java-version: '25'
+          cache: maven
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '26'
+      - run: npm install --global "aws-cdk@${CDK_CLI_VERSION}"
+      - run: mvn -B -q -f assets/place-order/pom.xml test
+      - run: mvn -B -q test
+      - run: cdk synth --all -q
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cloud-assembly
+          path: cdk.out
+          retention-days: 14
+  diff:
+    name: What this deploy will change
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: cloud-assembly
+          path: cdk.out
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '26'
+      - run: npm install --global "aws-cdk@${CDK_CLI_VERSION}"
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ vars.KL_READONLY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          allowed-account-ids: ${{ vars.KL_ACCOUNT_ID }}
+      - name: Write the diff to the run summary for the reviewer
+        shell: bash
+        run: |
+          cdk diff --app cdk.out --all --method=template > diff.txt 2>&1
+          { echo '### Changes waiting for approval'; echo '```text'; cat diff.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+  deploy:
+    name: Deploy to production
+    needs: diff
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    environment: production
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: cloud-assembly
+          path: cdk.out
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '26'
+      - run: npm install --global "aws-cdk@${CDK_CLI_VERSION}"
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ vars.KL_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          allowed-account-ids: ${{ vars.KL_ACCOUNT_ID }}
+          role-session-name: deploy-${{ github.run_id }}
+      - name: Deploy the cloud assembly that was tested and reviewed
+        run: cdk deploy --app cdk.out --all --require-approval never --progress events
