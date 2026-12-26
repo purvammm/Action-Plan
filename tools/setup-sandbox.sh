@@ -30,7 +30,7 @@ fi
 "$CACHE/aws-emulator/opt/aws-emulator/bin/aws-emulator" -v | head -1
 
 step "AWS CLI v2 $AWS_CLI_VERSION (official installer; the system CLI breaks when PYTHONPATH points at boto3)"
-if [ ! -x "$CACHE/bin/aws" ] || ! "$CACHE/bin/aws" --version 2>/dev/null | grep -q "aws-cli/$AWS_CLI_VERSION "; then
+if [ ! -x "$CACHE/bin/aws" ] || ! grep -q "aws-cli/$AWS_CLI_VERSION " <<< "$("$CACHE/bin/aws" --version 2>/dev/null)"; then
   tmp="$(mktemp -d)"
   curl -fsSL -o "$tmp/awscliv2.zip" "https://awscli.amazonaws.com/awscli-exe-linux-x86_64-$AWS_CLI_VERSION.zip"
   unzip -q "$tmp/awscliv2.zip" -d "$tmp"
