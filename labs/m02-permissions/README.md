@@ -37,6 +37,8 @@ Finish the Module 1 lab first: you need the IAM user purvam with MFA, the `kl-de
 
 On the Free plan, IAM Identity Center cannot give access to the account without AWS Organizations, and creating an organisation moves the account to the Paid plan. These roles therefore stand in for what a company would create as the permission sets KlDeveloper and KlReadOnlyAuditor: the policies are the same, only the way people reach them differs.
 
+**The GitHub role's `sub` value.** `trust-github.json` pins the classic subject format, `repo:purvammm/kiranaloop-platform:ref:refs/heads/main`, which is what this lab's checks expect. A repository created after 15 July 2026 sends the immutable format with owner and repository IDs instead (lesson 2.4 (Federation and workload identity)), so the role will not accept its tokens until you change the value. Nothing in this lab needs GitHub to call AWS; the Module 11 lab updates the trust policy for the real repository before its first pipeline run.
+
 ## Steps
 
 ### 1. Rehearse the setup against AWS Emulator
@@ -62,10 +64,10 @@ arn:aws:iam::000000000000:role/kl-readonly-auditor
 arn:aws:iam::000000000000:role/kl-app-role
 arn:aws:iam::000000000000:role/kl-github-deploy
 == KMS key alias/kl-app
-created key 4e0176b6-a8cd-44b9-99cb-ee20b8d4ff2a
+created key 6575bf59-a86b-4519-9b9e-b1c124a6eea1
 wrote work/sample.enc
 == Secret kl/orders/db
-arn:aws:secretsmanager:ap-south-1:000000000000:secret:kl/orders/db-xb4E02
+arn:aws:secretsmanager:ap-south-1:000000000000:secret:kl/orders/db-z9hZbt
 kl/orders/db
 == Skipping CLI profiles (NO_PROFILES=1)
 == Done. Next: fill in starter/predictions.csv, then run ./run-checks.sh
@@ -212,8 +214,8 @@ All checks passed.
 Output (real, ran 2026-12-26 against AWS Emulator):
 
 ```text
-secret kl/orders/db scheduled for deletion on 2027-01-02T13:53:10.667000+00:00 (restore-secret undoes it until then)
-key 4e0176b6-a8cd-44b9-99cb-ee20b8d4ff2a is PendingDeletion for 7 days (cancel-key-deletion undoes it until then)
+secret kl/orders/db scheduled for deletion on 2027-01-02T16:56:03.484000+00:00 (restore-secret undoes it until then)
+key 6575bf59-a86b-4519-9b9e-b1c124a6eea1 is PendingDeletion for 7 days (cancel-key-deletion undoes it until then)
 deleted role kl-github-deploy
 deleted role kl-app-role
 deleted role kl-readonly-auditor
@@ -222,12 +224,12 @@ deleted the GitHub OIDC provider
 deleted bucket kl-invoices-000000000000
 deleted bucket kl-dev-000000000000
 The CLI profiles kl-developer, kl-readonly-auditor and kl-app stay in ~/.aws/config; they are harmless without the roles.
-KiranaLoop sweep: 2026-12-26 13:53 UTC, Regions: ap-south-1 ap-south-2 us-east-1
+KiranaLoop sweep: 2026-12-26 16:56 UTC, Regions: ap-south-1 ap-south-2 us-east-1
 STATE REGION      CHECK                          RESOURCE
 SKIP  ap-south-2  Region not enabled             -
 
 Skipped (not enabled): ap-south-2
-PASS: nothing billable found in 64 checks.
+PASS: nothing billable found in 66 checks.
 ```
 
 ## Reflection

@@ -67,13 +67,13 @@ Output (real, ran 2026-12-26 locally):
 ```text
 $ (cd solution && mvn -q -B package)
 $ grep -h 'Tests run' solution/target/surefire-reports/*.txt
-Tests run: 1, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.061 s -- in com.kiranaloop.orders.DynamoOrderStoreTest
-Tests run: 4, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.182 s -- in com.kiranaloop.orders.OrderRequestTest
-Tests run: 7, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.234 s -- in com.kiranaloop.orders.PlaceOrderServiceTest
+Tests run: 1, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.069 s -- in com.kiranaloop.orders.DynamoOrderStoreTest
+Tests run: 4, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.188 s -- in com.kiranaloop.orders.OrderRequestTest
+Tests run: 7, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.225 s -- in com.kiranaloop.orders.PlaceOrderServiceTest
 $ (cd starter && mvn -q -B package)
 $ grep -h 'Tests run' starter/target/surefire-reports/*.txt | grep 'Skipped: [1-9]'
-Tests run: 1, Failures: 0, Errors: 0, Skipped: 1, Time elapsed: 0.033 s -- in com.kiranaloop.orders.DynamoOrderStoreTest
-Tests run: 7, Failures: 0, Errors: 0, Skipped: 3, Time elapsed: 0.164 s -- in com.kiranaloop.orders.PlaceOrderServiceTest
+Tests run: 1, Failures: 0, Errors: 0, Skipped: 1, Time elapsed: 0.036 s -- in com.kiranaloop.orders.DynamoOrderStoreTest
+Tests run: 7, Failures: 0, Errors: 0, Skipped: 3, Time elapsed: 0.168 s -- in com.kiranaloop.orders.PlaceOrderServiceTest
 $ ls solution/target/lib | wc -l
 38
 ```
@@ -96,7 +96,7 @@ Output (real, ran 2026-12-26 locally):
 ```text
 $ mvn -q -B test
 $ grep -h 'Tests run' target/surefire-reports/*.txt
-Tests run: 4, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 2.930 s -- in com.kiranaloop.cdk.OrdersBaseStackTest
+Tests run: 4, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 2.830 s -- in com.kiranaloop.cdk.OrdersBaseStackTest
 $ cdk synth --no-notices -q
 85 feature flags are not configured. Run 'cdk flags --unstable=flags' to learn more.
 $ jq -r '.Resources[].Type' cdk.out/KlOrdersBase.template.json | sort | uniq -c
@@ -245,20 +245,20 @@ Output (real, ran 2026-12-26 against AWS Emulator):
 $ OUT=$(KL_TIMINGS=1 ./kl-orders.sh place --key 7f3c9a12-0042-0001 --item PR-ATTA-5KG:2 --item PR-TOOR-1KG:3 2>&1); echo "$OUT"
 Idempotency-Key: 7f3c9a12-0042-0001
 token.sh: created the test user owner-st-pun-0042 for ST-PUN-0042
-Init: classes, SDK clients, constructor                310 ms
-beforeCheckpoint: priming (Lambda snapshots here)      902 ms
+Init: classes, SDK clients, constructor                286 ms
+beforeCheckpoint: priming (Lambda snapshots here)      854 ms
 afterRestore                                             0 ms
-log: env 8656ec33 POST /orders ST-PUN-0042 -> 201 ORD-2026-311234
-handleRequest                                          202 ms
+log: env 01439fd4 POST /orders ST-PUN-0042 -> 201 ORD-2026-096965
+handleRequest                                          190 ms
 HTTP 201 (LocalApi: the handler on this machine)
-Location: /orders/ORD-2026-311234
-{"orderId":"ORD-2026-311234","status":"PLACED","totalInr":1100,"placedAt":"2026-12-26T21:19:57+05:30"}
+Location: /orders/ORD-2026-096965
+{"orderId":"ORD-2026-096965","status":"PLACED","totalInr":1100,"placedAt":"2026-12-26T22:46:24+05:30"}
 $ ORDER=$(tail -1 <<< "$OUT" | jq -r .orderId)
 $ ./kl-orders.sh wait "$ORDER"
-ORD-2026-311234	SUCCEEDED	{"orderId":"ORD-2026-311234","status":"CONFIRMED","utr":"612311234001"}
+ORD-2026-096965	SUCCEEDED	{"orderId":"ORD-2026-096965","status":"CONFIRMED","utr":"612096965001"}
 states: ReserveStock MockUpiPayment ConfirmOrder
 $ ./kl-orders.sh get "$ORDER" | tail -1 | jq -c '{orderId, status, totalInr, utr, lines}'
-{"orderId":"ORD-2026-311234","status":"CONFIRMED","totalInr":1100,"utr":"612311234001","lines":[{"productId":"PR-ATTA-5KG","qty":2},{"productId":"PR-TOOR-1KG","qty":3}]}
+{"orderId":"ORD-2026-096965","status":"CONFIRMED","totalInr":1100,"utr":"612096965001","lines":[{"productId":"PR-ATTA-5KG","qty":2},{"productId":"PR-TOOR-1KG","qty":3}]}
 $ ./kl-orders.sh stock
 PR-ATTA-5KG=30 PR-OIL-1L=30 PR-TOOR-1KG=22
 ```
@@ -291,30 +291,30 @@ $ ./kl-orders.sh stock
 PR-ATTA-5KG=30 PR-OIL-1L=30 PR-TOOR-1KG=22
 $ OUT=$(./kl-orders.sh place --key 2b9d41e0-0042-0002 --vpa st-pun-0042@okdecline --item PR-ATTA-5KG:5 2>&1); echo "$OUT"
 Idempotency-Key: 2b9d41e0-0042-0002
-log: env 7336f175 POST /orders ST-PUN-0042 -> 201 ORD-2026-500243
+log: env 30ea30fb POST /orders ST-PUN-0042 -> 201 ORD-2026-718291
 HTTP 201 (LocalApi: the handler on this machine)
-Location: /orders/ORD-2026-500243
-{"orderId":"ORD-2026-500243","status":"PLACED","totalInr":1550,"placedAt":"2026-12-26T21:20:22+05:30"}
+Location: /orders/ORD-2026-718291
+{"orderId":"ORD-2026-718291","status":"PLACED","totalInr":1550,"placedAt":"2026-12-26T22:46:49+05:30"}
 $ DECLINED=$(tail -1 <<< "$OUT" | jq -r .orderId)
 $ ./kl-orders.sh wait "$DECLINED"
-ORD-2026-500243	FAILED	PAYMENT_FAILED	order ORD-2026-500243 failed (PAYMENT_FAILED: PaymentDeclined); stock released
+ORD-2026-718291	FAILED	PAYMENT_FAILED	order ORD-2026-718291 failed (PAYMENT_FAILED: PaymentDeclined); stock released
 states: ReserveStock MockUpiPayment ReleaseStock MarkOrderFailed OrderFailed
 $ ./kl-orders.sh stock
 PR-ATTA-5KG=30 PR-OIL-1L=30 PR-TOOR-1KG=22
 $ ./kl-orders.sh get "$DECLINED" | tail -1 | jq -c '{orderId, status, failureReason}'
-{"orderId":"ORD-2026-500243","status":"FAILED","failureReason":"PAYMENT_FAILED"}
+{"orderId":"ORD-2026-718291","status":"FAILED","failureReason":"PAYMENT_FAILED"}
 $ ./kl-orders.sh place --key 7f3c9a12-0042-0001 --item PR-ATTA-5KG:2 --item PR-TOOR-1KG:3
 Idempotency-Key: 7f3c9a12-0042-0001
-log: env b3dfb326 POST /orders ST-PUN-0042 -> 201 ORD-2026-311234 (replayed)
+log: env b4f49da0 POST /orders ST-PUN-0042 -> 201 ORD-2026-096965 (replayed)
 HTTP 201 (LocalApi: the handler on this machine)
-Location: /orders/ORD-2026-311234
+Location: /orders/ORD-2026-096965
 Idempotent-Replayed: true
-{"orderId":"ORD-2026-311234","status":"PLACED","totalInr":1100,"placedAt":"2026-12-26T21:19:57+05:30"}
+{"orderId":"ORD-2026-096965","status":"PLACED","totalInr":1100,"placedAt":"2026-12-26T22:46:24+05:30"}
 $ ./kl-orders.sh place --key 7f3c9a12-0042-0001 --item PR-ATTA-5KG:20
 Idempotency-Key: 7f3c9a12-0042-0001
-log: env 5ca8e85b POST /orders ST-PUN-0042 -> 422
+log: env 3c469ce8 POST /orders ST-PUN-0042 -> 422
 HTTP 422 (LocalApi: the handler on this machine)
-{"error":"this Idempotency-Key was already used for a different order (ORD-2026-311234)"}
+{"error":"this Idempotency-Key was already used for a different order (ORD-2026-096965)"}
 $ aws dynamodb query --table-name kl-orders --key-condition-expression 'PK = :pk AND begins_with(SK, :o)' --select COUNT \
   --expression-attribute-values '{":pk":{"S":"STORE#ST-PUN-0042"},":o":{"S":"ORDER#"}}' --query Count
 5
@@ -349,7 +349,7 @@ kl-orders-api: created
 POST /orders	JWT
 GET /orders/{id}	JWT
 AWS_PROXY	arn:aws:lambda:ap-south-1:000000000000:function:kl-place-order:live	2.0	12000
-kl-orders-api: https://127.0.0.1:35853
+kl-orders-api: https://127.0.0.1:46681
 $ source ./lab-env.sh > /dev/null
 $ TOKEN=$(./token.sh)
 $ FORGED=$(python3 -c "import sys, base64, json; h, p, s = sys.argv[1].split('.'); c = json.loads(base64.urlsafe_b64decode(p + '=' * (-len(p) % 4))); c['custom:storeId'] = 'ST-HYD-0019'; print(h + '.' + base64.urlsafe_b64encode(json.dumps(c).encode()).decode().rstrip('=') + '.' + s)" "$TOKEN")
@@ -475,10 +475,10 @@ PASS kl-place-order is tagged project=kiranaloop, lab=m08
 PASS kl-order-saga is tagged project=kiranaloop, lab=m08
 == Done
 (orders go through LocalApi on this machine: AWS Emulator cannot run java25 functions)
-PASS POST /orders answered 201 with order ID ORD-2026-337707
-PASS the saga confirmed ORD-2026-337707 and took 2 bags of atta (30 -> 28)
-PASS forced payment failure: ORD-2026-081281 is FAILED and ReleaseStock put the stock back (28 -> 28)
-PASS a retry with the same Idempotency-Key returned ORD-2026-337707 again, and ST-PUN-0042 still has 7 orders
+PASS POST /orders answered 201 with order ID ORD-2026-816889
+PASS the saga confirmed ORD-2026-816889 and took 2 bags of atta (30 -> 28)
+PASS forced payment failure: ORD-2026-958491 is FAILED and ReleaseStock put the stock back (28 -> 28)
+PASS a retry with the same Idempotency-Key returned ORD-2026-816889 again, and ST-PUN-0042 still has 7 orders
 == 0 check(s) failed
 ```
 
@@ -512,12 +512,12 @@ user pool kl-store-users: deleted
 kl-orders: deleted
 work/: removed
 == sweep
-KiranaLoop sweep: 2026-12-26 15:53 UTC, Regions: ap-south-1 ap-south-2 us-east-1
+KiranaLoop sweep: 2026-12-26 17:19 UTC, Regions: ap-south-1 ap-south-2 us-east-1
 STATE REGION      CHECK                          RESOURCE
 SKIP  ap-south-2  Region not enabled             -
 
 Skipped (not enabled): ap-south-2
-PASS: nothing billable found in 64 checks.
+PASS: nothing billable found in 66 checks.
 ```
 
 ## Reflection

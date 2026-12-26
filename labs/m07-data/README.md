@@ -75,11 +75,11 @@ Output (real, ran 2026-12-26 locally):
 ```text
 $ (cd solution && mvn -q -B package)
 $ grep -h 'Tests run' solution/target/surefire-reports/*.txt
-Tests run: 5, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.088 s -- in com.kiranaloop.data.AccessPatternsTest
-Tests run: 4, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.045 s -- in com.kiranaloop.data.BatchWriterTest
-Tests run: 7, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.032 s -- in com.kiranaloop.data.CheckoutTest
-Tests run: 5, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.010 s -- in com.kiranaloop.data.KlOrdersTest
-Tests run: 6, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.422 s -- in com.kiranaloop.data.SampleDataTest
+Tests run: 5, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.105 s -- in com.kiranaloop.data.AccessPatternsTest
+Tests run: 4, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.046 s -- in com.kiranaloop.data.BatchWriterTest
+Tests run: 7, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.030 s -- in com.kiranaloop.data.CheckoutTest
+Tests run: 5, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.008 s -- in com.kiranaloop.data.KlOrdersTest
+Tests run: 6, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.338 s -- in com.kiranaloop.data.SampleDataTest
 $ (cd starter && mvn -q -B package)
 $ grep -h 'Tests run' starter/target/surefire-reports/*.txt | grep -c 'Skipped: [1-9]'
 4
@@ -114,7 +114,7 @@ Output (real, ran 2026-12-26 locally):
 ```text
 $ mvn -q -B test
 $ grep -h 'Tests run' target/surefire-reports/*.txt
-Tests run: 5, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 3.746 s -- in com.kiranaloop.cdk.DataBaseStackTest
+Tests run: 5, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 3.661 s -- in com.kiranaloop.cdk.DataBaseStackTest
 $ cdk synth --no-notices -q
 85 feature flags are not configured. Run 'cdk flags --unstable=flags' to learn more.
 $ jq -r '.Resources[].Type' cdk.out/KlDataBase.template.json | sort | uniq -c
@@ -234,7 +234,7 @@ Output (real, ran 2026-12-26 against AWS Emulator):
 $ ./kl-data.sh load
 Sample data: 10,000 items = 50 store profiles + 2,000 stock items (283 below their reorder level) + 7,950 orders
   largest item about 451 bytes, so every put costs 1 write unit plus 1 for each index it enters
-Wrote 10,000 items to kl-orders in 511 BatchWriteItem calls of up to 25 requests; 1110 unprocessed request(s) resent after 1632 ms of backoff
+Wrote 10,000 items to kl-orders in 517 BatchWriteItem calls of up to 25 requests; 1346 unprocessed request(s) resent after 1582 ms of backoff
 Write units: table 10000.0, GSI1 7950.0, GSI2 283.0, total 18233.0
 Took 5.4 s
 $ ./kl-data.sh patterns
@@ -275,16 +275,16 @@ Reset: 0 offer order(s) of an earlier run deleted; PR-ATTA-5KG at ST-PUN-0042 no
 Unsafe checkout (read qty, check it in Java, write qty - 1 back, no condition)
   20 writers x 10 orders of 1 bag = 200 attempts for 100 bags of PR-ATTA-5KG at ST-PUN-0042
   confirmed 200, sold out 0
-  stock left 84, offer orders in kl-orders 200; 200.0 read units, 600.0 write units, 459 ms
-  OVERSOLD: 200 orders confirmed for 100 bags, and the stock says 16 bags were sold: 184 decrements were lost
+  stock left 82, offer orders in kl-orders 200; 200.0 read units, 600.0 write units, 460 ms
+  OVERSOLD: 200 orders confirmed for 100 bags, and the stock says 18 bags were sold: 182 decrements were lost
 Run it again without --unsafe: the reset deletes these orders first.
 $ ./kl-data.sh oversell
 Reset: 200 offer order(s) of an earlier run deleted; PR-ATTA-5KG at ST-PUN-0042 now has 100 bags
 Safe checkout (one TransactWriteItems per order: put the order if absent, take a bag only if qty >= 1)
   20 writers x 10 orders of 1 bag = 200 attempts for 100 bags of PR-ATTA-5KG at ST-PUN-0042
   confirmed 100, sold out 100 (100 when the read already showed 0, 0 refused by the condition qty >= :one), gave up 0
-  transaction conflicts retried with backoff: 352
-  stock left 0, offer orders in kl-orders 100; 552.0 read units, 500.0 write units, 6500 ms
+  transaction conflicts retried with backoff: 418
+  stock left 0, offer orders in kl-orders 100; 618.0 read units, 500.0 write units, 6616 ms
   PASS: no oversell. 100 bags sold, 100 orders, 0 bags left, and the stock never went below 0
 Low-stock consumer step: PR-ATTA-5KG is below its reorder level, so it now carries GSI2PK = LOWSTOCK#ST-PUN-0042
 ```
@@ -325,9 +325,9 @@ Status: available
 Storage: gp3
 SubnetGroup: kl-db-subnets
 $ ./connect.sh kl-reporting
---host 127.0.0.1 --port 32875 --name kl-reporting
+--host 127.0.0.1 --port 41305 --name kl-reporting
 $ ./kl-data.sh rds-load $(./connect.sh kl-reporting)
-Loaded the reporting tables in 2.8 s (41 INSERT batches of up to 200 rows)
+Loaded the reporting tables in 2.9 s (41 INSERT batches of up to 200 rows)
 kl-reporting: 50 stores, 7,950 orders from 2026-12-01 to 2026-12-23, total ₹20,027,345
   Bengaluru   2,337 orders  ₹5,880,858
   Hyderabad   2,349 orders  ₹5,856,573
@@ -526,12 +526,12 @@ kl-orders: deleted with its two indexes
 DB subnet group kl-db-subnets: deleted
 kl-vpc vpc-0000000000000009f: deleted with its security groups and subnets
 work/: removed
-KiranaLoop sweep: 2026-12-26 14:11 UTC, Regions: ap-south-1 ap-south-2 us-east-1
+KiranaLoop sweep: 2026-12-26 17:14 UTC, Regions: ap-south-1 ap-south-2 us-east-1
 STATE REGION      CHECK                          RESOURCE
 SKIP  ap-south-2  Region not enabled             -
 
 Skipped (not enabled): ap-south-2
-PASS: nothing billable found in 64 checks.
+PASS: nothing billable found in 66 checks.
 $ ./verify.sh --after-cleanup
 INFO  account 000000000000 (AWS Emulator), Region ap-south-1: is everything of the lab gone?
 PASS  table kl-orders is gone

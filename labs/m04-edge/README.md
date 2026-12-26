@@ -51,9 +51,9 @@ vpc-0000000000000008f, subnets subnet-000000000000000a9 subnet-000000000000000ac
 == kl-catalogue-fn from base-cdk/lambda/catalogue.py
 arn:aws:lambda:ap-south-1:000000000000:function:kl-catalogue-fn
 == kl-alb: HTTP 80, 403 by default, /api/* to kl-catalogue-tg only with the X-KL-Origin-Verify value
-kl-alb	internet-facing	active	127.0.0.1:40005
+kl-alb	internet-facing	active	127.0.0.1:44321
 == Private storefront bucket with base-cdk/site/index.html
-kl-storefront-8eafccf9: Block Public Access on, no bucket policy yet
+kl-storefront-6a7e515a: Block Public Access on, no bucket policy yet
 ```
 
 **Expected:** Four sections: kl-vpc with two subnets and kl-alb-sg, the function, kl-alb as "internet-facing active" with its DNS name, and the bucket with Block Public Access on and no bucket policy yet.
@@ -71,20 +71,20 @@ Output (real, ran 2026-12-26 against AWS Emulator):
 ```text
 $ solution/build-edge.sh
 == 0. Check the JSON files and find what base-cdk deployed
-bucket kl-storefront-8eafccf9; load balancer 127.0.0.1:40005; the X-KL-Origin-Verify value comes from its listener rule
+bucket kl-storefront-6a7e515a; load balancer 127.0.0.1:44321; the X-KL-Origin-Verify value comes from its listener rule
 == 1. Origin access control kl-storefront-oac (origin access controls take no tags)
-created EAWM56CBDDXR63: CloudFront signs every request to the bucket with SigV4
+created E9TIWOGN93IM41: CloudFront signs every request to the bucket with SigV4
 == 2. Web ACL kl-edge-acl in the CLOUDFRONT scope (us-east-1)
-created arn:aws:wafv2:us-east-1:000000000000:global/webacl/kl-edge-acl/2475665b-844f-4818-addd-1c56f0da4411
+created arn:aws:wafv2:us-east-1:000000000000:global/webacl/kl-edge-acl/091edc05-edad-41be-9c22-2b1597521dae
 kl-rate-per-ip	IP	100	60	Block
 == 3. Distribution: the bucket by default, /api/* to kl-alb, the default certificate, kl-edge-acl
-created ECSPZKFG1X8J83
+created E4AQ7L4LHYV3O3
 s3-storefront, alb-api	/api/*	PriceClass_200
 == 4. Bucket policy: CloudFront may read objects only for this distribution, and never without TLS
 AllowCloudFrontServicePrincipalReadOnly: Allow s3:GetObject
 DenyInsecureTransport: Deny s3:*
 == 5. Wait until the distribution is deployed to the edge locations (usually a few minutes)
-Deployed. Storefront: https://127.0.0.1:44249/   API: https://127.0.0.1:44249/api/catalogue?city=pune
+Deployed. Storefront: https://127.0.0.1:46389/   API: https://127.0.0.1:46389/api/catalogue?city=pune
 ```
 
 **Expected:** The origin access control ID, the web ACL with the rule line "kl-rate-per-ip IP 100 60 Block", the distribution with two origins and one `/api/*` behaviour, the two bucket policy statements, and "Deployed" with the storefront and API addresses.
@@ -108,10 +108,10 @@ Output (real, ran 2026-12-26 against AWS Emulator):
 
 ```text
 $ source ./lab-env.sh
-distribution ECSPZKFG1X8J83  https://127.0.0.1:44249/
-bucket       kl-storefront-8eafccf9
-kl-alb       127.0.0.1:40005
-kl-edge-acl  2475665b-844f-4818-addd-1c56f0da4411
+distribution E4AQ7L4LHYV3O3  https://127.0.0.1:46389/
+bucket       kl-storefront-6a7e515a
+kl-alb       127.0.0.1:44321
+kl-edge-acl  091edc05-edad-41be-9c22-2b1597521dae
 $ curl -s -D - -o /dev/null "https://$DOMAIN/" | grep -i '^x-cache'
 X-Cache: Miss from cloudfront
 $ curl -s -D - -o /dev/null "https://$DOMAIN/" | grep -i '^x-cache'
@@ -125,7 +125,7 @@ X-Cache: Miss from cloudfront
 $ curl -s -w ' %{http_code}\n' "http://$ALB_DNS/api/catalogue?city=pune"
 {"error":"Use the CloudFront address."} 403
 $ curl -s -o /dev/null -w 'plain HTTP: %{http_code} -> %{redirect_url}\n' "http://$DOMAIN/"
-plain HTTP: 301 -> https://127.0.0.1:44249/
+plain HTTP: 301 -> https://127.0.0.1:46389/
 ```
 
 **Expected:** Miss, then Hit, for `/`; 403 for the bucket URL; the Pune catalogue through CloudFront with X-Cache Miss, because CachingDisabled sends every API request to the origin; the load balancer's own 403 message for the direct request; and a 301 to HTTPS for plain HTTP. The Hit and the bucket's 403 are the first two parts of Done.
@@ -148,13 +148,13 @@ Output (real, ran 2026-12-26 against AWS Emulator):
 
 ```text
 $ source ./lab-env.sh
-distribution ECSPZKFG1X8J83  https://127.0.0.1:44249/
-bucket       kl-storefront-8eafccf9
-kl-alb       127.0.0.1:40005
-kl-edge-acl  2475665b-844f-4818-addd-1c56f0da4411
+distribution E4AQ7L4LHYV3O3  https://127.0.0.1:46389/
+bucket       kl-storefront-6a7e515a
+kl-alb       127.0.0.1:44321
+kl-edge-acl  091edc05-edad-41be-9c22-2b1597521dae
 $ { for i in $(seq 1 300); do curl -4 -s -o /dev/null -w '%{http_code}\n' "https://$DOMAIN/" & sleep 0.2; done; wait; } | sort | uniq -c
-    138 200
-    162 429
+    137 200
+    163 429
 $ aws wafv2 get-sampled-requests --web-acl-arn "$ACL_ARN" --rule-metric-name kl-rate-per-ip --scope CLOUDFRONT --region us-east-1 \
   --time-window StartTime=$(date -u -d '-10 min' +%s),EndTime=$(date -u +%s) --max-items 100 --output json \
   --query '{sampled: length(SampledRequests), action: SampledRequests[0].Action, matchedInWindow: PopulationSize}'
@@ -222,10 +222,10 @@ Run the commands from steps 3 and 4 in this terminal. In AWS, responses also car
 Output (real, ran 2026-12-26 against AWS Emulator):
 
 ```text
-PASS  base: bucket kl-storefront-8eafccf9 and load balancer kl-alb
-PASS  distribution ECSPZKFG1X8J83 is enabled and deployed: https://127.0.0.1:44249/
+PASS  base: bucket kl-storefront-6a7e515a and load balancer kl-alb
+PASS  distribution E4AQ7L4LHYV3O3 is enabled and deployed: https://127.0.0.1:46389/
 PASS  viewers get HTTPS with the default *.cloudfront.net certificate
-PASS  default behaviour: requests to the bucket are signed by kl-storefront-oac (EAWM56CBDDXR63)
+PASS  default behaviour: requests to the bucket are signed by kl-storefront-oac (E9TIWOGN93IM41)
 PASS  default behaviour: HTTP is redirected to HTTPS
 PASS  /api/* behaviour: origin kl-alb
 PASS  /api/* behaviour: managed CachingDisabled policy, so no API answer is cached
@@ -233,14 +233,14 @@ PASS  /api/* origin: CloudFront adds the X-KL-Origin-Verify header
 PASS  kl-edge-acl is attached to the distribution
 PASS  kl-edge-acl: rule kl-rate-per-ip blocks an IP address that sends more than 100 requests in 60 s
 PASS  bucket: all four Block Public Access settings are on
-PASS  bucket policy: CloudFront may read objects only for distribution ECSPZKFG1X8J83
+PASS  bucket policy: CloudFront may read objects only for distribution E4AQ7L4LHYV3O3
 PASS  bucket policy: requests without TLS are denied
 INFO  kl-rate-per-ip is still blocking 1 address(es), probably yours after the burst; waiting until it lets them through
 PASS  / is served from the edge cache (request 1: Hit from cloudfront, request 2: Hit from cloudfront)
 PASS  direct request to the bucket is refused: 403
 PASS  /api/catalogue through CloudFront: 200 from kl-catalogue-fn (X-Cache: Miss from cloudfront)
 PASS  direct request to kl-alb (no origin header) is refused: 403
-PASS  CloudWatch AWS/WAFV2 BlockedRequests for kl-rate-per-ip in the last 3 hours: 162
+PASS  CloudWatch AWS/WAFV2 BlockedRequests for kl-rate-per-ip in the last 3 hours: 163
 All checks passed.
 ```
 
@@ -261,24 +261,24 @@ All checks passed.
 Output (real, ran 2026-12-26 against AWS Emulator):
 
 ```text
-disabled distribution ECSPZKFG1X8J83; waiting until that is deployed (usually a few minutes)
-deleted distribution ECSPZKFG1X8J83
-deleted origin access control EAWM56CBDDXR63
+disabled distribution E4AQ7L4LHYV3O3; waiting until that is deployed (usually a few minutes)
+deleted distribution E4AQ7L4LHYV3O3
+deleted origin access control E9TIWOGN93IM41
 deleted web ACL kl-edge-acl (us-east-1)
-emptied bucket kl-storefront-8eafccf9
+emptied bucket kl-storefront-6a7e515a
 stack KlEdgeBase: not found
 deleted load balancer kl-alb
 deleted target group kl-catalogue-tg
 deleted function kl-catalogue-fn
 deleted role kl-catalogue-fn-role
-deleted bucket kl-storefront-8eafccf9
+deleted bucket kl-storefront-6a7e515a
 deleted kl-vpc vpc-0000000000000008f with its subnets, route table and internet gateway
-KiranaLoop sweep: 2026-12-26 13:59 UTC, Regions: ap-south-1 ap-south-2 us-east-1
+KiranaLoop sweep: 2026-12-26 17:02 UTC, Regions: ap-south-1 ap-south-2 us-east-1
 STATE REGION      CHECK                          RESOURCE
 SKIP  ap-south-2  Region not enabled             -
 
 Skipped (not enabled): ap-south-2
-PASS: nothing billable found in 64 checks.
+PASS: nothing billable found in 66 checks.
 ```
 
 ## Reflection
