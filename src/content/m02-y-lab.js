@@ -20,7 +20,9 @@ COURSE.extendModule('m02', {
         ['KMS key alias/kl-app and secret kl/orders/db', 'Encrypts the orders database credentials', 'kl-app-role; a resource policy Deny stops everyone else, administrators included'],
         ['Buckets kl-dev-<account> and kl-invoices-<account>', 'Something to allow and deny', 'As the policies say']
       ] },
-      `On the Free plan, IAM Identity Center cannot give access to the account without AWS Organizations, and creating an organisation moves the account to the Paid plan. These roles therefore stand in for what a company would create as the permission sets KlDeveloper and KlReadOnlyAuditor: the policies are the same, only the way people reach them differs.`
+      `On the Free plan, IAM Identity Center cannot give access to the account without AWS Organizations, and creating an organisation moves the account to the Paid plan. These roles therefore stand in for what a company would create as the permission sets KlDeveloper and KlReadOnlyAuditor: the policies are the same, only the way people reach them differs.
+
+**The GitHub role's \`sub\` value.** \`trust-github.json\` pins the classic subject format, \`repo:purvammm/kiranaloop-platform:ref:refs/heads/main\`, which is what this lab's checks expect. A repository created after 15 July 2026 sends the immutable format with owner and repository IDs instead ({{lesson:m02-l4}}), so the role will not accept its tokens until you change the value. Nothing in this lab needs GitHub to call AWS; the Module 11 lab updates the trust policy for the real repository before its first pipeline run.`
     ],
     steps: [
       { title: 'Rehearse the setup against AWS Emulator', md: `In a terminal pointed at the emulator (\`source ../tools/emulator-env.sh\`), run the setup with the emulator's built-in user in place of purvam and without CLI profiles. Read the output: two buckets, the OIDC provider, four roles, the key, a sample ciphertext and the secret with its resource policy. Run it a second time: every resource reports "exists" or "updated".`,

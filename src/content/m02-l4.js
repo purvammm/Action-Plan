@@ -27,7 +27,9 @@ A pipeline that deploys KiranaLoop must not hold access keys in GitHub secrets: 
 2. Create the role \`kl-github-deploy\` whose **trust policy** trusts that provider and checks the token's claims: \`aud\` must be \`sts.amazonaws.com\` and \`sub\` must name the exact repository and branch.
 3. In the workflow, grant \`permissions: id-token: write\` and use \`aws-actions/configure-aws-credentials\` with \`role-to-assume\`. The action requests a token from GitHub, calls \`AssumeRoleWithWebIdentity\`, and exports short-lived credentials for the job.
 
-The **\`sub\` claim** is where security lives. For a push to main it is \`repo:purvammm/kiranaloop-platform:ref:refs/heads/main\`; for a job that uses a GitHub *environment* it is \`repo:purvammm/kiranaloop-platform:environment:production\`; for pull requests it is \`repo:purvammm/kiranaloop-platform:pull_request\`. Using \`StringLike\` with \`repo:purvammm/*\` would trust every repository of the owner, and a missing \`sub\` condition would trust **every GitHub repository in the world**.`,
+The **\`sub\` claim** is where security lives. For a push to main it is \`repo:purvammm/kiranaloop-platform:ref:refs/heads/main\`; for a job that uses a GitHub *environment* it is \`repo:purvammm/kiranaloop-platform:environment:production\`; for pull requests it is \`repo:purvammm/kiranaloop-platform:pull_request\`. Using \`StringLike\` with \`repo:purvammm/*\` would trust every repository of the owner, and a missing \`sub\` condition would trust **every GitHub repository in the world**. Because that mistake was common, IAM now refuses it: creating or updating a trust policy for GitHub's provider without a condition on \`token.actions.githubusercontent.com:sub\` (or \`:job_workflow_ref\`) fails with \`MalformedPolicyDocument\`. Only old, unchanged policies can still lack it.
+
+**Check the format your repository uses.** These examples use GitHub's classic format, \`repo:OWNER/REPO:…\`. Repositories created after 15 July 2026, and repositories renamed or transferred since then, get an immutable format that adds the owner and repository IDs: \`repo:purvammm@<owner ID>/kiranaloop-platform@<repository ID>:ref:refs/heads/main\`. The IDs stop a deleted and re-created repository with the same name from inheriting your role. If you create \`kiranaloop-platform\` now, it uses the immutable format: read the IDs from \`gh api repos/purvammm/kiranaloop-platform --jq '.owner.id, .id'\` and put them in the \`sub\` value. {{lesson:m11-l5}} builds the full pipeline on this.`,
     { type: 'diagram', kind: 'sequence', id: 'm02-l4-d1', title: 'GitHub Actions OIDC to AWS',
       desc: 'A GitHub Actions job requests an OIDC token from GitHub\'s token service; the token is a signed JWT whose sub claim names the repository and branch and whose aud claim is sts.amazonaws.com. The job calls AWS STS AssumeRoleWithWebIdentity with the role ARN kl-github-deploy and the token. STS validates the token signature against the registered OIDC provider and checks the trust policy conditions on aud and sub. If they match, STS returns temporary credentials for up to an hour, and the job deploys with them.',
       actors: ['GitHub Actions job', 'GitHub OIDC token service', 'AWS STS', 'Role kl-github-deploy', 'AWS APIs'],
@@ -140,8 +142,8 @@ jobs:
   deploy:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
-      - uses: aws-actions/configure-aws-credentials@v5
+      - uses: actions/checkout@v7
+      - uses: aws-actions/configure-aws-credentials@v6
         with:
           role-to-assume: arn:aws:iam::111122223333:role/kl-github-deploy
           aws-region: ap-south-1
@@ -151,10 +153,10 @@ jobs:
     }
   ],
   tryIt: [
-    { type: 'predict', prompt: `A trust policy for kl-github-deploy checks only \`aud = sts.amazonaws.com\`. Who can assume the role?`, options: [
+    { type: 'predict', prompt: `An old trust policy for a GitHub deploy role, created before IAM began checking these policies and never changed since, checks only \`aud = sts.amazonaws.com\`. Who can assume the role?`, options: [
       { text: 'Any GitHub Actions workflow in any repository, because every GitHub token has that audience', correct: true, why: 'The audience proves the token was minted for AWS STS, not which repository asked. The sub condition is what limits the repository and branch.' },
       { text: 'Only workflows in Purvam\'s repositories', correct: false, why: 'Nothing in the policy mentions the owner or repository.' },
-      { text: 'Nobody, because the policy is incomplete', correct: false, why: 'The policy is valid; it is dangerously broad.' }
+      { text: 'Nobody, because the policy is incomplete', correct: false, why: 'The old policy still works, and it is dangerously broad. IAM would reject it today if you created or changed it (MalformedPolicyDocument), but it does not fix policies that already exist: find and fix them yourself.' }
     ] },
     { type: 'fill', prompt: `Write the sub claim value that allows only pushes to the main branch of purvammm/kiranaloop-platform: repo:___:ref:refs/heads/___`, answers: [['purvammm/kiranaloop-platform'], ['main']], explain: 'The full value is repo:purvammm/kiranaloop-platform:ref:refs/heads/main; use StringEquals, not StringLike.' },
     { type: 'widget', widget: 'iam-eval', preset: 'oidc-trust', prompt: `Run the preset for a token from the main branch and then for a token from a feature branch. Which condition decides?`, model: 'The StringEquals condition on token.actions.githubusercontent.com:sub matches only refs/heads/main; the feature-branch token does not match, so AssumeRoleWithWebIdentity is denied.' },
