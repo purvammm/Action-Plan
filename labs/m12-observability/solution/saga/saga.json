@@ -1,0 +1,128 @@
+{
+  "Comment": "kl-order-saga (Module 8 lab, unchanged in Module 12: tracing is a setting of the state machine, not of its definition): reserve the stock of every line, take a mock UPI payment, confirm the order; if the payment fails, release the stock (the compensation) and mark the order FAILED.",
+  "QueryLanguage": "JSONata",
+  "TimeoutSeconds": 900,
+  "StartAt": "ReserveStock",
+  "States": {
+    "ReserveStock": {
+      "Type": "Task",
+      "Comment": "One transaction: each stock line only if enough is left, plus the reservation marker that makes ReleaseStock safe to repeat.",
+      "Resource": "arn:aws:states:::aws-sdk:dynamodb:transactWriteItems",
+      "Arguments": {
+        "TransactItems": "{% $append($map($states.input.items, function($l) { { 'Update': { 'TableName': 'kl-orders', 'Key': { 'PK': { 'S': 'STORE#' & $states.input.storeId }, 'SK': { 'S': 'STOCK#' & $l.productId } }, 'UpdateExpression': 'SET qty = qty - :n', 'ConditionExpression': 'qty >= :n', 'ExpressionAttributeValues': { ':n': { 'N': $string($l.qty) } } } } }), [ { 'Put': { 'TableName': 'kl-orders', 'Item': { 'PK': { 'S': 'STORE#' & $states.input.storeId }, 'SK': { 'S': 'RESERVATION#' & $states.input.orderId }, 'orderId': { 'S': $states.input.orderId }, 'expiresAt': { 'N': $string($floor($toMillis($now()) / 1000) + 604800) } }, 'ConditionExpression': 'attribute_not_exists(PK)' } } ]) %}"
+      },
+      "Output": "{% $states.input %}",
+      "Retry": [
+        { "ErrorEquals": ["DynamoDb.InternalServerErrorException", "DynamoDb.ThrottlingException", "DynamoDb.ProvisionedThroughputExceededException", "DynamoDb.RequestLimitExceededException"],
+          "IntervalSeconds": 1, "BackoffRate": 2, "MaxAttempts": 3, "JitterStrategy": "FULL" }
+      ],
+      "Catch": [
+        { "ErrorEquals": ["DynamoDb.TransactionCanceledException"],
+          "Output": "{% $merge([$states.input, { 'failureReason': $contains($states.errorOutput.Cause, 'TransactionConflict') ? 'STOCK_BUSY' : 'OUT_OF_STOCK', 'conflicts': ($exists($states.input.conflicts) ? $states.input.conflicts : 0) + 1 }]) %}",
+          "Next": "WhyNotReserved" }
+      ],
+      "Next": "MockUpiPayment"
+    },
+    "WhyNotReserved": {
+      "Type": "Choice",
+      "Comment": "The cancellation reasons tell a conflict (another order held the same stock item: try again) from a failed condition (not enough stock: an answer, never retried).",
+      "Choices": [
+        { "Condition": "{% $states.input.failureReason = 'STOCK_BUSY' and $states.input.conflicts < 5 %}", "Next": "ReserveBackOff" }
+      ],
+      "Default": "MarkOrderFailed"
+    },
+    "ReserveBackOff": { "Type": "Wait", "Seconds": 1, "Next": "ReserveStock" },
+    "MockUpiPayment": {
+      "Type": "Task",
+      "Comment": "The pivot: once the money is taken, the saga moves forward. A decline is an answer (no retry); a gateway timeout is retried.",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "TimeoutSeconds": 10,
+      "Arguments": {
+        "FunctionName": "kl-mock-upi-payment",
+        "Payload": { "orderId": "{% $states.input.orderId %}", "amountInr": "{% $states.input.totalInr %}", "upiVpa": "{% $states.input.upiVpa %}", "attempt": "{% $states.context.State.RetryCount %}" }
+      },
+      "Output": "{% $merge([$states.input, { 'payment': $states.result.Payload }]) %}",
+      "Retry": [
+        { "ErrorEquals": ["UpiGatewayTimeout"], "IntervalSeconds": 1, "BackoffRate": 2, "MaxAttempts": 2, "JitterStrategy": "FULL" },
+        { "ErrorEquals": ["Lambda.ServiceException", "Lambda.AWSLambdaException", "Lambda.SdkClientException", "Lambda.TooManyRequestsException"],
+          "IntervalSeconds": 1, "BackoffRate": 2, "MaxAttempts": 3, "JitterStrategy": "FULL" }
+      ],
+      "Catch": [
+        { "ErrorEquals": ["States.ALL"],
+          "Output": "{% $merge([$states.input, { 'failureReason': 'PAYMENT_FAILED', 'paymentError': $states.errorOutput.Error }]) %}",
+          "Next": "ReleaseStock" }
+      ],
+      "Next": "ConfirmOrder"
+    },
+    "ConfirmOrder": {
+      "Type": "Task",
+      "Comment": "After the pivot: retried forward, never compensated. Setting the same status twice changes nothing, so a retry is safe.",
+      "Resource": "arn:aws:states:::dynamodb:updateItem",
+      "Arguments": {
+        "TableName": "kl-orders",
+        "Key": { "PK": { "S": "{% 'STORE#' & $states.input.storeId %}" }, "SK": { "S": "{% $states.input.orderSk %}" } },
+        "UpdateExpression": "SET #s = :confirmed, utr = :utr, confirmedAt = :at",
+        "ConditionExpression": "attribute_exists(PK)",
+        "ExpressionAttributeNames": { "#s": "status" },
+        "ExpressionAttributeValues": { ":confirmed": { "S": "CONFIRMED" }, ":utr": { "S": "{% $states.input.payment.utr %}" }, ":at": { "S": "{% $now() %}" } }
+      },
+      "Output": { "orderId": "{% $states.input.orderId %}", "status": "CONFIRMED", "utr": "{% $states.input.payment.utr %}" },
+      "Retry": [
+        { "ErrorEquals": ["DynamoDB.InternalServerErrorException", "DynamoDB.ThrottlingException", "DynamoDB.ProvisionedThroughputExceededException", "DynamoDB.RequestLimitExceededException"],
+          "IntervalSeconds": 2, "BackoffRate": 2, "MaxAttempts": 6, "MaxDelaySeconds": 30, "JitterStrategy": "FULL" }
+      ],
+      "End": true
+    },
+    "ReleaseStock": {
+      "Type": "Task",
+      "Comment": "The compensation of ReserveStock: add every line back and delete the reservation marker, in one transaction. The marker must exist, so a second run changes nothing.",
+      "Resource": "arn:aws:states:::aws-sdk:dynamodb:transactWriteItems",
+      "Arguments": {
+        "TransactItems": "{% $append($map($states.input.items, function($l) { { 'Update': { 'TableName': 'kl-orders', 'Key': { 'PK': { 'S': 'STORE#' & $states.input.storeId }, 'SK': { 'S': 'STOCK#' & $l.productId } }, 'UpdateExpression': 'SET qty = qty + :n', 'ExpressionAttributeValues': { ':n': { 'N': $string($l.qty) } } } } }), [ { 'Delete': { 'TableName': 'kl-orders', 'Key': { 'PK': { 'S': 'STORE#' & $states.input.storeId }, 'SK': { 'S': 'RESERVATION#' & $states.input.orderId } }, 'ConditionExpression': 'attribute_exists(PK)' } } ]) %}"
+      },
+      "Output": "{% $states.input %}",
+      "Retry": [
+        { "ErrorEquals": ["DynamoDb.InternalServerErrorException", "DynamoDb.ThrottlingException", "DynamoDb.ProvisionedThroughputExceededException", "DynamoDb.RequestLimitExceededException"],
+          "IntervalSeconds": 1, "BackoffRate": 2, "MaxAttempts": 6, "MaxDelaySeconds": 30, "JitterStrategy": "FULL" }
+      ],
+      "Catch": [
+        { "ErrorEquals": ["DynamoDb.TransactionCanceledException"],
+          "Output": "{% $merge([$states.input, { 'releaseConflict': $contains($states.errorOutput.Cause, 'TransactionConflict') }]) %}",
+          "Next": "WhyNotReleased" }
+      ],
+      "Next": "MarkOrderFailed"
+    },
+    "WhyNotReleased": {
+      "Type": "Choice",
+      "Comment": "A conflict: try again, a compensation must not give up. A failed condition: the marker is gone, so this stock was released before.",
+      "Choices": [
+        { "Condition": "{% $states.input.releaseConflict %}", "Next": "ReleaseBackOff" }
+      ],
+      "Default": "MarkOrderFailed"
+    },
+    "ReleaseBackOff": { "Type": "Wait", "Seconds": 1, "Next": "ReleaseStock" },
+    "MarkOrderFailed": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::dynamodb:updateItem",
+      "Arguments": {
+        "TableName": "kl-orders",
+        "Key": { "PK": { "S": "{% 'STORE#' & $states.input.storeId %}" }, "SK": { "S": "{% $states.input.orderSk %}" } },
+        "UpdateExpression": "SET #s = :failed, failureReason = :why, failedAt = :at",
+        "ConditionExpression": "attribute_exists(PK)",
+        "ExpressionAttributeNames": { "#s": "status" },
+        "ExpressionAttributeValues": { ":failed": { "S": "FAILED" }, ":why": { "S": "{% $states.input.failureReason %}" }, ":at": { "S": "{% $now() %}" } }
+      },
+      "Output": "{% $states.input %}",
+      "Retry": [
+        { "ErrorEquals": ["DynamoDB.InternalServerErrorException", "DynamoDB.ThrottlingException", "DynamoDB.ProvisionedThroughputExceededException", "DynamoDB.RequestLimitExceededException"],
+          "IntervalSeconds": 2, "BackoffRate": 2, "MaxAttempts": 6, "MaxDelaySeconds": 30, "JitterStrategy": "FULL" }
+      ],
+      "Next": "OrderFailed"
+    },
+    "OrderFailed": {
+      "Type": "Fail",
+      "Error": "{% $states.input.failureReason %}",
+      "Cause": "{% 'order ' & $states.input.orderId & ' failed (' & $states.input.failureReason & ($exists($states.input.paymentError) ? ': ' & $states.input.paymentError : '') & ')' & ($states.input.failureReason = 'PAYMENT_FAILED' ? '; stock released' : '') %}"
+    }
+  }
+}
