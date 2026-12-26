@@ -54,7 +54,7 @@ echo "CPU seconds used by the service in those 20 seconds: $(( $(ps -o times= -p
 kill "$APP"; wait "$APP" 2>/dev/null || echo "service stopped"
 ```
 
-Output (real, ran 2026-12-25 locally):
+Output (real, ran 2026-12-26 locally):
 
 ```text
 $ (cd ../shared/catalogue-service && mvn -q package)
@@ -66,7 +66,7 @@ kl-catalogue 1.0.0 listening on port 18080
 $ curl -s localhost:18080/health; echo
 ok
 $ curl -s localhost:18080/api/info; echo
-{"service":"kl-catalogue","version":"1.0.0","host":"ip-10-141-125-99.us-east-1.compute.internal","az":"local","uptimeSeconds":2,"requestsServed":1}
+{"service":"kl-catalogue","version":"1.0.0","host":"ip-10-133-56-245.us-east-1.compute.internal","az":"local","uptimeSeconds":2,"requestsServed":1}
 $ curl -s -i localhost:18080/api/products/PR-ATTA-5KG | tr -d '\r' | grep -iE '^(HTTP|x-kl-version)|^\{'
 HTTP/1.1 200 OK
 X-kl-version: 1.0.0
@@ -74,10 +74,10 @@ X-kl-version: 1.0.0
 $ BEFORE=$(ps -o times= -p "$APP")
 $ java load/KlLoad.java --url "http://localhost:18080/api/work?ms=100" --rate 10 --seconds 20 --every 5
 KlLoad: GET http://localhost:18080/api/work?ms=100 at 10.0 requests per second for 20 s
-07:36:48  sent 50  2xx 49  4xx 0  5xx 0  no answer 0  p50 103 ms  p95 103 ms  versions 1.0.0=49
-07:36:53  sent 50  2xx 50  4xx 0  5xx 0  no answer 0  p50 103 ms  p95 103 ms  versions 1.0.0=50
-07:36:58  sent 50  2xx 50  4xx 0  5xx 0  no answer 0  p50 102 ms  p95 103 ms  versions 1.0.0=50
-07:37:03  sent 50  2xx 50  4xx 0  5xx 0  no answer 0  p50 102 ms  p95 103 ms  versions 1.0.0=50
+14:00:11  sent 50  2xx 49  4xx 0  5xx 0  no answer 0  p50 103 ms  p95 104 ms  versions 1.0.0=49
+14:00:16  sent 50  2xx 50  4xx 0  5xx 0  no answer 0  p50 103 ms  p95 103 ms  versions 1.0.0=50
+14:00:21  sent 50  2xx 50  4xx 0  5xx 0  no answer 0  p50 102 ms  p95 103 ms  versions 1.0.0=50
+14:00:26  sent 50  2xx 50  4xx 0  5xx 0  no answer 0  p50 102 ms  p95 103 ms  versions 1.0.0=50
 Total: sent 201  2xx 201  4xx 0  5xx 0  no answer 0  p50 102 ms  p95 103 ms  versions 1.0.0=201
 5xx or no answer: 0
 $ echo "CPU seconds used by the service in those 20 seconds: $(( $(ps -o times= -p "$APP") - BEFORE ))"
@@ -166,7 +166,7 @@ Rehearse first, before anything is billed. Start AWS Emulator in a second termin
 ./base-emulator.sh
 ```
 
-Output (real, ran 2026-12-25 against AWS Emulator):
+Output (real, ran 2026-12-26 against AWS Emulator):
 
 ```text
 $ ./base-emulator.sh
@@ -175,14 +175,14 @@ vpc-0000000000000008f: public subnets subnet-000000000000000a8 subnet-0000000000
 == Security groups kl-alb-sg, kl-app-sg and kl-vpce-sg
 kl-alb-sg sg-000000000000000b8, kl-app-sg sg-000000000000000ba, kl-vpce-sg sg-000000000000000bc
 == JAR bucket and the parameter /kl/catalogue/artifact-bucket
-kl-artifacts-484e000a (Block Public Access on, TLS only), named in /kl/catalogue/artifact-bucket
+kl-artifacts-9fad3e82 (Block Public Access on, TLS only), named in /kl/catalogue/artifact-bucket
 == VPC endpoints: S3 gateway on the app route tables; ssm, ssmmessages and autoscaling in kl-app-1a
 Gateway	com.amazonaws.ap-south-1.s3
 Interface	com.amazonaws.ap-south-1.autoscaling
 Interface	com.amazonaws.ap-south-1.ssm
 Interface	com.amazonaws.ap-south-1.ssmmessages
 == kl-alb (HTTP 80) forwarding to kl-catalogue-tg (instances, HTTP 8080, /health)
-kl-alb	internet-facing	active	127.0.0.1:36703
+kl-alb	internet-facing	active	127.0.0.1:38431
 kl-catalogue-tg	instance	HTTP	8080	/health	10	2	2
 == Instance role and instance profile kl-app-role
 kl-app-role: AmazonSSMManagedInstanceCore plus kl-catalogue-boot (read kl-catalogue-*.jar, complete the launch hook)
@@ -198,14 +198,14 @@ Read `solution/build-asg.sh` and the files next to it, then run it. Section 2 re
 solution/build-asg.sh
 ```
 
-Output (real, ran 2026-12-25 against AWS Emulator):
+Output (real, ran 2026-12-26 against AWS Emulator):
 
 ```text
 $ solution/build-asg.sh
 == 0. Check the files and find what base-cdk deployed
-app subnets subnet-000000000000000b0,subnet-000000000000000b4; kl-app-sg sg-000000000000000ba; kl-catalogue-tg; JAR bucket kl-artifacts-484e000a
+app subnets subnet-000000000000000b0,subnet-000000000000000b4; kl-app-sg sg-000000000000000ba; kl-catalogue-tg; JAR bucket kl-artifacts-9fad3e82
 == 1. Upload the JAR as kl-catalogue-1.4.0.jar
-s3://kl-artifacts-484e000a/kl-catalogue-1.4.0.jar: 8546 bytes
+s3://kl-artifacts-9fad3e82/kl-catalogue-1.4.0.jar: 8546 bytes
 == 2. Launch template kl-catalogue-lt, version 1
 created lt-000000000000000d4 with version 1
 kl-catalogue 1.4.0	ami-0000001000c7b9790	t4g.small	required	kl-app-role	no key pair
@@ -232,22 +232,22 @@ sleep 25   # two health checks, 10 seconds apart, before a target counts as heal
 ./lab-status.sh
 ```
 
-Output (real, ran 2026-12-25 against AWS Emulator):
+Output (real, ran 2026-12-26 against AWS Emulator):
 
 ```text
 $ ./emulator-hooks.sh
-i-01dc514b38588dbb3: kl-launch-ready completed with CONTINUE (in AWS its user data does this once /health answers)
-i-01dc514e6c43fdf69: kl-launch-ready completed with CONTINUE (in AWS its user data does this once /health answers)
+i-01a0966656d91dd7f: kl-launch-ready completed with CONTINUE (in AWS its user data does this once /health answers)
+i-01a09674701627935: kl-launch-ready completed with CONTINUE (in AWS its user data does this once /health answers)
 $ sleep 25   # two health checks, 10 seconds apart, before a target counts as healthy
 $ ./lab-status.sh
 kl-catalogue-asg  desired 2  min 2  max 4  launch template kl-catalogue-lt version 1
-  i-01dc514b38588dbb3  ap-south-1a  InService  Healthy  v1  target healthy
-  i-01dc514e6c43fdf69  ap-south-1b  InService  Healthy  v1  target healthy
+  i-01a0966656d91dd7f  ap-south-1a  InService  Healthy  v1  target healthy
+  i-01a09674701627935  ap-south-1b  InService  Healthy  v1  target healthy
 average CPU %, one value per minute, oldest first: none (AWS Emulator publishes no EC2 metrics)
 target tracking alarms: AlarmHigh INSUFFICIENT_DATA, AlarmLow INSUFFICIENT_DATA
 latest activities, newest first:
-  07:37:55  Successful  Launching a new EC2 instance: i-01dc514e6c43fdf69
-  07:37:55  Successful  Launching a new EC2 instance: i-01dc514b38588dbb3
+  14:01:14  Successful  Launching a new EC2 instance: i-01a09674701627935
+  14:01:14  Successful  Launching a new EC2 instance: i-01a0966656d91dd7f
 ```
 
 **Expected:** Two instances, one in each AZ, `InService` on version 1, each with a healthy target; no CPU data; both alarms at `INSUFFICIENT_DATA`; two launch activities.
@@ -260,14 +260,14 @@ latest activities, newest first:
 solution/roll-out.sh
 ```
 
-Output (real, ran 2026-12-25 against AWS Emulator):
+Output (real, ran 2026-12-26 against AWS Emulator):
 
 ```text
 $ solution/roll-out.sh
 == 0. Check the files and find the group
 kl-catalogue-asg runs kl-catalogue-lt version 1
 == 1. Upload the JAR as kl-catalogue-1.5.0.jar
-s3://kl-artifacts-484e000a/kl-catalogue-1.5.0.jar
+s3://kl-artifacts-9fad3e82/kl-catalogue-1.5.0.jar
 == 2. Launch template kl-catalogue-lt: a new version for kl-catalogue 1.5.0
 created version 2 from version 1: new user data; the AMI stays ami-0000001000c7b9790, still the newest AL2023 image
 1	kl-catalogue 1.4.0	ami-0000001000c7b9790
@@ -277,17 +277,17 @@ kl-catalogue-5xx	HTTPCode_Target_5XX_Count	0.0	INSUFFICIENT_DATA
 == 4. Instance refresh to version 2: launch before terminating, roll back if kl-catalogue-5xx fires
 started instance refresh 00000008-0000-4000-8000-000000000008
 == 5. Follow the refresh: each line is a change (in AWS about ten minutes for two instances)
-07:39:02  Pending 0% | InService v1 x2
-07:39:10  InProgress 0% | InService v1 x2, InService v2 x1
-07:39:15  InProgress 50% | InService v1 x1, InService v2 x1, Terminating v1 x1
-07:39:21  InProgress 50% | InService v1 x1, InService v2 x1
-07:40:24  InProgress 50% | InService v1 x1, InService v2 x2
-07:40:29  InProgress 100% | InService v2 x2, Terminating v1 x1
-07:40:34  InProgress 100% | InService v2 x2
-07:41:34  Successful 100% | InService v2 x2
-refresh Successful: 07:38:59 to 07:41:29 UTC
-i-01dc5159612801374	ap-south-1a	InService	2
-i-01dc5166fec0c92ba	ap-south-1a	InService	2
+14:02:14  Pending 0% | InService v1 x2
+14:02:22  InProgress 0% | InService v1 x2, InService v2 x1
+14:02:27  InProgress 50% | InService v1 x1, InService v2 x1, Terminating v1 x1
+14:02:32  InProgress 50% | InService v1 x1, InService v2 x1
+14:03:32  InProgress 50% | InService v1 x1, InService v2 x2
+14:03:37  InProgress 50% | InService v2 x2, Terminating v1 x1
+14:03:42  InProgress 100% | InService v2 x2
+14:04:45  Successful 100% | InService v2 x2
+refresh Successful: 14:02:12 to 14:04:39 UTC
+i-01a0967660252a23f	ap-south-1a	InService	2
+i-01a0967b2a5b046cd	ap-south-1a	InService	2
 ```
 
 **Expected:** `Pending`, then `InProgress` with three instances for a while (two on v1, one on v2), 50% once the first v1 instance is terminated, the same again for the second one, then `Successful` after two to three minutes here, with both instances on version 2. The emulator places both new instances in ap-south-1a; AWS keeps the AZs balanced, so check the AZ column after every real refresh.
@@ -386,7 +386,7 @@ starter/roll-out.sh
 ./verify.sh
 ```
 
-Output (real, ran 2026-12-25 against AWS Emulator):
+Output (real, ran 2026-12-26 against AWS Emulator):
 
 ```text
 PASS  base: kl-alb, kl-catalogue-tg and the app subnets subnet-000000000000000b0,subnet-000000000000000b4
@@ -408,7 +408,7 @@ PASS  every instance in service runs version 2
 SKIP  AZ spread: all instances in one AZ (AWS Emulator: it places replacement instances in one AZ; AWS balances them)
 PASS  kl-catalogue-tg: 2 targets, all healthy
 SKIP  scale-out and scale-in by kl-cpu-50 (AWS Emulator: it does not evaluate CloudWatch alarms, so target tracking never acts there)
-PASS  instance refresh 00000008 to version 2: Successful (07:38:59 to 07:41:29 UTC)
+PASS  instance refresh 00000008 to version 2: Successful (14:02:12 to 14:04:39 UTC)
 SKIP  5xx responses from kl-alb during the refresh (AWS Emulator: no instance runs there to answer, so every request through kl-alb gets 502)
 SKIP  kl-catalogue 1.5.0 answering through kl-alb (AWS Emulator: the same reason)
 All checks passed.
@@ -428,29 +428,29 @@ All checks passed.
 ./cleanup.sh
 ```
 
-Output (real, ran 2026-12-25 against AWS Emulator):
+Output (real, ran 2026-12-26 against AWS Emulator):
 
 ```text
-deleting kl-catalogue-asg with its instances (i-01dc5159612801374	i-01dc5166fec0c92ba); this takes a minute or two
+deleting kl-catalogue-asg with its instances (i-01a0967660252a23f	i-01a0967b2a5b046cd); this takes a minute or two
 deleted kl-catalogue-asg with its lifecycle hook, the policy kl-cpu-50 and its two alarms
 deleted alarm kl-catalogue-5xx
 deleted launch template kl-catalogue-lt (lt-000000000000000d4) with all its versions
-emptied bucket kl-artifacts-484e000a
+emptied bucket kl-artifacts-9fad3e82
 stack KlAsgBase: not found
 deleted load balancer kl-alb
 deleted target group kl-catalogue-tg
 deleted the VPC endpoints
 deleted kl-vpc vpc-0000000000000008f with its security groups, subnets, route tables and internet gateway
-deleted bucket kl-artifacts-484e000a
+deleted bucket kl-artifacts-9fad3e82
 deleted parameter /kl/catalogue/artifact-bucket
 deleted instance profile kl-app-role
 deleted role kl-app-role
-KiranaLoop sweep: 2026-12-25 07:42 UTC, Regions: ap-south-1 ap-south-2 us-east-1
+KiranaLoop sweep: 2026-12-26 14:05 UTC, Regions: ap-south-1 ap-south-2 us-east-1
 STATE REGION      CHECK                          RESOURCE
 SKIP  ap-south-2  Region not enabled             -
 
 Skipped (not enabled): ap-south-2
-PASS: nothing billable found in 60 checks.
+PASS: nothing billable found in 64 checks.
 ```
 
 ## Reflection

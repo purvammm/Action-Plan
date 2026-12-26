@@ -67,9 +67,9 @@ Output (real, ran 2026-12-26 locally):
 ```text
 $ (cd solution && mvn -q -B package)
 $ grep -h 'Tests run' solution/target/surefire-reports/*.txt
-Tests run: 4, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.112 s -- in com.kiranaloop.images.ImageEventsTest
-Tests run: 12, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.090 s -- in com.kiranaloop.images.ImageKeysTest
-Tests run: 4, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.175 s -- in com.kiranaloop.images.UploadLinksTest
+Tests run: 4, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.108 s -- in com.kiranaloop.images.ImageEventsTest
+Tests run: 12, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.072 s -- in com.kiranaloop.images.ImageKeysTest
+Tests run: 4, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.186 s -- in com.kiranaloop.images.UploadLinksTest
 $ ls -l solution/target/kl-images.jar | awk '{ print $5 " bytes", $NF }'
 18407 bytes solution/target/kl-images.jar
 $ ls solution/target/lib | wc -l
@@ -191,7 +191,7 @@ $ source ./lab-env.sh
 account 000000000000 (AWS Emulator), bucket kl-product-images-7f3a, queues kl-image-events-q and kl-image-events-dlq
 $ head -c 180000 /dev/urandom > "$WORK/atta-5kg.jpg"
 $ URL=$(./kl-images.sh presign-put --store ST-PUN-0042 --product PR-ATTA-5KG)
-signed PUT s3://kl-product-images-7f3a/stores/ST-PUN-0042/products/PR-ATTA-5KG/original.jpg as image/jpeg, valid 10 min until 2026-12-26T11:52:16Z (signed headers: host, content-type)
+signed PUT s3://kl-product-images-7f3a/stores/ST-PUN-0042/products/PR-ATTA-5KG/original.jpg as image/jpeg, valid 10 min until 2026-12-26T14:16:49Z (signed headers: host, content-type)
 $ curl -s -o /dev/null -w 'PUT as image/jpeg: %{http_code}\n' \
   -H 'Content-Type: image/jpeg' --upload-file "$WORK/atta-5kg.jpg" "$URL"
 PUT as image/jpeg: 200
@@ -233,7 +233,7 @@ $ source ./lab-env.sh
 account 000000000000 (AWS Emulator), bucket kl-product-images-7f3a, queues kl-image-events-q and kl-image-events-dlq
 $ head -c 190000 /dev/urandom > "$WORK/atta-5kg-new-pack.jpg"
 $ URL=$(./kl-images.sh presign-put --store ST-PUN-0042 --product PR-ATTA-5KG --expires 15s)
-signed PUT s3://kl-product-images-7f3a/stores/ST-PUN-0042/products/PR-ATTA-5KG/original.jpg as image/jpeg, valid 15 s until 2026-12-26T11:42:35Z (signed headers: host, content-type)
+signed PUT s3://kl-product-images-7f3a/stores/ST-PUN-0042/products/PR-ATTA-5KG/original.jpg as image/jpeg, valid 15 s until 2026-12-26T14:07:08Z (signed headers: host, content-type)
 $ curl -s -o /dev/null -w 'within 15 s: %{http_code}\n' \
   -H 'Content-Type: image/jpeg' --upload-file "$WORK/atta-5kg-new-pack.jpg" "$URL"
 within 15 s: 200
@@ -244,7 +244,7 @@ after 17 s: 403
 $ grep -o '<Message>[^<]*' "$WORK/late.xml"
 <Message>Request has expired
 $ PREVIEW=$(./kl-images.sh presign-get --store ST-PUN-0042 --product PR-ATTA-5KG --expires 2m)
-signed GET s3://kl-product-images-7f3a/stores/ST-PUN-0042/products/PR-ATTA-5KG/original.jpg, valid 2 min until 2026-12-26T11:44:38Z (signed headers: host)
+signed GET s3://kl-product-images-7f3a/stores/ST-PUN-0042/products/PR-ATTA-5KG/original.jpg, valid 2 min until 2026-12-26T14:09:10Z (signed headers: host)
 $ curl -s -o "$WORK/preview.jpg" -w 'preview GET: %{http_code}, %{size_download} bytes\n' "$PREVIEW"
 preview GET: 200, 190000 bytes
 $ ./kl-images.sh events --wait 5
@@ -343,7 +343,7 @@ False	180000
 $ DAL=stores/ST-PUN-0042/products/PR-DAL-1KG/original.jpg
 $ head -c 150000 /dev/urandom > "$WORK/dal-1kg.jpg"
 $ URL=$(./kl-images.sh presign-put --store ST-PUN-0042 --product PR-DAL-1KG)
-signed PUT s3://kl-product-images-7f3a/stores/ST-PUN-0042/products/PR-DAL-1KG/original.jpg as image/jpeg, valid 10 min until 2026-12-26T11:52:47Z (signed headers: host, content-type)
+signed PUT s3://kl-product-images-7f3a/stores/ST-PUN-0042/products/PR-DAL-1KG/original.jpg as image/jpeg, valid 10 min until 2026-12-26T14:17:20Z (signed headers: host, content-type)
 $ curl -s -o /dev/null -w 'PUT PR-DAL-1KG: %{http_code}\n' \
   -H 'Content-Type: image/jpeg' --upload-file "$WORK/dal-1kg.jpg" "$URL"
 PUT PR-DAL-1KG: 200
@@ -479,12 +479,12 @@ deleted queue kl-image-events-q (it held about 0 message(s))
 deleted queue kl-image-events-dlq (it held about 0 message(s))
 deleted 4 object version(s) and delete marker(s) from kl-product-images-7f3a
 deleted bucket kl-product-images-7f3a
-KiranaLoop sweep: 2026-12-26 11:43 UTC, Regions: ap-south-1 ap-south-2 us-east-1
+KiranaLoop sweep: 2026-12-26 14:08 UTC, Regions: ap-south-1 ap-south-2 us-east-1
 STATE REGION      CHECK                          RESOURCE
 SKIP  ap-south-2  Region not enabled             -
 
 Skipped (not enabled): ap-south-2
-PASS: nothing billable found in 60 checks.
+PASS: nothing billable found in 64 checks.
 ```
 
 ## Reflection

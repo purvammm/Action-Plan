@@ -36,7 +36,7 @@ Point a terminal at the emulator (`source ../tools/emulator-env.sh`) and run the
 IAM_WAIT=1 solution/build-vpc.sh
 ```
 
-Output (real, ran 2026-12-25 against AWS Emulator):
+Output (real, ran 2026-12-26 against AWS Emulator):
 
 ```text
 $ IAM_WAIT=1 solution/build-vpc.sh
@@ -66,9 +66,9 @@ s3://kl-m03-000000000000/hello.txt
 arn:aws:iam::000000000000:role/kl-m03-instance-role
 arn:aws:iam::000000000000:instance-profile/kl-m03-instance-profile
 == Instance kl-m03-app
-i-0190763bd95b91f03	t4g.micro	ap-south-1a	10.20.10.6	none
+i-02d9f3a114f1bcdb0	t4g.micro	ap-south-1a	10.20.10.6	none
 == Done. Session Manager needs a few minutes after first boot: run ./verify.sh, then connect with
-aws ssm start-session --target i-0190763bd95b91f03
+aws ssm start-session --target i-02d9f3a114f1bcdb0
 ```
 
 **Expected:** Sections for the VPC, six subnets, the internet gateway and three route tables, four security groups, three endpoints, the bucket, the instance role and finally the instance with "none" as its public IP.
@@ -81,7 +81,7 @@ Run `verify.sh` with the instance checks skipped (the emulator has no real opera
 SKIP_INSTANCE_CHECKS=1 ./verify.sh
 ```
 
-Output (real, ran 2026-12-25 against AWS Emulator):
+Output (real, ran 2026-12-26 against AWS Emulator):
 
 ```text
 PASS  kl-vpc is 10.20.0.0/16
@@ -95,7 +95,7 @@ PASS  no NAT gateway in kl-vpc
 PASS  kl-app-sg accepts only 8080 from kl-alb-sg
 PASS  interface endpoint ssm is available with private DNS
 PASS  interface endpoint ssmmessages is available with private DNS
-PASS  instance i-0190763bd95b91f03 has no public IP
+PASS  instance i-02d9f3a114f1bcdb0 has no public IP
 PASS  instance is in the private subnet kl-private-1a
 SKIP  Session Manager registration and the S3 listing from the instance
 PASS  Reachability Analyzer: no path from the internet to port 8080 (NO_ROUTE_TO_DESTINATION)
@@ -177,11 +177,11 @@ Run the full check. It also asks Session Manager to run `aws s3 ls` on the insta
 ./cleanup.sh
 ```
 
-Output (real, ran 2026-12-25 against AWS Emulator):
+Output (real, ran 2026-12-26 against AWS Emulator):
 
 ```text
-i-0190763bd95b91f03
-terminated i-0190763bd95b91f03
+i-02d9f3a114f1bcdb0
+terminated i-02d9f3a114f1bcdb0
 deleted Reachability Analyzer path nip-000000000000000d9
 deleted role and instance profile kl-m03-instance-*
 deleted VPC endpoints vpce-000000000000000c9	vpce-000000000000000cb	vpce-000000000000000d0
@@ -194,12 +194,12 @@ deleted route tables
 deleted internet gateway igw-000000000000000b3
 deleted kl-vpc vpc-0000000000000009f
 deleted bucket kl-m03-000000000000
-KiranaLoop sweep: 2026-12-25 00:05 UTC, Regions: ap-south-1 ap-south-2 us-east-1
+KiranaLoop sweep: 2026-12-26 13:55 UTC, Regions: ap-south-1 ap-south-2 us-east-1
 STATE REGION      CHECK                          RESOURCE
 SKIP  ap-south-2  Region not enabled             -
 
 Skipped (not enabled): ap-south-2
-PASS: nothing billable found in 60 checks.
+PASS: nothing billable found in 64 checks.
 ```
 
 ## Reflection
