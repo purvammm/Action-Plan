@@ -596,31 +596,36 @@ function checkFacts() {
   if (FINAL && Object.keys(C.facts.prices).length < 30) err(where, 'expected the verified price table (at least 30 prices)');
 }
 
+// Visits every string, including strings that sit directly in arrays (blocks, table rows, lists), with the
+// path to it and the nearest object key above it.
+function walkStrings(value, fn, trail = [], key = null) {
+  if (typeof value === 'string') { fn(value, trail, key); return; }
+  if (Array.isArray(value)) { value.forEach((v, i) => walkStrings(v, fn, trail.concat(i), key)); return; }
+  if (value && typeof value === 'object') for (const [k, v] of Object.entries(value)) walkStrings(v, fn, trail.concat(k), k);
+}
+
 function checkPlaceholders() {
   const BAD = /\b(TODO|TBD|FIXME)\b|lorem ipsum|\bcoming soon\b|\bXXX\b|\bplaceholder text\b|\[insert/i;
-  walk(C, (obj, trail) => {
+  walkStrings(C, (v, trail, k) => {
     if (trail[0] === 'outputs' || trail[0] === 'labFiles') return;
-    for (const [k, v] of Object.entries(obj)) {
-      if (typeof v !== 'string') continue;
-      if (k === 'url' || k === 'src') continue;
-      const s = v.replace(/Coming Soon to AWS Certification/gi, '').replace(/https?:\/\/\S+/g, '');
-      if (BAD.test(s)) err(trail.concat(k).join('.'), `placeholder text: "${(s.match(BAD) || [''])[0]}"`);
-    }
+    if (k === 'url' || k === 'src') return;
+    const s = v.replace(/Coming Soon to AWS Certification/gi, '').replace(/https?:\/\/\S+/g, '');
+    if (BAD.test(s)) err(trail.join('.'), `placeholder text: "${(s.match(BAD) || [''])[0]}"`);
   });
 }
 
 function checkSpelling() {
   // British/Indian English in prose. Proper names (AWS Organizations, Cost Optimization Hub, Compute Optimizer, exam domain titles) are allowed.
   const AMERICAN = /\b(optimiz(e|es|ed|ing|ation|ations)|behavior(s|al)?|analyz(e|es|ed|ing)|favorite|labeled|labeling|modeling|modeled|catalog(?!ue)|initializ(e|ed|es|ing)|centralized|prioritiz(e|ed|es|ing)|summariz(e|ed|es|ing)|utiliz(e|ed|es|ing|ation)|minimiz(e|ed|es|ing)|maximiz(e|ed|es|ing)|categoriz(e|ed)|customiz(e|ed|able)|authoriz(e|ed|ation|er|ers)|organiz(e|ed|ing)|recogniz(e|ed)|standardiz(e|ed)|serializ(e|ed|ation)|license(d)? to|defense|offense|practicing|practiced)\b/i;
-  const ALLOW = /(Service Authorization Reference|encoded authorization message|DecodeAuthorizationMessage|decode-authorization-message|price-capacity-optimized|capacity-optimized|lowest-price|Authorization:|Authorization header|Retry behavior|AWS Organizations|Cost Optimization Hub|Compute Optimizer|Cost-Optimized|Optimized for|Lambda authorizer|JWT authorizer|authorizer(s)?\b|Authorization header|OAuth|authorization code|Design Cost-Optimized|optimized-|catalog-service|catalogue)/i;
-  walk(C, (obj, trail) => {
+  const ALLOW = /(Service Authorization Reference|encoded authorization message|DecodeAuthorizationMessage|decode-authorization-message|price-capacity-optimized|capacity-optimized|lowest-price|Authorization:|Authorization header|Retry behavior|AWS Organizations|Cost Optimization Hub|Compute Optimizer|Cost-Optimized|Optimized for|Lambda authorizer|JWT authorizer|authorizer(s)?\b|Authorization header|OAuth|authorization code|Design Cost-Optimized|I\/O-Optimized|optimized-|catalog-service|catalogue)/i;
+  walkStrings(C, (v, trail, k) => {
     if (['outputs', 'labFiles', 'facts'].includes(trail[0])) return;
-    for (const [k, v] of Object.entries(obj)) {
-      if (typeof v !== 'string' || ['code', 'url', 'src', 'id', 'cmd', 'accept'].includes(k)) continue;
-      const prose = v.replace(/```[\s\S]*?```/g, '').replace(/`[^`]*`/g, '').replace(/https?:\/\/\S+/g, '');
-      const m = AMERICAN.exec(prose.replace(new RegExp(ALLOW.source, 'gi'), ''));
-      if (m) warn(trail.concat(k).join('.'), `American spelling "${m[0]}" (use British/Indian English, e.g. optimise, behaviour, analyse)`);
-    }
+    // Code, commands, ids and run specs (setup scripts, normalize patterns) are not prose.
+    if (['code', 'url', 'src', 'id', 'cmd', 'accept', 'setup', 'normalize', 'model'].includes(k) && typeof k === 'string' && (k !== 'model' || /^\s*(aws|cdk|curl|mvn|java|npm|jq)\b/.test(v))) return;
+    if (trail.includes('run')) return;
+    const prose = v.replace(/```[\s\S]*?```/g, '').replace(/`[^`]*`/g, '').replace(/https?:\/\/\S+/g, '');
+    const m = AMERICAN.exec(prose.replace(new RegExp(ALLOW.source, 'gi'), ''));
+    if (m) warn(trail.join('.'), `American spelling "${m[0]}" (use British/Indian English, e.g. optimise, behaviour, analyse)`);
   });
 }
 

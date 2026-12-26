@@ -108,7 +108,9 @@
     else if (abs >= 100) s = v.toFixed(0);
     else if (abs >= 1) s = v.toFixed(2);
     else if (abs >= 0.01) s = v.toFixed(3).replace(/0+$/, '').replace(/\.$/, '');
-    else s = v.toPrecision(2);
+    else if (abs < 0.0000005) return (v < 0 ? '-' : '') + 'under USD 0.000001';
+    // Two significant figures, written out in full: toPrecision gives e-notation (4.1e-7) for tiny values.
+    else s = Number(v.toPrecision(2)).toFixed(Math.min(20, 1 - Math.floor(Math.log10(abs)))).replace(/(\.\d*?[1-9])0+$/, '$1');
     return 'USD ' + s;
   }
 
