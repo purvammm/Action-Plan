@@ -604,7 +604,8 @@ var MD = (function () {
   function termToken(name, ctx, mode) {
     var g = findTerm(name, ctx);
     if (typeof g === 'string') return mode === 'rich' ? g : out(g.replace(/<[^>]*>/g, ''), mode);
-    if (!g || typeof g !== 'object') return unknown('term: ' + name, mode);
+    // A term the glossary does not define yet reads as plain text; the validator (--final) requires every term.
+    if (!g || typeof g !== 'object') return mode === 'rich' ? '<span class="md-term-missing">' + esc(name) + '</span>' : out(name, mode);
     if (mode !== 'rich') return out(name, mode);
     var canonical = g.term || name;
     var def = g.def ? toText(parseLines(prepare(g.def))) : '';

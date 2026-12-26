@@ -167,11 +167,14 @@ test('MD tokens: price, cost, fact, lesson, term, kbd and unknown tokens', () =>
   assert.match(term, /title="A managed service that lets private subnets reach the internet\."/);
   assert.equal(MD.inline('{{kbd:Ctrl+K}}', ctx), '<span class="md-keys"><kbd class="kbd">Ctrl</kbd><span class="md-keys-plus">+</span><kbd class="kbd">K</kbd></span>');
   for (const [tok, label] of [['{{price:nope.hour}}', 'price: nope.hour'], ['{{cost:nope * 2}}', 'cost: nope * 2'], ['{{fact:values.none}}', 'fact: values.none'],
-    ['{{lesson:m99-l9}}', 'lesson: m99-l9'], ['{{term:Nothing}}', 'term: Nothing'], ['{{wat:x}}', 'token: {{wat:x}}'], ['{{cost:1 +}}', 'cost: 1 +']]) {
+    ['{{lesson:m99-l9}}', 'lesson: m99-l9'], ['{{wat:x}}', 'token: {{wat:x}}'], ['{{cost:1 +}}', 'cost: 1 +']]) {
     let html;
     assert.doesNotThrow(() => { html = MD.inline(tok, ctx); }, tok);
     assert.match(html, new RegExp('<span class="md-unknown"[^>]*>\\[unknown ' + label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '\\]</span>'), tok);
   }
+  // A term the glossary does not define (yet) reads as plain text, not as an error; the validator catches it.
+  assert.equal(MD.inline('{{term:Nothing}}', ctx), '<span class="md-term-missing">Nothing</span>');
+  assert.equal(MD.inline('{{term:Nothing <b>}}', ctx), '<span class="md-term-missing">Nothing &lt;b&gt;</span>');
 });
 
 test('MD tokens without ctx fall back to COURSE (facts, modules, glossary)', () => {
