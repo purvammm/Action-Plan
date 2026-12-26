@@ -5,6 +5,7 @@
 //   node tools/build.mjs            validate (drafting mode) and build
 //   node tools/build.mjs --final    strict validation, fail on any error
 //   node tools/build.mjs --no-validate
+//   node tools/build.mjs --out .work/check.html   write the page somewhere else (for checks while others build)
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -13,7 +14,9 @@ import { generateLabDocs } from './gen-labs.mjs';
 
 const args = process.argv.slice(2);
 const FINAL = args.includes('--final');
-const OUT = path.join(ROOT, 'aws-cloud-course.html');
+const outArg = args.indexOf('--out') >= 0 ? args[args.indexOf('--out') + 1] : null;
+const OUT = outArg ? path.resolve(outArg) : path.join(ROOT, 'aws-cloud-course.html');
+if (outArg) fs.mkdirSync(path.dirname(OUT), { recursive: true });
 
 if (!args.includes('--no-validate')) {
   const r = spawnSync(process.execPath, [path.join(ROOT, 'tools/validate.mjs'), '--quiet'].concat(FINAL ? ['--final'] : []), { stdio: 'inherit' });

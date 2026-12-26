@@ -121,6 +121,12 @@ export function labCost(C, lab) {
   return { rows, perHour, once, session: perHour * hours + once, day: perHour * 24 + once, month: perHour * HOURS_PER_MONTH + once, hours };
 }
 
+// Writing only changed files keeps parallel builds from rewriting the same file at the same time.
+function writeIfChanged(file, text) {
+  if (fs.existsSync(file) && fs.readFileSync(file, 'utf8') === text) return;
+  fs.writeFileSync(file, text);
+}
+
 export function generateLabDocs(C) {
   const written = [];
   for (const m of C.modules) {
@@ -150,7 +156,7 @@ export function generateLabDocs(C) {
     md.push(`## Clean up\n\n${lab.cleanup.md ? resolveTokens(C, lab.cleanup.md) + '\n\n' : ''}${codeMd(C, lab.cleanup.code)}`);
     md.push(`## Reflection\n\n${resolveTokens(C, lab.reflection)}`);
     md.push('## Files\n\n- `starter/`: what you begin with\n- `solution/`: a finished version to compare with\n- `verify.sh`: prints PASS or FAIL per check\n- `cleanup.sh`: deletes everything this lab created\n- `cost.md`: what the lab costs, and what it costs if left running');
-    fs.writeFileSync(path.join(dir, 'README.md'), md.join('\n\n') + '\n');
+    writeIfChanged(path.join(dir, 'README.md'), md.join('\n\n') + '\n');
     written.push(path.join(lab.folder, 'README.md'));
 
     const k = labCost(C, lab);
@@ -162,7 +168,7 @@ export function generateLabDocs(C) {
     cost.push(`**One lab session (${k.hours} h, then clean up):** ${f2(k.session)}  \n**If left running for 24 hours:** ${f2(k.day)}  \n**If left running for 30 days (${HOURS_PER_MONTH} h):** ${f2(k.month)}`);
     if (lab.cost.notes) cost.push(resolveTokens(C, lab.cost.notes));
     cost.push('Run `cleanup.sh`, then `../tools/sweep.sh`, before you stop. The sweep exits non-zero if anything billable is left.');
-    fs.writeFileSync(path.join(dir, 'cost.md'), cost.join('\n\n') + '\n');
+    writeIfChanged(path.join(dir, 'cost.md'), cost.join('\n\n') + '\n');
     written.push(path.join(lab.folder, 'cost.md'));
   }
   return written;

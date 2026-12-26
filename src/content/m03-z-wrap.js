@@ -46,7 +46,7 @@ COURSE.addCheatsheet({
       ['4', 'OS firewall', 'iptables -L -n, firewall-cmd --list-all'],
       ['5', 'Process listening on 0.0.0.0:port and healthy', 'ss -tlnp, curl localhost, logs']
     ] },
-    { type: 'code', lang: 'bash', code: `aws ec2 describe-route-tables --filters Name=vpc-id,Values=$VPC_ID \\
+    { type: 'code', lang: 'bash', illustrative: 'Reference commands for your own account (set VPC_ID, SG_ID, IGW_ID and ENI_ID first); the Module 3 lessons and lab run each of them step by step.', code: `aws ec2 describe-route-tables --filters Name=vpc-id,Values=$VPC_ID \\
   --query 'RouteTables[].[Tags[?Key==\`Name\`].Value|[0], Routes[].[DestinationCidrBlock || DestinationPrefixListId, GatewayId || NatGatewayId]]'
 aws ec2 describe-security-group-rules --filters Name=group-id,Values=$SG_ID --output table
 aws ec2 describe-network-acls --filters Name=vpc-id,Values=$VPC_ID --query 'NetworkAcls[].Entries[]' --output table
