@@ -203,6 +203,8 @@ function cleanOutput(raw, ctx) {
   if (ctx.work) s = s.split(ctx.work).join('~/aws-course/work');
   if (ctx.home) s = s.split(ctx.home).join('~');
   if (ctx.port) s = s.replace(new RegExp(`127\\.0\\.0\\.1:${ctx.port}`, 'g'), '127.0.0.1:9297');
+  // Some emulated endpoints (for example ECR repository URIs) use the host name localhost with the same port.
+  if (ctx.port) s = s.replace(new RegExp(`localhost:${ctx.port}\\b`, 'g'), 'localhost:9297');
   s = s.replace(/[ \t]+$/gm, '').replace(/\n{3,}/g, '\n\n').trim();
   if (s.length > MAX_OUT) s = s.slice(0, MAX_OUT) + '\n… (output truncated)';
   return s;

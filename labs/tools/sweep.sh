@@ -185,6 +185,8 @@ sweep_region() {
   check "$r" "Site-to-Site VPN connections" ec2 describe-vpn-connections --filters Name=state,Values=pending,available \
     --query 'VpnConnections[].[VpnConnectionId,State]'
   check "$r" "Kinesis data streams" kinesis list-streams --query 'StreamNames[].[@]'
+  # Archives cannot be tagged, so the tag search never finds them; they bill for the events they keep.
+  check "$r" "EventBridge archives" events list-archives --query 'Archives[].[ArchiveName,State]'
   kms_keys "$r"
   check "$r" "Secrets Manager secrets" secretsmanager list-secrets --query 'SecretList[].[Name]'
   check "$r" "WAF web ACLs (regional)" wafv2 list-web-acls --scope REGIONAL --query 'WebACLs[].[Name]'
