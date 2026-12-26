@@ -202,11 +202,11 @@
     { storeId: 'ST-BLR-0076', storeName: 'Nair Fresh Mart', ownerName: 'Priya Nair', area: 'Whitefield', city: 'Bengaluru', plan: 'basic', joinedOn: '2026-11-16' }
   ];
   var DISTRIBUTORS = [
-    { distributorId: 'DS-PUN-01', distributorName: 'Deccan Wholesale Traders', contactName: 'Vikram Joshi', city: 'Pune' },
-    { distributorId: 'DS-HYD-01', distributorName: 'Golconda Distributors', contactName: 'Farah Siddiqui', city: 'Hyderabad' },
-    { distributorId: 'DS-BLR-01', distributorName: 'Lalbagh Wholesale', contactName: 'Ramesh Hegde', city: 'Bengaluru' }
+    { distributorId: 'DS-PUN-0003', distributorName: 'Deccan Wholesale Traders', contactName: 'Vikram Joshi', city: 'Pune' },
+    { distributorId: 'DS-HYD-0007', distributorName: 'Golconda Distributors', contactName: 'Farah Siddiqui', city: 'Hyderabad' },
+    { distributorId: 'DS-BLR-0011', distributorName: 'Lalbagh Wholesale', contactName: 'Ramesh Hegde', city: 'Bengaluru' }
   ];
-  var CITY_DIST = { Pune: 'DS-PUN-01', Hyderabad: 'DS-HYD-01', Bengaluru: 'DS-BLR-01' };
+  var CITY_DIST = { Pune: 'DS-PUN-0003', Hyderabad: 'DS-HYD-0007', Bengaluru: 'DS-BLR-0011' };
   var PRODUCTS = [
     { productId: 'PR-ATTA-5KG', productName: 'Whole wheat atta, 5 kg', unit: 'bag', priceInr: 265, reorderLevel: 12 },
     { productId: 'PR-RICE-10KG', productName: 'Sona masoori rice, 10 kg', unit: 'bag', priceInr: 690, reorderLevel: 8 },
@@ -334,7 +334,7 @@
   var POOLS = {
     storeId: { size: 25000, hot: { 'ST-PUN-0042': 5 }, label: 'stores' },
     productId: { size: 600, hot: { 'PR-ATTA-5KG': 4 }, label: 'products' },
-    distributorId: { size: 400, hot: { 'DS-PUN-01': 3 }, label: 'distributors' },
+    distributorId: { size: 400, hot: { 'DS-PUN-0003': 3 }, label: 'distributors' },
     status: { values: { DELIVERED: 0.82, PLACED: 0.06, OUT_FOR_DELIVERY: 0.05, PACKED: 0.04, CANCELLED: 0.03 }, label: 'statuses' },
     city: { values: { Pune: 0.4, Hyderabad: 0.35, Bengaluru: 0.25 }, label: 'cities' },
     plan: { values: { basic: 0.7, plus: 0.3 }, label: 'plans' },
@@ -1189,7 +1189,7 @@
     m.intro = 'The kl-orders design plus delivery slots. Two new patterns arrive: orders for a distributor by delivery date, and delivery slots for a store by day. Both need a Scan today. Change the keys or add a GSI so both become Queries, then compare with the model solution.';
     m.entities.push({ id: 'slot', kind: 'slot', name: 'Delivery slot', keys: { PK: 'SLOT#{slotId}', SK: 'SLOT' } });
     m.patterns.push(
-      { id: 'dist-deliveries', name: 'Orders for a distributor by delivery date', entity: 'order', where: [{ attr: 'distributorId', op: 'eq', value: 'DS-PUN-01' }, { attr: 'deliveryDate', op: 'eq', value: '2026-12-23' }], needs: ['orderId', 'storeId', 'status', 'totalInr', 'deliveryDate'], consistency: 'eventual', perSec: 10, isNew: true },
+      { id: 'dist-deliveries', name: 'Orders for a distributor by delivery date', entity: 'order', where: [{ attr: 'distributorId', op: 'eq', value: 'DS-PUN-0003' }, { attr: 'deliveryDate', op: 'eq', value: '2026-12-23' }], needs: ['orderId', 'storeId', 'status', 'totalInr', 'deliveryDate'], consistency: 'eventual', perSec: 10, isNew: true },
       { id: 'store-slots', name: 'Delivery slots for a store by day', entity: 'slot', where: [{ attr: 'storeId', op: 'eq', value: 'ST-PUN-0042' }, { attr: 'slotDate', op: 'eq', value: '2026-12-24' }], consistency: 'eventual', perSec: 30, isNew: true }
     );
     m.writes.push({ id: 'slot-booking', name: 'Slot booking', entity: 'slot', op: 'update', perSec: 40, set: { booked: { add: 1 } }, conditional: true });
