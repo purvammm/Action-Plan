@@ -1,0 +1,46 @@
+{
+ "ranAt": "2026-12-26",
+ "tools": "AWS CLI 2.44.7 · AWS Emulator 1.0.1367 · Java 25.0.5.1 · Python 3.12.13 · Node.js 24.24.0",
+ "outputs": {
+  "m08-l3-async": {
+   "out": "$ aws iam create-role --role-name kl-invoice-notify-role --query Role.Arn --output text \\\n  --assume-role-policy-document '{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Principal\":{\"Service\":\"lambda.amazonaws.com\"},\"Action\":\"sts:AssumeRole\"}]}'\narn:aws:iam::000000000000:role/kl-invoice-notify-role\n$ aws iam put-role-policy --role-name kl-invoice-notify-role --policy-name failure-destination \\\n  --policy-document '{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Action\":\"sqs:SendMessage\",\"Resource\":\"arn:aws:sqs:ap-south-1:000000000000:kl-invoice-notify-failed\"}]}'\n$ FAILED_URL=$(aws sqs create-queue --queue-name kl-invoice-notify-failed --query QueueUrl --output text)\n$ zip -q notify.zip notify.py\n$ aws lambda create-function --function-name kl-invoice-notify --runtime python3.15 --handler notify.handler \\\n  --role arn:aws:iam::000000000000:role/kl-invoice-notify-role --zip-file fileb://notify.zip \\\n  --tags project=kiranaloop,lab=m08,owner=purvam,expires=2026-12-31 --query State --output text\nPending\n$ aws lambda wait function-active-v2 --function-name kl-invoice-notify\n$ aws lambda put-function-event-invoke-config --function-name kl-invoice-notify \\\n  --maximum-retry-attempts 1 --maximum-event-age-in-seconds 3600 \\\n  --destination-config '{\"OnFailure\":{\"Destination\":\"arn:aws:sqs:ap-south-1:000000000000:kl-invoice-notify-failed\"}}' \\\n  --query '{Retries:MaximumRetryAttempts,MaxAgeS:MaximumEventAgeInSeconds,OnFailure:DestinationConfig.OnFailure.Destination}'\n{\n    \"Retries\": 1,\n    \"MaxAgeS\": 3600,\n    \"OnFailure\": \"arn:aws:sqs:ap-south-1:000000000000:kl-invoice-notify-failed\"\n}\n$ aws lambda invoke --function-name kl-invoice-notify --invocation-type Event --cli-binary-format raw-in-base64-out \\\n  --payload '{\"storeId\":\"ST-PUN-0042\",\"invoiceKey\":\"invoices/ST-PUN-0042/2026-12/INV-000187.pdf\"}' ok.json\n{\n    \"StatusCode\": 202\n}\n$ aws lambda invoke --function-name kl-invoice-notify --invocation-type Event --cli-binary-format raw-in-base64-out \\\n  --payload '{\"storeId\":\"ST-HYD-0019\",\"invoiceKey\":\"invoices/ST-HYD-0019/2026-12/INV-000188.pdf\"}' bad.json\n{\n    \"StatusCode\": 202\n}\n$ for i in $(seq 1 30); do\n  RECORD=$(aws sqs receive-message --queue-url \"$FAILED_URL\" --wait-time-seconds 10 --query 'Messages[0].Body' --output text)\n  [ \"$RECORD\" != \"None\" ] && break\ndone\n$ echo \"$RECORD\" | jq '{condition: .requestContext.condition, attempts: .requestContext.approximateInvokeCount,\n  storeId: .requestPayload.storeId, functionError: .responseContext.functionError, error: .responsePayload.errorMessage}'\n{\n  \"condition\": \"RetriesExhausted\",\n  \"attempts\": 2,\n  \"storeId\": \"ST-HYD-0019\",\n  \"functionError\": \"Unhandled\",\n  \"error\": \"WhatsApp gateway rejected the phone number of ST-HYD-0019\"\n}",
+   "exit": 0,
+   "env": "emulator",
+   "ms": 65322,
+   "ranAt": "2026-12-26",
+   "tools": "AWS CLI 2.44.7 · AWS Emulator 1.0.1367 · Java 25.0.5.1 · Python 3.12.13 · Node.js 24.24.0"
+  },
+  "m08-l3-batch": {
+   "out": "$ aws iam create-role --role-name kl-inventory-reserve-role --query Role.Arn --output text \\\n  --assume-role-policy-document '{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Principal\":{\"Service\":\"lambda.amazonaws.com\"},\"Action\":\"sts:AssumeRole\"}]}'\narn:aws:iam::000000000000:role/kl-inventory-reserve-role\n$ aws iam put-role-policy --role-name kl-inventory-reserve-role --policy-name kl-inventory-reserve \\\n  --policy-document '{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Action\":[\"sqs:ReceiveMessage\",\"sqs:DeleteMessage\",\"sqs:GetQueueAttributes\",\"sqs:ChangeMessageVisibility\"],\"Resource\":\"arn:aws:sqs:ap-south-1:000000000000:kl-inventory-q\"},{\"Effect\":\"Allow\",\"Action\":\"dynamodb:UpdateItem\",\"Resource\":\"arn:aws:dynamodb:ap-south-1:000000000000:table/kl-orders\"}]}'\n$ DLQ_URL=$(aws sqs create-queue --queue-name kl-inventory-q-dlq --query QueueUrl --output text)\n$ Q_URL=$(aws sqs create-queue --queue-name kl-inventory-q --attributes file://redrive.json --query QueueUrl --output text)\n$ zip -q reserve.zip reserve.py\n$ aws lambda create-function --function-name kl-inventory-reserve --runtime python3.15 --handler reserve.handler \\\n  --role arn:aws:iam::000000000000:role/kl-inventory-reserve-role --zip-file fileb://reserve.zip --timeout 2 \\\n  --tags project=kiranaloop,lab=m08,owner=purvam,expires=2026-12-31 --query State --output text\nPending\n$ aws lambda wait function-active-v2 --function-name kl-inventory-reserve\n$ send_orders() {\n  for n in \"$@\"; do\n    qty=2; [ \"$n\" = \"$POISON\" ] && qty=null\n    aws sqs send-message --queue-url \"$Q_URL\" --query MessageId --output text >/dev/null \\\n      --message-body \"{\\\"orderId\\\":\\\"ORD-2026-000$n\\\",\\\"storeId\\\":\\\"ST-PUN-0042\\\",\\\"productId\\\":\\\"PR-ATTA-5KG\\\",\\\"qty\\\":$qty}\"\n  done\n}\n$ wait_for_dlq() {\n  for i in $(seq 1 40); do\n    [ \"$(aws sqs get-queue-attributes --queue-url \"$DLQ_URL\" --attribute-names ApproximateNumberOfMessages \\\n         --query Attributes.ApproximateNumberOfMessages --output text)\" -ge \"$1\" ] && break\n    sleep 3\n  done\n}\n$ attempts() {\n  aws dynamodb scan --table-name kl-orders --filter-expression 'begins_with(SK, :r)' \\\n    --expression-attribute-values '{\":r\":{\"S\":\"RESERVATION#\"}}' --query 'Items[].[SK.S,attempts.N]' --output text | sort\n  echo \"In the DLQ: $(aws sqs receive-message --queue-url \"$DLQ_URL\" --max-number-of-messages 10 \\\n    --query 'Messages[].Body' --output text | jq -r .orderId | sort | paste -sd' ')\"\n}\n$ POISON=191 send_orders 187 188 189 190 191\n$ UUID=$(aws lambda create-event-source-mapping --function-name kl-inventory-reserve \\\n  --event-source-arn arn:aws:sqs:ap-south-1:000000000000:kl-inventory-q \\\n  --batch-size 10 --maximum-batching-window-in-seconds 1 --query UUID --output text)\n$ wait_for_dlq 5\n$ attempts\nRESERVATION#ORD-2026-000187\t3\nRESERVATION#ORD-2026-000188\t3\nRESERVATION#ORD-2026-000189\t3\nRESERVATION#ORD-2026-000190\t3\nRESERVATION#ORD-2026-000191\t3\nIn the DLQ: ORD-2026-000187 ORD-2026-000188 ORD-2026-000189 ORD-2026-000190 ORD-2026-000191\n$ aws sqs purge-queue --queue-url \"$DLQ_URL\"\n$ aws lambda update-function-configuration --function-name kl-inventory-reserve \\\n  --environment 'Variables={PARTIAL_BATCH=true}' --query LastUpdateStatus --output text\nInProgress\n$ aws lambda wait function-updated-v2 --function-name kl-inventory-reserve\n$ aws lambda update-event-source-mapping --uuid \"$UUID\" --function-response-types ReportBatchItemFailures \\\n  --query FunctionResponseTypes --output text\nReportBatchItemFailures\n$ POISON=196 send_orders 192 193 194 195 196\n$ wait_for_dlq 1\n$ attempts\nRESERVATION#ORD-2026-000187\t3\nRESERVATION#ORD-2026-000188\t3\nRESERVATION#ORD-2026-000189\t3\nRESERVATION#ORD-2026-000190\t3\nRESERVATION#ORD-2026-000191\t3\nRESERVATION#ORD-2026-000192\t1\nRESERVATION#ORD-2026-000193\t1\nRESERVATION#ORD-2026-000194\t1\nRESERVATION#ORD-2026-000195\t1\nRESERVATION#ORD-2026-000196\t3\nIn the DLQ: ORD-2026-000196",
+   "exit": 0,
+   "env": "emulator",
+   "ms": 107698,
+   "ranAt": "2026-12-26",
+   "tools": "AWS CLI 2.44.7 · AWS Emulator 1.0.1367 · Java 25.0.5.1 · Python 3.12.13 · Node.js 24.24.0"
+  },
+  "m08-l3-batch-java": {
+   "out": "reserved 2 x PR-ATTA-5KG for ORD-2026-000187\nreserved 2 x PR-ATTA-5KG for ORD-2026-000188\nreserved 2 x PR-ATTA-5KG for ORD-2026-000189\nreserved 2 x PR-ATTA-5KG for ORD-2026-000190\nfailed msg-191: qty missing for ORD-2026-000191\nResponse to Lambda: {\"batchItemFailures\":[{\"itemIdentifier\":\"msg-191\"}]}",
+   "exit": 0,
+   "env": "java",
+   "ms": 1030,
+   "ranAt": "2026-12-26",
+   "tools": "AWS CLI 2.44.7 · AWS Emulator 1.0.1367 · Java 25.0.5.1 · Python 3.12.13 · Node.js 24.24.0"
+  },
+  "m08-l3-idempotency": {
+   "out": "1) First request:          201 ORD-2026-966189 created\n2) Client retry, same key: 201 ORD-2026-966189 replayed from the idempotency record\n3) Same key, new body:     422 Idempotency-Key was already used with a different body\n4) No Idempotency-Key:     400 Idempotency-Key header is required\n5) 20 simultaneous copies: every 201 carried the same order: true; the rest were told 409 (in progress): true\n   Orders stored for ST-PUN-0042 after all five tests: 2\n6) Record for key 7f3c9a12-store-app: status=COMPLETED, orderId=ORD-2026-966189, requestHash=369f1257b4b1..., TTL in about 24 h",
+   "exit": 0,
+   "env": "java",
+   "ms": 1938,
+   "ranAt": "2026-12-26",
+   "tools": "AWS CLI 2.44.7 · AWS Emulator 1.0.1367 · Java 25.0.5.1 · Python 3.12.13 · Node.js 24.24.0"
+  },
+  "m08-l3-timeouts": {
+   "out": "GetItem gave up after about 1.6 s: ApiCallTimeoutException\nConnection attempts the stuck service saw: 2",
+   "exit": 0,
+   "env": "java",
+   "ms": 3240,
+   "ranAt": "2026-12-26",
+   "tools": "AWS CLI 2.44.7 · AWS Emulator 1.0.1367 · Java 25.0.5.1 · Python 3.12.13 · Node.js 24.24.0"
+  }
+ }
+}
