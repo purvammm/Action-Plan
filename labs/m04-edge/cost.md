@@ -5,15 +5,15 @@
 | Resource | Basis | Per hour while running | Usage in one lab |
 |---|---|---|---|
 | Application Load Balancer kl-alb | 1 × USD 0.024 per hour ([price](https://aws.amazon.com/elasticloadbalancing/pricing/), checked 2026-12-23) | USD 0.024 | USD 0 |
-| Load balancer capacity units (a few hundred requests use a small fraction of one LCU) | 0.05 × USD 0.0080 per LCU-hour ([price](https://aws.amazon.com/elasticloadbalancing/pricing/), checked 2026-12-23) | USD 0.00040 | USD 0 |
-| Public IPv4 addresses of kl-alb, one per AZ | 2 × USD 0.0050 per hour ([price](https://aws.amazon.com/vpc/pricing/), checked 2026-12-23) | USD 0.01 | USD 0 |
+| Load balancer capacity units (a few hundred requests use a small fraction of one LCU) | 0.05 × USD 0.008 per LCU-hour ([price](https://aws.amazon.com/elasticloadbalancing/pricing/), checked 2026-12-23) | USD 0.0004 | USD 0 |
+| Public IPv4 addresses of kl-alb, one per AZ | 2 × USD 0.005 per hour ([price](https://aws.amazon.com/vpc/pricing/), checked 2026-12-23) | USD 0.01 | USD 0 |
 | WAF web ACL kl-edge-acl, prorated by the hour | 1 × USD 5.00 per month, prorated over 730 hours ([price](https://aws.amazon.com/waf/pricing/), checked 2026-12-23) | USD 0.0068 | USD 0 |
 | WAF rule kl-rate-per-ip, prorated by the hour | 1 × USD 1.00 per month, prorated over 730 hours ([price](https://aws.amazon.com/waf/pricing/), checked 2026-12-23) | USD 0.0014 | USD 0 |
-| WAF requests inspected (about 500, blocked ones included) | 0.0005 × USD 0.6 per million requests ([price](https://aws.amazon.com/waf/pricing/), checked 2026-12-23) | USD 0 | USD 0.00030 |
-| CloudFront HTTPS requests from India (about 500) | 0.05 × USD 0.012 per 10,000 requests ([price](https://aws.amazon.com/cloudfront/pricing/), checked 2026-12-23) | USD 0 | USD 0.00060 |
+| WAF requests inspected (about 500, blocked ones included) | 0.0005 × USD 0.6 per million requests ([price](https://aws.amazon.com/waf/pricing/), checked 2026-12-23) | USD 0 | USD 0.0003 |
+| CloudFront HTTPS requests from India (about 500) | 0.05 × USD 0.012 per 10,000 requests ([price](https://aws.amazon.com/cloudfront/pricing/), checked 2026-12-23) | USD 0 | USD 0.0006 |
 | CloudFront data transfer to viewers in India (about 2 MB) | 0.002 × USD 0.109 per GB ([price](https://aws.amazon.com/cloudfront/pricing/), checked 2026-12-23) | USD 0 | USD 0.00022 |
-| Lambda requests for /api/* (about 20) | 0.00002 × USD 0.2 per million requests ([price](https://aws.amazon.com/lambda/pricing/), checked 2026-12-23) | USD 0 | USD 0.0000040 |
-| S3 GET requests from CloudFront on cache misses | 0.01 × USD 0.00040 per 1,000 requests ([price](https://aws.amazon.com/s3/pricing/), checked 2026-12-23) | USD 0 | USD 0.0000040 |
+| Lambda requests for /api/* (about 20) | 0.00002 × USD 0.2 per million requests ([price](https://aws.amazon.com/lambda/pricing/), checked 2026-12-23) | USD 0 | USD 0.000004 |
+| S3 GET requests from CloudFront on cache misses | 0.01 × USD 0.0004 per 1,000 requests ([price](https://aws.amazon.com/s3/pricing/), checked 2026-12-23) | USD 0 | USD 0.000004 |
 | VPC, subnets, internet gateway, origin access control, the distribution itself, WAF metrics | USD 0 once · No charge while they exist; WAF publishes its CloudWatch metrics at no cost. | USD 0 | USD 0 |
 
 **One lab session (1 h, then clean up):** USD 0.044  

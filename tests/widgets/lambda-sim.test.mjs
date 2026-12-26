@@ -116,6 +116,13 @@ test('SnapStart shortens cold starts; it cannot be combined with provisioned con
   assert.equal(node.cfg.snapStart, false);
 });
 
+test('the words for each second name the restore, not Init, when SnapStart is on', () => {
+  const snap = run('snapstart'), plain = run('burst-cold-starts');
+  assert.ok(snap.seconds.some((s) => /busy for the SnapStart restore plus the handler/.test(s.text)));
+  assert.ok(snap.seconds.every((s) => !/busy for Init/.test(s.text)));
+  assert.ok(plain.seconds.some((s) => /busy for Init plus the handler/.test(s.text)));
+});
+
 test('async invocation: throttled events are retried with backoff instead of failing the caller', () => {
   const over = { arrival: { mode: 'burst', rate: 0, peak: 150, start: 2, length: 10 }, reserved: 20, seconds: 60 };
   const sync = L.simulate(Object.assign(L.preset('default').cfg, over));

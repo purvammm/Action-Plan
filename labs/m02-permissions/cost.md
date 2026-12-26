@@ -6,8 +6,8 @@
 |---|---|---|---|
 | KMS customer managed key alias/kl-app | 1 × USD 1.00 per key per month, prorated over 730 hours ([price](https://aws.amazon.com/kms/pricing/), checked 2026-12-23) | USD 0.0014 | USD 0 |
 | Secrets Manager secret kl/orders/db | 1 × USD 0.4 per secret per month, prorated over 730 hours ([price](https://aws.amazon.com/secrets-manager/pricing/), checked 2026-12-23) | USD 0.00055 | USD 0 |
-| KMS requests (encrypt, decrypt, data keys) | 0.01 × USD 0.03 per 10,000 requests ([price](https://aws.amazon.com/kms/pricing/), checked 2026-12-23) | USD 0 | USD 0.00030 |
-| Secrets Manager API calls | 0.01 × USD 0.05 per 10,000 calls ([price](https://aws.amazon.com/secrets-manager/pricing/), checked 2026-12-23) | USD 0 | USD 0.00050 |
+| KMS requests (encrypt, decrypt, data keys) | 0.01 × USD 0.03 per 10,000 requests ([price](https://aws.amazon.com/kms/pricing/), checked 2026-12-23) | USD 0 | USD 0.0003 |
+| Secrets Manager API calls | 0.01 × USD 0.05 per 10,000 calls ([price](https://aws.amazon.com/secrets-manager/pricing/), checked 2026-12-23) | USD 0 | USD 0.0005 |
 | IAM roles, policies and the OIDC provider | USD 0 once · IAM has no charge. | USD 0 | USD 0 |
 | S3: two buckets with a few small objects | USD 0 once · A few kilobytes for an hour; rounds to zero. | USD 0 | USD 0 |
 

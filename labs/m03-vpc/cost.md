@@ -6,9 +6,9 @@
 |---|---|---|---|
 | Interface endpoints ssm and ssmmessages, one AZ | 2 × USD 0.013 per hour ([price](https://aws.amazon.com/privatelink/pricing/), checked 2026-12-23) | USD 0.026 | USD 0 |
 | EC2 t4g.micro instance | 1 × USD 0.0056 per hour ([price](https://aws.amazon.com/ec2/pricing/on-demand/), checked 2026-12-23) | USD 0.0056 | USD 0 |
-| EBS gp3 root volume, 8 GB | 8 × USD 0.091 per GB-month, prorated over 730 hours ([price](https://aws.amazon.com/ebs/pricing/), checked 2026-12-23) | USD 0.0010 | USD 0 |
+| EBS gp3 root volume, 8 GB | 8 × USD 0.091 per GB-month, prorated over 730 hours ([price](https://aws.amazon.com/ebs/pricing/), checked 2026-12-23) | USD 0.001 | USD 0 |
 | Reachability Analyzer, one analysis | 1 × USD 0.1 per analysis ([price](https://aws.amazon.com/vpc/pricing/), checked 2026-12-23) | USD 0 | USD 0.1 |
-| Data processed by the interface endpoints (about 10 MB) | 0.01 × USD 0.01 per GB processed ([price](https://aws.amazon.com/privatelink/pricing/), checked 2026-12-23) | USD 0 | USD 0.00010 |
+| Data processed by the interface endpoints (about 10 MB) | 0.01 × USD 0.01 per GB processed ([price](https://aws.amazon.com/privatelink/pricing/), checked 2026-12-23) | USD 0 | USD 0.0001 |
 | S3 gateway endpoint | USD 0 once · Gateway endpoints have no charge. | USD 0 | USD 0 |
 | VPC, subnets, route tables, internet gateway, security groups | USD 0 once · No charge; there is no public IPv4 address in this lab. | USD 0 | USD 0 |
 

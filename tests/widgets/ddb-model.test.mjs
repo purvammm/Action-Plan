@@ -294,6 +294,45 @@ test('blank model: entities and patterns added through the helpers run', () => {
   assert.equal(a.patterns[1].index, 'GSI1');
 });
 
+test('editing helpers keep key templates and sparse conditions in step with the key schema', () => {
+  const m = D.preset('kl-orders');
+  const before = D.analyse(m);
+  assert.deepEqual(D.setKeyName(m, 'table', 'sk', 'sk1'), { ok: true, changed: true });
+  assert.equal(m.table.sk, 'sk1');
+  assert.ok(m.entities.every((e) => e.keys.sk1 && e.keys.SK === undefined), 'templates move to the new name');
+  const renamed = D.analyse(m);
+  assert.deepEqual(renamed.issues.filter((x) => x.level === 'error'), []);
+  assert.deepEqual(renamed.patterns.map((p) => [p.op, p.index, p.rcu]), before.patterns.map((p) => [p.op, p.index, p.rcu]));
+  assert.equal(D.setKeyName(m, 'table', 'pk', 'GSI1PK').ok, false, 'a name used by another key is refused');
+  assert.equal(D.setKeyName(m, 'table', 'pk', '').ok, false, 'the partition key needs a name');
+  assert.equal(D.setKeyName(m, 'table', 'pk', 'my key').ok, false, 'invalid names are refused');
+  assert.equal(D.setKeyName(m, 'GSI9', 'pk', 'X').ok, false);
+  assert.equal(D.setKeyName(m, 'table', 'sk', 'sk1').changed, false);
+  // removing the table sort key drops its templates: orders now collide on PK alone
+  D.setKeyName(m, 'table', 'sk', '');
+  assert.equal(m.table.sk, '');
+  assert.ok(D.analyse(m).issues.some((x) => x.level === 'error' && /same primary key/.test(x.text)));
+
+  const g = D.preset('kl-orders');
+  assert.equal(D.renameGsi(g, 'GSI2', 'LowStock').ok, true);
+  assert.ok(g.entities.find((e) => e.id === 'stock').sparse.LowStock && !g.entities.find((e) => e.id === 'stock').sparse.GSI2);
+  const low = D.analyse(g).patterns.find((p) => p.id === 'low-stock');
+  assert.equal(low.index, 'LowStock');
+  assert.ok(low.sparse);
+  assert.equal(D.renameGsi(g, 'GSI1', 'LowStock').ok, false, 'names stay unique');
+  assert.equal(D.renameGsi(g, 'GSI1', 'table').ok, false);
+  assert.equal(D.removeGsi(g, 'GSI1').ok, true);
+  assert.ok(g.entities.every((e) => e.keys.GSI1PK === undefined && e.keys.GSI1SK === undefined));
+  assert.equal(D.analyse(g).patterns.find((p) => p.id === 'order-by-id').op, 'Scan', 'without GSI1 the order-by-ID pattern needs a Scan');
+  assert.equal(D.removeGsi(g, 'GSI1').ok, false);
+
+  const r = D.preset('kl-orders');
+  assert.deepEqual(D.removeEntity(r, 'order'), { ok: true, patterns: 2, writes: 2 });
+  assert.ok(!r.entities.some((e) => e.id === 'order') && !r.patterns.some((p) => p.entity === 'order') && !r.writes.some((w) => w.entity === 'order'));
+  assert.deepEqual(D.analyse(r).issues.filter((x) => x.level === 'error'), []);
+  assert.equal(D.removeEntity(r, 'order').ok, false);
+});
+
 test('monthly on-demand estimate only when prices are supplied', () => {
   assert.equal(D.analyse(D.preset('kl-orders')).money, null);
   const prices = { 'ddb.ondemand.rru.million': { usd: 0.1 }, 'ddb.ondemand.wru.million': { usd: 0.5 }, 'ddb.storage.gbmonth': { usd: 0.25 } };

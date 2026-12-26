@@ -305,7 +305,7 @@
       var why = s.byCap ? limitName(res, res.limits.capKind) : s.byRate ? limitName(res, 'rate') : limitName(res, 'rps');
       parts.push(fmt(s.throttled) + ' were throttled (429) by ' + why + (c.invocation === 'async' ? '; they wait in the event queue and are retried after 1 s, then 2 s, 4 s and so on (up to 5 minutes).' : '; a synchronous caller gets the error and must retry.'));
     }
-    parts.push('Concurrency peaked at ' + fmt(s.maxConc) + (prev && s.maxConc > prev.maxConc * 1.5 && s.cold ? ', higher than requests per second × duration because each cold environment is busy for Init plus the handler' : '') + '.');
+    parts.push('Concurrency peaked at ' + fmt(s.maxConc) + (prev && s.maxConc > prev.maxConc * 1.5 && s.cold ? ', higher than requests per second × duration because each cold environment is busy for ' + (c.snapStart ? 'the SnapStart restore' : 'Init') + ' plus the handler' : '') + '.');
     if (c.invocation === 'async' && s.queueEnd) parts.push(plural(s.queueEnd, 'event') + ' still wait in the queue.');
     return label + parts.join(' ');
   }

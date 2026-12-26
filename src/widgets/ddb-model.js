@@ -1267,6 +1267,71 @@
     return '';
   }
 
+  /* Editing helpers for the UI. They change the model in place and keep the entity key templates and sparse
+     conditions in step with the key schema. Each returns { ok, error? }. */
+  var NAME_RE = /^[A-Za-z_][A-Za-z0-9_.-]*$/;
+  function has(o, k) { return !!o && Object.prototype.hasOwnProperty.call(o, k); }
+  function gsiByName(model, name) {
+    var list = model.gsis || [];
+    for (var i = 0; i < list.length; i += 1) if (list[i].name === name) return list[i];
+    return null;
+  }
+  /* Renames a key attribute: target 'table' or a GSI name, part 'pk' or 'sk'. An empty sort key name removes the
+     sort key (and the templates written for it). */
+  function setKeyName(model, target, part, name) {
+    name = String(name == null ? '' : name).trim();
+    var holder = target === 'table' ? model.table : gsiByName(model, target);
+    if (!holder || (part !== 'pk' && part !== 'sk')) return { ok: false, error: 'There is no index called ' + target + '.' };
+    var old = holder[part] || '';
+    if (name === old) return { ok: true, changed: false };
+    var what = (target === 'table' ? 'The table' : target) + (part === 'pk' ? ' partition key' : ' sort key');
+    if (!name && part === 'pk') return { ok: false, error: what + ' needs an attribute name.' };
+    if (name && !NAME_RE.test(name)) return { ok: false, error: what + ': "' + name + '" is not a valid attribute name. Use letters, digits and underscores, starting with a letter.' };
+    if (name && keyAttrNames(model).indexOf(name) >= 0) return { ok: false, error: what + ': ' + name + ' is already used by another key. Each table and index key needs its own attribute.' };
+    (model.entities || []).forEach(function (e) {
+      if (!old || !has(e.keys, old)) return;
+      if (name) e.keys[name] = e.keys[old];
+      delete e.keys[old];
+    });
+    holder[part] = name;
+    return { ok: true, changed: true };
+  }
+  function renameGsi(model, from, to) {
+    to = String(to == null ? '' : to).trim();
+    var g = gsiByName(model, from);
+    if (!g) return { ok: false, error: 'There is no index called ' + from + '.' };
+    if (to === from) return { ok: true, changed: false };
+    if (!to || !NAME_RE.test(to)) return { ok: false, error: 'An index name uses letters, digits and underscores, starting with a letter.' };
+    if (to === 'table' || gsiByName(model, to)) return { ok: false, error: 'The name ' + to + ' is already taken.' };
+    (model.entities || []).forEach(function (e) {
+      if (!has(e.sparse, from)) return;
+      e.sparse[to] = e.sparse[from];
+      delete e.sparse[from];
+    });
+    g.name = to;
+    return { ok: true, changed: true };
+  }
+  function removeGsi(model, name) {
+    var g = gsiByName(model, name);
+    if (!g) return { ok: false, error: 'There is no index called ' + name + '.' };
+    model.gsis.splice(model.gsis.indexOf(g), 1);
+    (model.entities || []).forEach(function (e) {
+      [g.pk, g.sk].forEach(function (k) { if (k && has(e.keys, k)) delete e.keys[k]; });
+      if (has(e.sparse, name)) delete e.sparse[name];
+    });
+    return { ok: true };
+  }
+  /* Removes an entity together with the access patterns and writes that use it. */
+  function removeEntity(model, id) {
+    var e = byId(model.entities, id);
+    if (!e) return { ok: false, error: 'There is no entity ' + id + '.' };
+    model.entities.splice(model.entities.indexOf(e), 1);
+    var p0 = (model.patterns || []).length, w0 = (model.writes || []).length;
+    model.patterns = (model.patterns || []).filter(function (p) { return p.entity !== id; });
+    model.writes = (model.writes || []).filter(function (w) { return w.entity !== id; });
+    return { ok: true, patterns: p0 - model.patterns.length, writes: w0 - model.writes.length };
+  }
+
   var api = {
     LIMITS: LIMITS, KINDS: KINDS, OPS: OPS, POOLS: POOLS, NUMERIC: NUMERIC, ATTR_LABEL: ATTR_LABEL,
     utf8Bytes: utf8Bytes, numberBytes: numberBytes, valueBytes: valueBytes, itemBytes: itemBytes,
@@ -1276,6 +1341,7 @@
     validate: validate, buildData: buildData, planPattern: planPattern, analyseWrite: analyseWrite, keyDistribution: keyDistribution, paginate: paginate,
     analyse: analyse, preset: preset, presets: Object.keys(PRESETS), solve: solve, cloneModel: cloneModel,
     newEntity: newEntity, newGsi: newGsi, newPattern: newPattern, exampleValue: exampleValue, rawItems: rawItems,
+    setKeyName: setKeyName, renameGsi: renameGsi, removeGsi: removeGsi, removeEntity: removeEntity,
     fmt: { num: fmtNum, units: fmtUnits, bytes: fmtBytes }, byId: byId
   };
   root.DdbModel = api;
