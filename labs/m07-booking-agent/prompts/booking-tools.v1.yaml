@@ -1,0 +1,135 @@
+id: booking-tools.v1
+version: 1
+date: 2026-12-27
+model_key: local.small
+# The five tools the model may call. Names, descriptions and parameter descriptions are prompts: the model reads
+# them on every call. Argument names and enums match the fake Pravah API (labs/shared/pravah_api). What the model
+# never fills in: the customer's token, phone number and customer ID, and the idempotency key (the tool layer adds
+# them). Code, not these texts, enforces approval, budgets and ownership.
+tools:
+  - name: lookup_vehicle
+    description: >-
+      Find the signed-in customer's scooters. Call it with no arguments to list every scooter on the customer's
+      account, or with the vehicle_id or registration the customer gave. Returns each scooter's vehicle_id (which
+      check_warranty and book_slot need), model, odometer, service due date, open error codes and notices. Only the
+      customer's own scooters can be found: for anyone else's scooter it returns 403 forbidden, and then you explain
+      that the owner has to use their own account. Read-only.
+    parameters:
+      type: object
+      additionalProperties: false
+      properties:
+        vehicle_id:
+          type: string
+          description: For example PRVSW25A0001234 (SW is a Swift, SP a Swift Pro).
+        registration:
+          type: string
+          description: For example MH12ZZ0042, without spaces.
+      required: []
+  - name: check_warranty
+    description: >-
+      Check whether one part of the customer's scooter is under warranty today, under warranty policy version 2.
+      Needs the vehicle_id from lookup_vehicle; a registration number is not a vehicle_id. Returns the status
+      (covered, expired, not_covered, needs_review or conditional), the end date and distance limit of the cover, the
+      conditions with whether each one is met, and next steps such as an inspection to book. Read-only.
+    parameters:
+      type: object
+      additionalProperties: false
+      properties:
+        vehicle_id:
+          type: string
+          description: For example PRVSP25A0000871.
+        component:
+          type: string
+          enum: [battery, charger, water_damage, vehicle, accessories, brake_pads, tyres, drive_belt, roadside_assistance]
+          description: >-
+            battery is the battery pack; charger the portable charger; water_damage covers E-17 and other water
+            ingress; vehicle is the scooter as a whole, including the warranty of a used scooter after a change of
+            owner.
+      required: [vehicle_id, component]
+  - name: find_slots
+    description: >-
+      Search free drop-off slots at one service centre. For one day, set date_from and date_to to the same date
+      from the calendar. Returns slot_id values to pass unchanged to book_slot, the estimate in rupees, closed days
+      with the reason, and alternatives when nothing is free. Read-only: it never books.
+    parameters:
+      type: object
+      additionalProperties: false
+      properties:
+        centre:
+          type: string
+          enum: [PNQ-BNR, PNQ-HDP, BLR-HSR, BLR-WFD, HYD-GCB, HYD-KDP]
+          description: >-
+            PNQ-BNR Baner, PNQ-HDP Hadapsar, BLR-HSR HSR Layout, BLR-WFD Whitefield, HYD-GCB Gachibowli, HYD-KDP
+            Kondapur.
+        date_from:
+          type: string
+          description: First day to search, YYYY-MM-DD.
+        date_to:
+          type: string
+          description: Last day to search, YYYY-MM-DD, at most 14 days from today.
+        service_type:
+          type: string
+          enum: [periodic_service, first_service, battery_health_check, monsoon_check, diagnostic_scan, software_update,
+                 pre_purchase_inspection, wheel_alignment, brake_service, warranty_inspection, body_repair,
+                 accessory_fitting]
+        time_window:
+          type: string
+          enum: [any, morning, afternoon, evening]
+          description: morning is before 12:00, afternoon 12:00 to 16:30.
+      required: [centre, date_from, date_to, service_type]
+  - name: book_slot
+    description: >-
+      Book one slot_id returned by find_slots for one of the customer's scooters. The app shows the customer an
+      approval card before anything is booked, so call this as soon as you know the slot that matches the request,
+      and never ask for confirmation in chat. Book only the centre, day and time the customer asked for; offer
+      anything else as an option instead. If the customer declines the card, nothing is booked and you must not
+      call it again for that request. Returns the booking_id.
+    parameters:
+      type: object
+      additionalProperties: false
+      properties:
+        slot_id:
+          type: string
+          description: A slot_id from find_slots, unchanged, for example PNQ-BNR-20270116-0930.
+        vehicle_id:
+          type: string
+          description: The vehicle_id from lookup_vehicle, for example PRVSW25A0001234.
+        service_type:
+          type: string
+          enum: [periodic_service, first_service, battery_health_check, monsoon_check, diagnostic_scan, software_update,
+                 pre_purchase_inspection, wheel_alignment, brake_service, warranty_inspection, body_repair,
+                 accessory_fitting]
+      required: [slot_id, vehicle_id, service_type]
+  - name: create_ticket
+    description: >-
+      Hand the case to a human service adviser and get a ticket_id for the customer. Use it for emergencies
+      (urgency critical), to report E-17 water ingress (category water_ingress with error_codes ["E-17"], which
+      counts as reporting E-17 to Pravah), when the customer asks for a person, or when a tool keeps failing. Write
+      the summary as one or two sentences about the problem, with no phone numbers or e-mail addresses. It changes
+      no booking.
+    parameters:
+      type: object
+      additionalProperties: false
+      properties:
+        category:
+          type: string
+          enum: [roadside_assistance, water_ingress, complaint, billing_payment, warranty, manage_booking,
+                 charging_problem, battery_range, software_app, vehicle_fault, book_service, general_enquiry]
+          description: >-
+            roadside_assistance for an emergency or a breakdown where the scooter is now; water_ingress for E-17;
+            vehicle_fault for other faults; book_service when a booking could not be made.
+        summary:
+          type: string
+          description: 10 to 400 characters.
+        urgency:
+          type: string
+          enum: [low, normal, high, critical]
+        vehicle_id:
+          type: string
+          description: The vehicle_id from lookup_vehicle, if you have it; never hold back a ticket to ask for it.
+        error_codes:
+          type: array
+          items:
+            type: string
+          description: Dashboard codes such as E-17.
+      required: [category, summary, urgency]
