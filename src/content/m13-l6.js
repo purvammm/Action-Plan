@@ -59,7 +59,7 @@ A **wave** is a set of applications that cut over in one window; in MGN, applica
         { from: 'ec2', to: 'rds', label: 'JDBC 1521', style: 'dashed' }
       ] },
     `### AWS, Azure and Google Cloud
-Indian services companies run all three, so an architect maps concepts, not logos. The rows below come from Microsoft Learn's [Azure for AWS professionals](https://learn.microsoft.com/en-us/azure/architecture/aws-professional/) (updated 23 December 2026) and Google Cloud's [service comparison](https://docs.cloud.google.com/docs/get-started/aws-azure-gcp-service-comparison) (updated 8 December 2026), both checked on 26 December 2026.`,
+Indian services companies run all three, so an architect maps concepts, not logos. The rows below come from Microsoft Learn's [Azure for AWS professionals](https://learn.microsoft.com/en-us/azure/architecture/aws-professional/) (updated 20 November 2026) and Google Cloud's [service comparison](https://docs.cloud.google.com/docs/get-started/aws-azure-gcp-service-comparison) (updated 8 December 2026), both checked on 26 December 2026.`,
     { type: 'table', caption: 'The same building blocks under three names', head: ['Concept', 'AWS', 'Microsoft Azure', 'Google Cloud'], rows: [
       ['Billing and isolation boundary, hierarchy', 'Account; AWS Organizations with OUs', 'Subscription; management groups (resource groups inside)', 'Project; organisation and folders'],
       ['Identity and access', 'IAM, IAM Identity Center', 'Microsoft Entra ID with Azure RBAC', 'Cloud IAM'],
@@ -72,7 +72,7 @@ Indian services companies run all three, so an architect maps concepts, not logo
       ['Messaging and streams', 'SQS, SNS, EventBridge, Kinesis', 'Service Bus, Event Grid, Event Hubs', 'Pub/Sub'],
       ['Load balancing and DNS', 'ALB, NLB, Route 53', 'Application Gateway, Load Balancer, Azure DNS, Traffic Manager', 'Cloud Load Balancing, Cloud DNS'],
       ['Threat detection and posture', 'GuardDuty, Security Hub', 'Microsoft Defender for Cloud', 'Security Command Center'],
-      ['Server migration', 'AWS Transform MGN', 'Azure Migrate', 'Migrate to Virtual Machines']
+      ['Server migration', 'AWS Transform MGN', 'Azure Catalyst (formerly Azure Migrate)', 'Migrate to Virtual Machines']
     ] },
     `#### What really differs
 - **Identity.** In AWS, permissions are policies on principals and on resources, evaluated per request, and the account is the hard wall ({{lesson:m02-l2}}). In Azure, one Entra ID tenant holds users, groups and application identities, and access is an RBAC role assignment at a scope (management group, subscription, resource group or resource) that every level below inherits. In Google Cloud, allow policies on the organisation, a folder or a project grant roles to principals, service accounts included, and are inherited downwards. The question "where do I attach this permission?" has a different answer in each.

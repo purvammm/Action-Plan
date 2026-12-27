@@ -18,7 +18,7 @@ COURSE.addLessons('m12', [{
     `### Traces, spans and context
 A {{term:trace}} is a tree of operations for one request. Each operation is a {{term:span}}: a name, a start and end time, attributes (key and value pairs such as \`orderId\`), a status and the ID of its parent span. A **server** span is work a service does for a caller, a **client** span is a call it makes (DynamoDB \`PutItem\`), and an **internal** span is a step inside it (\`ReserveStock\`). The trace ID and the current span ID travel with every call in a header: the W3C \`traceparent\` header (\`00-<32 hex trace ID>-<16 hex span ID>-<flags>\`) in OpenTelemetry, or \`X-Amzn-Trace-Id\` (\`Root=1-<8 hex>-<24 hex>\`) in X-Ray. Lose the header at one hop and the trace splits in two.
 
-**Sampling** keeps cost down by recording only some requests. X-Ray's default rule records the first request each second and 5% of the rest, and the decision is made once, at the first service (usually API Gateway), then inherited by everything downstream.
+**Sampling** keeps cost down by recording only some requests. X-Ray's default rule records the first request each second and 5% of the rest, and the decision is made once, at the first traced service, then inherited by everything downstream. For KiranaLoop that is \`kl-place-order\`: \`kl-orders-api\` is an HTTP API, and HTTP APIs send no traces to X-Ray (REST APIs do).
 
 ### OpenTelemetry, ADOT and the Collector
 {{term:OpenTelemetry}} (OTel) is the vendor-neutral standard for traces, metrics and logs: an API, SDKs, instrumentation libraries that create spans for the AWS SDK, HTTP clients and JDBC without code changes, the OTLP protocol and the **{{term:OpenTelemetry Collector}}**, a separate process that receives telemetry, processes it (batching, filtering, tail sampling) and exports it. The **{{term:AWS Distro for OpenTelemetry}}** (ADOT) is AWS's supported build of these pieces with AWS extras: X-Ray sampling, the X-Ray propagator, an ID generator that puts the start time in the first 4 bytes of the trace ID, and resource detectors for Lambda, ECS and EC2.
@@ -46,8 +46,8 @@ The **X-Ray SDKs and the X-Ray daemon have been in maintenance mode since 25 Feb
   ],
   examples: [
     {
-      title: 'One slow order across API Gateway, Lambda, DynamoDB and Step Functions',
-      intro: `The store owner said orders "hang", yet the API p99 looks fine. This Python program builds the spans of one \`POST /orders\` the way OpenTelemetry records them: the API and \`kl-place-order\` answer quickly, and the saga that the function starts takes longer. It converts them the way the ADOT exporter does (server spans to segments, the rest to subsegments) and sends them to X-Ray in AWS Emulator, then searches and draws the trace. In your account the layer and the agent produce these spans for you; building them by hand shows the data model. The CLI tab defines the latency SLO. Real output from AWS Emulator.`,
+      title: 'One slow order across Lambda, DynamoDB and Step Functions',
+      intro: `The store owner said orders "hang", yet the API p99 looks fine. This Python program builds the spans of one \`POST /orders\` the way OpenTelemetry records them: \`kl-place-order\` answers quickly, and the saga that the function starts takes longer. The trace starts at the function, as in the Module 12 lab, because HTTP APIs such as \`kl-orders-api\` send no traces to X-Ray. The program converts the spans the way the ADOT exporter does (server spans to segments, the rest to subsegments) and sends them to X-Ray in AWS Emulator, then searches and draws the trace. In your account the layer and the agent produce these spans for you; building them by hand shows the data model. The CLI tab defines the latency SLO. Real output from AWS Emulator.`,
       tabs: [
         { label: 'Python', lang: 'python', code: `"""One POST /orders as OpenTelemetry records it, sent to X-Ray the way the ADOT exporter converts it."""
 import json, secrets, time
@@ -66,24 +66,24 @@ def span(name, kind, start_ms, end_ms, parent=None, **extra):
     spans.append(s)
     return s["id"]
 
-api = span("kl-orders-api", "SERVER", 0, 214, http={"request": {"method": "POST", "url": "/orders"}, "response": {"status": 201}})
-fn = span("kl-place-order", "SERVER", 6, 205, parent=api, origin="AWS::Lambda::Function",
+# No API Gateway span: kl-orders-api is an HTTP API, and only REST APIs send traces to X-Ray.
+fn = span("kl-place-order", "SERVER", 0, 199, origin="AWS::Lambda::Function",
           annotations={"orderId": "ORD-2026-000190", "storeId": "ST-BLR-0113"})
-span("DynamoDB", "CLIENT", 28, 41, parent=fn, aws={"operation": "PutItem", "table_name": "kl-orders"})
-start = span("StepFunctions", "CLIENT", 47, 63, parent=fn, aws={"operation": "StartExecution"})
-saga = span("kl-order-saga", "SERVER", 70, 3335, parent=start, origin="AWS::StepFunctions::StateMachine",
+span("DynamoDB", "CLIENT", 22, 35, parent=fn, aws={"operation": "PutItem", "table_name": "kl-orders"})
+start = span("StepFunctions", "CLIENT", 41, 57, parent=fn, aws={"operation": "StartExecution"})
+saga = span("kl-order-saga", "SERVER", 64, 3329, parent=start, origin="AWS::StepFunctions::StateMachine",
             annotations={"orderId": "ORD-2026-000190"})
-span("ReserveStock", "INTERNAL", 75, 118, parent=saga)
-pay_state = span("MockUpiPayment", "INTERNAL", 124, 3152, parent=saga)
-span("kl-mock-upi-payment", "SERVER", 131, 3140, parent=pay_state, origin="AWS::Lambda::Function")
-span("ConfirmOrder", "INTERNAL", 3160, 3198, parent=saga)
+span("ReserveStock", "INTERNAL", 69, 112, parent=saga)
+pay_state = span("MockUpiPayment", "INTERNAL", 118, 3146, parent=saga)
+span("kl-mock-upi-payment", "SERVER", 125, 3134, parent=pay_state, origin="AWS::Lambda::Function")
+span("ConfirmOrder", "INTERNAL", 3154, 3192, parent=saga)
 
 # Server spans become segments; every other span becomes a subsegment inside its parent's document.
 docs, where = {}, {}
 for s in spans:
     if s["kind"] == "SERVER":
         d = {"trace_id": xray_id, "id": s["id"], "name": s["name"], "start_time": s["start"], "end_time": s["end"]}
-        for key in ("origin", "http", "annotations"):
+        for key in ("origin", "annotations"):
             if key in s:
                 d[key] = s[key]
         if s["parent"]:
@@ -143,29 +143,29 @@ awk -v s="$BUDGET" 'BEGIN { printf "error budget: %d seconds = %.1f minutes of s
       after: `What to notice:
 
 - **Two IDs for one trace.** The W3C trace ID starts with the current time in hexadecimal, so the X-Ray form is the same digits with dashes: that is why ADOT generates IDs this way.
-- **\`duration > 3\` found the trace and \`responsetime > 3\` did not.** The API answered \`201\` in 214 ms (response time), while the whole trace lasted 3.3 seconds (duration), because \`kl-place-order\` starts the Standard saga asynchronously ({{lesson:m08-l7}}). An API latency alarm cannot see this delay; the \`OrderConfirmLatency\` p99 alarm from {{lesson:m12-l1}} can.
+- **\`duration > 3\` found the trace and \`responsetime > 3\` did not.** \`kl-place-order\`, the first segment of the trace, returned its \`201\` in 199 ms (response time), while the whole trace lasted 3.3 seconds (duration), because the function starts the Standard saga asynchronously ({{lesson:m08-l7}}). An API latency alarm cannot see this delay; the \`OrderConfirmLatency\` p99 alarm from {{lesson:m12-l1}} can.
 - **The waterfall points at one span**: \`kl-mock-upi-payment\`, inside the \`MockUpiPayment\` state, takes about 3,000 ms of the saga's 3,265. The saga's segment hangs under the \`StepFunctions\` subsegment of the function because its \`parent_id\` is that subsegment: this is context propagation through \`StartExecution\`.
 - **The annotation search** worked because \`storeId\` was an annotation. As an OpenTelemetry attribute it would have become metadata, which cannot be searched, unless listed in \`aws.xray.annotations\`.
 - **The SLO's error budget** is 0.5% of 28 days: 12,096 seconds, about 201.6 minutes in which p99 may exceed 2 seconds. (The emulator reports the budget; it does not compute attainment from history the way Application Signals does.)`
     }
   ],
   tryIt: [
-    { type: 'command', prompt: `Write the X-Ray filter expression that finds traces for store \`ST-BLR-0113\` (an annotation named \`storeId\`) whose whole trace took longer than 3 seconds.`, accept: ['duration > 3 AND annotation[storeId] = "ST-BLR-0113"', 'annotation[storeId] = "ST-BLR-0113" AND duration > 3', 'duration > 3 AND annotation.storeId = "ST-BLR-0113"', 'annotation.storeId = "ST-BLR-0113" AND duration > 3', 're:^duration\\s*>\\s*3\\s+and\\s+annotation(\\.storeid|\\[storeid\\])\\s*=\\s*\\W?st-blr-0113\\W?$', 're:^annotation(\\.storeid|\\[storeid\\])\\s*=\\s*\\W?st-blr-0113\\W?\\s+and\\s+duration\\s*>\\s*3$'], model: 'duration > 3 AND annotation[storeId] = "ST-BLR-0113"', explain: '`duration` is the length of the whole trace; `responsetime` is how long the first service took to answer, which for KiranaLoop is the fast 201. Annotations are searched with `annotation[<key>]` (older examples write `annotation.<key>`); metadata cannot be searched.' },
+    { type: 'command', prompt: `Write the X-Ray filter expression that finds traces for store \`ST-BLR-0113\` (an annotation named \`storeId\`) whose whole trace took longer than 3 seconds.`, accept: ['duration > 3 AND annotation[storeId] = "ST-BLR-0113"', 'annotation[storeId] = "ST-BLR-0113" AND duration > 3', 'duration > 3 AND annotation.storeId = "ST-BLR-0113"', 'annotation.storeId = "ST-BLR-0113" AND duration > 3', 're:^duration\\s*>\\s*3\\s+and\\s+annotation(\\.storeid|\\[storeid\\])\\s*=\\s*\\W?st-blr-0113\\W?$', 're:^annotation(\\.storeid|\\[storeid\\])\\s*=\\s*\\W?st-blr-0113\\W?\\s+and\\s+duration\\s*>\\s*3$'], model: 'duration > 3 AND annotation[storeId] = "ST-BLR-0113"', explain: '`duration` is the length of the whole trace; `responsetime` is how long the first traced service took to answer, which for KiranaLoop is `kl-place-order` returning its fast 201. Annotations are searched with `annotation[<key>]` (older examples write `annotation.<key>`); metadata cannot be searched.' },
     { type: 'open', prompt: `\`kl-place-order\` (java25, SnapStart, Powertools tracing with \`@Tracing\`) must move to OpenTelemetry without losing the end-to-end trace into \`kl-order-saga\`. Write your plan: what you add, what you remove, and how you prove it works.`, checklist: [
       'Adds the AWS Lambda Layer for OpenTelemetry, the exec wrapper variable and the managed policy, and keeps or turns on active tracing',
       'Removes the X-Ray-SDK-based Powertools tracing (annotations and dependency) instead of running two tracers',
       'Turns business IDs into searchable annotations (aws.xray.annotations) or relies on Transaction Search',
       'Checks that tracing is on for the state machine so the trace continues through StartExecution',
       'Measures cold start and SnapStart restore duration before and after, and checks the sampling rate'
-    ], model: `Add the AWS Lambda Layer for OpenTelemetry to \`kl-place-order\` (Java 25 is supported), set \`AWS_LAMBDA_EXEC_WRAPPER=/opt/otel-instrument\`, attach \`CloudWatchLambdaApplicationSignalsExecutionRolePolicy\` and keep active tracing on, all in the CDK stack. Remove \`powertools-tracing\` and its \`@Tracing\` annotations, because that utility wraps the X-Ray SDK, now in maintenance mode, and two tracers produce duplicate or broken spans. Keep \`orderId\` and \`storeId\` searchable by listing them in \`aws.xray.annotations\` (or enable Transaction Search). Turn on X-Ray tracing for \`kl-order-saga\` so the trace header passed by \`StartExecution\` continues the trace. Then deploy to a test stage, place an order and check that one trace shows API Gateway, the function, DynamoDB and every saga state; compare cold start and SnapStart \`Restore Duration\` in the \`REPORT\` lines before and after; and confirm the default sampling (one a second plus 5%) is what you want.` }
+    ], model: `Add the AWS Lambda Layer for OpenTelemetry to \`kl-place-order\` (Java 25 is supported), set \`AWS_LAMBDA_EXEC_WRAPPER=/opt/otel-instrument\`, attach \`CloudWatchLambdaApplicationSignalsExecutionRolePolicy\` and keep active tracing on, all in the CDK stack. Remove \`powertools-tracing\` and its \`@Tracing\` annotations, because that utility wraps the X-Ray SDK, now in maintenance mode, and two tracers produce duplicate or broken spans. Keep \`orderId\` and \`storeId\` searchable by listing them in \`aws.xray.annotations\` (or enable Transaction Search). Turn on X-Ray tracing for \`kl-order-saga\` so the trace header passed by \`StartExecution\` continues the trace. Then deploy to a test stage, place an order and check that one trace shows the function, DynamoDB and every saga state (the HTTP API adds no segment); compare cold start and SnapStart \`Restore Duration\` in the \`REPORT\` lines before and after; and confirm the default sampling (one a second plus 5%) is what you want.` }
   ],
   mistakes: [
     { mistake: `Starting new instrumentation with the X-Ray SDK, the X-Ray daemon or Powertools tracing because older tutorials use them.`, fix: `They are in maintenance mode (security fixes only) since 25 February 2026. Use OpenTelemetry through ADOT: the Lambda layer for functions, the Java agent with the CloudWatch agent or Collector for containers. X-Ray stays the backend.` },
-    { mistake: `Expecting one trace across an asynchronous hop (Step Functions, SQS, EventBridge) without checking that the context travels.`, fix: `Turn on tracing where the service supports it (Step Functions, API Gateway, Lambda) and use instrumented AWS SDK clients, which pass the trace header. Then check the trace map: two disconnected traces mean the context was dropped.` },
+    { mistake: `Expecting one trace across an asynchronous hop (Step Functions, SQS, EventBridge) without checking that the context travels.`, fix: `Turn on tracing where the service supports it (Step Functions, Lambda, and API Gateway for REST APIs only) and use instrumented AWS SDK clients, which pass the trace header. Then check the trace map: two disconnected traces mean the context was dropped.` },
     { mistake: `Adding \`orderId\` as an OpenTelemetry attribute and then failing to find the trace with \`annotation[orderId]\`.`, fix: `Attributes become X-Ray metadata, which is not indexed. List the keys you search by in \`aws.xray.annotations\`, or use Transaction Search, which keeps every span attribute searchable as a log.` },
     { mistake: `Raising sampling to 100% "so no trace is missing" on a busy API.`, fix: `Cost grows with every recorded and scanned trace. Keep the default rule, add a rule with a higher rate only for a narrow path you are investigating, or use Transaction Search to keep all spans as logs.` }
   ],
-  production: `**Instrumentation per runtime.** Lambda functions get the layer through CDK; ECS services get the Java agent and a CloudWatch agent sidecar that receives OTLP. One tracing stack for the whole platform keeps the trace unbroken from the store app to the payment mock.
+  production: `**Instrumentation per runtime.** Lambda functions get the layer through CDK; ECS services get the Java agent and a CloudWatch agent sidecar that receives OTLP. One tracing stack for the whole platform keeps the trace unbroken from \`kl-place-order\` to the payment mock.
 
 **Choose SLOs with the business.** For KiranaLoop: \`POST /orders\` succeeds for 99.9% of requests (request-based), and the order is confirmed within 2 seconds at p99 for 99.5% of minutes (period-based, as in the example). Alarm on the burn rate of the error budget, and keep the threshold alarms of {{lesson:m12-l1}} for fast, obvious failures.
 
@@ -183,7 +183,7 @@ A Collector configuration has **receivers** (OTLP over gRPC on port 4317 or HTTP
 
 Application Signals computes its latency and error metrics from spans, so a service gets these metrics without EMF code; business metrics such as \`OrdersPlaced\` still need EMF.`,
   interview: {
-    answer: `I instrument with OpenTelemetry through the AWS Distro: the Lambda layer for functions and the Java agent with the CloudWatch agent for containers, sending traces to X-Ray. The X-Ray SDKs and daemon are in maintenance mode, so I do not start new work on them. The trace context travels in headers, including through Step Functions with tracing on, so one order shows API Gateway, Lambda, DynamoDB and every saga step in one trace. I keep searchable business IDs as annotations, sample at the default rate, and use Application Signals for per-service latency and errors with SLOs and burn-rate alarms on top.`,
+    answer: `I instrument with OpenTelemetry through the AWS Distro: the Lambda layer for functions and the Java agent with the CloudWatch agent for containers, sending traces to X-Ray. The X-Ray SDKs and daemon are in maintenance mode, so I do not start new work on them. The trace context travels in headers, including through Step Functions with tracing on, so one order shows Lambda, DynamoDB and every saga step in one trace; our HTTP API sends no traces, so API Gateway's share comes from its metrics. I keep searchable business IDs as annotations, sample at the default rate, and use Application Signals for per-service latency and errors with SLOs and burn-rate alarms on top.`,
     followups: [
       { q: 'The API p99 is fine but orders confirm late. How do traces help?', a: 'The API answers 201 before the asynchronous saga finishes, so its response time hides the delay. I search for traces by duration, not response time, filtered by an annotation such as the store, and the waterfall shows which span, here the payment Lambda inside the MockUpiPayment state, takes the time.' },
       { q: 'What is an error budget?', a: 'The amount of bad time or bad requests an SLO allows: with 99.5% of minutes good over 28 days, about 201.6 minutes. Teams alarm on how fast the budget burns and slow down risky releases when little is left.' }

@@ -185,13 +185,16 @@ aws backup update-region-settings --resource-type-opt-in-preference DynamoDB=tru
     },
     {
       title: 'Measure a drill, then price each strategy',
-      intro: `Two local Python programs, no AWS calls. The first measures RTO and RPO the way the lab will: from a per-second probe log and from the orders found in Hyderabad after the failover. Its data is made up for this example, in the format the lab's probe writes. The second turns KiranaLoop's planning figures into the monthly quantities each strategy bills in ap-south-2; the table after the run converts them into money.`,
+      intro: `Two local Python programs, no AWS calls. The first measures RTO and RPO with the same rules as the lab's calculator: from a per-second probe log and from the orders found in Hyderabad after the failover. Its data is made up for this example and reduced to one HTTP status a second; the lab's probe logs a web check and an order write every second. The second turns KiranaLoop's planning figures into the monthly quantities each strategy bills in ap-south-2; the table after the run converts them into money.`,
       tabs: [
         { label: 'measure_drill.py', lang: 'python', code: `"""Measure RTO and RPO from a DR drill: a probe log and the order IDs found in the recovery Region.
 
-The sample data is made up for this example, in the format the M13 lab's probe writes:
-one line per second, "time HTTP-status" for GET /health on the order API; and the orders the
-probe wrote to kl-orders in Mumbai, each with the time Mumbai acknowledged it.
+The sample data is made up for this example and keeps only what the two measurements need:
+one check a second as (time, HTTP status), and the orders the probe wrote to kl-orders in Mumbai,
+each with the time Mumbai acknowledged it. The M13 lab's probe.sh logs more on each line (epoch
+seconds, IST time, kind and details, such as "web 200 mumbai beat=41 0.027012s" or
+"order ap-south-1 ok ORD-2026-900037 seq=37"), and the lab's rto-rpo.py applies the same two
+rules to those lines.
 """
 from datetime import datetime, timedelta
 
@@ -254,7 +257,6 @@ measurements): adjust them and re-run.
 HOURS = 730                 # hours in an average month
 TABLE_GB = 20               # kl-orders
 WRITES_M = 3.0              # million write request units a month (orders, stock updates, index writes)
-WRITE_GB = 3.0              # data those writes replicate (about 1 KB each)
 BACKUP_GB = 27              # nightly incremental backups kept 35 days: about one full copy plus changes
 BACKUP_COPY_GB = 6          # copied to Hyderabad each month after the first full copy
 S3_GB = 102                 # storefront 2 GB, product images 40 GB, invoices 60 GB
@@ -264,7 +266,7 @@ TASK_VCPU, TASK_GB, TASKS_PROD = 0.5, 1, 2   # the catalogue service on Fargate 
 
 backups = {"ddb.backup.gbmonth": BACKUP_GB, "backup.copy.ddb.gb": BACKUP_COPY_GB}
 live_data = {"s3.standard.gbmonth": S3_GB, "s3.put.1k": S3_NEW_OBJECTS_K,
-             "data.interregion.gb": S3_NEW_GB + WRITE_GB,
+             "data.interregion.gb": S3_NEW_GB,   # S3 Replication only: global tables pay no transfer
              "ddb.storage.gbmonth": TABLE_GB, "ddb.global.rwru.million": WRITES_M}
 
 def front_door():   # an ALB in two AZs, with its two public IPv4 addresses
@@ -293,14 +295,14 @@ for name, q in STRATEGIES.items():
       ],
       after: `**The drill.** RTO is measured from the first failed probe (10:14:05) to the start of steady success (10:31:43): 17 minutes 38 seconds, well inside the 1-hour target. Most of it was the 503 phase, which is the team confirming the failure and running the runbook; the switch itself took seconds. RPO is 6 seconds, not 4: order 001880 reached Hyderabad but 001879 did not, because replication does not keep the order of different items, so the recovery point is the last moment *before the first missing write*. Order 001879 must be re-entered, which is why the probe writes known order IDs instead of only reading.
 
-**The standby bill.** Prices in Hyderabad for every item below were the same as in Mumbai when checked, so the table uses the course's ap-south-1 prices; the 25 GB of free DynamoDB storage per Region is not subtracted, because other tables may use it.
+**The standby bill.** Prices in Hyderabad for every item below were the same as in Mumbai when checked, so the table uses the course's ap-south-1 prices; the 25 GB of free DynamoDB storage per Region is not subtracted, because other tables may use it. Only S3 Replication pays inter-Region transfer: DynamoDB charges no cross-Region data transfer for replicating a global table, only the replicated writes and the replica's storage.
 
 | Strategy | ap-south-2 per month while Mumbai is healthy | What you get |
 | --- | --- | --- |
 | Backup and restore | {{cost:ddb.backup.gbmonth * 27 + backup.copy.ddb.gb * 6 + backup.warm.gbmonth * 102 + backup.copy.s3.gb * 8}} | RPO up to a day (nightly copies), RTO hours |
-| Pilot light | {{cost:ddb.backup.gbmonth * 27 + backup.copy.ddb.gb * 6 + s3.standard.gbmonth * 102 + s3.put.1k * 150 + data.interregion.gb * 11 + ddb.storage.gbmonth * 20 + ddb.global.rwru.million * 3}} | RPO seconds, RTO tens of minutes (KiranaLoop's choice) |
-| Warm standby | {{cost:ddb.backup.gbmonth * 27 + backup.copy.ddb.gb * 6 + s3.standard.gbmonth * 102 + s3.put.1k * 150 + data.interregion.gb * 11 + ddb.storage.gbmonth * 20 + ddb.global.rwru.million * 3 + elb.alb.hour * 730 + vpc.ipv4.hour * 1460 + fargate.vcpu.hour.arm * 365 + fargate.gb.hour.arm * 730}} | RPO seconds, RTO minutes |
-| Multi-site active/active | {{cost:ddb.backup.gbmonth * 27 + backup.copy.ddb.gb * 6 + s3.standard.gbmonth * 102 + s3.put.1k * 150 + data.interregion.gb * 11 + ddb.storage.gbmonth * 20 + ddb.global.rwru.million * 3 + elb.alb.hour * 730 + vpc.ipv4.hour * 1460 + fargate.vcpu.hour.arm * 730 + fargate.gb.hour.arm * 1460}} | Near-zero RTO, plus conflict handling for writes |
+| Pilot light | {{cost:ddb.backup.gbmonth * 27 + backup.copy.ddb.gb * 6 + s3.standard.gbmonth * 102 + s3.put.1k * 150 + data.interregion.gb * 8 + ddb.storage.gbmonth * 20 + ddb.global.rwru.million * 3}} | RPO seconds, RTO tens of minutes (KiranaLoop's choice) |
+| Warm standby | {{cost:ddb.backup.gbmonth * 27 + backup.copy.ddb.gb * 6 + s3.standard.gbmonth * 102 + s3.put.1k * 150 + data.interregion.gb * 8 + ddb.storage.gbmonth * 20 + ddb.global.rwru.million * 3 + elb.alb.hour * 730 + vpc.ipv4.hour * 1460 + fargate.vcpu.hour.arm * 365 + fargate.gb.hour.arm * 730}} | RPO seconds, RTO minutes |
+| Multi-site active/active | {{cost:ddb.backup.gbmonth * 27 + backup.copy.ddb.gb * 6 + s3.standard.gbmonth * 102 + s3.put.1k * 150 + data.interregion.gb * 8 + ddb.storage.gbmonth * 20 + ddb.global.rwru.million * 3 + elb.alb.hour * 730 + vpc.ipv4.hour * 1460 + fargate.vcpu.hour.arm * 730 + fargate.gb.hour.arm * 1460}} | Near-zero RTO, plus conflict handling for writes |
 
 Two surprises. Backup and restore is not free: AWS Backup storage for S3 ({{price:backup.warm.gbmonth}}) costs more per GB than a replica in S3 Standard ({{price:s3.standard.gbmonth}}), although backups keep point-in-time versions and can be locked. And because KiranaLoop's API is serverless, a pilot light costs little more than backups, while warm standby jumps because a load balancer and its addresses bill every hour. For a fleet of large instances the gaps would be far wider, which is why the strategy is chosen per component.`
     }

@@ -20,7 +20,9 @@
    - https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/global-tables-mrec.html: MREC copies a change to
      the other replicas typically within a second or less, and the RPO depends on that delay;
      https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/global-tables-mrsc.html: MRSC gives an RPO of zero
-     for acknowledged writes with exactly three Regions from a list of 15 that includes ap-south-1 but not ap-south-2.
+     for acknowledged writes with exactly three Regions from a list of 15 that includes ap-south-1 but not ap-south-2;
+     https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/global-tables-billing.html (read 26 Dec 2026):
+     replicated writes are billed in every replica Region, and replication between them has no data transfer charge.
    - https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/aurora-global-database-disaster-recovery.html:
      Aurora Global Database RPO is typically measured in seconds and RTO can be in the order of minutes.
    - https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/USER_ReadRepl.XRgn.html (cross-Region replicas lag more)
@@ -100,7 +102,7 @@
 
   var STORES = {
     's3': { label: 'S3 Cross-Region Replication', fields: [B('rtc', 'Replication Time Control (RTC)', false), F('gb', 'Data stored (GB)', 5), F('changeGb', 'New or changed data per month (GB)', 1), F('objects', 'New objects per month', 10000, { step: 1 })] },
-    'ddb-global': { label: 'DynamoDB global table (MREC)', fields: [F('gb', 'Table size (GB)', 1), F('writes', 'Write units per month', 1000000, { step: 1 }), F('changeGb', 'Replicated data per month (GB)', 1)] },
+    'ddb-global': { label: 'DynamoDB global table (MREC)', fields: [F('gb', 'Table size (GB)', 1), F('writes', 'Write units per month', 1000000, { step: 1 })] },
     'rds-replica': { label: 'RDS cross-Region read replica', fields: [F('gb', 'Storage (GB)', 20), F('changeGb', 'Replicated changes per month (GB)', 5)] },
     'rds-snapshot': { label: 'RDS snapshot copy to the recovery Region', fields: [F('gb', 'Database size (GB)', 20), F('changeGb', 'Changed data per month (GB)', 5), F('interval', 'Hours between snapshot copies', 24, { step: 1 })] },
     'aurora-global': { label: 'Aurora Global Database', fields: [F('gb', 'Storage used (GB)', 20), F('changeGb', 'Replicated changes per month (GB)', 5), F('io', 'Write I/Os per month (millions)', 1)] },
@@ -180,11 +182,10 @@
         P(g, 'Replica storage in ' + REGIONS.recovery.code, 's3.standard-ia.gbmonth', q.gb, 's3.standard.gbmonth', q.gb, 1, 'GB-month', 'Low: replicas kept in S3 Standard-IA; high: S3 Standard.'),
         P1(g, XFER, 'data.interregion.gb', q.changeGb, 1, 'GB'),
         P1(g, 'PUT requests for the replicas', 's3.put.1k', q.objects, 1000, 'requests')
-      ].concat(q.rtc ? [P1(g, 'S3 RTC charge per GB replicated', 's3.rtc.gb', q.changeGb, 1, 'GB')] : []);
+      ].concat(q.rtc ? [P1(g, 'S3 RTC charge per GB replicated', 's3.rtc.transfer.gb', q.changeGb, 1, 'GB', 'Charged on top of the replication traffic, the PUT requests and the replica storage.')] : []);
       case 'ddb-global': return [
-        P1(g, 'Replicated writes in ' + REGIONS.recovery.code, 'ddb.global.rwru.million', q.writes, 1e6, 'rWRUs'),
-        P1(g, 'Replica storage', 'ddb.storage.gbmonth', q.gb, 1, 'GB-month', 'The price notes mention a free storage allowance per Region; it is not subtracted here.'),
-        P1(g, XFER, 'data.interregion.gb', q.changeGb, 1, 'GB')
+        P1(g, 'Replicated writes in ' + REGIONS.recovery.code, 'ddb.global.rwru.million', q.writes, 1e6, 'rWRUs', 'DynamoDB charges no cross-Region data transfer for replicating a global table.'),
+        P1(g, 'Replica storage', 'ddb.storage.gbmonth', q.gb, 1, 'GB-month', 'The price notes mention a free storage allowance per Region; it is not subtracted here.')
       ];
       case 'rds-replica': return [
         P(g, 'Replica instance db.t4g.micro (Single-AZ to Multi-AZ)', 'rds.pg.t4g.micro.hour', HOURS_MONTH, 'rds.pg.t4g.micro.multiaz.hour', HOURS_MONTH, 1, 'h', 'db.t4g.micro is the only RDS class in this build\u2019s price table.'),
@@ -426,19 +427,19 @@
   var PRESETS = {
     'kl-default': { title: 'KiranaLoop: Mumbai primary, Hyderabad recovery', strategy: 'pilot-light',
       intro: 'The M13 design: the storefront bucket replicates to ap-south-2 behind a CloudFront origin group, the kl-orders table has a global table replica, and the Lambda order API is deployed in ap-south-2 but switched off.',
-      stores: { s3: { rtc: false, gb: 2, changeGb: 0.5, objects: 2000 }, 'ddb-global': { gb: 1, writes: 300000, changeGb: 0.3 } },
+      stores: { s3: { rtc: false, gb: 2, changeGb: 0.5, objects: 2000 }, 'ddb-global': { gb: 1, writes: 300000 } },
       compute: { type: 'lambda' }, entry: 'cloudfront', decision: 'manual', targets: { rpo: 15, rto: 60 } },
     'payments-rpo-1min': { title: 'Payments service: an RPO of one minute', strategy: 'warm-standby',
       intro: 'A payments ledger that may lose at most one minute of data: Aurora Global Database for the ledger, a DynamoDB global table for idempotency keys, a scaled-down ECS service in ap-south-2 and Global Accelerator in front.',
-      stores: { 'aurora-global': { gb: 50, changeGb: 20, io: 5 }, 'ddb-global': { gb: 2, writes: 3000000, changeGb: 2 } },
+      stores: { 'aurora-global': { gb: 50, changeGb: 20, io: 5 }, 'ddb-global': { gb: 2, writes: 3000000 } },
       compute: { type: 'fargate', count: 4, vcpu: 1, gb: 2, arch: 'arm' }, entry: 'ga', decision: 'manual', targets: { rpo: 1, rto: 15 } },
     'pilot-light': { title: 'Pilot light', strategy: 'pilot-light',
       intro: 'Data is replicated live to ap-south-2 (S3, a DynamoDB global table and an RDS read replica); the Auto Scaling group there has a desired capacity of zero until failover.',
-      stores: { s3: { rtc: false, gb: 5, changeGb: 1, objects: 10000 }, 'ddb-global': { gb: 1, writes: 1000000, changeGb: 1 }, 'rds-replica': { gb: 20, changeGb: 5 } },
+      stores: { s3: { rtc: false, gb: 5, changeGb: 1, objects: 10000 }, 'ddb-global': { gb: 1, writes: 1000000 }, 'rds-replica': { gb: 20, changeGb: 5 } },
       compute: { type: 'asg', count: 4, instance: 't4g.small' }, entry: 'route53', decision: 'manual', targets: { rpo: 15, rto: 60 } },
     'warm-standby': { title: 'Warm standby', strategy: 'warm-standby',
       intro: 'A scaled-down copy runs all the time in ap-south-2: S3 with RTC, a DynamoDB global table, an Aurora Global Database secondary and one Fargate task, scaled up on failover.',
-      stores: { s3: { rtc: true, gb: 5, changeGb: 1, objects: 10000 }, 'ddb-global': { gb: 1, writes: 1000000, changeGb: 1 }, 'aurora-global': { gb: 20, changeGb: 5, io: 2 } },
+      stores: { s3: { rtc: true, gb: 5, changeGb: 1, objects: 10000 }, 'ddb-global': { gb: 1, writes: 1000000 }, 'aurora-global': { gb: 20, changeGb: 5, io: 2 } },
       compute: { type: 'fargate', count: 4, vcpu: 0.5, gb: 1, arch: 'arm' }, entry: 'route53', decision: 'manual', targets: { rpo: 15, rto: 30 } }
   };
   function preset(id) {

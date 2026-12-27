@@ -96,9 +96,9 @@ AWS offers a database for each shape of data, and most real systems use two or t
     { "PutRequest": { "Item": { "PK": { "S": "STORE#ST-PUN-0042" }, "SK": { "S": "ORDER#2026-12-21#ORD-2026-000151" },
         "GSI1PK": { "S": "ORDER#ORD-2026-000151" }, "GSI1SK": { "S": "ORDER" }, "status": { "S": "DELIVERED" }, "totalInr": { "N": "3120" } } } },
     { "PutRequest": { "Item": { "PK": { "S": "STORE#ST-PUN-0042" }, "SK": { "S": "ORDER#2026-12-22#ORD-2026-000163" },
-        "GSI1PK": { "S": "ORDER#ORD-2026-000163" }, "GSI1SK": { "S": "ORDER" }, "status": { "S": "DELIVERED" }, "totalInr": { "N": "1475" } } } },
+        "GSI1PK": { "S": "ORDER#ORD-2026-000163" }, "GSI1SK": { "S": "ORDER" }, "status": { "S": "DELIVERED" }, "totalInr": { "N": "2275" } } } },
     { "PutRequest": { "Item": { "PK": { "S": "STORE#ST-PUN-0042" }, "SK": { "S": "ORDER#2026-12-23#ORD-2026-000187" },
-        "GSI1PK": { "S": "ORDER#ORD-2026-000187" }, "GSI1SK": { "S": "ORDER" }, "status": { "S": "PLACED" }, "totalInr": { "N": "2195" } } } }
+        "GSI1PK": { "S": "ORDER#ORD-2026-000187" }, "GSI1SK": { "S": "ORDER" }, "status": { "S": "PLACED" }, "totalInr": { "N": "4860" } } } }
   ]
 }` },
         { label: 'Restore (AWS CLI)', lang: 'bash', code: `# kl-orders with deletion protection, a stream and GSI1; then PITR with a 7-day window (the default is 35)

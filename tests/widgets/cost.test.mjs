@@ -1,7 +1,7 @@
 // Unit tests for the cost estimator logic (src/widgets/cost.js): real arithmetic with a fixture price table (hourly
 // versus usage parts, the 730-hour month, 24 hours and 7 days, missing prices, the Free plan credits comparison and
 // the orders-per-1000 sums), CSV and Markdown export, and every catalogue preset against the course's own price
-// table, including the totals quoted by lesson 1.4, lesson 3.4 and the M3 lab's cost.md.
+// table, including the totals quoted by lesson 1.4, lesson 3.4 and the M3 lab's cost.md, and the M10 lab's cost table.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -307,6 +307,29 @@ test('left-running matches lesson 1.4: what was left behind, after a day, a week
   const before = e.monthly.total;
   m.lines.find((l) => l.type === 'nat').on = false;
   assert.ok(C.estimateModel(m, PRICES).monthly.total < before);
+});
+
+test('m10-fargate-lab has every priced line of the M10 lab cost table except the capacity units', () => {
+  const ctx = vm.createContext({});
+  vm.runInContext(fs.readFileSync(path.join(ROOT, 'src/content/00-registry.js'), 'utf8'), ctx);
+  vm.runInContext(`{${fs.readFileSync(path.join(ROOT, 'src/content/m10-y-lab.js'), 'utf8')}\n}`, ctx);
+  const lab = JSON.parse(JSON.stringify(vm.runInContext("COURSE.modules.find((m) => m.id === 'm10').lab", ctx)));
+  const items = lab.cost.items.filter((it) => it.price && it.price !== 'elb.alb.lcu.hour');
+  let perHour = 0, once = 0;
+  for (const it of items) {
+    const usd = PRICES[it.price].usd;
+    if (it.per === 'lab') once += usd * it.qty;
+    else perHour += it.per === 'month' ? usd * it.qty / 730 : usd * it.qty;
+  }
+  const e = C.estimateModel(C.preset('m10-fargate-lab'), PRICES);
+  const ids = new Set(e.items.map((i) => i.priceId));
+  for (const it of items) assert.ok(ids.has(it.price), it.price);
+  assert.ok(ids.has('vpc.endpoint.interface.hour'), 'the interface endpoints, the largest hourly line');
+  near(e.perHour, perHour, 1e-12, 'per hour while it exists');
+  near(e.monthly.usage, once, 1e-12, 'usage once');
+  near(e.session.total, perHour + once, 1e-12, 'one session');
+  near(e.periods[0].total, perHour * 24 + once, 1e-12, '24 hours');
+  near(e.periods[2].total, perHour * 730 + once, 1e-12, '730 hours');
 });
 
 test('m03-vpc-lab matches the cost.md of lab 3 (one session, 24 hours, 730 hours)', () => {

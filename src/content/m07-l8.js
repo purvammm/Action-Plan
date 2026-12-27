@@ -263,11 +263,11 @@ aws dynamodb delete-table --table-name kl-orders-provisioned --query TableDescri
     { "PutRequest": { "Item": { "PK": { "S": "STORE#ST-PUN-0042" }, "SK": { "S": "PROFILE" },
         "storeName": { "S": "Sharma Kirana Stores" }, "city": { "S": "Pune" } } } },
     { "PutRequest": { "Item": { "PK": { "S": "STORE#ST-PUN-0042" }, "SK": { "S": "STOCK#PR-ATTA-5KG" },
-        "productName": { "S": "Whole wheat atta, 5 kg" }, "qty": { "N": "34" }, "reorderLevel": { "N": "12" } } } },
+        "productName": { "S": "Whole wheat atta, 5 kg" }, "qty": { "N": "40" }, "reorderLevel": { "N": "12" } } } },
     { "PutRequest": { "Item": { "PK": { "S": "STORE#ST-PUN-0042" }, "SK": { "S": "STOCK#PR-TOOR-1KG" },
-        "productName": { "S": "Toor dal, 1 kg" }, "qty": { "N": "18" }, "reorderLevel": { "N": "15" } } } },
-    { "PutRequest": { "Item": { "PK": { "S": "STORE#ST-PUN-0042" }, "SK": { "S": "STOCK#PR-OIL-1L" },
-        "productName": { "S": "Sunflower oil, 1 litre" }, "qty": { "N": "25" }, "reorderLevel": { "N": "20" } } } }
+        "productName": { "S": "Toor dal, 1 kg" }, "qty": { "N": "23" }, "reorderLevel": { "N": "15" } } } },
+    { "PutRequest": { "Item": { "PK": { "S": "STORE#ST-PUN-0042" }, "SK": { "S": "STOCK#PR-GHEE-500ML" },
+        "productName": { "S": "Ghee, 500 ml" }, "qty": { "N": "12" }, "reorderLevel": { "N": "6" } } } }
   ]
 }` },
         { label: 'Seed and TTL (AWS CLI)', lang: 'bash', code: `# Batch write: four items in one call; anything throttled would come back in UnprocessedItems
@@ -314,7 +314,7 @@ public class PlaceOrder {
   record Checkout(String orderId, String idempotencyKey, List<TransactWriteItem> actions, List<String> labels) {}
 
   public static void main(String[] args) {
-    var lines = List.of(new Line("PR-ATTA-5KG", 4, 265), new Line("PR-TOOR-1KG", 5, 165), new Line("PR-OIL-1L", 2, 155));
+    var lines = List.of(new Line("PR-ATTA-5KG", 10, 265), new Line("PR-TOOR-1KG", 10, 165), new Line("PR-GHEE-500ML", 2, 280));
     var first = checkout("ORD-2026-000187", lines, "chk-5b0e7c1a-0042-17", "2026-12-23T18:42:10+05:30");
     submit(first, "ord-187-attempt-1");
     // The phone timed out, so the SDK resends exactly the same request with the same client token
@@ -433,7 +433,7 @@ aws dynamodb query --table-name kl-orders --index-name GSI2 \\
 - **Retries:** the identical request with the same token changed nothing and reported read units; a rebuilt request with the old token was refused (IdempotentParameterMismatch). Build the request once and resend it unchanged.
 - **The oversell** of 40 bags failed on action [1] only, and \`ALL_OLD\` returned the current 30. Nothing was written, not even the order. The M7 lab repeats this with 20 concurrent writers.
 - **The replay 15 minutes later** failed on [0] and [4]: the order and the Idempotency-Key exist, so the API returns \`ORD-2026-000187\` instead of a second order.
-- **The stream** holds every committed change in order for each item, including three stock \`MODIFY\` records with old and new quantities; the refused and cancelled attempts left no record. Toor dal fell from 18 to 13, below 15, so the consumer's conditional update cost 1 unit on the table and 1 on GSI2, and the sparse index now holds exactly that item.
+- **The stream** holds every committed change in order for each item, including three stock \`MODIFY\` records with old and new quantities; the refused and cancelled attempts left no record. Toor dal fell from 23 to 13, below 15, so the consumer's conditional update cost 1 unit on the table and 1 on GSI2, and the sparse index now holds exactly that item.
 - AWS Emulator reports no capacity for cancelled transactions; on AWS each still consumes two write units per item.`
     }
   ],

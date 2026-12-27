@@ -166,13 +166,25 @@ test('standby cost comes from the shared price table; missing prices are listed,
   assert.ok(Math.abs(b.cost.low - 2 * a.cost.low) < 1e-9 && Math.abs(b.cost.high - 2 * a.cost.high) < 1e-9);
   const ids = a.cost.missing.map((r) => r.priceIds[0]);
   for (const id of ids) assert.equal(PRICES[id], undefined, id + ' really is missing');
-  assert.ok(ids.includes('s3.rtc.gb'), 'the S3 RTC fee has no price in this build');
+  assert.ok(!ids.includes('s3.rtc.transfer.gb'), 'the S3 RTC fee is priced');
   for (const r of a.cost.missing) { assert.equal(r.priceText, D.MISSING); assert.equal(r.low + r.high, 0); }
   const row = a.cost.rows.find((r) => r.label === 'Replicated writes in ap-south-2');
   assert.ok(Math.abs(row.low - 1e6 * PRICES['ddb.global.rwru.million'].usd / 1e6) < 1e-12);
   assert.equal(row.sources[0].checked, PRICES['ddb.global.rwru.million'].checked);
-  const withRtcPrice = D.plan(m, { ...PRICES, 's3.rtc.gb': { usd: 0.015, unit: 'per GB', region: 'ap-south-1', checked: '2026-12-23', url: 'https://aws.amazon.com/s3/pricing/' } });
-  assert.ok(withRtcPrice.cost.low > a.cost.low && !withRtcPrice.cost.missing.some((r) => r.priceIds[0] === 's3.rtc.gb'));
+  const rtc = a.cost.rows.find((r) => r.label === 'S3 RTC charge per GB replicated');
+  assert.deepEqual(rtc.priceIds, ['s3.rtc.transfer.gb']);
+  assert.equal(rtc.missing, false);
+  assert.ok(Math.abs(rtc.low - m.stores.s3.changeGb * PRICES['s3.rtc.transfer.gb'].usd) < 1e-12 && rtc.high === rtc.low);
+  assert.equal(rtc.sources[0].url, PRICES['s3.rtc.transfer.gb'].url);
+  const noRtc = D.plan({ ...m, stores: { ...m.stores, s3: { ...m.stores.s3, rtc: false } } }, PRICES);
+  assert.ok(!noRtc.cost.rows.some((r) => r.label === rtc.label), 'no RTC row without RTC');
+  assert.ok(Math.abs(a.cost.low - noRtc.cost.low - rtc.low) < 1e-12, 'RTC adds exactly its own row');
+  const { 's3.rtc.transfer.gb': dropped, ...without } = PRICES;
+  assert.ok(dropped, 'the price exists in the course price table');
+  const gap = D.plan(m, without);
+  assert.deepEqual(gap.cost.missing.map((r) => r.priceIds[0]), ['s3.rtc.transfer.gb']);
+  for (const r of gap.cost.missing) { assert.equal(r.priceText, D.MISSING); assert.equal(r.low + r.high, 0); }
+  assert.ok(Math.abs(a.cost.low - gap.cost.low - rtc.low) < 1e-12, 'a missing price is left out of the total, not guessed');
 });
 
 test('warnings for choices that do not fit the strategy', () => {
