@@ -17,7 +17,7 @@ Repository: `/projects/sandbox/Action-Plan` (branch `genai-llm-engineering-cours
 checked out). Python: `/root/.cache/venvs/course/bin/python`. Services: see AUTHORING §1.
 Progress tracker: `docs/BUILD-STATUS.md` (integrator-owned).
 
-Session 2 note: the sandbox was reset between sessions. `tools/dev/setup-sandbox.sh` restores
+Session note: the sandbox can be reset between sessions. `tools/dev/setup-sandbox.sh` restores
 the venv, Ollama and its models, PostgreSQL with pgvector, Qdrant, PowerShell, Playwright and the
 Hugging Face models (idempotent; safe to re-run). If a wrapper or package is missing, run it
 before reporting a blocker. If a command needs environment variables, `source
@@ -29,9 +29,9 @@ before reporting a blocker. If a command needs environment variables, `source
   a change elsewhere, describe it in your final report.
 - **No git commands that change state** (no add, commit, checkout, switch, stash, reset,
   restore, clean). The integrator commits. Read-only git (`git show`, `git log`) is fine.
-- **Today is 25 December 2026.** Facts that session-1 agents checked on 23 December 2026 stay
+- **Today is 27 December 2026.** Facts that earlier agents checked on 23 or 25 December 2026 stay
   valid unless an official page now says otherwise; anything you check now gets
-  `checked: 2026-12-25`. Verify fast-moving facts (versions, API shapes, defaults,
+  `checked: 2026-12-27`. Verify fast-moving facts (versions, API shapes, defaults,
   prices, limits, dates) against official sources with web_fetch before writing them. Record
   each fact you rely on in your module's `facts.yaml` (or your research file) with source URL,
   check date and status. If an official page contradicts the course prompt, follow the official
