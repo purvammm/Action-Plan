@@ -98,13 +98,13 @@
     'queue-sim': {
       title: 'Queue and retry simulator',
       simulated: true,
-      blurb: 'Messages flow through an SQS queue with visibility timeouts, failures, retries, a DLQ and an idempotency store. Predict, then run.',
+      blurb: 'Messages flow through an SQS standard or FIFO queue with visibility timeouts, failures, retries, a DLQ and redrive, Lambda batches and an idempotency store. Predict how often a message is processed and where it ends up, then run.',
       presets: {
         'standard-retry': 'A standard queue whose consumer fails once, then succeeds on the retry.',
-        'visibility-too-short': 'A visibility timeout shorter than the processing time, so a second consumer processes the same message.',
+        'visibility-too-short': 'A 30-second visibility timeout and a first attempt that takes 45 seconds: the message becomes visible again and a second consumer processes it too.',
         'poison-dlq': 'A malformed message fails every time and moves to the DLQ after maxReceiveCount.',
-        'fifo-groups': 'A FIFO queue with message groups per store: order within a group, parallelism across groups.',
-        'idempotent-consumer': 'Duplicates arrive, and an idempotency store makes the second processing a no-op.',
+        'fifo-groups': 'A FIFO queue with message groups per store: order within a group, parallelism across groups, a stuck message that blocks only its own store, and a resend dropped by deduplication.',
+        'idempotent-consumer': 'The same OrderPlaced is delivered three times; an idempotency store makes every copy after the first a no-op. Run it without the store to compare.',
         'partial-batch': 'A Lambda batch of ten where one message fails, with and without partial batch responses.'
       }
     },
