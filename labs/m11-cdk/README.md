@@ -66,21 +66,21 @@ mvn -q -B test
 grep -h 'Tests run' target/surefire-reports/*.txt
 ```
 
-Output (real, ran 2026-12-26 locally):
+Output (real, ran 2026-12-27 locally):
 
 ```text
 $ (cd assets/place-order && mvn -q -B test)
 $ grep -h 'Tests run' assets/place-order/target/surefire-reports/*.txt
-Tests run: 1, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.067 s -- in com.kiranaloop.orders.DynamoOrderStoreTest
-Tests run: 4, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.180 s -- in com.kiranaloop.orders.OrderRequestTest
-Tests run: 7, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.160 s -- in com.kiranaloop.orders.PlaceOrderServiceTest
+Tests run: 1, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.090 s -- in com.kiranaloop.orders.DynamoOrderStoreTest
+Tests run: 4, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.205 s -- in com.kiranaloop.orders.OrderRequestTest
+Tests run: 7, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.137 s -- in com.kiranaloop.orders.PlaceOrderServiceTest
 $ mvn -q -B test
 $ grep -h 'Tests run' target/surefire-reports/*.txt
-Tests run: 7, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 5.348 s -- in com.kiranaloop.cdk.KlApiStackTest
-Tests run: 5, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 1.742 s -- in com.kiranaloop.cdk.KlAppTest
-Tests run: 5, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 1.749 s -- in com.kiranaloop.cdk.KlAsyncStackTest
-Tests run: 7, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 1.424 s -- in com.kiranaloop.cdk.KlDataStackTest
-Tests run: 4, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.668 s -- in com.kiranaloop.cdk.KlNetworkStackTest
+Tests run: 7, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 5.174 s -- in com.kiranaloop.cdk.KlApiStackTest
+Tests run: 5, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 1.568 s -- in com.kiranaloop.cdk.KlAppTest
+Tests run: 5, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 1.438 s -- in com.kiranaloop.cdk.KlAsyncStackTest
+Tests run: 7, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 1.389 s -- in com.kiranaloop.cdk.KlDataStackTest
+Tests run: 4, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.643 s -- in com.kiranaloop.cdk.KlNetworkStackTest
 ```
 
 **Expected:** Three test classes with 12 tests for the function, then five classes with 28 tests for the app, all without failures or errors. The snapshot test compared the KlData template with `src/test/resources/snapshots/KlData.json`, which is committed with the code.
@@ -98,7 +98,7 @@ done
 jq -r 'to_entries[] | .key as $path | .value[] | select(.type == "aws:cdk:acknowledged-rules") | .data | to_entries[] | "\($path)  \(.key)\n  reason: \(.value)"' cdk.out/KlData.metadata.json cdk.out/KlApi.metadata.json
 ```
 
-Output (real, ran 2026-12-26 locally):
+Output (real, ran 2026-12-27 locally):
 
 ```text
 $ cdk synth --no-notices -q 2>&1 | grep -c -E '^(ERROR|WARNING)'   # errors and warnings from cdk-nag and the CDK
@@ -136,7 +136,7 @@ jq -c '.Resources[] | select(.Type == "AWS::IAM::Policy" and (.Properties.Roles[
 jq -c '[.Resources[] | select(.Type == "AWS::SQS::QueuePolicy")][0].Properties.PolicyDocument.Statement[] | {Effect, Principal, Condition}' cdk.out/KlAsync.template.json
 ```
 
-Output (real, ran 2026-12-26 locally):
+Output (real, ran 2026-12-27 locally):
 
 ```text
 $ jq -r '.artifacts | to_entries[] | select(.value.type == "aws:cloudformation:stack") | "\(.key) deploys after: \([.value.dependencies[]? | select(endswith(".assets") | not)] | if length == 0 then "nothing" else join(", ") end)"' cdk.out/manifest.json
@@ -171,7 +171,7 @@ cdk deploy --all --require-approval never --no-notices 2>&1 | grep -E '✅|^Kl[A
 aws cloudformation describe-stacks --query 'Stacks[].[StackName, StackStatus]' --output text | sort
 ```
 
-Output (real, ran 2026-12-26 against AWS Emulator):
+Output (real, ran 2026-12-27 against AWS Emulator):
 
 ```text
 $ ACCOUNT=$(aws sts get-caller-identity --query Account --output text)
@@ -181,15 +181,15 @@ $ cdk deploy --all --require-approval never --no-notices 2>&1 | grep -E '✅|^Kl
 ✅  KlNetwork
 KlNetwork.VpcId = vpc-0000000000000009f
 ✅  KlData
-KlData.AppClientId = 5804c50ce48d4853bf96302a79
+KlData.AppClientId = 21e243890c6b4602b2bde92c1b
 KlData.TableName = kl-orders
-KlData.UserPoolId = ap-south-1_9fb44d5b7
+KlData.UserPoolId = ap-south-1_4a4e01738
 ✅  KlAsync
 KlAsync.BusArn = arn:aws:events:ap-south-1:000000000000:event-bus/kl-orders-bus
 ✅  KlApi
-KlApi.ApiUrl = https://127.0.0.1:33585
+KlApi.ApiUrl = https://127.0.0.1:39823
 KlApi.SagaArn = arn:aws:states:ap-south-1:000000000000:stateMachine:kl-order-saga
-✨  Total time: 43.8s
+✨  Total time: 43.93s
 $ aws cloudformation describe-stacks --query 'Stacks[].[StackName, StackStatus]' --output text | sort
 CDKToolkit	CREATE_COMPLETE
 KlApi	CREATE_COMPLETE
@@ -209,7 +209,7 @@ KL_GITHUB_OWNER_ID=91234567 KL_GITHUB_REPO_ID=1123456789 ./pipeline-roles.sh
 aws iam get-role --role-name kl-github-deploy --query 'Role.AssumeRolePolicyDocument.Statement[0].Condition' --output json
 ```
 
-Output (real, ran 2026-12-26 against AWS Emulator):
+Output (real, ran 2026-12-27 against AWS Emulator):
 
 ```text
 $ KL_GITHUB_OWNER_ID=91234567 KL_GITHUB_REPO_ID=1123456789 ./pipeline-roles.sh
@@ -248,7 +248,7 @@ grep -E '^\[[~+-]\]|requires replacement' diff.txt
 echo "exit status: $status"
 ```
 
-Output (real, ran 2026-12-26 against AWS Emulator):
+Output (real, ran 2026-12-27 against AWS Emulator):
 
 ```text
 $ cd kiranaloop-platform
@@ -284,7 +284,7 @@ mvn -q -B test 2>&1 | grep -E '^\[ERROR\]   Kl[A-Za-z]+Test\.|Tests run: [0-9]+,
 cdk synth --no-notices -q 2>&1 | grep -E '^ERROR|Acknowledge with|Synthesis finished'
 ```
 
-Output (real, ran 2026-12-26 locally):
+Output (real, ran 2026-12-27 locally):
 
 ```text
 $ mvn -q -B test 2>&1 | grep -E '^\[ERROR\]   Kl[A-Za-z]+Test\.|Tests run: [0-9]+, Failures: [0-9]+, Errors: [0-9]+, Skipped: [0-9]+$' | cut -c1-120
@@ -391,7 +391,7 @@ git revert --no-edit HEAD && git push && gh pr checks --watch && gh pr merge --s
 ./verify.sh
 ```
 
-Output (real, ran 2026-12-26 against AWS Emulator):
+Output (real, ran 2026-12-27 against AWS Emulator):
 
 ```text
 PASS stack KlNetwork CREATE_COMPLETE
@@ -463,7 +463,7 @@ At the end of the session, destroy the stacks from your laptop with your `kl-dev
 ./cleanup.sh
 ```
 
-Output (real, ran 2026-12-26 against AWS Emulator):
+Output (real, ran 2026-12-27 against AWS Emulator):
 
 ```text
 ✅  KlNetwork: destroyed
@@ -480,7 +480,7 @@ PASS archive kl-orders-archive is gone
 PASS no kl- queues left
 PASS API kl-orders-api is gone
 PASS no /aws/lambda/kl-* log groups left
-PASS sweep: PASS: nothing billable found in 66 checks.
+PASS sweep: PASS: nothing billable found in 86 checks.
 
 All checks passed: the environment is gone.
 stack KlApi: already gone
@@ -489,12 +489,12 @@ stack KlData: already gone
 stack KlNetwork: already gone
 kept: kl-github-deploy, kl-github-readonly and the GitHub OIDC provider (free; DELETE_PIPELINE_ROLES=1 deletes them)
 kept: the CDKToolkit stack and its assets bucket, which every CDK app in this account and Region reuses
-KiranaLoop sweep: 2026-12-26 18:34 UTC, Regions: ap-south-1 ap-south-2 us-east-1
+KiranaLoop sweep: 2026-12-27 09:01 UTC, Regions: ap-south-1 ap-south-2 us-east-1
 STATE REGION      CHECK                          RESOURCE
 SKIP  ap-south-2  Region not enabled             -
 
 Skipped (not enabled): ap-south-2
-PASS: nothing billable found in 66 checks.
+PASS: nothing billable found in 86 checks.
 ```
 
 ## Reflection

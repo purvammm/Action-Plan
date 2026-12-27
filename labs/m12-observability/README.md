@@ -66,20 +66,20 @@ grep -h 'Tests run' solution/target/surefire-reports/*.txt
 grep -h 'Tests run' starter/target/surefire-reports/*.txt | grep 'Skipped: [1-9]'
 ```
 
-Output (real, ran 2026-12-26 locally):
+Output (real, ran 2026-12-27 locally):
 
 ```text
 $ (cd solution && mvn -q -B package)
 $ grep -h 'Tests run' solution/target/surefire-reports/*.txt
-Tests run: 1, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.069 s -- in com.kiranaloop.orders.DynamoOrderStoreTest
-Tests run: 4, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.151 s -- in com.kiranaloop.orders.OrderRequestTest
+Tests run: 1, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.089 s -- in com.kiranaloop.orders.DynamoOrderStoreTest
+Tests run: 4, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.177 s -- in com.kiranaloop.orders.OrderRequestTest
 Tests run: 5, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.026 s -- in com.kiranaloop.orders.OrderTelemetryTest
-Tests run: 7, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.154 s -- in com.kiranaloop.orders.PlaceOrderServiceTest
-Tests run: 2, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.010 s -- in com.kiranaloop.orders.StepFunctionsSagaTest
+Tests run: 7, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.236 s -- in com.kiranaloop.orders.PlaceOrderServiceTest
+Tests run: 2, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.009 s -- in com.kiranaloop.orders.StepFunctionsSagaTest
 $ (cd starter && mvn -q -B package)
 $ grep -h 'Tests run' starter/target/surefire-reports/*.txt | grep 'Skipped: [1-9]'
-Tests run: 5, Failures: 0, Errors: 0, Skipped: 1, Time elapsed: 0.026 s -- in com.kiranaloop.orders.OrderTelemetryTest
-Tests run: 2, Failures: 0, Errors: 0, Skipped: 1, Time elapsed: 0.009 s -- in com.kiranaloop.orders.StepFunctionsSagaTest
+Tests run: 5, Failures: 0, Errors: 0, Skipped: 1, Time elapsed: 0.025 s -- in com.kiranaloop.orders.OrderTelemetryTest
+Tests run: 2, Failures: 0, Errors: 0, Skipped: 1, Time elapsed: 0.013 s -- in com.kiranaloop.orders.StepFunctionsSagaTest
 ```
 
 **Expected:** Five test classes and 19 tests with no failures in `solution/`: the 12 of Module 8, five for `OrderTelemetry` and two for `StepFunctionsSaga`. The starter compiles, with one skipped test for each Java exercise.
@@ -126,7 +126,7 @@ solution/deploy-saga.sh
 solution/deploy-api.sh
 ```
 
-Output (real, ran 2026-12-26 against AWS Emulator):
+Output (real, ran 2026-12-27 against AWS Emulator):
 
 ```text
 $ ./base-emulator.sh
@@ -159,7 +159,7 @@ POST /orders	JWT
 GET /orders/{id}	JWT
 AWS_PROXY	arn:aws:lambda:ap-south-1:000000000000:function:kl-place-order:live	2.0	12000
 access log: /aws/apigateway/kl-orders-api
-kl-orders-api: https://127.0.0.1:41391
+kl-orders-api: https://127.0.0.1:46519
 ```
 
 **Expected:** `kl-mock-upi-payment` with `Active` tracing and no injected delay, `kl-order-saga` with `tracing=true`, `kl-place-order` version 1 with SnapStart `On`, `Active` tracing, the `JSON` log format and no layer, both routes behind `JWT`, and the access log in `/aws/apigateway/kl-orders-api`.
@@ -172,7 +172,7 @@ Read `solution/observe.sh` and `solution/dashboard.jq`, then run the script. It 
 solution/observe.sh
 ```
 
-Output (real, ran 2026-12-26 against AWS Emulator):
+Output (real, ran 2026-12-27 against AWS Emulator):
 
 ```text
 $ solution/observe.sh
@@ -216,35 +216,35 @@ aws cloudwatch get-metric-statistics --namespace KiranaLoop/Orders --metric-name
 ./kl-orders.sh load 1 10 | tail -2
 ```
 
-Output (real, ran 2026-12-26 against AWS Emulator):
+Output (real, ran 2026-12-27 against AWS Emulator):
 
 ```text
 $ OUT=$(./kl-orders.sh place --item PR-ATTA-5KG:2); echo "$OUT"
 token.sh: created the test user owner-st-pun-0042 for ST-PUN-0042
-Idempotency-Key: c9908e79-43a5-4f7a-b260-3e3114f8ce00
-{"timestamp":"2026-12-26T22:22:21.188Z","level":"INFO","message":"order placed","Service":"kl-place-order","City":"Pune","route":"POST /orders","status":201,"storeId":"ST-PUN-0042","orderId":"ORD-2026-806257","replayed":false,"totalInr":620,"latencyMs":225,"requestId":"99d2ee21-8dd5-4d70-b4f3-64685dde9125","apiRequestId":"MTMyYTM5YmUtMmY=","traceId":"1-6b303e1c-be988d113159698bf6472cba","environmentId":"a6b51610","_aws":{"Timestamp":1798323741188,"CloudWatchMetrics":[{"Namespace":"KiranaLoop/Orders","Dimensions":[["Service","City"]],"Metrics":[{"Name":"OrdersPlaced","Unit":"Count"},{"Name":"OrderValueInr","Unit":"None"}]}]},"OrdersPlaced":1,"OrderValueInr":620}
-HTTP 201 (LocalApi: the handler on this machine; trace 1-6b303e1c-be988d113159698bf6472cba)
-Location: /orders/ORD-2026-806257
-{"orderId":"ORD-2026-806257","status":"PLACED","totalInr":620,"placedAt":"2026-12-27T03:52:20+05:30"}
+Idempotency-Key: 9d771c44-864f-46ca-be42-ec25eea55148
+{"timestamp":"2026-12-27T09:24:27.989Z","level":"INFO","message":"order placed","Service":"kl-place-order","City":"Pune","route":"POST /orders","status":201,"storeId":"ST-PUN-0042","orderId":"ORD-2026-005937","replayed":false,"totalInr":620,"latencyMs":234,"requestId":"4f3c3554-7df5-4b99-a17b-fb53cb1c1c77","apiRequestId":"Y2ZlOWIzYTctM2V=","traceId":"1-6b30d94b-d17651b3f610d8d9553d1a92","environmentId":"f6b0083a","_aws":{"Timestamp":1798363467989,"CloudWatchMetrics":[{"Namespace":"KiranaLoop/Orders","Dimensions":[["Service","City"]],"Metrics":[{"Name":"OrdersPlaced","Unit":"Count"},{"Name":"OrderValueInr","Unit":"None"}]}]},"OrdersPlaced":1,"OrderValueInr":620}
+HTTP 201 (LocalApi: the handler on this machine; trace 1-6b30d94b-d17651b3f610d8d9553d1a92)
+Location: /orders/ORD-2026-005937
+{"orderId":"ORD-2026-005937","status":"PLACED","totalInr":620,"placedAt":"2026-12-27T14:54:27+05:30"}
 $ ORDER=$(tail -1 <<< "$OUT" | jq -r .orderId)
 $ ./kl-orders.sh wait "$ORDER"
-ORD-2026-806257	SUCCEEDED	{"orderId":"ORD-2026-806257","status":"CONFIRMED","utr":"612806257001"}
+ORD-2026-005937	SUCCEEDED	{"orderId":"ORD-2026-005937","status":"CONFIRMED","utr":"612005937001"}
 states: ReserveStock MockUpiPayment ConfirmOrder
 $ ./kl-orders.sh trace "$ORDER"
-log line: {"timestamp":"2026-12-26T22:22:21.188Z","message":"order placed","orderId":"ORD-2026-806257","status":201,"latencyMs":225,"traceId":"1-6b303e1c-be988d113159698bf6472cba"}
-trace 1-6b303e1c-be988d113159698bf6472cba: 11 spans, one # = 100 ms
+log line: {"timestamp":"2026-12-27T09:24:27.989Z","message":"order placed","orderId":"ORD-2026-005937","status":201,"latencyMs":234,"traceId":"1-6b30d94b-d17651b3f610d8d9553d1a92"}
+trace 1-6b30d94b-d17651b3f610d8d9553d1a92: 11 spans, one # = 100 ms
 span                                  starts    takes
-kl-place-order                           0ms    240ms  ##
-  DynamoDB                              14ms      9ms  #
-  DynamoDB                              37ms     62ms  #
-  StepFunctions                        104ms    129ms  #
-  kl-order-saga                        113ms    616ms  ######
-    ReserveStock                       113ms      0ms  #
-      DynamoDB                         113ms      0ms  #
-    MockUpiPayment                     113ms      0ms  #
-      Lambda                           113ms      0ms  #
-    ConfirmOrder                       113ms      0ms  #
-      DynamoDB                         113ms      0ms  #
+kl-place-order                           0ms    249ms  ##
+  DynamoDB                              17ms     10ms  #
+  DynamoDB                              41ms     61ms  #
+  StepFunctions                        106ms    136ms  #
+  kl-order-saga                        121ms    618ms  ######
+    ReserveStock                       121ms      0ms  #
+      DynamoDB                         121ms      0ms  #
+    MockUpiPayment                     121ms      0ms  #
+      Lambda                           121ms      0ms  #
+    ConfirmOrder                       121ms      0ms  #
+      DynamoDB                         121ms      0ms  #
 $ q() {   # a Logs Insights query over the last 15 minutes of one log group
   local id
   id=$(aws logs start-query --log-group-name "$1" --query-string "$2" --query queryId --output text \
@@ -256,14 +256,14 @@ $ q() {   # a Logs Insights query over the last 15 minutes of one log group
   aws logs get-query-results --query-id "$id" --output json | jq -r '.results[] | map(select(.field != "@ptr") | "\(.field)=\(.value)") | join("  ")'
 }
 $ q /aws/lambda/kl-place-order 'fields orderId, status, latencyMs, traceId | filter ispresent(OrdersPlaced) | limit 3'
-orderId=ORD-2026-806257  status=201  latencyMs=225  traceId=1-6b303e1c-be988d113159698bf6472cba
+orderId=ORD-2026-005937  status=201  latencyMs=234  traceId=1-6b30d94b-d17651b3f610d8d9553d1a92
 $ aws cloudwatch get-metric-statistics --namespace KiranaLoop/Orders --metric-name OrdersPlaced \
   --dimensions Name=Service,Value=kl-place-order Name=City,Value=Pune --statistics Sum --period 60 \
   --start-time "$(date -u -d '-5 min' +%FT%TZ)" --end-time "$(date -u -d '+1 min' +%FT%TZ)" --query 'Datapoints[].Sum' --output text
 1.0
 $ ./kl-orders.sh load 1 10 | tail -2
-22:23:34 HTTP 201 ORD-2026-223793
-22:23:41 6 of 6 orders answered 201
+09:25:40 HTTP 201 ORD-2026-630319
+09:25:47 6 of 6 orders answered 201
 ```
 
 **Expected:** The handler's JSON line, with its `_aws` directive, then `HTTP 201` and the saga `SUCCEEDED` through ReserveStock, MockUpiPayment and ConfirmOrder. The waterfall shows `kl-place-order` at about 250 ms with two DynamoDB calls and the `StartExecution` call, and `kl-order-saga` under it. The emulator records the saga's states with no duration; in your account each state has its own time. Logs Insights returns the order's fields, `OrdersPlaced` for Pune has a Sum of 1, and the minute of load places six more orders.
@@ -287,32 +287,32 @@ aws sqs receive-message --queue-url "$QURL" --max-number-of-messages 10 --visibi
   --query 'Messages[].Body' --output json | jq -r '.[] | fromjson | .Subject'
 ```
 
-Output (real, ran 2026-12-26 against AWS Emulator):
+Output (real, ran 2026-12-27 against AWS Emulator):
 
 ```text
 $ ./inject-delay.sh 3000
-22:23:49 kl-mock-upi-payment: KL_PAYMENT_DELAY_MS=3000 (every payment now waits that long)
+09:25:55 kl-mock-upi-payment: KL_PAYMENT_DELAY_MS=3000 (every payment now waits that long)
 $ ./kl-orders.sh load 3 10
-22:23:57 one order of 1 x PR-ATTA-5KG every 10 s for 3 min
-22:24:04 HTTP 201 ORD-2026-250941
-22:24:13 HTTP 201 ORD-2026-136648
-22:24:23 HTTP 201 ORD-2026-299681
-22:24:34 HTTP 201 ORD-2026-833826
-22:24:43 HTTP 201 ORD-2026-071600
-22:24:53 HTTP 201 ORD-2026-751286
-22:25:04 HTTP 201 ORD-2026-556145
-22:25:13 HTTP 201 ORD-2026-606515
-22:25:24 HTTP 201 ORD-2026-818736
-22:25:33 HTTP 201 ORD-2026-195193
-22:25:43 HTTP 201 ORD-2026-468556
-22:25:54 HTTP 201 ORD-2026-256273
-22:26:03 HTTP 201 ORD-2026-555122
-22:26:14 HTTP 201 ORD-2026-167679
-22:26:23 HTTP 201 ORD-2026-154160
-22:26:33 HTTP 201 ORD-2026-276849
-22:26:44 HTTP 201 ORD-2026-157350
-22:26:53 HTTP 201 ORD-2026-890364
-22:26:57 18 of 18 orders answered 201
+09:26:03 one order of 1 x PR-ATTA-5KG every 10 s for 3 min
+09:26:09 HTTP 201 ORD-2026-205079
+09:26:19 HTTP 201 ORD-2026-299985
+09:26:29 HTTP 201 ORD-2026-919701
+09:26:39 HTTP 201 ORD-2026-962097
+09:26:50 HTTP 201 ORD-2026-506273
+09:26:59 HTTP 201 ORD-2026-806549
+09:27:09 HTTP 201 ORD-2026-467495
+09:27:19 HTTP 201 ORD-2026-321108
+09:27:29 HTTP 201 ORD-2026-557157
+09:27:40 HTTP 201 ORD-2026-328022
+09:27:49 HTTP 201 ORD-2026-434769
+09:27:59 HTTP 201 ORD-2026-315331
+09:28:09 HTTP 201 ORD-2026-205991
+09:28:19 HTTP 201 ORD-2026-731055
+09:28:30 HTTP 201 ORD-2026-765348
+09:28:39 HTTP 201 ORD-2026-324700
+09:28:49 HTTP 201 ORD-2026-180529
+09:28:59 HTTP 201 ORD-2026-753421
+09:29:03 18 of 18 orders answered 201
 $ for i in $(seq 1 24); do
   [ "$(aws cloudwatch describe-alarms --alarm-names kl-order-confirm-p99 --query 'MetricAlarms[0].StateValue' --output text)" = ALARM ] && break
   sleep 5
@@ -323,7 +323,7 @@ kl-order-confirm-p99	ALARM
 kl-orders-api-5xx	OK
 kl-orders-api-p99	OK
 $ aws cloudwatch describe-alarms --alarm-names kl-order-confirm-p99 --query 'MetricAlarms[0].StateReason' --output text
-Threshold Crossed: 3 out of the last 5 datapoints [3575.0 (26/12/26 22:26:00), 3576.0 (26/12/26 22:25:00), 3585.0 (26/12/26 22:24:00)] were greater than the threshold (2000.0) (minimum 3 datapoints for OK -> ALARM transition).
+Threshold Crossed: 3 out of the last 5 datapoints [3575.0 (27/12/26 09:28:00), 3575.0 (27/12/26 09:27:00), 3586.0 (27/12/26 09:26:00)] were greater than the threshold (2000.0) (minimum 3 datapoints for OK -> ALARM transition).
 $ QURL=$(aws sqs get-queue-url --queue-name kl-ops-inbox --query QueueUrl --output text)
 $ aws sqs receive-message --queue-url "$QURL" --max-number-of-messages 10 --visibility-timeout 0 \
   --query 'Messages[].Body' --output json | jq -r '.[] | fromjson | .Subject'
@@ -375,12 +375,12 @@ ORDER=$(aws logs filter-log-events --log-group-name /aws/lambda/kl-mock-upi-paym
 ./kl-orders.sh trace "$ORDER"
 ```
 
-Output (real, ran 2026-12-26 against AWS Emulator):
+Output (real, ran 2026-12-27 against AWS Emulator):
 
 ```text
 $ aws cloudwatch describe-alarm-history --alarm-name kl-order-confirm-p99 --history-item-type StateUpdate --output json \
   | jq -r '.AlarmHistoryItems[0] | "\(.Timestamp)  \(.HistorySummary)"'
-2026-12-26T22:27:00.499000+00:00  Alarm updated from OK to ALARM
+2026-12-27T09:29:00.500000+00:00  Alarm updated from OK to ALARM
 $ SAGA_ARN=$(aws stepfunctions list-state-machines --query "stateMachines[?name=='kl-order-saga'].stateMachineArn | [0]" --output text)
 $ API_ID=$(aws apigatewayv2 get-apis --query "Items[?Name=='kl-orders-api'].ApiId | [0]" --output text)
 $ jq -n --arg saga "$SAGA_ARN" --arg api "$API_ID" '[
@@ -395,8 +395,8 @@ $ jq -n --arg saga "$SAGA_ARN" --arg api "$API_ID" '[
 $ aws cloudwatch get-metric-data --metric-data-queries file://side-by-side.json --scan-by TimestampAscending \
   --start-time "$(date -u -d '-15 min' +%FT%TZ)" --end-time "$(date -u -d '+1 min' +%FT%TZ)" --output json \
   | jq -r '.MetricDataResults[] | "\(.Label): \(.Values | map(floor | tostring) | join(", "))"'
-kl-order-saga ExecutionTime p99: 615, 576, 3585, 3576, 3575
-kl-mock-upi-payment Duration p99: 12, 1, 3012, 3002, 3002
+kl-order-saga ExecutionTime p99: 617, 575, 3586, 3575, 3575
+kl-mock-upi-payment Duration p99: 15, 1, 3012, 3002, 3002
 PlaceOrderErrors: 0, 0, 0, 0, 0
 kl-orders-api Latency p99:
 $ rm side-by-side.json
@@ -411,28 +411,28 @@ $ q() {   # the Logs Insights helper of the previous step
   aws logs get-query-results --query-id "$id" --output json | jq -r '.results[] | map(select(.field != "@ptr") | "\(.field)=\(.value)") | join("  ")'
 }
 $ q /aws/lambda/kl-mock-upi-payment 'filter outcome = "PAID" | stats count(*) as payments, max(delayMs) as delayMs, pct(latencyMs, 99) as p99 by bin(1m)'
-bin(1m)=2026-12-26 22:22:00.000  payments=3  delayMs=0  p99=0
-bin(1m)=2026-12-26 22:23:00.000  payments=5  delayMs=3000  p99=3001
-bin(1m)=2026-12-26 22:24:00.000  payments=6  delayMs=3000  p99=3001
-bin(1m)=2026-12-26 22:25:00.000  payments=6  delayMs=3000  p99=3001
-bin(1m)=2026-12-26 22:26:00.000  payments=5  delayMs=3000  p99=3001
+bin(1m)=2026-12-27 09:24:00.000  payments=3  delayMs=0  p99=0
+bin(1m)=2026-12-27 09:25:00.000  payments=4  delayMs=0  p99=0
+bin(1m)=2026-12-27 09:26:00.000  payments=6  delayMs=3000  p99=3000
+bin(1m)=2026-12-27 09:27:00.000  payments=6  delayMs=3000  p99=3000
+bin(1m)=2026-12-27 09:28:00.000  payments=6  delayMs=3000  p99=3001
 $ ORDER=$(aws logs filter-log-events --log-group-name /aws/lambda/kl-mock-upi-payment --filter-pattern '{ $.delayMs = 3000 }' \
   --query 'events[-1].message' --output json | jq -r 'fromjson | .orderId')
 $ ./kl-orders.sh trace "$ORDER"
-log line: {"timestamp":"2026-12-26T22:26:51.925Z","message":"order placed","orderId":"ORD-2026-890364","status":201,"latencyMs":3188,"traceId":"1-6b303f28-88bb610d8aff60a16e2bb0f1"}
-trace 1-6b303f28-88bb610d8aff60a16e2bb0f1: 11 spans, one # = 100 ms
+log line: {"timestamp":"2026-12-27T09:28:58.064Z","message":"order placed","orderId":"ORD-2026-753421","status":201,"latencyMs":3181,"traceId":"1-6b30da56-5a7de0d57188aa1628f589bb"}
+trace 1-6b30da56-5a7de0d57188aa1628f589bb: 11 spans, one # = 100 ms
 span                                  starts    takes
-kl-place-order                           0ms   3203ms  ################################
-  DynamoDB                              15ms     11ms  #
-  DynamoDB                              46ms     62ms  #
-  StepFunctions                        112ms   3084ms  ###############################
-  kl-order-saga                        119ms   3573ms  ####################################
-    ReserveStock                       119ms      0ms  #
-      DynamoDB                         119ms      0ms  #
-    MockUpiPayment                     119ms      0ms  #
-      Lambda                           119ms      0ms  #
-    ConfirmOrder                       119ms      0ms  #
-      DynamoDB                         119ms      0ms  #
+kl-place-order                           0ms   3196ms  ################################
+  DynamoDB                              14ms      9ms  #
+  DynamoDB                              36ms     62ms  #
+  StepFunctions                        102ms   3087ms  ###############################
+  kl-order-saga                        111ms   3574ms  ####################################
+    ReserveStock                       111ms      0ms  #
+      DynamoDB                         111ms      0ms  #
+    MockUpiPayment                     111ms      0ms  #
+      Lambda                           111ms      0ms  #
+    ConfirmOrder                       111ms      0ms  #
+      DynamoDB                         111ms      0ms  #
 ```
 
 **Expected:** The alarm history's last move, from OK to ALARM. Side by side: the saga's p99 jumps from about 600 ms to about 3,600 ms and the payment function's from a few milliseconds to about 3,000, while `PlaceOrderErrors` stays 0, so nothing failed: it is slow. The API row has no values here because no request went through `kl-orders-api`; in your account it stays flat. Logs Insights shows the payments of each minute with their `delayMs` and p99, and the trace of the newest slow order puts the time under `kl-order-saga`.
@@ -452,22 +452,22 @@ aws cloudwatch describe-alarm-history --alarm-name kl-order-confirm-p99 --histor
   | jq -r '.AlarmHistoryItems[] | "\(.Timestamp)  \(.HistorySummary)"'
 ```
 
-Output (real, ran 2026-12-26 against AWS Emulator):
+Output (real, ran 2026-12-27 against AWS Emulator):
 
 ```text
 $ ./inject-delay.sh 0
-22:27:22 kl-mock-upi-payment: KL_PAYMENT_DELAY_MS=0 (every payment now waits that long)
+09:29:22 kl-mock-upi-payment: KL_PAYMENT_DELAY_MS=0 (every payment now waits that long)
 $ ./kl-orders.sh load 4 10 | tail -1
-22:31:30 24 of 24 orders answered 201
+09:33:30 24 of 24 orders answered 201
 $ for i in $(seq 1 12); do
   [ "$(aws cloudwatch describe-alarms --alarm-names kl-order-confirm-p99 --query 'MetricAlarms[0].StateValue' --output text)" = OK ] && break
   sleep 5
 done
 $ aws cloudwatch describe-alarm-history --alarm-name kl-order-confirm-p99 --history-item-type StateUpdate --output json \
   | jq -r '.AlarmHistoryItems[] | "\(.Timestamp)  \(.HistorySummary)"'
-2026-12-26T22:31:30.789000+00:00  Alarm updated from ALARM to OK
-2026-12-26T22:27:00.499000+00:00  Alarm updated from OK to ALARM
-2026-12-26T22:22:12.342000+00:00  Alarm updated from INSUFFICIENT_DATA to OK
+2026-12-27T09:33:30.566000+00:00  Alarm updated from ALARM to OK
+2026-12-27T09:29:00.500000+00:00  Alarm updated from OK to ALARM
+2026-12-27T09:24:19.347000+00:00  Alarm updated from INSUFFICIENT_DATA to OK
 ```
 
 **Expected:** New orders confirm fast again, and a few minutes after the last slow minute (about four here) the alarm is `OK`: it needs fewer than 3 breaching points among the last 5. The history, newest first, shows the alarm going from INSUFFICIENT_DATA to OK when it was created, to ALARM during the delay and back to OK, and each move sent a notification to `kl-ops-alerts`. (In this rehearsal the emulator moved the alarm on arriving data points, so the run keeps placing orders until it is OK; CloudWatch evaluates every minute either way.)
@@ -483,7 +483,7 @@ jq -r '.widgets[] | "\(.type)\t\(.x),\(.y)\t\(.properties.title // "title row")"
 wc -c < work/kl-orders-dashboard.json | awk '{print $1 " bytes"}'
 ```
 
-Output (real, ran 2026-12-26 against AWS Emulator):
+Output (real, ran 2026-12-27 against AWS Emulator):
 
 ```text
 $ mkdir -p work
@@ -525,24 +525,24 @@ grep '^{"timestamp"' <<< "$OUT" | jq -c '{message, orderId, traceId, emf: has("_
 starter/observe.sh > /dev/null
 ```
 
-Output (real, ran 2026-12-26 against AWS Emulator):
+Output (real, ran 2026-12-27 against AWS Emulator):
 
 ```text
 $ starter/deploy-saga.sh
 deploy-saga.sh: EXERCISE 5 is not done: kl-order-saga-role has no X-Ray permissions, or SAGA_TRACING is not enabled=true.
 $ OUT=$(KL_CODE="$PWD/starter" ./kl-orders.sh place); ORDER=$(tail -1 <<< "$OUT" | jq -r .orderId)
 $ grep '^{"timestamp"' <<< "$OUT" | jq -c '{message, orderId, traceId, emf: has("_aws")}'
-{"message":"order placed","orderId":"ORD-2026-031764","traceId":"1-6b30404f-b51d455c6f6b1c392270c60c","emf":false}
+{"message":"order placed","orderId":"ORD-2026-324976","traceId":"1-6b30db77-6bfc71b131b80172b3835469","emf":false}
 $ ./kl-orders.sh wait "$ORDER" | head -1
-ORD-2026-031764	SUCCEEDED	{"orderId":"ORD-2026-031764","status":"CONFIRMED","utr":"612031764001"}
+ORD-2026-324976	SUCCEEDED	{"orderId":"ORD-2026-324976","status":"CONFIRMED","utr":"612324976001"}
 $ ./kl-orders.sh trace "$ORDER"
-log line: {"timestamp":"2026-12-26T22:31:43.851Z","message":"order placed","orderId":"ORD-2026-031764","status":201,"latencyMs":183,"traceId":"1-6b30404f-b51d455c6f6b1c392270c60c"}
-trace 1-6b30404f-b51d455c6f6b1c392270c60c: 4 spans, one # = 100 ms
+log line: {"timestamp":"2026-12-27T09:33:43.325Z","message":"order placed","orderId":"ORD-2026-324976","status":201,"latencyMs":196,"traceId":"1-6b30db77-6bfc71b131b80172b3835469"}
+trace 1-6b30db77-6bfc71b131b80172b3835469: 4 spans, one # = 100 ms
 span                                  starts    takes
-kl-place-order                           0ms    198ms  ##
-  DynamoDB                              14ms      9ms  #
-  DynamoDB                              37ms     61ms  #
-  StepFunctions                        101ms     90ms  #
+kl-place-order                           0ms    211ms  ##
+  DynamoDB                              17ms     11ms  #
+  DynamoDB                              46ms     63ms  #
+  StepFunctions                        119ms     85ms  #
 $ starter/observe.sh > /dev/null
 observe.sh: EXERCISE 3 is not done: this run did not create or update kl-order-confirm-p99 on the p99 of AWS/States ExecutionTime.
 ```
@@ -601,7 +601,7 @@ mkdir -p work && aws cloudwatch get-dashboard --dashboard-name kl-orders --query
 ./verify.sh
 ```
 
-Output (real, ran 2026-12-26 against AWS Emulator):
+Output (real, ran 2026-12-27 against AWS Emulator):
 
 ```text
 == Configuration
@@ -620,14 +620,14 @@ PASS kl-orders-api-5xx watches AWS/ApiGateway 5xx (5 or more) and notifies kl-op
 PASS kl-ops-alerts delivers to the test inbox kl-ops-inbox
 PASS dashboard kl-orders shows the saga's p99 next to the API's
 == Done
-PASS /aws/lambda/kl-place-order has 50 JSON 'order placed' lines with an order ID and a trace ID, for example ORD-2026-031764 in 1-6b30404f-b51d455c6f6b1c392270c60c
+PASS /aws/lambda/kl-place-order has 50 JSON 'order placed' lines with an order ID and a trace ID, for example ORD-2026-324976 in 1-6b30db77-6bfc71b131b80172b3835469
 PASS OrdersPlaced has data: 49 orders in the last two hours (KiranaLoop/Orders, from EMF)
 PASS kl-order-confirm-p99 went to ALARM with every breaching p99 data point at 3575 ms or more: the injected 3-second delay
 NOTE kl-order-confirm-p99 is OK now, and the injected delay is 0 ms
 NOTE kl-orders-api-p99 had no data to judge in AWS Emulator: the rehearsal's orders went through LocalApi, not kl-orders-api
 PASS kl-ops-alerts delivered 5 notification(s) to kl-ops-inbox
-PASS trace 1-6b303e7f-944718afed99701b29fb24a2 starts at kl-place-order and shows the slow span: kl-place-order > kl-order-saga took 3586 ms; kl-place-order itself took 3212 ms
-NOTE in AWS Emulator kl-place-order waits for the saga (3212 ms): the emulator runs a Standard workflow inside StartExecution until its first Wait state; in your account it answers in well under a second
+PASS trace 1-6b30d9ac-a31bcc6ecaef28e305a9f0cc starts at kl-place-order and shows the slow span: kl-place-order > kl-order-saga took 3586 ms; kl-place-order itself took 3213 ms
+NOTE in AWS Emulator kl-place-order waits for the saga (3213 ms): the emulator runs a Standard workflow inside StartExecution until its first Wait state; in your account it answers in well under a second
 PASS the dashboard is exported as JSON: work/kl-orders-dashboard.json has the 9 widgets of kl-orders
 PASS kl-orders is tagged project=kiranaloop, lab=m12
 == 0 check(s) failed
@@ -647,7 +647,7 @@ PASS kl-orders is tagged project=kiranaloop, lab=m12
 ./cleanup.sh
 ```
 
-Output (real, ran 2026-12-26 against AWS Emulator):
+Output (real, ran 2026-12-27 against AWS Emulator):
 
 ```text
 dashboard kl-orders: deleted
@@ -671,12 +671,12 @@ user pool kl-store-users: deleted
 kl-orders: deleted
 work/: removed
 == sweep
-KiranaLoop sweep: 2026-12-26 22:33 UTC, Regions: ap-south-1 ap-south-2 us-east-1
+KiranaLoop sweep: 2026-12-27 09:35 UTC, Regions: ap-south-1 ap-south-2 us-east-1
 STATE REGION      CHECK                          RESOURCE
 SKIP  ap-south-2  Region not enabled             -
 
 Skipped (not enabled): ap-south-2
-PASS: nothing billable found in 66 checks.
+PASS: nothing billable found in 86 checks.
 ```
 
 ## Reflection

@@ -35,7 +35,7 @@ aws --version
 jq --version
 ```
 
-Output (real, ran 2026-12-26 locally):
+Output (real, ran 2026-12-27 locally):
 
 ```text
 aws-cli/2.44.7 Python/3.14.10 Linux/6.1.193-244.421.amzn2023.x86_64 exe/x86_64.amzn.2023
@@ -68,7 +68,7 @@ source ../tools/emulator-env.sh
 aws sts get-caller-identity
 ```
 
-Output (real, ran 2026-12-26 against AWS Emulator):
+Output (real, ran 2026-12-27 against AWS Emulator):
 
 ```text
 $ source ../tools/emulator-env.sh
@@ -91,7 +91,7 @@ Read `solution/setup-guardrails.sh` first (or complete the three EXERCISE gaps i
 EMAIL=purvam@example.com solution/setup-guardrails.sh
 ```
 
-Output (real, ran 2026-12-26 against AWS Emulator):
+Output (real, ran 2026-12-27 against AWS Emulator):
 
 ```text
 $ EMAIL=purvam@example.com solution/setup-guardrails.sh
@@ -101,8 +101,8 @@ pending confirmation
 kl-monthly	10.0	USD	MONTHLY
 kl-zero-spend	0.01	USD	MONTHLY
 == Cost Anomaly Detection
-monitor: arn:aws:ce::000000000000:anomalymonitor/324cb220-d477-8b06-9784-f33d633b5953
-arn:aws:ce::000000000000:anomalysubscription/89bcd1e7-ba54-8f11-beab-af5db9f27d15
+monitor: arn:aws:ce::000000000000:anomalymonitor/30ff46e5-9611-8236-8d76-1e03f4b63a13
+arn:aws:ce::000000000000:anomalysubscription/90f0087b-051b-8a56-a60a-49df303b58a0
 == CloudTrail kl-trail
 arn:aws:cloudtrail:ap-south-1:000000000000:trail/kl-trail
 True
@@ -128,7 +128,7 @@ aws sqs create-queue --queue-name kl-m01-rehearsal --tags project=kiranaloop,lab
 ./cleanup.sh
 ```
 
-Output (real, ran 2026-12-26 against AWS Emulator):
+Output (real, ran 2026-12-27 against AWS Emulator):
 
 ```text
 $ ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
@@ -139,7 +139,7 @@ $ aws s3api put-bucket-tagging --bucket "kl-m01-rehearsal-$ACCOUNT_ID" \
 $ aws sqs create-queue --queue-name kl-m01-rehearsal --tags project=kiranaloop,lab=m01,owner=purvam --query QueueUrl --output text
 https://127.0.0.1:9297/000000000000/kl-m01-rehearsal
 $ ../tools/sweep.sh
-KiranaLoop sweep: 2026-12-26 16:52 UTC, Regions: ap-south-1 ap-south-2 us-east-1
+KiranaLoop sweep: 2026-12-27 08:11 UTC, Regions: ap-south-1 ap-south-2 us-east-1
 STATE REGION      CHECK                          RESOURCE
 FAIL  ap-south-1  Tagged project=kiranaloop      arn:aws:s3:::kl-m01-rehearsal-000000000000
 FAIL  ap-south-1  Tagged project=kiranaloop      arn:aws:sqs:ap-south-1:000000000000:kl-m01-rehearsal
@@ -151,12 +151,12 @@ FAIL: 3 billable or forgotten resource(s) remain. Delete them (or run the lab's 
 $ ./cleanup.sh
 deleted bucket kl-m01-rehearsal-000000000000
 deleted queue kl-m01-rehearsal
-KiranaLoop sweep: 2026-12-26 16:53 UTC, Regions: ap-south-1 ap-south-2 us-east-1
+KiranaLoop sweep: 2026-12-27 08:12 UTC, Regions: ap-south-1 ap-south-2 us-east-1
 STATE REGION      CHECK                          RESOURCE
 SKIP  ap-south-2  Region not enabled             -
 
 Skipped (not enabled): ap-south-2
-PASS: nothing billable found in 66 checks.
+PASS: nothing billable found in 86 checks.
 ```
 
 **Expected:** The first sweep ends with `FAIL: … resource(s) remain` and lists the bucket and the queue. The clean-up deletes them and its sweep ends with `PASS`.
@@ -230,7 +230,7 @@ aws ce update-cost-allocation-tags-status --region us-east-1 --cost-allocation-t
 EXPECTED_USER=emulator ./verify.sh     # in your account: ./verify.sh
 ```
 
-Output (real, ran 2026-12-26 against AWS Emulator):
+Output (real, ran 2026-12-27 against AWS Emulator):
 
 ```text
 PASS  identity is the IAM user emulator (arn:aws:iam::000000000000:user/emulator)
@@ -264,17 +264,17 @@ PASS  sweep: nothing billable left
 ./cleanup.sh
 ```
 
-Output (real, ran 2026-12-26 against AWS Emulator):
+Output (real, ran 2026-12-27 against AWS Emulator):
 
 ```text
 bucket kl-m01-rehearsal-000000000000: already gone
 queue kl-m01-rehearsal: already gone
-KiranaLoop sweep: 2026-12-26 16:54 UTC, Regions: ap-south-1 ap-south-2 us-east-1
+KiranaLoop sweep: 2026-12-27 08:14 UTC, Regions: ap-south-1 ap-south-2 us-east-1
 STATE REGION      CHECK                          RESOURCE
 SKIP  ap-south-2  Region not enabled             -
 
 Skipped (not enabled): ap-south-2
-PASS: nothing billable found in 66 checks.
+PASS: nothing billable found in 86 checks.
 ```
 
 ## Reflection

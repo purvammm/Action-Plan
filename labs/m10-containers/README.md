@@ -59,7 +59,7 @@ for flags in "" "-XX:MaxRAMPercentage=75"; do
 done
 ```
 
-Output (real, ran 2026-12-26 locally):
+Output (real, ran 2026-12-27 locally):
 
 ```text
 $ (cd ../shared/catalogue-service && mvn -q package)
@@ -69,8 +69,8 @@ $ JAR=../shared/catalogue-service/target/kl-catalogue.jar
 $ APP_VERSION=1.6.0 PORT=18080 java -XX:MaxRAMPercentage=75 -XX:+ExitOnOutOfMemoryError -jar $JAR & V2=$!
 $ APP_VERSION=1.6.0 PORT=18081 FAIL_HEALTH=true java -XX:MaxRAMPercentage=75 -XX:+ExitOnOutOfMemoryError -jar $JAR & V3=$!
 $ sleep 3
-kl-catalogue 1.6.0 listening on port 18081
 kl-catalogue 1.6.0 listening on port 18080
+kl-catalogue 1.6.0 listening on port 18081
 $ curl -s -w '  HTTP %{http_code}\n' localhost:18080/health
 ok  HTTP 200
 $ curl -s localhost:18080/api/info | jq -c '{service, version}'
@@ -125,7 +125,7 @@ Rehearse first, before anything is billed. Start AWS Emulator in a second termin
 ./base-emulator.sh
 ```
 
-Output (real, ran 2026-12-26 against AWS Emulator):
+Output (real, ran 2026-12-27 against AWS Emulator):
 
 ```text
 $ ./base-emulator.sh
@@ -139,7 +139,7 @@ Interface	com.amazonaws.ap-south-1.ecr.api
 Interface	com.amazonaws.ap-south-1.ecr.dkr
 Interface	com.amazonaws.ap-south-1.logs
 == kl-alb (HTTP 80) forwarding to kl-catalogue-tg (target type ip, HTTP 8080, /health)
-kl-alb	internet-facing	active	127.0.0.1:32991
+kl-alb	internet-facing	active	127.0.0.1:40119
 kl-catalogue-tg	ip	HTTP	8080	/health	10	2	2
 == Log group /ecs/kl-catalogue (14 days) and the task execution role kl-ecs-execution-role
 /ecs/kl-catalogue	14
@@ -156,7 +156,7 @@ Read `solution/setup-ecr.sh` and `solution/lifecycle-policy.json`, then run the 
 solution/setup-ecr.sh
 ```
 
-Output (real, ran 2026-12-26 against AWS Emulator):
+Output (real, ran 2026-12-27 against AWS Emulator):
 
 ```text
 $ solution/setup-ecr.sh
@@ -185,7 +185,7 @@ solution/build-push.sh 1.5.0 --dry-run
 ./emulator-images.sh 1.5.0 1.6.0
 ```
 
-Output (real, ran 2026-12-26 against AWS Emulator):
+Output (real, ran 2026-12-27 against AWS Emulator):
 
 ```text
 $ solution/build-push.sh 1.5.0 --dry-run
@@ -215,7 +215,7 @@ Read `solution/task-definition.json` and `solution/deploy.sh`. Every version goe
 solution/deploy.sh 1.5.0
 ```
 
-Output (real, ran 2026-12-26 against AWS Emulator):
+Output (real, ran 2026-12-27 against AWS Emulator):
 
 ```text
 $ solution/deploy.sh 1.5.0
@@ -228,19 +228,19 @@ created cluster kl-cluster (Fargate only)
 created service kl-catalogue: 2 tasks of kl-catalogue:1 in the app subnets, no public IP, registered in kl-catalogue-tg
 deployment configuration: circuit breaker True, rollback True, minimum healthy 100%, maximum 200%
 == 4. Follow the deployment of kl-catalogue:1
-19:32:17  +4s  IN_PROGRESS  kl-catalogue:1: 2 running unknown
-19:32:23  +10s  IN_PROGRESS  kl-catalogue:1: 2 running healthy
-19:32:30  +17s  SUCCESSFUL  kl-catalogue:1: 2 running healthy
+08:58:42  +4s  IN_PROGRESS  kl-catalogue:1: 2 running unknown
+08:58:49  +11s  IN_PROGRESS  kl-catalogue:1: 2 running healthy
+08:58:55  +17s  SUCCESSFUL  kl-catalogue:1: 2 running healthy
 deployment SUCCESSFUL: ECS deployment ecs-svc/0000000000000000001 completed.
 circuit breaker: MONITORING_COMPLETE, 0 failed task(s), threshold 3
 service events of this deployment, oldest first:
-  19:32:14  (deployment ecs-svc/0000000000000000001) deployment completed.
-  19:32:14  has reached a steady state.
-  19:32:15  has started 1 tasks: (task 00000000000000000000000000000002).
-  19:32:15  has started 1 tasks: (task 00000000000000000000000000000001).
+  08:58:39  (deployment ecs-svc/0000000000000000001) deployment completed.
+  08:58:39  has reached a steady state.
+  08:58:40  has started 1 tasks: (task 00000000000000000000000000000001).
+  08:58:40  has started 1 tasks: (task 00000000000000000000000000000002).
 tasks now:
-  00000001  kl-catalogue:1  RUNNING  HEALTHY  ap-south-1a  10.20.10.8
-  00000002  kl-catalogue:1  RUNNING  HEALTHY  ap-south-1a  10.20.10.7
+  00000001  kl-catalogue:1  RUNNING  HEALTHY  ap-south-1a  10.20.10.7
+  00000002  kl-catalogue:1  RUNNING  HEALTHY  ap-south-1a  10.20.10.8
 kl-catalogue-tg now:
   10.20.10.7:8080  healthy
   10.20.10.8:8080  healthy
@@ -257,7 +257,7 @@ Predict before you run it: with two tasks, minimum healthy 100% and maximum 200%
 solution/deploy.sh 1.6.0
 ```
 
-Output (real, ran 2026-12-26 against AWS Emulator):
+Output (real, ran 2026-12-27 against AWS Emulator):
 
 ```text
 $ solution/deploy.sh 1.6.0
@@ -269,21 +269,22 @@ kl-catalogue:2  kl-catalogue:1.6.0  ARM64  512 CPU units, 1024 MiB  environment:
 updated service kl-catalogue to kl-catalogue:2
 deployment configuration: circuit breaker True, rollback True, minimum healthy 100%, maximum 200%
 == 4. Follow the deployment of kl-catalogue:2
-19:32:48  +4s  IN_PROGRESS  kl-catalogue:1: 2 running healthy | kl-catalogue:2: 2 running unknown
-19:32:55  +11s  IN_PROGRESS  kl-catalogue:1: 2 running healthy | kl-catalogue:2: 2 running healthy
-19:33:08  +24s  SUCCESSFUL  kl-catalogue:2: 2 running healthy
+08:59:15  +4s  IN_PROGRESS  kl-catalogue:1: 2 running healthy | kl-catalogue:2: 2 running unknown
+08:59:22  +11s  IN_PROGRESS  kl-catalogue:1: 2 running healthy | kl-catalogue:2: 2 running healthy
+08:59:29  +18s  IN_PROGRESS  kl-catalogue:2: 2 running healthy
+08:59:35  +24s  SUCCESSFUL  kl-catalogue:2: 2 running healthy
 deployment SUCCESSFUL: ECS deployment ecs-svc/0000000000000000002 completed.
 circuit breaker: MONITORING_COMPLETE, 0 failed task(s), threshold 3
 service events of this deployment, oldest first:
-  19:32:45  (deployment ecs-svc/0000000000000000002) deployment completed.
-  19:32:45  has reached a steady state.
-  19:32:46  has started 1 tasks: (task 00000000000000000000000000000004).
-  19:32:46  has started 1 tasks: (task 00000000000000000000000000000003).
-  19:33:02  has stopped 1 running tasks: (task 00000000000000000000000000000002).
-  19:33:02  has stopped 1 running tasks: (task 00000000000000000000000000000001).
+  08:59:13  (deployment ecs-svc/0000000000000000002) deployment completed.
+  08:59:13  has reached a steady state.
+  08:59:13  has started 1 tasks: (task 00000000000000000000000000000003).
+  08:59:13  has started 1 tasks: (task 00000000000000000000000000000004).
+  08:59:28  has stopped 1 running tasks: (task 00000000000000000000000000000002).
+  08:59:28  has stopped 1 running tasks: (task 00000000000000000000000000000001).
 tasks now:
-  00000003  kl-catalogue:2  RUNNING  HEALTHY  ap-south-1a  10.20.10.10
-  00000004  kl-catalogue:2  RUNNING  HEALTHY  ap-south-1a  10.20.10.9
+  00000003  kl-catalogue:2  RUNNING  HEALTHY  ap-south-1a  10.20.10.9
+  00000004  kl-catalogue:2  RUNNING  HEALTHY  ap-south-1a  10.20.10.10
 kl-catalogue-tg now:
   10.20.10.10:8080  healthy
   10.20.10.7:8080  draining  Target.DeregistrationInProgress
@@ -303,7 +304,7 @@ solution/deploy.sh 1.6.0 --fail-health; echo "deploy.sh exit status: $?"
 ./lab-status.sh
 ```
 
-Output (real, ran 2026-12-26 against AWS Emulator):
+Output (real, ran 2026-12-27 against AWS Emulator):
 
 ```text
 $ solution/deploy.sh 1.6.0 --fail-health; echo "deploy.sh exit status: $?"
@@ -315,34 +316,34 @@ kl-catalogue:3  kl-catalogue:1.6.0  ARM64  512 CPU units, 1024 MiB  environment:
 updated service kl-catalogue to kl-catalogue:3
 deployment configuration: circuit breaker True, rollback True, minimum healthy 100%, maximum 200%
 == 4. Follow the deployment of kl-catalogue:3
-19:33:26  +4s  IN_PROGRESS  kl-catalogue:2: 2 running healthy | kl-catalogue:3: 2 running unknown
-19:34:20  +58s  IN_PROGRESS  kl-catalogue:2: 2 running healthy | kl-catalogue:3: 2 running unhealthy
-19:34:27  +65s  IN_PROGRESS  kl-catalogue:2: 2 running healthy | kl-catalogue:3: 2 running unknown
-19:35:21  +119s  IN_PROGRESS  kl-catalogue:2: 2 running healthy | kl-catalogue:3: 2 running unhealthy
-19:35:28  +126s  ROLLBACK_REQUESTED  kl-catalogue:2: 2 running healthy
-19:35:35  +133s  ROLLBACK_IN_PROGRESS  kl-catalogue:2: 4 running healthy
-19:35:48  +146s  ROLLBACK_SUCCESSFUL  kl-catalogue:2: 2 running healthy
+08:59:53  +4s  IN_PROGRESS  kl-catalogue:2: 2 running healthy | kl-catalogue:3: 2 running unknown
+09:00:47  +58s  IN_PROGRESS  kl-catalogue:2: 2 running healthy | kl-catalogue:3: 2 running unhealthy
+09:00:54  +65s  IN_PROGRESS  kl-catalogue:2: 2 running healthy | kl-catalogue:3: 2 running unknown
+09:01:48  +119s  IN_PROGRESS  kl-catalogue:2: 2 running healthy | kl-catalogue:3: 2 running unhealthy
+09:01:55  +126s  ROLLBACK_REQUESTED  kl-catalogue:2: 2 running healthy
+09:02:01  +132s  ROLLBACK_IN_PROGRESS  kl-catalogue:2: 4 running healthy
+09:02:15  +146s  ROLLBACK_SUCCESSFUL  kl-catalogue:2: 2 running healthy
 deployment ROLLBACK_SUCCESSFUL: Service deployment rolled back because the circuit breaker threshold was exceeded.
 circuit breaker: TRIGGERED, 4 failed task(s), threshold 3
 service events of this deployment, oldest first:
-  19:33:24  has started 1 tasks: (task 00000000000000000000000000000006).
-  19:33:24  has started 1 tasks: (task 00000000000000000000000000000005).
-  19:34:24  (instance 10.20.10.8) (port 8080) is unhealthy in (target-group kl-catalogue-tg) due to (reason Health checks failed with these codes: [404])
-  19:34:24  (instance 10.20.10.7) (port 8080) is unhealthy in (target-group kl-catalogue-tg) due to (reason Health checks failed with these codes: [404])
-  19:34:25  has started 1 tasks: (task 00000000000000000000000000000007).
-  19:34:25  has started 1 tasks: (task 00000000000000000000000000000008).
-  19:35:25  (instance 10.20.10.11) (port 8080) is unhealthy in (target-group kl-catalogue-tg) due to (reason Health checks failed with these codes: [404])
-  19:35:25  (deployment ecs-svc/0000000000000000003) deployment failed: tasks failed to start.
-  19:35:25  (instance 10.20.10.12) (port 8080) is unhealthy in (target-group kl-catalogue-tg) due to (reason Health checks failed with these codes: [404])
-  19:35:28  (deployment ecs-svc/0000000000000000004) deployment completed.
-  19:35:28  has reached a steady state.
-  19:35:29  has started 1 tasks: (task 0000000000000000000000000000000a).
-  19:35:29  has started 1 tasks: (task 00000000000000000000000000000009).
-  19:35:44  has stopped 1 running tasks: (task 00000000000000000000000000000004).
-  19:35:44  has stopped 1 running tasks: (task 00000000000000000000000000000003).
+  08:59:51  has started 1 tasks: (task 00000000000000000000000000000006).
+  08:59:51  has started 1 tasks: (task 00000000000000000000000000000005).
+  09:00:51  (instance 10.20.10.8) (port 8080) is unhealthy in (target-group kl-catalogue-tg) due to (reason Health checks failed with these codes: [404])
+  09:00:51  (instance 10.20.10.7) (port 8080) is unhealthy in (target-group kl-catalogue-tg) due to (reason Health checks failed with these codes: [404])
+  09:00:52  has started 1 tasks: (task 00000000000000000000000000000007).
+  09:00:52  has started 1 tasks: (task 00000000000000000000000000000008).
+  09:01:52  (instance 10.20.10.11) (port 8080) is unhealthy in (target-group kl-catalogue-tg) due to (reason Health checks failed with these codes: [404])
+  09:01:52  (deployment ecs-svc/0000000000000000003) deployment failed: tasks failed to start.
+  09:01:52  (instance 10.20.10.12) (port 8080) is unhealthy in (target-group kl-catalogue-tg) due to (reason Health checks failed with these codes: [404])
+  09:01:55  (deployment ecs-svc/0000000000000000004) deployment completed.
+  09:01:55  has reached a steady state.
+  09:01:56  has started 1 tasks: (task 00000000000000000000000000000009).
+  09:01:56  has started 1 tasks: (task 0000000000000000000000000000000a).
+  09:02:11  has stopped 1 running tasks: (task 00000000000000000000000000000004).
+  09:02:11  has stopped 1 running tasks: (task 00000000000000000000000000000003).
 tasks now:
-  00000009  kl-catalogue:2  RUNNING  HEALTHY  ap-south-1a  10.20.10.8
-  0000000a  kl-catalogue:2  RUNNING  HEALTHY  ap-south-1a  10.20.10.7
+  00000009  kl-catalogue:2  RUNNING  HEALTHY  ap-south-1a  10.20.10.7
+  0000000a  kl-catalogue:2  RUNNING  HEALTHY  ap-south-1a  10.20.10.8
 kl-catalogue-tg now:
   10.20.10.10:8080  draining  Target.DeregistrationInProgress
   10.20.10.11:8080  draining  Target.DeregistrationInProgress
@@ -355,17 +356,17 @@ deploy.sh exit status: 1
 $ ./lab-status.sh
 kl-catalogue on kl-cluster: desired 2, running 2, pending 0; task definition kl-catalogue:2
   deployment PRIMARY kl-catalogue:2: COMPLETED, 2 running of 2
-  task 00000009  kl-catalogue:2  RUNNING  HEALTHY  ap-south-1a  10.20.10.8
-  task 0000000a  kl-catalogue:2  RUNNING  HEALTHY  ap-south-1a  10.20.10.7
+  task 00000009  kl-catalogue:2  RUNNING  HEALTHY  ap-south-1a  10.20.10.7
+  task 0000000a  kl-catalogue:2  RUNNING  HEALTHY  ap-south-1a  10.20.10.8
 kl-catalogue-tg: 10.20.10.10 draining (Target.DeregistrationInProgress), 10.20.10.7 healthy, 10.20.10.8 healthy, 10.20.10.9 draining (Target.DeregistrationInProgress)
 latest service deployment: ROLLBACK_SUCCESSFUL, circuit breaker TRIGGERED 4/3: Service deployment rolled back because the circuit breaker threshold was exceeded.
 latest service events, newest first:
-  19:35:44  has stopped 1 running tasks: (task 00000000000000000000000000000003).
-  19:35:44  has stopped 1 running tasks: (task 00000000000000000000000000000004).
-  19:35:29  has started 1 tasks: (task 00000000000000000000000000000009).
-  19:35:29  has started 1 tasks: (task 0000000000000000000000000000000a).
-  19:35:28  has reached a steady state.
-  19:35:28  (deployment ecs-svc/0000000000000000004) deployment completed.
+  09:02:11  has stopped 1 running tasks: (task 00000000000000000000000000000003).
+  09:02:11  has stopped 1 running tasks: (task 00000000000000000000000000000004).
+  09:01:56  has started 1 tasks: (task 0000000000000000000000000000000a).
+  09:01:56  has started 1 tasks: (task 00000000000000000000000000000009).
+  09:01:55  has reached a steady state.
+  09:01:55  (deployment ecs-svc/0000000000000000004) deployment completed.
 ```
 
 **Expected:** The version 3 tasks start, kl-alb reports them unhealthy (`Health checks failed with these codes: [404]` from the stand-in; `[503]` in your account), and ECS replaces them. After the failure count passes the threshold of 3, the service deployment goes through `ROLLBACK_REQUESTED` and `ROLLBACK_IN_PROGRESS` to `ROLLBACK_SUCCESSFUL`, the events show "deployment failed", and the service is back on revision 2 with two healthy tasks. The revision 2 tasks served the whole time. In the emulator the rollback starts two fresh revision 2 tasks before it stops the older ones.
@@ -462,7 +463,7 @@ aws ecs describe-services --cluster kl-cluster --services kl-catalogue \
 ./verify.sh
 ```
 
-Output (real, ran 2026-12-26 against AWS Emulator):
+Output (real, ran 2026-12-27 against AWS Emulator):
 
 ```text
 PASS  base: kl-vpc, kl-alb with kl-catalogue-tg (ip targets), kl-ecs-execution-role
@@ -485,7 +486,7 @@ PASS  steady: one deployment, COMPLETED, 2 of 2 tasks running
 PASS  every task runs kl-catalogue:2 and is RUNNING and HEALTHY (2 tasks)
 PASS  kl-catalogue-tg: the healthy targets are exactly the tasks' addresses (10.20.10.7,10.20.10.8)
 SKIP  AZ spread: every task is in ap-south-1a (AWS Emulator places all tasks in one AZ; AWS spreads them)
-PASS  http://127.0.0.1:32991/api/info answers version 1.6.0 (the stand-in)
+PASS  http://127.0.0.1:40119/api/info answers version 1.6.0 (the stand-in)
 PASS  version 2: kl-catalogue:2 replaced kl-catalogue:1 with no failed health checks (circuit breaker count 0, no unhealthy-task events)
 PASS  version 3: kl-catalogue:3 failed and was rolled back to kl-catalogue:2 (circuit breaker TRIGGERED, 4 failed tasks, threshold 3)
 PASS  service events: 4 health check failure(s), then "(deployment ecs-svc/0000000000000000003) deployment failed: tasks failed to start."
@@ -506,7 +507,7 @@ All checks passed.
 ./cleanup.sh
 ```
 
-Output (real, ran 2026-12-26 against AWS Emulator):
+Output (real, ran 2026-12-27 against AWS Emulator):
 
 ```text
 scaled kl-catalogue to 0 tasks; waiting for them to stop
@@ -527,12 +528,12 @@ deleted the VPC endpoints
 deleted kl-vpc vpc-0000000000000008f with its security groups, subnets, route tables and internet gateway
 deleted log group /ecs/kl-catalogue
 deleted role kl-ecs-execution-role
-KiranaLoop sweep: 2026-12-26 19:37 UTC, Regions: ap-south-1 ap-south-2 us-east-1
+KiranaLoop sweep: 2026-12-27 09:03 UTC, Regions: ap-south-1 ap-south-2 us-east-1
 STATE REGION      CHECK                          RESOURCE
 SKIP  ap-south-2  Region not enabled             -
 
 Skipped (not enabled): ap-south-2
-PASS: nothing billable found in 66 checks.
+PASS: nothing billable found in 86 checks.
 ```
 
 ## Reflection

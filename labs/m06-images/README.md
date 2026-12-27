@@ -62,14 +62,14 @@ ls solution/target/lib | wc -l
 ./kl-images.sh help
 ```
 
-Output (real, ran 2026-12-26 locally):
+Output (real, ran 2026-12-27 locally):
 
 ```text
 $ (cd solution && mvn -q -B package)
 $ grep -h 'Tests run' solution/target/surefire-reports/*.txt
-Tests run: 4, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.131 s -- in com.kiranaloop.images.ImageEventsTest
-Tests run: 12, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.081 s -- in com.kiranaloop.images.ImageKeysTest
-Tests run: 4, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.173 s -- in com.kiranaloop.images.UploadLinksTest
+Tests run: 4, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.159 s -- in com.kiranaloop.images.ImageEventsTest
+Tests run: 12, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.209 s -- in com.kiranaloop.images.ImageKeysTest
+Tests run: 4, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.444 s -- in com.kiranaloop.images.UploadLinksTest
 $ ls -l solution/target/kl-images.jar | awk '{ print $5 " bytes", $NF }'
 18407 bytes solution/target/kl-images.jar
 $ ls solution/target/lib | wc -l
@@ -149,12 +149,12 @@ Start AWS Emulator in terminal 2 (`aws-emulator`) and point terminal 3 at it wit
 solution/setup-pipeline.sh
 ```
 
-Output (real, ran 2026-12-26 against AWS Emulator):
+Output (real, ran 2026-12-27 against AWS Emulator):
 
 ```text
 $ solution/setup-pipeline.sh
 created bucket kl-product-images-7f3a in ap-south-1
-tags: project=kiranaloop lab=m06 owner=purvam expires=2026-12-28
+tags: project=kiranaloop lab=m06 owner=purvam expires=2026-12-29
 Block Public Access: BlockPublicAcls=true IgnorePublicAcls=true BlockPublicPolicy=true RestrictPublicBuckets=true
 Object Ownership: BucketOwnerEnforced (ACLs disabled)
 versioning: Enabled now; in your account, allow up to 15 minutes before the first uploads
@@ -184,14 +184,14 @@ curl -s -H 'Content-Type: text/html' --upload-file "$WORK/atta-5kg.jpg" "$URL" |
 ./kl-images.sh events
 ```
 
-Output (real, ran 2026-12-26 against AWS Emulator):
+Output (real, ran 2026-12-27 against AWS Emulator):
 
 ```text
 $ source ./lab-env.sh
 account 000000000000 (AWS Emulator), bucket kl-product-images-7f3a, queues kl-image-events-q and kl-image-events-dlq
 $ head -c 180000 /dev/urandom > "$WORK/atta-5kg.jpg"
 $ URL=$(./kl-images.sh presign-put --store ST-PUN-0042 --product PR-ATTA-5KG)
-signed PUT s3://kl-product-images-7f3a/stores/ST-PUN-0042/products/PR-ATTA-5KG/original.jpg as image/jpeg, valid 10 min until 2026-12-26T17:19:44Z (signed headers: host, content-type)
+signed PUT s3://kl-product-images-7f3a/stores/ST-PUN-0042/products/PR-ATTA-5KG/original.jpg as image/jpeg, valid 10 min until 2026-12-27T08:45:25Z (signed headers: host, content-type)
 $ curl -s -o /dev/null -w 'PUT as image/jpeg: %{http_code}\n' \
   -H 'Content-Type: image/jpeg' --upload-file "$WORK/atta-5kg.jpg" "$URL"
 PUT as image/jpeg: 200
@@ -226,14 +226,14 @@ curl -s -o "$WORK/preview.jpg" -w 'preview GET: %{http_code}, %{size_download} b
 ./kl-images.sh events --wait 5
 ```
 
-Output (real, ran 2026-12-26 against AWS Emulator):
+Output (real, ran 2026-12-27 against AWS Emulator):
 
 ```text
 $ source ./lab-env.sh
 account 000000000000 (AWS Emulator), bucket kl-product-images-7f3a, queues kl-image-events-q and kl-image-events-dlq
 $ head -c 190000 /dev/urandom > "$WORK/atta-5kg-new-pack.jpg"
 $ URL=$(./kl-images.sh presign-put --store ST-PUN-0042 --product PR-ATTA-5KG --expires 15s)
-signed PUT s3://kl-product-images-7f3a/stores/ST-PUN-0042/products/PR-ATTA-5KG/original.jpg as image/jpeg, valid 15 s until 2026-12-26T17:10:03Z (signed headers: host, content-type)
+signed PUT s3://kl-product-images-7f3a/stores/ST-PUN-0042/products/PR-ATTA-5KG/original.jpg as image/jpeg, valid 15 s until 2026-12-27T08:35:44Z (signed headers: host, content-type)
 $ curl -s -o /dev/null -w 'within 15 s: %{http_code}\n' \
   -H 'Content-Type: image/jpeg' --upload-file "$WORK/atta-5kg-new-pack.jpg" "$URL"
 within 15 s: 200
@@ -244,7 +244,7 @@ after 17 s: 403
 $ grep -o '<Message>[^<]*' "$WORK/late.xml"
 <Message>Request has expired
 $ PREVIEW=$(./kl-images.sh presign-get --store ST-PUN-0042 --product PR-ATTA-5KG --expires 2m)
-signed GET s3://kl-product-images-7f3a/stores/ST-PUN-0042/products/PR-ATTA-5KG/original.jpg, valid 2 min until 2026-12-26T17:12:05Z (signed headers: host)
+signed GET s3://kl-product-images-7f3a/stores/ST-PUN-0042/products/PR-ATTA-5KG/original.jpg, valid 2 min until 2026-12-27T08:37:46Z (signed headers: host)
 $ curl -s -o "$WORK/preview.jpg" -w 'preview GET: %{http_code}, %{size_download} bytes\n' "$PREVIEW"
 preview GET: 200, 190000 bytes
 $ ./kl-images.sh events --wait 5
@@ -275,7 +275,7 @@ aws s3api put-bucket-policy --bucket "$BUCKET" --policy "file://$WORK/public-rea
 aws s3api get-bucket-policy --bucket "$BUCKET" --query Policy --output text | jq -c '[.Statement[].Sid]'
 ```
 
-Output (real, ran 2026-12-26 against AWS Emulator):
+Output (real, ran 2026-12-27 against AWS Emulator):
 
 ```text
 $ source ./lab-env.sh
@@ -324,7 +324,7 @@ aws s3api head-object --bucket "$BUCKET" --key "$DAL" --query Expiration --outpu
 ./kl-images.sh events --wait 5
 ```
 
-Output (real, ran 2026-12-26 against AWS Emulator):
+Output (real, ran 2026-12-27 against AWS Emulator):
 
 ```text
 $ source ./lab-env.sh
@@ -343,13 +343,13 @@ False	180000
 $ DAL=stores/ST-PUN-0042/products/PR-DAL-1KG/original.jpg
 $ head -c 150000 /dev/urandom > "$WORK/dal-1kg.jpg"
 $ URL=$(./kl-images.sh presign-put --store ST-PUN-0042 --product PR-DAL-1KG)
-signed PUT s3://kl-product-images-7f3a/stores/ST-PUN-0042/products/PR-DAL-1KG/original.jpg as image/jpeg, valid 10 min until 2026-12-26T17:20:15Z (signed headers: host, content-type)
+signed PUT s3://kl-product-images-7f3a/stores/ST-PUN-0042/products/PR-DAL-1KG/original.jpg as image/jpeg, valid 10 min until 2026-12-27T08:45:58Z (signed headers: host, content-type)
 $ curl -s -o /dev/null -w 'PUT PR-DAL-1KG: %{http_code}\n' \
   -H 'Content-Type: image/jpeg' --upload-file "$WORK/dal-1kg.jpg" "$URL"
 PUT PR-DAL-1KG: 200
 $ aws s3api put-object-tagging --bucket "$BUCKET" --key "$DAL" --tagging 'TagSet=[{Key=kl-review,Value=rejected}]' > /dev/null
 $ aws s3api head-object --bucket "$BUCKET" --key "$DAL" --query Expiration --output text
-expiry-date="Sun, 03 Jan 2027 00:00:00 GMT", rule-id="rejected-photos-expire"
+expiry-date="Mon, 04 Jan 2027 00:00:00 GMT", rule-id="rejected-photos-expire"
 $ ./kl-images.sh events --wait 5
 waiting up to 5 s for messages on kl-image-events-q
 ObjectCreated:Copy stores/ST-PUN-0042/products/PR-ATTA-5KG/original.jpg  180,000 bytes  (rule new-product-photos)
@@ -377,7 +377,7 @@ Now fill the gaps in `starter/`. Each one says what breaks without it:
 starter/setup-pipeline.sh
 ```
 
-Output (real, ran 2026-12-26 against AWS Emulator):
+Output (real, ran 2026-12-27 against AWS Emulator):
 
 ```text
 $ starter/setup-pipeline.sh
@@ -430,11 +430,11 @@ aws s3api get-bucket-policy-status --bucket "$BUCKET"
 ./verify.sh
 ```
 
-Output (real, ran 2026-12-26 against AWS Emulator):
+Output (real, ran 2026-12-27 against AWS Emulator):
 
 ```text
 INFO  account 000000000000 (AWS Emulator), bucket kl-product-images-7f3a, Region ap-south-1
-PASS  bucket kl-product-images-7f3a with the tags project, lab=m06, owner and expires=2026-12-28
+PASS  bucket kl-product-images-7f3a with the tags project, lab=m06, owner and expires=2026-12-29
 PASS  Block Public Access: all four settings on
 PASS  Object Ownership: BucketOwnerEnforced, so ACLs are disabled
 PASS  versioning: Enabled
@@ -471,7 +471,7 @@ All checks passed.
 ./cleanup.sh
 ```
 
-Output (real, ran 2026-12-26 against AWS Emulator):
+Output (real, ran 2026-12-27 against AWS Emulator):
 
 ```text
 removed the event notification of kl-product-images-7f3a
@@ -479,12 +479,12 @@ deleted queue kl-image-events-q (it held about 0 message(s))
 deleted queue kl-image-events-dlq (it held about 0 message(s))
 deleted 4 object version(s) and delete marker(s) from kl-product-images-7f3a
 deleted bucket kl-product-images-7f3a
-KiranaLoop sweep: 2026-12-26 17:11 UTC, Regions: ap-south-1 ap-south-2 us-east-1
+KiranaLoop sweep: 2026-12-27 08:36 UTC, Regions: ap-south-1 ap-south-2 us-east-1
 STATE REGION      CHECK                          RESOURCE
 SKIP  ap-south-2  Region not enabled             -
 
 Skipped (not enabled): ap-south-2
-PASS: nothing billable found in 66 checks.
+PASS: nothing billable found in 86 checks.
 ```
 
 ## Reflection

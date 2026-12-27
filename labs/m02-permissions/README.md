@@ -49,7 +49,7 @@ In a terminal pointed at the emulator (`source ../tools/emulator-env.sh`), run t
 LAB_USER=emulator NO_PROFILES=1 ./setup-permissions.sh
 ```
 
-Output (real, ran 2026-12-26 against AWS Emulator):
+Output (real, ran 2026-12-27 against AWS Emulator):
 
 ```text
 $ LAB_USER=emulator NO_PROFILES=1 ./setup-permissions.sh
@@ -64,10 +64,10 @@ arn:aws:iam::000000000000:role/kl-readonly-auditor
 arn:aws:iam::000000000000:role/kl-app-role
 arn:aws:iam::000000000000:role/kl-github-deploy
 == KMS key alias/kl-app
-created key 6575bf59-a86b-4519-9b9e-b1c124a6eea1
+created key b2b5c84c-d8c1-48d8-8545-4adf4bbb12c9
 wrote work/sample.enc
 == Secret kl/orders/db
-arn:aws:secretsmanager:ap-south-1:000000000000:secret:kl/orders/db-z9hZbt
+arn:aws:secretsmanager:ap-south-1:000000000000:secret:kl/orders/db-Xbm7T2
 kl/orders/db
 == Skipping CLI profiles (NO_PROFILES=1)
 == Done. Next: fill in starter/predictions.csv, then run ./run-checks.sh
@@ -95,7 +95,7 @@ Simulate mode calls `iam simulate-principal-policy` for each row with the role's
 MODE=simulate PREDICTIONS=solution/predictions.csv ./run-checks.sh
 ```
 
-Output (real, ran 2026-12-26 against AWS Emulator):
+Output (real, ran 2026-12-27 against AWS Emulator):
 
 ```text
 $ MODE=simulate PREDICTIONS=solution/predictions.csv ./run-checks.sh
@@ -179,7 +179,7 @@ Open the IAM policy evaluator presets **cross-account-s3-missing-bucket-policy**
 ./verify.sh
 ```
 
-Output (real, ran 2026-12-26 against AWS Emulator):
+Output (real, ran 2026-12-27 against AWS Emulator):
 
 ```text
 PASS  role kl-developer exists
@@ -211,11 +211,11 @@ All checks passed.
 ./cleanup.sh
 ```
 
-Output (real, ran 2026-12-26 against AWS Emulator):
+Output (real, ran 2026-12-27 against AWS Emulator):
 
 ```text
-secret kl/orders/db scheduled for deletion on 2027-01-02T16:56:03.484000+00:00 (restore-secret undoes it until then)
-key 6575bf59-a86b-4519-9b9e-b1c124a6eea1 is PendingDeletion for 7 days (cancel-key-deletion undoes it until then)
+secret kl/orders/db scheduled for deletion on 2027-01-03T08:15:49.099000+00:00 (restore-secret undoes it until then)
+key b2b5c84c-d8c1-48d8-8545-4adf4bbb12c9 is PendingDeletion for 7 days (cancel-key-deletion undoes it until then)
 deleted role kl-github-deploy
 deleted role kl-app-role
 deleted role kl-readonly-auditor
@@ -224,12 +224,12 @@ deleted the GitHub OIDC provider
 deleted bucket kl-invoices-000000000000
 deleted bucket kl-dev-000000000000
 The CLI profiles kl-developer, kl-readonly-auditor and kl-app stay in ~/.aws/config; they are harmless without the roles.
-KiranaLoop sweep: 2026-12-26 16:56 UTC, Regions: ap-south-1 ap-south-2 us-east-1
+KiranaLoop sweep: 2026-12-27 08:16 UTC, Regions: ap-south-1 ap-south-2 us-east-1
 STATE REGION      CHECK                          RESOURCE
 SKIP  ap-south-2  Region not enabled             -
 
 Skipped (not enabled): ap-south-2
-PASS: nothing billable found in 66 checks.
+PASS: nothing billable found in 86 checks.
 ```
 
 ## Reflection

@@ -72,18 +72,18 @@ Output (real, ran 2026-12-27 against AWS Emulator):
 ```text
 $ ./enable-region.sh
 ap-south-2 is DISABLED
-requested at 10:07:31 IST: AWS is preparing ap-south-2 for this account
-10:07:31 ap-south-2 is ENABLED
+requested at 14:41:45 IST: AWS is preparing ap-south-2 for this account
+14:41:45 ap-south-2 is ENABLED
 ap-south-2	opted-in
 $ ./base.sh
 == 1. Storefront bucket in ap-south-1
-created kl-storefront-737aa9 (Block Public Access on). Keep the suffix for later sessions: export KL_SUFFIX=737aa9
+created kl-storefront-f1d588 (Block Public Access on). Keep the suffix for later sessions: export KL_SUFFIX=f1d588
 catalogue.json	376
 drill/heartbeat.json	53
 index.html	2681
 == 2. Origin access control and distribution
-created origin access control E7TB0SZDOQOFJ1
-created distribution ELNYAAQ0FIHIE2
+created origin access control EELFBOJTQZNKL2
+created distribution EHVH9DCDC7A3F3
 == 3. Bucket policy: only this distribution reads, only over TLS
 AllowCloudFrontServicePrincipalReadOnly: Allow s3:GetObject
 DenyInsecureTransport: Deny s3:*
@@ -91,7 +91,7 @@ DenyInsecureTransport: Deny s3:*
 created kl-orders
 kl-orders	ACTIVE	PAY_PER_REQUEST	1	0
 == 5. Wait until the distribution is deployed (usually a few minutes in your account)
-Deployed. https://127.0.0.1:44951/ answers 200; the bucket, the distribution and kl-orders live only in ap-south-1 so far.
+Deployed. https://127.0.0.1:42031/ answers 200; the bucket, the distribution and kl-orders live only in ap-south-1 so far.
 ```
 
 **Expected:** ap-south-2 ENABLED and "opted-in" at once (the emulator does not make you wait), then the four parts of the base: the bucket with three objects, the origin access control and the distribution, the two bucket policy statements, and `kl-orders` ACTIVE with one GSI and no replicas. The distribution answers 200 on a local address; in AWS it is a d….cloudfront.net name.
@@ -109,24 +109,24 @@ Output (real, ran 2026-12-27 against AWS Emulator):
 ```text
 $ solution/replicate-storefront.sh
 == 0. Check the files, the Region and the base
-source kl-storefront-737aa9 (ap-south-1), replica kl-storefront-dr-737aa9 (ap-south-2)
+source kl-storefront-f1d588 (ap-south-1), replica kl-storefront-dr-f1d588 (ap-south-2)
 == 1. Replica bucket in ap-south-2
-created kl-storefront-dr-737aa9 (Block Public Access on)
+created kl-storefront-dr-f1d588 (Block Public Access on)
 location: ap-south-2
 == 2. Versioning on both buckets
-kl-storefront-737aa9: Enabled; kl-storefront-dr-737aa9: Enabled
+kl-storefront-f1d588: Enabled; kl-storefront-dr-f1d588: Enabled
 == 3. Role kl-s3-replication-role
 created kl-s3-replication-role (trusted by s3.amazonaws.com)
 ReadTheReplicationRuleAndListTheSource: s3:GetReplicationConfiguration, s3:ListBucket
 ReadEachSourceObjectVersion: s3:GetObjectVersionForReplication, s3:GetObjectVersionAcl, s3:GetObjectVersionTagging
 WriteReplicasIntoTheDestination: s3:ReplicateObject, s3:ReplicateDelete, s3:ReplicateTags
 == 4. Replication rule
-kl-storefront-to-hyderabad	Enabled	arn:aws:s3:::kl-storefront-dr-737aa9	Disabled	RTC off
+kl-storefront-to-hyderabad	Enabled	arn:aws:s3:::kl-storefront-dr-f1d588	Disabled	RTC off
 == 5. Write the site again, so that live replication copies it
-index.html             source COMPLETED replica REPLICA same version PX756T06Y5MsbGLkEKmyoG6FnBWoBrIp
-catalogue.json         source COMPLETED replica REPLICA same version OYP96mb43kYdyVs1RSvcLU0ejbTIE3UB
-drill/heartbeat.json   source COMPLETED replica REPLICA same version MYwspx0iuPBFinq3WeMrrE2bdvFRQsc9
-Replicated in 7 s. New and changed objects now follow to ap-south-2 by themselves.
+index.html             source COMPLETED replica REPLICA same version TbkunHZFNneKKjHrrXwpEj9zfr3AzYxU
+catalogue.json         source COMPLETED replica REPLICA same version SuQR5sUxmcSaLpzfbMmKJvZv7rDtFlnN
+drill/heartbeat.json   source COMPLETED replica REPLICA same version SgVCfgaXpJHiW22NZtVV7HjHqL5Uuioz
+Replicated in 8 s. New and changed objects now follow to ap-south-2 by themselves.
 ```
 
 **Expected:** The replica bucket in ap-south-2, versioning Enabled on both, the role's three statements, the rule "Enabled … Disabled RTC off", and for each file "source COMPLETED replica REPLICA" with the same version ID on both sides. In your account the copy takes seconds to minutes; S3 Replication Time Control (RTC) would add a 15-minute promise and a charge, which this storefront, with its RPO of a day, does not need.
@@ -144,8 +144,8 @@ Output (real, ran 2026-12-27 against AWS Emulator):
 ```text
 $ solution/add-origin-group.sh
 == 0. Check origin-group.json and find the distribution and the replica
-distribution ELNYAAQ0FIHIE2, primary kl-storefront-737aa9, secondary kl-storefront-dr-737aa9
-== 1. Replica bucket policy: only distribution ELNYAAQ0FIHIE2 reads, only over TLS
+distribution EHVH9DCDC7A3F3, primary kl-storefront-f1d588, secondary kl-storefront-dr-f1d588
+== 1. Replica bucket policy: only distribution EHVH9DCDC7A3F3 reads, only over TLS
 AllowCloudFrontServicePrincipalReadOnly: Allow s3:GetObject
 DenyInsecureTransport: Deny s3:*
 == 2. Second origin, origin group and behaviours
@@ -154,15 +154,15 @@ InProgress
     "origins": [
         [
             "s3-mumbai",
-            "kl-storefront-737aa9.s3.ap-south-1.amazonaws.com",
-            "E7TB0SZDOQOFJ1",
+            "kl-storefront-f1d588.s3.ap-south-1.amazonaws.com",
+            "EELFBOJTQZNKL2",
             1,
             4
         ],
         [
             "s3-hyderabad",
-            "kl-storefront-dr-737aa9.s3.ap-south-2.amazonaws.com",
-            "E7TB0SZDOQOFJ1",
+            "kl-storefront-dr-f1d588.s3.ap-south-2.amazonaws.com",
+            "EELFBOJTQZNKL2",
             3,
             10
         ]
@@ -190,9 +190,9 @@ InProgress
     ]
 }
 == 3. Wait until the change is deployed (usually a few minutes in your account), then ask CloudFront
-GET /drill/heartbeat.json: 200 in 0.003861 s
+GET /drill/heartbeat.json: 200 in 0.006489 s
 answered by the primary in ap-south-1 (x-amz-replication-status: COMPLETED)
-Deployed. CloudFront now tries kl-storefront-737aa9 first and kl-storefront-dr-737aa9 when the primary answers one of the listed codes or does not answer.
+Deployed. CloudFront now tries kl-storefront-f1d588 first and kl-storefront-dr-f1d588 when the primary answers one of the listed codes or does not answer.
 ```
 
 **Expected:** Two origins (s3-mumbai with 1 attempt of 4 s, s3-hyderabad with 3 of 10), the group with the codes 403, 500, 502, 503 and 504, both behaviours on the group, and a heartbeat answered by the primary: `x-amz-replication-status: COMPLETED`. That header tells the probe which bucket answered: S3 sends COMPLETED (or PENDING) from the source and REPLICA from the replica, and CloudFront passes it through.
@@ -215,12 +215,12 @@ kl-orders is ACTIVE; replica in ap-south-2: None
 UPDATING
 ap-south-2	CREATING
 == 3. Wait until the replica is ACTIVE, then tag it
-10:08:20 replica CREATING
-replica ACTIVE after 23 s: arn:aws:dynamodb:ap-south-2:000000000000:table/kl-orders
+14:42:43 replica CREATING
+replica ACTIVE after 24 s: arn:aws:dynamodb:ap-south-2:000000000000:table/kl-orders
 ap-south-1	ACTIVE	2019.11.21	GSI1	no stream shown
 ap-south-2	ACTIVE	2019.11.21	GSI1	no stream shown
 == 4. Write an order in ap-south-1, read it in ap-south-2
-ORD-2026-000190 written in ap-south-1 was readable in ap-south-2 after 1068 ms (an upper bound: each CLI call itself takes a few hundred ms)
+ORD-2026-000190 written in ap-south-1 was readable in ap-south-2 after 1070 ms (an upper bound: each CLI call itself takes a few hundred ms)
 ```
 
 **Expected:** "UPDATING" and "ap-south-2 CREATING", the replica ACTIVE after some seconds (several minutes in your account), both tables on global tables version 2019.11.21 with GSI1, and ORD-2026-000190 readable in Hyderabad about a second after it was written in Mumbai. The emulator shows no stream; in your account the last column shows the view type of the stream that the replication runs on, which DynamoDB turns on by itself and which cannot be turned off.
@@ -250,41 +250,41 @@ Output (real, ran 2026-12-27 against AWS Emulator):
 $ PROBE_QUIET=1 ./probe.sh &
 $ sleep 20
 $ ./fail-primary.sh
-Mumbai cut off at 10:09:08 IST: CloudFront gets 403 from kl-storefront-737aa9, the probe cannot reach ap-south-1.
-Hyderabad held 21 drill order(s), newest ORD-2026-900021, and 5 heartbeat version(s), newest written 2026-12-27T04:39:04+00:00.
+Mumbai cut off at 14:43:32 IST: CloudFront gets 403 from kl-storefront-f1d588, the probe cannot reach ap-south-1.
+Hyderabad held 21 drill order(s), newest ORD-2026-900021, and 5 heartbeat version(s), newest written 2026-12-27T09:13:27+00:00.
 Snapshot taken 1.1 s after the failure. Decide, then run ./failover-orders.sh; watch the probe meanwhile.
 $ sleep 15
 $ ./failover-orders.sh
 kl-orders in ap-south-2: ACTIVE, store ST-PUN-0042 is "Shree Ganesh Kirana"
-Orders now go to ap-south-2 (switched at 10:09:28 IST, 20 s after the failure). Watch the probe: its next writes should be "order ap-south-2 ok".
+Orders now go to ap-south-2 (switched at 14:43:52 IST, 20 s after the failure). Watch the probe: its next writes should be "order ap-south-2 ok".
 $ sleep 40
 $ ./failback.sh
 == 1. Mumbai returns
 kl-orders in ap-south-1: ACTIVE (in a real event: wait until the AWS Health Dashboard and your own checks show Mumbai healthy)
-the probe reaches ap-south-1 again and CloudFront may read kl-storefront-737aa9 again (10:10:12 IST)
+the probe reaches ap-south-1 again and CloudFront may read kl-storefront-f1d588 again (14:44:36 IST)
 == 2. Bring the data home: orders written in ap-south-2 must be readable in ap-south-1
 all 42 order(s) the probe wrote in ap-south-2 are in ap-south-1 (checked within 1 s)
 == 3. Move the order traffic back to ap-south-1
-orders go to ap-south-1 again (10:10:13 IST)
+orders go to ap-south-1 again (14:44:37 IST)
 == 4. Check the last orders written in ap-south-2, record the failback
 all 43 order(s) written in ap-south-2 during the drill are in ap-south-1. Stop the probe (Ctrl+C), then run ./measure.sh.
 $ sleep 5
 $ kill "$(cat ~/aws-course/m13-drill/probe.pid)"; wait
 $ awk '{ k = ($3 == "beat") ? $4 : $4 " " $5 } $3 == "note" || k != last[$3] { print; last[$3] = k }' ~/aws-course/m13-drill/probe.log
-1798346327.518 10:08:47.518 note probe started: GET https://127.0.0.1:44951/drill/heartbeat.json, orders to kl-orders in ap-south-1, heartbeats to kl-storefront-737aa9
-1798346327.538 10:08:47.538 web 200 mumbai beat=0 0.004704s
-1798346328.059 10:08:48.059 order ap-south-1 ok ORD-2026-900001 seq=1
-1798346328.594 10:08:48.594 beat ok seq=1 version=NtrETyjoJktAqnuY5qXxVExnB8qwASch
-1798346349.378 10:09:09.378 beat fail seq=5 no-connection
-1798346349.445 10:09:09.445 web 200 hyderabad beat=4 0.051102s
-1798346349.969 10:09:09.969 order ap-south-1 fail ORD-2026-900022 seq=22 no-connection
-1798346368.989 10:09:28.989 note orders now go to ap-south-2
-1798346369.521 10:09:29.521 order ap-south-2 ok ORD-2026-900041 seq=41
-1798346413.325 10:10:13.325 web 200 mumbai beat=4 0.047549s
-1798346413.329 10:10:13.329 note orders now go to ap-south-1
-1798346413.840 10:10:13.840 order ap-south-1 ok ORD-2026-900084 seq=84
-1798346416.447 10:10:16.447 beat ok seq=18 version=G8d9MK2w05aBSm1adoZJCGpyeAulBA9W
-1798346421.633 10:10:21.633 note probe stopped
+1798362791.036 14:43:11.036 note probe started: GET https://127.0.0.1:42031/drill/heartbeat.json, orders to kl-orders in ap-south-1, heartbeats to kl-storefront-f1d588
+1798362791.059 14:43:11.059 web 200 mumbai beat=0 0.005060s
+1798362791.609 14:43:11.609 order ap-south-1 ok ORD-2026-900001 seq=1
+1798362792.175 14:43:12.175 beat ok seq=1 version=TFsNWdVoNe9MDmpW6nw2WpjFmKwB7LoW
+1798362813.020 14:43:33.020 beat fail seq=5 no-connection
+1798362813.086 14:43:33.086 web 200 hyderabad beat=4 0.049294s
+1798362813.628 14:43:33.628 order ap-south-1 fail ORD-2026-900022 seq=22 no-connection
+1798362832.944 14:43:52.944 note orders now go to ap-south-2
+1798362833.490 14:43:53.490 order ap-south-2 ok ORD-2026-900041 seq=41
+1798362877.076 14:44:37.076 web 200 mumbai beat=4 0.046190s
+1798362878.043 14:44:38.043 note orders now go to ap-south-1
+1798362878.582 14:44:38.582 order ap-south-1 ok ORD-2026-900084 seq=84
+1798362881.227 14:44:41.227 beat ok seq=18 version=VHlxdQGy95EWhf1osbHcy1UFqzAtLo74
+1798362885.891 14:44:45.891 note probe stopped
 ```
 
 **Expected:** The storefront never fails: one request after the deny, the probe's `web` lines change from `200 mumbai` to `200 hyderabad`, because the origin group retried each request on the replica. The orders fail with `no-connection` from a second or two after the failure (the write already on its way to Mumbai still succeeded) until the switch, then succeed in ap-south-2, and go back to ap-south-1 after the failback, which first found every order written in Hyderabad in Mumbai. Heartbeats fail while Mumbai is cut off and resume after it.
@@ -304,18 +304,18 @@ Output (real, ran 2026-12-27 against AWS Emulator):
 $ ./measure.sh solution/failback-plan.md
 ReplicationLatency datapoints: 0 five-minute period(s) Mumbai to Hyderabad, 0 back
 
-Drill of 27 Dec 2026: 204 probe lines from 10:08:47 to 10:10:21 IST
-  failure        10:09:08.697  Mumbai cut off (fail-primary.sh)
-  failover       10:09:28.705  orders switched to ap-south-2, 20.0 s after the failure (decision time)
-  failback       10:10:13.065  orders back in ap-south-1; 43 orders written in ap-south-2 all found in ap-south-1
+Drill of 27 Dec 2026: 203 probe lines from 14:43:11 to 14:44:45 IST
+  failure        14:43:32.217  Mumbai cut off (fail-primary.sh)
+  failover       14:43:52.582  orders switched to ap-south-2, 20.4 s after the failure (decision time)
+  failback       14:44:37.284  orders back in ap-south-1; 43 orders written in ap-south-2 all found in ap-south-1
 
 Orders (kl-orders)
-  RTO  0:00:20  target 1:00:00  met: first failed write 10:09:09.969, 30 successful writes in a row from 10:09:29.521 (19 failed writes, 43 written in ap-south-2)
-  RPO  0:00:01  target 0:15:00  met: newest write that Hyderabad held with every earlier one: ORD-2026-900020 at 10:09:07.777; lost (acknowledged in Mumbai, not in Hyderabad): none
+  RTO  0:00:20  target 1:00:00  met: first failed write 14:43:33.628, 30 successful writes in a row from 14:43:53.490 (19 failed writes, 43 written in ap-south-2)
+  RPO  0:00:01  target 0:15:00  met: newest write that Hyderabad held with every earlier one: ORD-2026-900020 at 14:43:31.434; lost (acknowledged in Mumbai, not in Hyderabad): none
        ReplicationLatency ap-south-1 -> ap-south-2: no datapoints: AWS Emulator does not publish ReplicationLatency (your account does)
 Storefront (CloudFront origin group)
-  RTO  0:00:00  target 0:15:00  met: no failed request; answered from Hyderabad from 10:09:09.445
-  RPO  0:00:05  target 1 day  met: newest heartbeat in the replica with every earlier one: seq 4, written 10:09:04 (its LastModified); missing: none
+  RTO  0:00:00  target 0:15:00  met: no failed request; answered from Hyderabad from 14:43:33.086
+  RPO  0:00:06  target 1 day  met: newest heartbeat in the replica with every earlier one: seq 4, written 14:43:27 (its LastModified); missing: none
 
 wrote ~/aws-course/m13-drill/drill-result.json
 wrote ~/aws-course/m13-drill/drill-record.md with the failback plan from solution/failback-plan.md
@@ -325,12 +325,12 @@ $ sed -n '/^## Measured/,/Storefront RPO:/p' ~/aws-course/m13-drill/drill-record
 | Component | RPO target | RPO measured | RTO target | RTO measured | Both met |
 |---|---|---|---|---|---|
 | Orders (kl-orders) | 0:15:00 | 0:00:01 | 1:00:00 | 0:00:20 | yes |
-| Storefront (CloudFront origin group) | 1 day | 0:00:05 | 0:15:00 | 0:00:00 | yes |
+| Storefront (CloudFront origin group) | 1 day | 0:00:06 | 0:15:00 | 0:00:00 | yes |
 
-- **Orders RTO:** first failed write 10:09:09.969, 30 successful writes in a row from 10:09:29.521; 19 writes failed, 43 were written in ap-south-2.
+- **Orders RTO:** first failed write 14:43:33.628, 30 successful writes in a row from 14:43:53.490; 19 writes failed, 43 were written in ap-south-2.
 - **Orders RPO:** newest write that Hyderabad held with every earlier one: ORD-2026-900020; lost (acknowledged in Mumbai, not in Hyderabad at the failure): none; CloudWatch had no ReplicationLatency datapoints for that window.
-- **Storefront RTO:** no request failed; Hyderabad answered from 10:09:09.445.
-- **Storefront RPO:** newest heartbeat in the replica with every earlier one: seq 4, written 10:09:04 (the LastModified that S3 Replication keeps); 0 heartbeat(s) missing.
+- **Storefront RTO:** no request failed; Hyderabad answered from 14:43:33.086.
+- **Storefront RPO:** newest heartbeat in the replica with every earlier one: seq 4, written 14:43:27 (the LastModified that S3 Replication keeps); 0 heartbeat(s) missing.
 ```
 
 **Expected:** No ReplicationLatency datapoints (the emulator publishes none), then both objectives with their evidence. Orders: the RTO is about the decision time, because the writes recovered at the switch; the RPO is about a second, the gap between the last acknowledged write and the failure, with nothing lost, because the emulator replicates in half a second. Storefront: an RTO of 0 with no failed request, and an RPO of a few seconds, because heartbeats are five seconds apart and LastModified counts whole seconds. All four meet KiranaLoop's targets.
@@ -460,7 +460,7 @@ All five decisions match: the guardrail denies other Regions and leaves IAM, a g
 
 ### 14. Optional extension, part 2 (Paid plan only): create the organisation and prove the denial
 
-**Paid plan only.** Creating an organisation makes your account its management account, and that moves a Free plan account to the Paid plan immediately and permanently: usage beyond your credits is charged to your card, and the account no longer closes when the Free plan ends. Skip this step unless you have accepted that; nothing else in the course needs it. AWS Organizations, the SCP and an empty member account cost nothing in themselves.
+**Paid plan only.** Creating an organisation makes your account its management account. That moves a Free plan account to the Paid plan immediately and permanently, and the account can no longer use or earn Free Tier credits: every charge goes to your card, and the account no longer closes when the Free plan ends. Skip this step unless you have accepted that; nothing else in the course needs it. AWS Organizations, the SCP and an empty member account cost nothing in themselves.
 
 `create-org.sh` shows your plan first (GetAccountPlanState) and stops unless you set `I_ACCEPT_PAID_PLAN=yes`. It creates the organisation, enables SCPs on the root, creates the member account `kl-dr-sandbox` with an email address no other AWS account uses, creates the SCP and attaches it to that account only, never to the root. A member account is needed because SCPs never restrict the management account. `prove-deny.sh` assumes `OrganizationAccountAccessRole` in the member account, an administrator role, and shows one allowed and one denied call; every call only lists. `cleanup-org.sh` deletes the SCP and closes the member account, which shows as CLOSED for 90 days; the organisation stays, at no charge, and the account stays on the Paid plan whatever you delete.
 
@@ -487,15 +487,15 @@ Output (real, ran 2026-12-27 against AWS Emulator):
 
 ```text
 PASS  ap-south-2 is enabled for this account
-PASS  kl-storefront-737aa9 (ap-south-1): versioning Enabled
-PASS  kl-storefront-dr-737aa9: in ap-south-2, versioning Enabled, Block Public Access on
-PASS  replication rule on kl-storefront-737aa9: Enabled, to arn:aws:s3:::kl-storefront-dr-737aa9, role kl-s3-replication-role (delete markers: Disabled)
+PASS  kl-storefront-f1d588 (ap-south-1): versioning Enabled
+PASS  kl-storefront-dr-f1d588: in ap-south-2, versioning Enabled, Block Public Access on
+PASS  replication rule on kl-storefront-f1d588: Enabled, to arn:aws:s3:::kl-storefront-dr-f1d588, role kl-s3-replication-role (delete markers: Disabled)
 PASS  index.html: source COMPLETED, replica REPLICA, same version ID
 PASS  origin group kl-storefront-failover: primary s3-mumbai, secondary s3-hyderabad, fails over on 403,500,502,503,504
 PASS  the default and /drill/* behaviours send requests to kl-storefront-failover
-PASS  origin s3-hyderabad: kl-storefront-dr-737aa9.s3.ap-south-2.amazonaws.com, signed by kl-storefront-oac
-PASS  distribution ELNYAAQ0FIHIE2 is deployed
-PASS  replica bucket policy: only distribution ELNYAAQ0FIHIE2 may read
+PASS  origin s3-hyderabad: kl-storefront-dr-f1d588.s3.ap-south-2.amazonaws.com, signed by kl-storefront-oac
+PASS  distribution EHVH9DCDC7A3F3 is deployed
+PASS  replica bucket policy: only distribution EHVH9DCDC7A3F3 may read
 PASS  kl-orders: replica in ap-south-2 ACTIVE
 PASS  the replica carries the lab tags (lab=m13), so the sweep finds it
 PASS  failback finished: Mumbai serves again and orders go to ap-south-1
@@ -503,7 +503,7 @@ PASS  the storefront answers 200 through CloudFront from the Mumbai bucket (x-am
 PASS  ORD-2026-900083, written in ap-south-2 during the failover, is in ap-south-1
 PASS  drill-result.json: RTO and RPO computed for the orders and the storefront
 INFO  orders: RPO 0:00:01 (target 900 s), RTO 0:00:20 (target 3600 s)
-INFO  storefront: RPO 0:00:05 (target 86400 s), RTO 0:00:00 (target 900 s)
+INFO  storefront: RPO 0:00:06 (target 86400 s), RTO 0:00:00 (target 900 s)
 PASS  drill-record.md shows the measured RTO and RPO of both components
 PASS  drill-record.md has a failback plan of 7 numbered steps
 All checks passed.
@@ -531,27 +531,27 @@ $ ./cleanup.sh
 == 0. Stop the probe and end a drill that is still on
 no probe running
 == 1. Replicas: the distribution back to one origin, and disabled
-distribution ELNYAAQ0FIHIE2: origin group and s3-hyderabad removed, disabled; deploying (usually a few minutes)
+distribution EHVH9DCDC7A3F3: origin group and s3-hyderabad removed, disabled; deploying (usually a few minutes)
 == 2. Replicas: the replication rule, the replica bucket and the replication role
-deleted the replication rule of kl-storefront-737aa9
-deleted bucket kl-storefront-dr-737aa9 (ap-south-2) and its 9 object version(s) and delete marker(s)
+deleted the replication rule of kl-storefront-f1d588
+deleted bucket kl-storefront-dr-f1d588 (ap-south-2) and its 8 object version(s) and delete marker(s)
 deleted role kl-s3-replication-role
 == 3. Replicas: the kl-orders replica in ap-south-2
 deleting the kl-orders replica in ap-south-2 (DynamoDB deletes that table and its data; a few minutes)
-the kl-orders replica in ap-south-2 is gone after 11 s
+the kl-orders replica in ap-south-2 is gone after 12 s
 == 4. The distribution and the origin access control
-deleted distribution ELNYAAQ0FIHIE2
-deleted origin access control E7TB0SZDOQOFJ1
+deleted distribution EHVH9DCDC7A3F3
+deleted origin access control EELFBOJTQZNKL2
 == 5. The storefront bucket
-deleted bucket kl-storefront-737aa9 (ap-south-1) and its 12 object version(s) and delete marker(s)
+deleted bucket kl-storefront-f1d588 (ap-south-1) and its 11 object version(s) and delete marker(s)
 == 6. kl-orders in ap-south-1
 deleted kl-orders
 kept the drill's evidence and record in ~/aws-course/m13-drill
 == 7. The sweep
-KiranaLoop sweep: 2026-12-27 04:41 UTC, Regions: ap-south-1 ap-south-2 us-east-1
+KiranaLoop sweep: 2026-12-27 09:16 UTC, Regions: ap-south-1 ap-south-2 us-east-1
 STATE REGION      CHECK                          RESOURCE
 
-PASS: nothing billable found in 97 checks.
+PASS: nothing billable found in 126 checks.
 $ ./verify.sh --after-cleanup
 PASS  no replica bucket kl-storefront-dr-* is left
 PASS  kl-orders has no replica (the table is deleted)

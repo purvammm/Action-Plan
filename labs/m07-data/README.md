@@ -70,16 +70,16 @@ ls solution/target/lib | wc -l
 ./kl-data.sh help
 ```
 
-Output (real, ran 2026-12-26 locally):
+Output (real, ran 2026-12-27 locally):
 
 ```text
 $ (cd solution && mvn -q -B package)
 $ grep -h 'Tests run' solution/target/surefire-reports/*.txt
-Tests run: 5, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.105 s -- in com.kiranaloop.data.AccessPatternsTest
-Tests run: 4, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.046 s -- in com.kiranaloop.data.BatchWriterTest
-Tests run: 7, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.030 s -- in com.kiranaloop.data.CheckoutTest
-Tests run: 5, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.008 s -- in com.kiranaloop.data.KlOrdersTest
-Tests run: 6, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.338 s -- in com.kiranaloop.data.SampleDataTest
+Tests run: 5, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.196 s -- in com.kiranaloop.data.AccessPatternsTest
+Tests run: 4, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.068 s -- in com.kiranaloop.data.BatchWriterTest
+Tests run: 7, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.063 s -- in com.kiranaloop.data.CheckoutTest
+Tests run: 5, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.020 s -- in com.kiranaloop.data.KlOrdersTest
+Tests run: 6, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.493 s -- in com.kiranaloop.data.SampleDataTest
 $ (cd starter && mvn -q -B package)
 $ grep -h 'Tests run' starter/target/surefire-reports/*.txt | grep -c 'Skipped: [1-9]'
 4
@@ -109,12 +109,12 @@ cdk synth --no-notices -q
 jq -r '.Resources[].Type' cdk.out/KlDataBase.template.json | sort | uniq -c
 ```
 
-Output (real, ran 2026-12-26 locally):
+Output (real, ran 2026-12-27 locally):
 
 ```text
 $ mvn -q -B test
 $ grep -h 'Tests run' target/surefire-reports/*.txt
-Tests run: 5, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 3.661 s -- in com.kiranaloop.cdk.DataBaseStackTest
+Tests run: 5, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 4.540 s -- in com.kiranaloop.cdk.DataBaseStackTest
 $ cdk synth --no-notices -q
 85 feature flags are not configured. Run 'cdk flags --unstable=flags' to learn more.
 $ jq -r '.Resources[].Type' cdk.out/KlDataBase.template.json | sort | uniq -c
@@ -145,7 +145,7 @@ Start AWS Emulator in terminal 2 (`aws-emulator`) and point terminal 3 at it wit
 solution/create-table.sh
 ```
 
-Output (real, ran 2026-12-26 against AWS Emulator):
+Output (real, ran 2026-12-27 against AWS Emulator):
 
 ```text
 $ ./base-emulator.sh
@@ -228,15 +228,15 @@ The load prints what it wrote and what it cost; the emulator returned some reque
 ./kl-data.sh patterns
 ```
 
-Output (real, ran 2026-12-26 against AWS Emulator):
+Output (real, ran 2026-12-27 against AWS Emulator):
 
 ```text
 $ ./kl-data.sh load
 Sample data: 10,000 items = 50 store profiles + 2,000 stock items (283 below their reorder level) + 7,950 orders
   largest item about 451 bytes, so every put costs 1 write unit plus 1 for each index it enters
-Wrote 10,000 items to kl-orders in 517 BatchWriteItem calls of up to 25 requests; 1346 unprocessed request(s) resent after 1582 ms of backoff
+Wrote 10,000 items to kl-orders in 471 BatchWriteItem calls of up to 25 requests; 786 unprocessed request(s) resent after 1096 ms of backoff
 Write units: table 10000.0, GSI1 7950.0, GSI2 283.0, total 18233.0
-Took 5.4 s
+Took 5.3 s
 $ ./kl-data.sh patterns
 kl-orders: the six access patterns of lesson 7.7 for ST-PUN-0042, with the read units DynamoDB reported
 #  Access pattern                           Request  Index  Read     Items  Read units
@@ -267,7 +267,7 @@ The test resets the offer (100 bags of atta, no earlier offer orders), then star
 ./kl-data.sh oversell
 ```
 
-Output (real, ran 2026-12-26 against AWS Emulator):
+Output (real, ran 2026-12-27 against AWS Emulator):
 
 ```text
 $ ./kl-data.sh oversell --unsafe
@@ -275,16 +275,16 @@ Reset: 0 offer order(s) of an earlier run deleted; PR-ATTA-5KG at ST-PUN-0042 no
 Unsafe checkout (read qty, check it in Java, write qty - 1 back, no condition)
   20 writers x 10 orders of 1 bag = 200 attempts for 100 bags of PR-ATTA-5KG at ST-PUN-0042
   confirmed 200, sold out 0
-  stock left 82, offer orders in kl-orders 200; 200.0 read units, 600.0 write units, 460 ms
-  OVERSOLD: 200 orders confirmed for 100 bags, and the stock says 18 bags were sold: 182 decrements were lost
+  stock left 84, offer orders in kl-orders 200; 200.0 read units, 600.0 write units, 690 ms
+  OVERSOLD: 200 orders confirmed for 100 bags, and the stock says 16 bags were sold: 184 decrements were lost
 Run it again without --unsafe: the reset deletes these orders first.
 $ ./kl-data.sh oversell
 Reset: 200 offer order(s) of an earlier run deleted; PR-ATTA-5KG at ST-PUN-0042 now has 100 bags
 Safe checkout (one TransactWriteItems per order: put the order if absent, take a bag only if qty >= 1)
   20 writers x 10 orders of 1 bag = 200 attempts for 100 bags of PR-ATTA-5KG at ST-PUN-0042
   confirmed 100, sold out 100 (100 when the read already showed 0, 0 refused by the condition qty >= :one), gave up 0
-  transaction conflicts retried with backoff: 418
-  stock left 0, offer orders in kl-orders 100; 618.0 read units, 500.0 write units, 6616 ms
+  transaction conflicts retried with backoff: 380
+  stock left 0, offer orders in kl-orders 100; 580.0 read units, 500.0 write units, 6404 ms
   PASS: no oversell. 100 bags sold, 100 orders, 0 bags left, and the stock never went below 0
 Low-stock consumer step: PR-ATTA-5KG is below its reorder level, so it now carries GSI2PK = LOWSTOCK#ST-PUN-0042
 ```
@@ -303,7 +303,7 @@ WAIT=1 ./create-db.sh
 ./kl-data.sh rds-copy-day $(./connect.sh kl-reporting)
 ```
 
-Output (real, ran 2026-12-26 against AWS Emulator):
+Output (real, ran 2026-12-27 against AWS Emulator):
 
 ```text
 $ WAIT=1 ./create-db.sh
@@ -325,7 +325,7 @@ Status: available
 Storage: gp3
 SubnetGroup: kl-db-subnets
 $ ./connect.sh kl-reporting
---host 127.0.0.1 --port 41305 --name kl-reporting
+--host 127.0.0.1 --port 37755 --name kl-reporting
 $ ./kl-data.sh rds-load $(./connect.sh kl-reporting)
 Loaded the reporting tables in 2.9 s (41 INSERT batches of up to 200 rows)
 kl-reporting: 50 stores, 7,950 orders from 2026-12-01 to 2026-12-23, total ₹20,027,345
@@ -358,7 +358,7 @@ solution/restore-db.sh
 ./kl-data.sh rds-count $(./connect.sh kl-reporting)
 ```
 
-Output (real, ran 2026-12-26 against AWS Emulator):
+Output (real, ran 2026-12-27 against AWS Emulator):
 
 ```text
 $ solution/restore-db.sh
@@ -401,7 +401,7 @@ starter/create-table.sh
 KL_DATA_JAR=starter/target/kl-data.jar ./kl-data.sh load
 ```
 
-Output (real, ran 2026-12-26 against AWS Emulator):
+Output (real, ran 2026-12-27 against AWS Emulator):
 
 ```text
 $ starter/create-table.sh
@@ -470,7 +470,7 @@ starter/restore-db.sh
 ./verify.sh
 ```
 
-Output (real, ran 2026-12-26 against AWS Emulator):
+Output (real, ran 2026-12-27 against AWS Emulator):
 
 ```text
 INFO  account 000000000000 (AWS Emulator), Region ap-south-1, table kl-orders
@@ -478,7 +478,7 @@ PASS  kl-orders is ACTIVE with the keys PK (partition) and SK (sort)
 PASS  on-demand capacity with a ceiling of 4000 read and 2000 write request units a second
 PASS  GSI1 (GSI1PK, GSI1SK) projects ALL: an order by its ID
 PASS  GSI2 (GSI2PK, GSI2SK) projects only productName, qty and reorderLevel: the sparse low-stock index
-PASS  kl-orders has the tags project, lab=m07, owner and expires=2026-12-28
+PASS  kl-orders has the tags project, lab=m07, owner and expires=2026-12-29
 PASS  10,000 loaded items (50 store profiles, 2000 stock items, 7950 orders) and 100 offer orders of 24 December
 PASS  no stock item anywhere in the table has a negative quantity
 PASS  GSI2 is sparse and right: 284 of 2,000 stock items carry GSI2PK, exactly the 284 below their reorder level
@@ -514,7 +514,7 @@ All checks passed.
 ./verify.sh --after-cleanup
 ```
 
-Output (real, ran 2026-12-26 against AWS Emulator):
+Output (real, ran 2026-12-27 against AWS Emulator):
 
 ```text
 $ ./cleanup.sh
@@ -526,12 +526,12 @@ kl-orders: deleted with its two indexes
 DB subnet group kl-db-subnets: deleted
 kl-vpc vpc-0000000000000009f: deleted with its security groups and subnets
 work/: removed
-KiranaLoop sweep: 2026-12-26 17:14 UTC, Regions: ap-south-1 ap-south-2 us-east-1
+KiranaLoop sweep: 2026-12-27 08:37 UTC, Regions: ap-south-1 ap-south-2 us-east-1
 STATE REGION      CHECK                          RESOURCE
 SKIP  ap-south-2  Region not enabled             -
 
 Skipped (not enabled): ap-south-2
-PASS: nothing billable found in 66 checks.
+PASS: nothing billable found in 86 checks.
 $ ./verify.sh --after-cleanup
 INFO  account 000000000000 (AWS Emulator), Region ap-south-1: is everything of the lab gone?
 PASS  table kl-orders is gone

@@ -66,19 +66,19 @@ ls solution/target/lib | wc -l
 ./kl-events.sh help
 ```
 
-Output (real, ran 2026-12-26 locally):
+Output (real, ran 2026-12-27 locally):
 
 ```text
 $ (cd solution && mvn -q -B package)
 $ grep -h 'Tests run' solution/target/surefire-reports/*.txt
-Tests run: 2, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.199 s -- in com.kiranaloop.events.AnalyticsRowTest
-Tests run: 3, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.010 s -- in com.kiranaloop.events.EnvelopeTest
-Tests run: 1, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.045 s -- in com.kiranaloop.events.InventoryTransactionTest
-Tests run: 6, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.021 s -- in com.kiranaloop.events.OrderPlacedTest
+Tests run: 2, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.276 s -- in com.kiranaloop.events.AnalyticsRowTest
+Tests run: 3, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.011 s -- in com.kiranaloop.events.EnvelopeTest
+Tests run: 1, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.049 s -- in com.kiranaloop.events.InventoryTransactionTest
+Tests run: 6, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.024 s -- in com.kiranaloop.events.OrderPlacedTest
 $ (cd starter && mvn -q -B package)
 $ grep -h 'Tests run' starter/target/surefire-reports/*.txt
-Tests run: 2, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.196 s -- in com.kiranaloop.events.AnalyticsRowTest
-Tests run: 3, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.009 s -- in com.kiranaloop.events.EnvelopeTest
+Tests run: 2, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.262 s -- in com.kiranaloop.events.AnalyticsRowTest
+Tests run: 3, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.012 s -- in com.kiranaloop.events.EnvelopeTest
 Tests run: 1, Failures: 0, Errors: 0, Skipped: 1, Time elapsed: 0.001 s -- in com.kiranaloop.events.InventoryTransactionTest
 Tests run: 6, Failures: 0, Errors: 0, Skipped: 6, Time elapsed: 0.001 s -- in com.kiranaloop.events.OrderPlacedTest
 $ ls -l solution/target/kl-events.jar | awk '{ print $5 " bytes", $NF }'
@@ -135,7 +135,7 @@ Start AWS Emulator in a second terminal (`aws-emulator`), point this one at it w
 solution/setup-events.sh
 ```
 
-Output (real, ran 2026-12-26 against AWS Emulator):
+Output (real, ran 2026-12-27 against AWS Emulator):
 
 ```text
 $ solution/setup-events.sh
@@ -169,15 +169,15 @@ Publish the five events of `events/orders.json`. Before you look at the queues, 
 ./queues.sh
 ```
 
-Output (real, ran 2026-12-26 against AWS Emulator):
+Output (real, ran 2026-12-27 against AWS Emulator):
 
 ```text
 $ ./publish.sh events/orders.json
-OrderPlaced ORD-2026-000187     event 18f4dd93-4be3-4754-0000-000000000001
-OrderPlaced ORD-2026-000188     event 18f4dd93-e532-09f1-0000-000000000002
-OrderPlaced ORD-2026-000189     event 18f4dd94-7e23-2e14-0000-000000000003
-OrderPlaced ORD-2026-000187     event 18f4dd95-17a6-8e2a-0000-000000000004  (the publisher timed out and sent ORD-2026-000187 again)
-OrderCancelled ORD-2026-000150  event 18f4dd95-b0cf-d0ff-0000-000000000005
+OrderPlaced ORD-2026-000187     event 18f50fd0-1b5e-d4ab-0000-000000000001
+OrderPlaced ORD-2026-000188     event 18f50fd0-b8a3-e08b-0000-000000000002
+OrderPlaced ORD-2026-000189     event 18f50fd1-55af-f933-0000-000000000003
+OrderPlaced ORD-2026-000187     event 18f50fd1-f4f0-33ca-0000-000000000004  (the publisher timed out and sent ORD-2026-000187 again)
+OrderCancelled ORD-2026-000150  event 18f50fd2-9007-ca2c-0000-000000000005
 published 5 of 5 event(s) to kl-orders-bus
 $ ./queues.sh
 queue                visible in flight   dead-letter queue      visible
@@ -199,7 +199,7 @@ Each consumer drains its own queue and stops after 20 seconds without a message.
 ./data-lake.sh --until ORD-2026-000150
 ```
 
-Output (real, ran 2026-12-26 against AWS Emulator):
+Output (real, ran 2026-12-27 against AWS Emulator):
 
 ```text
 $ ./kl-events.sh inventory
@@ -229,11 +229,11 @@ $ ./data-lake.sh --until ORD-2026-000150
 "ORD-2026-000150" arrived in the data lake after waiting 34 s
 s3://kl-analytics-7f3a/raw/: 1 object(s), 5 row(s)
 eventTime             type            orderId          storeId       totalInr  replayName
-2026-12-26T17:22:55Z  OrderPlaced     ORD-2026-000187  ST-PUN-0042       1390  -
-2026-12-26T17:22:58Z  OrderPlaced     ORD-2026-000188  ST-HYD-0115       1650  -
-2026-12-26T17:23:01Z  OrderPlaced     ORD-2026-000189  ST-PUN-0042        265  -
-2026-12-26T17:23:03Z  OrderPlaced     ORD-2026-000187  ST-PUN-0042       1390  -
-2026-12-26T17:23:06Z  OrderCancelled  ORD-2026-000150  ST-PUN-0042          -  -
+2026-12-27T08:43:32Z  OrderPlaced     ORD-2026-000187  ST-PUN-0042       1390  -
+2026-12-27T08:43:35Z  OrderPlaced     ORD-2026-000188  ST-HYD-0115       1650  -
+2026-12-27T08:43:37Z  OrderPlaced     ORD-2026-000189  ST-PUN-0042        265  -
+2026-12-27T08:43:40Z  OrderPlaced     ORD-2026-000187  ST-PUN-0042       1390  -
+2026-12-27T08:43:43Z  OrderCancelled  ORD-2026-000150  ST-PUN-0042          -  -
 ```
 
 **Expected:** Inventory applies three orders (+6 units and +1 unit for ST-PUN-0042, +10 for ST-HYD-0115) and reports the retry of ORD-2026-000187 as a duplicate. Notifications prints three SMS and sends none for the retry. Analytics sends five rows, and within about a minute the data lake shows all five, the retry included: analytics keeps everything and de-duplicates when it queries.
@@ -254,11 +254,11 @@ aws sqs change-message-visibility --queue-url "$DLQ_URL" --visibility-timeout 0 
 ./queues.sh
 ```
 
-Output (real, ran 2026-12-26 against AWS Emulator):
+Output (real, ran 2026-12-27 against AWS Emulator):
 
 ```text
 $ ./publish.sh events/malformed.json
-OrderPlaced ORD-2026-000199     event 18f4ddae-af46-5f76-0000-000000000006  (an old version of the store app: one product at the top level, no items list)
+OrderPlaced ORD-2026-000199     event 18f50feb-daee-ae7c-0000-000000000006  (an old version of the store app: one product at the top level, no items list)
 published 1 of 1 event(s) to kl-orders-bus
 $ ./kl-events.sh inventory
 kl-inventory reads kl-inventory-q (visibility timeout 10 s, to kl-inventory-dlq after 3 receives); it stops after 20 s without a message
@@ -302,19 +302,19 @@ solution/replay-one.sh ORD-2026-000188
 ./data-lake.sh --until kl-analytics-ord-2026-000188
 ```
 
-Output (real, ran 2026-12-26 against AWS Emulator):
+Output (real, ran 2026-12-27 against AWS Emulator):
 
 ```text
 $ solution/replay-one.sh ORD-2026-000188
-replaying OrderPlaced ORD-2026-000188 (received by kl-orders-bus at 2026-12-26T17:22:58Z) to kl-analytics-orders only, as kl-analytics-ord-2026-000188
+replaying OrderPlaced ORD-2026-000188 (received by kl-orders-bus at 2026-12-27T08:43:35Z) to kl-analytics-orders only, as kl-analytics-ord-2026-000188
 STARTING
 {
   "ReplayName": "kl-analytics-ord-2026-000188",
   "State": "COMPLETED",
   "StateReason": null,
-  "EventStartTime": "2026-12-26T17:22:58+00:00",
-  "EventEndTime": "2026-12-26T17:22:59+00:00",
-  "EventLastReplayedTime": "2026-12-26T17:22:58+00:00",
+  "EventStartTime": "2026-12-27T08:43:35+00:00",
+  "EventEndTime": "2026-12-27T08:43:36+00:00",
+  "EventLastReplayedTime": "2026-12-27T08:43:35+00:00",
   "FilterArns": [
     "arn:aws:events:ap-south-1:000000000000:rule/kl-orders-bus/kl-analytics-orders"
   ]
@@ -334,13 +334,13 @@ $ ./data-lake.sh --until kl-analytics-ord-2026-000188
 "kl-analytics-ord-2026-000188" arrived in the data lake after waiting 0 s
 s3://kl-analytics-7f3a/raw/: 2 object(s), 7 row(s)
 eventTime             type            orderId          storeId       totalInr  replayName
-2026-12-26T17:22:55Z  OrderPlaced     ORD-2026-000187  ST-PUN-0042       1390  -
-2026-12-26T17:22:58Z  OrderPlaced     ORD-2026-000188  ST-HYD-0115       1650  -
-2026-12-26T17:22:58Z  OrderPlaced     ORD-2026-000188  ST-HYD-0115       1650  kl-analytics-ord-2026-000188
-2026-12-26T17:23:01Z  OrderPlaced     ORD-2026-000189  ST-PUN-0042        265  -
-2026-12-26T17:23:03Z  OrderPlaced     ORD-2026-000187  ST-PUN-0042       1390  -
-2026-12-26T17:23:06Z  OrderCancelled  ORD-2026-000150  ST-PUN-0042          -  -
-2026-12-26T17:24:53Z  OrderPlaced     ORD-2026-000199  ST-BLR-0310        930  -
+2026-12-27T08:43:32Z  OrderPlaced     ORD-2026-000187  ST-PUN-0042       1390  -
+2026-12-27T08:43:35Z  OrderPlaced     ORD-2026-000188  ST-HYD-0115       1650  -
+2026-12-27T08:43:35Z  OrderPlaced     ORD-2026-000188  ST-HYD-0115       1650  kl-analytics-ord-2026-000188
+2026-12-27T08:43:37Z  OrderPlaced     ORD-2026-000189  ST-PUN-0042        265  -
+2026-12-27T08:43:40Z  OrderPlaced     ORD-2026-000187  ST-PUN-0042       1390  -
+2026-12-27T08:43:43Z  OrderCancelled  ORD-2026-000150  ST-PUN-0042          -  -
+2026-12-27T08:45:31Z  OrderPlaced     ORD-2026-000199  ST-BLR-0310        930  -
 ```
 
 **Expected:** The replay `COMPLETED` for a one-second window with one rule in `FilterArns`; one message in kl-analytics-q and none in the other two queues; the analytics consumer prints `(replay kl-analytics-ord-2026-000188)`, and the data lake now holds ORD-2026-000188 twice, the second row with that replay name: the third Done criterion. AWS Emulator archived and replayed at once and kept the event's original `id` and `time`. In AWS, wait 10 minutes after publishing (the script tells you), allow a minute or two for the replay, and do not rely on the `id`: the documentation promises only the added `replay-name`.
@@ -362,7 +362,7 @@ Now fill the gaps in `starter/`. Each one says what breaks without it:
 starter/setup-events.sh
 ```
 
-Output (real, ran 2026-12-26 against AWS Emulator):
+Output (real, ran 2026-12-27 against AWS Emulator):
 
 ```text
 $ starter/setup-events.sh
@@ -402,7 +402,7 @@ starter/replay-one.sh ORD-2026-000188      # once ORD-2026-000188 is 10 minutes 
 ./verify.sh
 ```
 
-Output (real, ran 2026-12-26 against AWS Emulator):
+Output (real, ran 2026-12-27 against AWS Emulator):
 
 ```text
 INFO  account 000000000000 (AWS Emulator), Region ap-south-1, bus kl-orders-bus, bucket kl-analytics-7f3a
@@ -430,7 +430,7 @@ PASS  kl-inventory-dlq holds the malformed ORD-2026-000199, moved there from kl-
 PASS  replay kl-analytics-ord-2026-000188: COMPLETED, 1 s of the archive, to kl-analytics-orders only
 PASS  the replayed copy of ORD-2026-000188 reached the data lake with replayName kl-analytics-ord-2026-000188
 PASS  ST-PUN-0042 on 2026-12-23: 7 units in 2 orders, so ORD-2026-000187 counted once although it was published twice
-INFO  published the test OrderPlaced ORD-2026-900001 (event 18f4ddd3-efc4-08ad-0000-000000000007)
+INFO  published the test OrderPlaced ORD-2026-900001 (event 18f51010-f887-353b-0000-000000000007)
 PASS  the test event reached kl-inventory-q (and was deleted there)
 PASS  the test event reached kl-notifications-q (and was deleted there)
 PASS  the test event reached kl-analytics-q (and was deleted there)
@@ -451,7 +451,7 @@ All checks passed.
 ./cleanup.sh
 ```
 
-Output (real, ran 2026-12-26 against AWS Emulator):
+Output (real, ran 2026-12-27 against AWS Emulator):
 
 ```text
 deleted stream kl-orders-raw
@@ -469,12 +469,12 @@ deleted queue kl-notifications-dlq (it held about 0 message(s))
 deleted queue kl-analytics-q (it held about 0 message(s))
 deleted queue kl-analytics-dlq (it held about 0 message(s))
 deleted table kl-orders (this lab created it)
-KiranaLoop sweep: 2026-12-26 17:28 UTC, Regions: ap-south-1 ap-south-2 us-east-1
+KiranaLoop sweep: 2026-12-27 08:49 UTC, Regions: ap-south-1 ap-south-2 us-east-1
 STATE REGION      CHECK                          RESOURCE
 SKIP  ap-south-2  Region not enabled             -
 
 Skipped (not enabled): ap-south-2
-PASS: nothing billable found in 66 checks.
+PASS: nothing billable found in 86 checks.
 ```
 
 ## Reflection
