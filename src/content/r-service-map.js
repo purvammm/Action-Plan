@@ -99,7 +99,7 @@ COURSE.addServiceMap([
     checked: CHECKED, src: [MS + 'analytics', GC, 'https://cloud.google.com/bigquery/pricing', 'https://docs.cloud.google.com/bigquery/docs/biglake-intro'] },
 
   // The validator's spelling check flags the official name Knowledge Catalog; as a code span it is skipped.
-  { cat: 'Analytics', aws: 'AWS Glue (catalogue, ETL jobs, crawlers)', azure: 'Azure Data Factory or Data Factory in Microsoft Fabric; Microsoft Purview', gcp: 'Cloud Data Fusion; Dataflow; `Knowledge Catalog` (formerly Dataplex)',
+  { cat: 'Analytics', aws: 'AWS Glue (catalogue, ETL jobs, crawlers)', azure: 'Azure Data Factory or Data Factory in Microsoft Fabric; Microsoft Purview', gcp: 'Cloud Data Fusion; Dataflow; Knowledge Catalog (formerly Dataplex)',
     notes: `Glue bundles a metadata catalogue, serverless Spark ETL jobs and crawlers, which the other clouds sell as separate services. On Azure the pipelines are Data Factory and the catalogue and governance part is Microsoft Purview; on Google the catalogue (formerly Dataplex) sits apart from Cloud Data Fusion for visual pipelines and Dataflow (Apache Beam) for code.`,
     checked: CHECKED, src: [MS + 'analytics', GC, 'https://cloud.google.com/products/knowledge-catalog', 'https://docs.cloud.google.com/dataflow/docs/overview'] },
   { cat: 'Analytics', aws: 'Amazon OpenSearch Service', azure: 'Foundry IQ (Azure AI Search) for search; Azure Data Explorer for log analytics', gcp: 'No managed OpenSearch; nearest: Agent Search (formerly Vertex AI Search) and Cloud Logging',

@@ -32,6 +32,7 @@
     var body = p.blocks || p.body || p.md || '';
     ctx.el.appendChild(h('article', { class: 'ref-page stack-lg stack' },
       UI.pageHead({ eyebrow: 'Reference', title: p.title || p.id, lede: p.lede || p.summary || '', actions: [UI.button('Print', { icon: 'print', onClick: function () { App.print('page'); } })] }),
+      p.intro ? h('div', { class: 'prose', html: App.md(p.intro) }) : null,
       h('div', { html: App.lv.blocks(body, { idPrefix: 'pg-' + p.id + '-' }) }),
       p.refs ? App.lv.part('page-refs', 'Sources', [App.lv.refs(p.refs)]) : null));
     App.lv.hydrate(ctx.el);
