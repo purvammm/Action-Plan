@@ -136,7 +136,7 @@
             UI.button('Flashcards', { size: 'sm', href: App.href.flashcards() })));
       }).concat(weakDomain ? [h('li', { class: 'stack-sm stack' }, h('span', { class: 'item-title' }, 'SAA domain ' + weakDomain.domain + ': ' + weakDomain.title),
         h('span', { class: 'item-meta' }, 'practice accuracy ' + U.pct(weakDomain.pct) + ' over ' + U.plural(weakDomain.n, 'question')),
-        h('span', { class: 'row' }, UI.button('Practise this domain', { size: 'sm', kind: 'primary', href: App.href.saa() })))] : []));
+        h('span', { class: 'row' }, UI.button('Practise this domain', { size: 'sm', kind: 'primary', href: '#/practice/saa?focus=domain-' + weakDomain.domain })))] : []));
     }
     return UI.section({ title: 'Weakest areas', meta: 'Below 80% on quizzes or flashcards' }, body);
   }

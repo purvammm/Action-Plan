@@ -10,6 +10,10 @@
     if (l) return { title: (l.num ? l.num + ' ' : '') + (l.title || id), module: App.course.lessonModule(id), href: App.href.lesson(id), order: orderOf(id) };
     var it = App.course.item(id);
     if (it) return { title: it.obj.title || id, module: it.module, href: App.href.item(id), order: orderOf(id) };
+    if (/^star-\d+$/.test(id)) {
+      var st = (App.course.data().behavioural || []).filter(function (b) { return b.id === id; })[0];
+      if (st) return { title: 'STAR story: ' + U.stripMd(st.prompt), module: null, href: App.href.star ? App.href.star(id) : '#/interview/star', order: 2e5 + parseInt(id.slice(5), 10) };
+    }
     return { title: id, module: null, href: null, order: 1e6 };
   }
   function orderOf(id) {

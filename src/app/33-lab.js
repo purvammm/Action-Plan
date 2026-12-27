@@ -132,7 +132,14 @@
     var key = 'lab:' + lab.id;
     var steps = lab.steps || [];
     var session = App.sessions.byItem(lab.id);
-    var meta = [lab.minutes ? lab.minutes + ' minutes' : null, lab.project && lab.project !== '—' ? 'Project ' + lab.project : null, lab.milestone || null, steps.length ? U.plural(steps.length, 'step') : null].filter(Boolean).join(' · ');
+    // The lede: minutes · Project Pn (a link when the project exists) · milestone · steps.
+    var projId = lab.project && lab.project !== '—' ? String(lab.project).toLowerCase() : null;
+    var hasProject = projId && (App.course.data().projects || []).some(function (p) { return p.id === projId; });
+    var metaParts = [lab.minutes ? lab.minutes + ' minutes' : null,
+      projId ? (hasProject ? h('a', { href: App.href.project(projId) }, 'Project ' + lab.project) : 'Project ' + lab.project) : null,
+      lab.milestone || null, steps.length ? U.plural(steps.length, 'step') : null].filter(Boolean);
+    var meta = h('p', { class: 'lede' });
+    metaParts.forEach(function (x, i) { if (i) meta.appendChild(document.createTextNode(' · ')); meta.appendChild(typeof x === 'string' ? document.createTextNode(x) : x); });
     var progress = UI.progressBar(steps.length ? App.checks.count(key) / steps.length : 0, { label: 'Steps ticked', text: App.checks.count(key) + ' of ' + steps.length, small: true });
     var parts = [];
     function part(id, title, children) { parts.push({ id: id, text: title, level: 2 }); return App.lv.part(id, title, children); }

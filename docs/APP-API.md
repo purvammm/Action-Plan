@@ -160,3 +160,34 @@ Months of heavy use stay well under 500 KB (unit-tested). To change the schema, 
 ## Changes to the core
 
 Record every change round 2 makes to `src/app/01–29`, `src/styles/10–39` or `tests/browser/run.mjs` here (file, what, why).
+
+| File | What | Why |
+|---|---|---|
+| `src/app/02-app.js` | `App.saa.stats()` ignores exam attempts marked `partial: true` (a build where an exam has fewer than 65 questions) for `best` and `last` | a partial exam must not satisfy the "80% on both exams" booking rule |
+| `src/app/08-search.js` | indexes drills, design exercises, mocks, STAR prompts, projects, ADRs and service-map rows (types `practice`, `project`, `adr`, `map`) | global search across everything the learner can open |
+| `src/app/15-progress.js` | "Practise this domain" opens `#/practice/saa?focus=domain-N` | lands on the weak domain instead of the trainer's default |
+| `src/app/16-notes.js` | notes stored under `star-NN` are titled "STAR story: …" and link to `App.href.star(id)` | STAR stories are notes (see below) |
+| `src/app/33-lab.js` | the lab lede links "Project Pn" to the project page when the project exists | navigation from a lab to its portfolio milestone |
+| `src/app/38-reference.js` | glossary entries show "Taught in" (the entry's `lesson`, else the first lesson that links the term, else its `module`); reference pages render `intro` | entries carry `module`, not `lesson`; pages use `intro` |
+| `src/styles/39-print.css` | print resets the code and syntax-colour variables too | code printed from the dark theme was dark on dark |
+| `src/styles/45-quiz.css` (new) | spacing and cards for quiz-engine questions; feedback buttons wrap | questions ran into each other; long "Revise …" buttons overflowed at 390 px |
+
+## Round 2 screens (views registered after the index views)
+
+| Route | File | Notes |
+|---|---|---|
+| `#/interview` (`?q=<id>`) | `src/app/35-interview.js` | question bank with filters, speaking timer, reveal, follow-ups, self-score |
+| `#/interview/mock/:id`, `#/interview/drill/:id`, `#/interview/design/:id` | `35-interview.js` | timed mock (sections, notes, rubric), drill (hints, checklist, walk-through), design exercise (model and cost) |
+| `#/interview/star` (`?id=star-NN`) | `35-interview.js` | STAR prompts with a four-field story editor; `App.href.star(id)` |
+| `#/practice/saa` (`?focus=weak|all|drills|domain-N|task-N.N`, `?q=<id>`) | `src/app/36-saa.js` | scenario trainer with keyword highlighting; questions of untaken practice exams are held back unless the learner includes them |
+| `#/practice/exam/:id` (`?review=`) | `36-saa.js` | 65 questions, 130-minute countdown that survives reloads, flags, results by domain |
+| `#/reference/saa-map` (`?task=`) | `36-saa.js` | task statements → lessons, labs and practice questions |
+| `#/projects`, `#/projects/:id` | `src/app/37-projects.js` | milestones and acceptance as checklists, README download, rubric self-score |
+| `#/reference/service-map` (`?cat=`, `?q=`), `#/reference/commands` (`?q=`), `#/reference/adrs` (`?id=`) | `src/app/39-reference-more.js` | `App.href.adr(id)` |
+
+Saved state added by these screens (all through the documented APIs, inside the one storage key):
+
+- `App.attempts` kinds: `interview` `{ score }`; `mock` `{ scores, total, minutes, notes }`; `drill` and `design` (minutes used, self-check); `project` `{ scores, total, max }`; `saa` per question `{ ok, ms, kw: [hits, total] }`; `exam` `{ score, max, ms, answers, byDomain, …, partial? }`.
+- `App.checks` keys: `drill:<id>`, `project:<id>:m<n>` (milestone n, counted from 1), `project:<id>:acceptance`.
+- `App.notes`: STAR stories under the prompt id (`star-01` …), so they appear in Notes and its Markdown export.
+- `App.ext` namespaces: `interview` (bank filters and unsaved notes), `saa-trainer` (focus and current question), `saa-exam` (the running exam: order, answers, flags, deadline).

@@ -1,5 +1,6 @@
 /* Global search (press / or Ctrl/⌘+K): modules, lessons (titles and "In simple words"), quiz, checkpoint and
-   SAA questions, interview questions, glossary terms, CLI commands, cheat sheets, pages and the app's own
+   SAA questions, interview questions and practice (drills, design exercises, mocks, STAR prompts), projects,
+   decision records, the service map, glossary terms, CLI commands, cheat sheets, pages and the app's own
    screens. The index is built from COURSE the first time search opens. Keyboard: type to filter, ↑/↓ to
    move, Enter to open, Esc to close (APG combobox with a listbox popup). Results link to routes through
    App.href, so round 2's routes are followed automatically. */
@@ -11,9 +12,10 @@
   var MAX = 60;
   var TYPE = {
     page: ['Page', 'muted'], module: ['Module', 'accent'], lesson: ['Lesson', 'accent'], question: ['Question', 'info'], saa: ['SAA', 'info'],
-    interview: ['Interview', 'ok'], term: ['Glossary', 'warn'], command: ['Command', 'muted'], cheatsheet: ['Cheat sheet', 'muted'], lab: ['Lab', 'accent']
+    interview: ['Interview', 'ok'], term: ['Glossary', 'warn'], command: ['Command', 'muted'], cheatsheet: ['Cheat sheet', 'muted'], lab: ['Lab', 'accent'],
+    practice: ['Interview practice', 'ok'], project: ['Project', 'accent'], adr: ['Decision record', 'muted'], map: ['Service map', 'muted']
   };
-  var RANK = { page: 1, module: 6, lesson: 7, lab: 5, term: 5, cheatsheet: 4, command: 3, question: 2, interview: 2, saa: 1 };
+  var RANK = { page: 1, module: 6, lesson: 7, lab: 5, project: 5, term: 5, cheatsheet: 4, practice: 3, adr: 3, command: 3, map: 2, question: 2, interview: 2, saa: 1 };
 
   function norm(s) {
     var t = String(s == null ? '' : s).toLowerCase();
@@ -25,7 +27,8 @@
 
   function signature() {
     var C = App.course.data();
-    return [(C.modules || []).length, App.course.lessons().length, (C.glossary || []).length, (C.interview || []).length, (C.commands || []).length, (C.saa || []).length].join(':');
+    return [(C.modules || []).length, App.course.lessons().length, (C.glossary || []).length, (C.interview || []).length, (C.commands || []).length, (C.saa || []).length,
+      (C.drills || []).length, (C.designs || []).length, (C.mocks || []).length, (C.behavioural || []).length, (C.projects || []).length, (C.adrs || []).length, (C.serviceMap || []).length].join(':');
   }
 
   function build() {
@@ -59,6 +62,13 @@
     (C.commands || []).forEach(function (c) { if (c && c.cmd) add('command', c.cmd, (c.group ? c.group + ' · ' : '') + cut(plain(c.what), 100), '', App.href.command(c.cmd)); });
     (C.cheatsheets || []).forEach(function (c) { if (c && c.id) add('cheatsheet', c.title || c.id, 'Cheat sheet', '', App.href.cheatsheet(c.id)); });
     (C.pages || []).forEach(function (p) { if (p && p.id) add('page', p.title || p.id, 'Reference page', plain(p.intro), App.href.page(p.id)); });
+    (C.drills || []).forEach(function (d) { if (d && d.id) add('practice', d.title, 'Troubleshooting drill · ' + (d.minutes || '') + ' min', plain(d.scenario), App.href.drill(d.id)); });
+    (C.designs || []).forEach(function (d) { if (d && d.id) add('practice', d.title, 'Design exercise · 45 min', plain(d.brief), App.href.design(d.id)); });
+    (C.mocks || []).forEach(function (d) { if (d && d.id) add('practice', d.title, 'Mock interview · ' + (d.minutes || '') + ' min', '', App.href.mock(d.id)); });
+    (C.behavioural || []).forEach(function (d) { if (d && d.id && App.href.star) add('practice', cut(plain(d.prompt), 140), 'STAR story · project ' + (d.project || ''), plain(d.variant), App.href.star(d.id)); });
+    (C.projects || []).forEach(function (p) { if (p && p.id) add('project', p.title, 'Portfolio project', plain(p.problem), App.href.project(p.id)); });
+    (C.adrs || []).forEach(function (a) { if (a && a.id) add('adr', (a.id.toUpperCase().replace('ADR-', 'ADR ')) + ' ' + a.title, 'Decision record · ' + (a.status || ''), plain(a.decision), App.href.adr ? App.href.adr(a.id) : '#/reference/adrs'); });
+    (C.serviceMap || []).forEach(function (r) { if (r && r.aws) add('map', r.aws, (r.cat ? r.cat + ' · ' : '') + 'Azure: ' + plain(r.azure) + ' · Google Cloud: ' + plain(r.gcp), plain(r.notes), '#/reference/service-map?q=' + encodeURIComponent(r.aws)); });
     return out;
   }
 
