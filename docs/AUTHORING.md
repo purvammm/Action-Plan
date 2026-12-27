@@ -44,6 +44,11 @@ that concern your task.
     and `PG*` variables; `psql` is on `PATH` inside the wrapper.
   - `/root/.cache/tools/bin/with-qdrant <cmd...>` — ephemeral Qdrant 1.21.0 on `127.0.0.1:6333`.
   - Wrappers nest: `with-ollama with-pg python script.py`.
+  - `with-ollama` shares one server on port 11434 between concurrent tool calls; the call that started it
+    waits for the others before stopping it. For long recording runs, use a private server instead:
+    `WITH_OLLAMA_PRIVATE=1 with-ollama <cmd>` starts one on a free port and exports `OLLAMA_HOST` (your code
+    must read `OLLAMA_HOST`; code that hard-codes 11434 will not see it). Keep each tool call under about
+    28 minutes and make long runs resumable (record to a file, skip what is already recorded).
 - **No Docker, no GPU** in the sandbox. Write Docker/compose files for learners, but verify with
   the native services above. Anything that cannot run here is labelled honestly (see §6).
 - PowerShell 7.7.1: `/root/.cache/tools/pwsh/pwsh` (to test `verify.ps1`).

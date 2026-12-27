@@ -233,9 +233,30 @@ if [ $# -eq 0 ]; then echo "usage: with-ollama <command> [args...]" >&2; exit 2;
 ADDR=127.0.0.1:11434
 EXE=/root/.cache/tools/ollama/bin/ollama
 ready() { curl -fsS -m 3 -o /dev/null "http://$ADDR/api/version" 2>/dev/null; }
-if [ -n "${WITH_OLLAMA_ACTIVE:-}" ] && ready; then
-  export OLLAMA_HOST="http://$ADDR"
-  exec "$@"
+if [ -n "${WITH_OLLAMA_ACTIVE:-}" ] && curl -fsS -m 3 -o /dev/null "${OLLAMA_HOST:-http://$ADDR}/api/version" 2>/dev/null; then
+  exec "$@"     # nested: keep the enclosing server (shared or private) and its OLLAMA_HOST
+fi
+if [ "${WITH_OLLAMA_PRIVATE:-0}" = 1 ]; then
+  # Private mode: a server of our own on a free port, never shared and never waiting for others. Use it for long
+  # recording runs whose code reads OLLAMA_HOST (it is exported); code that hard-codes port 11434 will not see it.
+  if [ ! -x "$EXE" ]; then echo "with-ollama: $EXE is missing; run tools/dev/setup-sandbox.sh ollama" >&2; exit 125; fi
+  port=$(/root/.cache/venvs/course/bin/python -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+  PADDR=127.0.0.1:$port
+  mkdir -p /root/.cache/ollama/home "$OLLAMA_MODELS" /tmp/with-ollama
+  plog=/tmp/with-ollama/private-$port.log
+  HOME=/root/.cache/ollama/home OLLAMA_HOST=$PADDR OLLAMA_NOPRUNE=1 OLLAMA_NUM_PARALLEL=${OLLAMA_NUM_PARALLEL:-2} \
+    setsid "$EXE" serve >"$plog" 2>&1 </dev/null 7>&- 8>&- 9>&- &
+  ppid=$!
+  pready() { curl -fsS -m 3 -o /dev/null "http://$PADDR/api/version" 2>/dev/null; }
+  if ! svc_wait "$ppid" 120 pready; then
+    echo "with-ollama: the private server did not start; last lines of $plog:" >&2; tail -n 20 "$plog" >&2
+    svc_stop "$ppid" TERM; exit 125
+  fi
+  trap 'svc_stop "$ppid" TERM' EXIT
+  trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM
+  export OLLAMA_HOST="http://$PADDR" WITH_OLLAMA_ACTIVE=1 ADDR=$PADDR
+  "$@"
+  exit $?
 fi
 S=$(svc_state_dir ollama)
 mkdir -p "$S" || exit 125
