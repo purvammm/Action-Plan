@@ -123,7 +123,7 @@
     'cloudfront': { group: 'Load balancing, edge and DNS', label: 'CloudFront (viewers in India)',
       fields: [F('gb', 'GB sent to viewers', 1), F('requests', 'HTTPS requests', 10000, { step: 1 })],
       parts: function (q) { return [U('cloudfront.india.gb', q.gb, 1, 'GB', 'CloudFront data transfer out'), U('cloudfront.india.https.10k', q.requests, 1e4, 'requests', 'CloudFront HTTPS requests')]; } },
-    'waf': { group: 'Load balancing, edge and DNS', label: 'AWS WAF',
+    'waf': { group: 'Load balancing, edge and DNS', label: 'AWS WAF', blurb: 'These are the prices until 31 January 2027. From 1 February 2027 WAF charges per protected resource (a load balancer, distribution or API associated with a web ACL) instead of per web ACL and rule; see the cost-traps cheat sheet.',
       fields: [F('acls', 'Web ACLs', 1, { step: 1 }), F('rules', 'Rules or rule groups', 1, { step: 1 }), F('requests', 'Requests inspected', 0, { step: 1 })],
       parts: function (q) { return [M('waf.webacl.month', q.acls, q.acls === 1 ? 'web ACL' : 'web ACLs', 'WAF web ACL'), M('waf.rule.month', q.rules, q.rules === 1 ? 'rule' : 'rules', 'WAF rule'), U('waf.requests.million', q.requests, 1e6, 'requests', 'WAF requests')]; } },
     'route53': { group: 'Load balancing, edge and DNS', label: 'Route 53 hosted zone, queries and health checks',

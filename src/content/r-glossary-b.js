@@ -365,7 +365,7 @@ COURSE.addGlossary([
   { term: 'organisational unit', aka: ['OU', 'organizational unit'], module: 'm13',
     def: `A container for accounts inside AWS Organizations, nested up to five levels under the root, such as Security, Workloads and Sandbox. Policies such as SCPs and RCPs attached to an OU apply to every account below it, so group accounts by the guardrails they need. AWS's own spelling is "organizational unit".` },
   { term: 'Paid plan', module: 'm01',
-    def: `The AWS account plan with access to every service and feature, billed to your payment method once credits run out. A Free plan account moves to it when you upgrade, create or join an AWS organisation or set up a Control Tower landing zone, and it can never go back. Short-term trials, such as GuardDuty's 30 days, belong to the Paid plan.` },
+    def: `The AWS account plan with access to every service and feature, billed to your payment method. A Free plan account moves to it when you upgrade, create or join an AWS organisation or set up a Control Tower landing zone, and it can never go back. After an ordinary upgrade the remaining credits still pay bills until they expire; creating or joining an organisation ends them. Short-term trials, such as GuardDuty's 30 days, belong to the Paid plan.` },
   { term: 'permission set', module: 'm01',
     def: `A template of IAM policies in IAM Identity Center, such as \`KlDeveloper\` or \`KlReadOnlyAuditor\`. Assigning a group and a permission set to an account makes Identity Center create a matching role (\`AWSReservedSSO_…\`) there, and people get short-lived credentials through the access portal or \`aws sso login\`. It needs an organisation instance, so the course's Free plan account uses IAM roles.` },
   { term: 'pillar', module: 'm13',

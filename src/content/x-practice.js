@@ -1384,7 +1384,7 @@ Silo costs are visible per account in Cost Explorer. Pool costs are shared, so m
             '{{cost:kms.key.month + secrets.secret.month + cloudwatch.alarm.month * 12 + cloudwatch.dashboard.month + route53.zone.month}}',
             'shared'
           ],
-          ['Web ACL and rules', '{{cost:waf.webacl.month + waf.rule.month * 5}}', 'shared'],
+          ['Web ACL and rules (from 1 February 2027 WAF charges per protected resource instead: {{cost:waf.protected.resource.hour * 730}} a month for the ALB)', '{{cost:waf.webacl.month + waf.rule.month * 5}}', 'shared'],
           [
             'ALB and two catalogue tasks',
             '{{cost:elb.alb.hour * 730 + 1460 * (0.5 * fargate.vcpu.hour.arm + fargate.gb.hour.arm)}}',
@@ -1542,7 +1542,7 @@ Aurora Global Database replicates asynchronously through dedicated infrastructur
 Every quarter, a planned switchover to Hyderabad and back during a quiet hour proves the runbook, the dials, the allow-listed addresses and the scaled service, at an RPO of zero. Once a year, a real failover drill in a production-like environment measures the RPO and RTO with a heartbeat writer, the method of the Module 13 lab. Record each drill's numbers in the risk register.`
     ],
     cost: [
-      '**Assumptions.** The standby in Hyderabad runs all month: one Aurora PostgreSQL db.r8g.large instance in the secondary cluster, 60 million replicated write I/Os, 50 GB of ledger storage and about 22 GB of replication traffic; the global table replica takes 3 million replicated writes and holds 2 GB; two `kl-payments` tasks of 1 vCPU and 2 GB (Arm); a load balancer; two NAT gateways with their Elastic IPs; two replica secrets and a replica key; 10 alarms; 50 GB of copied snapshots. Hyderabad prices are assumed equal to the Mumbai prices this course has verified; check the real ap-south-2 prices in the Pricing Calculator.',
+      '**Assumptions.** The standby in Hyderabad runs all month: one Aurora PostgreSQL db.r8g.large instance in the secondary cluster, 60 million replicated write I/Os, 50 GB of ledger storage and about 20 GB of Aurora replication traffic; the global table replica takes 3 million replicated writes and holds 2 GB (DynamoDB charges no cross-Region transfer for global tables); two `kl-payments` tasks of 1 vCPU and 2 GB (Arm); a load balancer; two NAT gateways with their Elastic IPs; two replica secrets and a replica key; 10 alarms; 50 GB of copied snapshots. Hyderabad prices are assumed equal to the Mumbai prices this course has verified; check the real ap-south-2 prices in the Pricing Calculator.',
       {
         type: 'table',
         caption: 'What the warm standby costs each month',
@@ -1553,8 +1553,8 @@ Every quarter, a planned switchover to Hyderabad and back during a quiet hour pr
             '{{cost:aurora.pg.r8g.large.hour * 730 + aurora.global.rwio.million * 60 + aurora.storage.gbmonth * 50 + data.interregion.gb * 20}}'
           ],
           [
-            'Global table replica: replicated writes, storage, transfer',
-            '{{cost:ddb.global.rwru.million * 3 + ddb.storage.gbmonth * 2 + data.interregion.gb * 2}}'
+            'Global table replica: replicated writes and storage (DynamoDB charges no cross-Region transfer for global tables)',
+            '{{cost:ddb.global.rwru.million * 3 + ddb.storage.gbmonth * 2}}'
           ],
           ['Two standby tasks', '{{cost:1460 * (fargate.vcpu.hour.arm + 2 * fargate.gb.hour.arm)}}'],
           ['Load balancer (hours only)', '{{cost:elb.alb.hour * 730}}'],
@@ -1565,7 +1565,7 @@ Every quarter, a planned switchover to Hyderabad and back during a quiet hour pr
           ],
           [
             '**Standby per month**',
-            '**{{cost:aurora.pg.r8g.large.hour * 730 + aurora.global.rwio.million * 60 + aurora.storage.gbmonth * 50 + data.interregion.gb * 22 + ddb.global.rwru.million * 3 + ddb.storage.gbmonth * 2 + 1460 * (fargate.vcpu.hour.arm + 2 * fargate.gb.hour.arm) + elb.alb.hour * 730 + 2 * 730 * (vpc.nat.zonal.hour + vpc.ipv4.hour) + secrets.secret.month * 2 + kms.key.month + cloudwatch.alarm.month * 10 + rds.snapshot.gbmonth * 50}}**'
+            '**{{cost:aurora.pg.r8g.large.hour * 730 + aurora.global.rwio.million * 60 + aurora.storage.gbmonth * 50 + data.interregion.gb * 20 + ddb.global.rwru.million * 3 + ddb.storage.gbmonth * 2 + 1460 * (fargate.vcpu.hour.arm + 2 * fargate.gb.hour.arm) + elb.alb.hour * 730 + 2 * 730 * (vpc.nat.zonal.hour + vpc.ipv4.hour) + secrets.secret.month * 2 + kms.key.month + cloudwatch.alarm.month * 10 + rds.snapshot.gbmonth * 50}}**'
           ],
           [
             'Global Accelerator (serves both Regions)',

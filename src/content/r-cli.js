@@ -164,7 +164,7 @@ aws s3api head-bucket --bucket kl-cli-demo-x7k2 --output off && echo "kl-cli-dem
 6. Pass secrets and long JSON through files or variables, not typed on the command line.
 7. Clean up newest first in \`cleanup.sh\`, finding resources by name and tag, and end with the sweep.` },
     { type: 'table', caption: 'The sweep: labs/tools/sweep.sh', head: ['Run', 'Checks'], rows: [
-      ['`./sweep.sh` (from `labs/tools`) or `../tools/sweep.sh` (from a lab folder)', 'ap-south-1, ap-south-2 and us-east-1, plus global services (Route 53, CloudFront, buckets named `kl-*`)'],
+      ['`./sweep.sh` (from `labs/tools`) or `../tools/sweep.sh` (from a lab folder)', 'ap-south-1, ap-south-2 and us-east-1, plus global services (Route 53, CloudFront, CloudFront WAF, Global Accelerator, dashboards and buckets named `kl-*`)'],
       ['`REGIONS="ap-south-1" ./sweep.sh`', 'Only the Regions you list'],
       ['`VERBOSE=1 ./sweep.sh`', 'Also prints an `ok` line for every check that found nothing'],
       ['Exit status 0 / 1', '0: nothing billable found; 1: something remains. `FAIL` lines name it, `WARN` lines are checks that could not run and never count as a pass, `SKIP` is a Region not enabled']
