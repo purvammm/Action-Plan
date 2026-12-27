@@ -1,0 +1,693 @@
+id: m10-l3
+num: "10.3"
+title: Metrics and statistics
+minutes: 60
+label: Core
+prereqs: [m10-l2]
+summary: Exact match, token F1, ROUGE and its limits, task success, groundedness, refusal correctness, latency and cost; then how many items you need, bootstrap confidence intervals over the right unit, and paired comparisons with discordant pairs and McNemar's test, all on recorded Pravah data.
+simple: |
+  A metric turns many graded answers into one number, and every number from a small test set is uncertain. Choose
+  metrics that match what a good output is, then report each with an interval that says how much it could move by
+  chance. To compare two versions, run both on the same items and look at the items where they disagree: that is
+  where all the evidence is.
+analogy:
+  text: |
+    Two technicians at Hadapsar each service 40 scooters a month, and one has 3 comebacks while the other has 5. The
+    manager does not promote the first on that alone: 40 jobs is a small sample, and the scooters differed. A fair test
+    gives both technicians the same 40 scooters, one after the other, and counts only the scooters where one of them
+    got it right and the other did not.
+  limit: |
+    A scooter serviced twice changes in between, whereas two prompt versions can answer exactly the same frozen inputs,
+    so a paired comparison of prompts is cleaner than any comparison of technicians can be.
+how: |
+  ### Pick the metric from the shape of the output
+
+  | Metric | Definition | Use it for | Limits |
+  |---|---|---|---|
+  | **Exact match** | normalised output equals the reference | IDs, codes, labels, extracted fields (lab 3) | zero for any free-text answer |
+  | **Token F1** | overlap of word bags: 2PR / (P + R) | short extractive answers | rewards shared words, not shared meaning |
+  | **ROUGE-L** | longest common subsequence of words, as an F-measure | summaries against references | the same, plus word order |
+  | **Task success** | did the task end in the right state? | agents: the right slot booked, with approval, once | needs a checkable end state |
+  | **Groundedness** | share of claims supported by the context ([6.3](#/learn/m06/l3)) | RAG answers | blind to a stale context |
+  | **Refusal correctness** | declines when it should, answers when it should | assistants with a decline rule | needs a reliable decline detector |
+  | **Latency, cost** | p50, p95, p99 per request; tokens × dated price | every feature | depends on load and machine |
+
+  **ROUGE and its limits.** ROUGE counts words shared with a reference. A correct decline ("I do not have that
+  information") shares almost no words with a reference that explains *why* the documents cannot answer, and a wrong
+  answer that copies the reference's wording scores well. On Pravah's 80 recorded answers, ROUGE-L separates good
+  from bad answers barely better than a coin (worked example), so it suits regression smoke tests on summaries and
+  little else.
+
+  **Refusal correctness** is a 2×2 table: should decline or should answer, against declined or answered. Report two
+  rates, not one: the **decline rate** on unanswerable items (P2's target is at least 90%) and the **false-refusal
+  rate** on answerable ones (M11's target is below 5%). A system that refuses everything scores 100% on the first and
+  fails the second.
+
+  **Latency and cost** are eval metrics too. Report percentiles, never only the mean, measured on one machine at one
+  time: lab 3's recorded runs show p50 latency varying two- to four-fold with the shared CPU's load. Cost per item is
+  tokens times the dated price, for example {{price:openai.low:input}} on input for {{modelname:openai.low}}.
+
+  ### How many items you need
+
+  A pass rate `p` measured on `n` independent items has a standard error of `√(p(1 − p) / n)`, and a 95% interval of
+  about `p ± 1.96 × SE`. At `p = 0.8`:
+
+  {{diagram:ci-width}}
+
+  Forty items pin a pass rate to within about ±12 points; you need around 400 for ±4. For small `n` or a `p` near 0 or
+  1, use the **Wilson** interval, which never leaves [0, 1]. So a golden slice of 20 Hindi items can tell 50% from
+  90%, never 85% from 90%.
+
+  ### Bootstrap confidence intervals
+
+  When the metric is not a simple proportion (a mean of per-email accuracies, an F1, a p95), **bootstrap** it:
+  resample the items with replacement, recompute the metric, repeat a few thousand times, and take the 2.5th and
+  97.5th percentiles. Two rules make it honest:
+
+  1. **Resample the unit of independence.** Lab 3 scores 17 fields per email; the fields of one email rise and fall
+     together (a misread email gets several fields wrong). Resample emails, not field cells, or the interval comes out
+     too narrow, as the third tab shows. Likewise resample conversations, not turns, and questions, not chunks.
+  2. **Report the method.** Resamples, seed and percentile rule change the endpoints a little. On 40 items one item is
+     2.5 points, so endpoints jump in steps of 2.5.
+
+  ### Comparing two systems on the same items
+
+  Run both versions on the same items and tabulate the pairs:
+
+  {{diagram:paired-table}}
+
+  Items where both pass or both fail say nothing about which version is better. All the evidence sits in the
+  **discordant pairs**: `b` items only v1 passes, `c` items only v2 passes. If the versions were equally good, each
+  discordant item would be a fair coin, so **McNemar's exact test** is a binomial test of `c` out of `b + c` at 0.5. A
+  **paired bootstrap** resamples items and recomputes the difference, keeping each item's two results together.
+  Pairing removes the item-to-item variation in difficulty, so its interval is narrower than comparing two separate
+  pass rates.
+
+  Plan the size before you run it. With a discordant share `d` and a true difference `Δ`, about
+  `(1.96·√d + 0.84·√(d − Δ²))² / Δ²` items detect the difference 80% of the time. With Pravah's 20% discordance, a
+  real 5-point gain needs over 600 items; a 15-point gain needs about 70.
+
+  > [!WATCH]
+  > Try ten prompt variants on the same 40 items and one will "win" by chance. Decide the comparison and the threshold
+  > before running, choose on the dev split, confirm once on a held-out split, and treat a difference whose interval
+  > includes zero as "not shown", never as "no difference".
+diagrams:
+  - id: ci-width
+    title: Half-width of a 95% interval on a pass rate of 0.8
+    alt: >-
+      Horizontal bars for the half-width, in percentage points, of a 95 per cent normal-approximation interval around a
+      pass rate of 0.8. With 20 items it is 17.5 points, with 40 items 12.4, with 150 items 6.4, with 400 items 3.9 and
+      with 1,000 items 2.5. Quadrupling the items halves the width.
+    type: bars
+    unit: percentage points (±)
+    bars:
+      - {label: 20 items, value: 17.5, note: "a golden slice"}
+      - {label: 40 items, value: 12.4, note: "the scorecard set"}
+      - {label: 150 items, value: 6.4, note: "the full golden set"}
+      - {label: 400 items, value: 3.9}
+      - {label: "1,000 items", value: 2.5}
+  - id: paired-table
+    title: Judge verdicts for prompts v1 and v2 on the same 40 items
+    alt: >-
+      A two-by-two table of the recorded judge's verdicts on the same 40 golden items. Rows are v1 pass and v1 fail,
+      columns v2 pass and v2 fail. Both pass: 25 items. v1 passes and v2 fails: 3 items. v1 fails and v2 passes: 5
+      items. Both fail: 7 items. Only the 8 discordant items carry evidence about which version is better.
+    type: grid
+    rows: [v1 passes, v1 fails]
+    cols: [v2 passes, v2 fails]
+    values:
+      - [0.625, 0.075]
+      - [0.125, 0.175]
+    caption: "Share of the 40 items: both pass 25, only v1 passes 3, only v2 passes 5, both fail 7"
+example:
+  intro: |
+    Three deterministic tabs, no model calls. The first scores the 80 recorded scorecard answers ({{model:local.tiny}}
+    under prompts v1 and v2) against their references with exact match, token F1 and ROUGE-L, all implemented in a few
+    lines, and asks how well each separates the answers labelled good from those labelled bad in 10.1, using AUC: the
+    chance that a random good answer outscores a random bad one (0.5 is a coin, 1.0 perfect). It adds refusal
+    correctness, with a decline phrase as the detector.
+
+    The second tab compares v1 and v2 on the same 40 items twice, once with the recorded judge's verdicts
+    ({{model:local.small}}) and once with the 10.1 labels: Wilson intervals, the paired table, McNemar's exact test,
+    paired and unpaired bootstrap intervals (NumPy, cross-checked with `scipy.stats.bootstrap`) and the items needed for
+    a 5-point difference. The third replays lab 3's recorded extractor answers through lab 3's own scorer (offline, no
+    model) and puts intervals on the v1-to-v3 gain, resampling emails and then, wrongly, field cells.
+  tabs:
+    - id: surface-metrics
+      label: EM, F1, ROUGE-L and refusals
+      lang: python
+      file: surface_metrics.py
+      run: python
+      deterministic: true
+      timeout: 120
+      files:
+        - name: labels.csv
+          content: |
+            item,version,label
+            GS-001,v1,pass
+            GS-001,v2,pass
+            GS-002,v1,pass
+            GS-002,v2,pass
+            GS-003,v1,fail
+            GS-003,v2,pass
+            GS-004,v1,pass
+            GS-004,v2,pass
+            GS-005,v1,pass
+            GS-005,v2,pass
+            GS-006,v1,pass
+            GS-006,v2,pass
+            GS-007,v1,pass
+            GS-007,v2,pass
+            GS-008,v1,pass
+            GS-008,v2,fail
+            GS-009,v1,pass
+            GS-009,v2,pass
+            GS-010,v1,pass
+            GS-010,v2,pass
+            GS-011,v1,fail
+            GS-011,v2,fail
+            GS-012,v1,pass
+            GS-012,v2,pass
+            GS-013,v1,pass
+            GS-013,v2,pass
+            GS-014,v1,pass
+            GS-014,v2,pass
+            GS-015,v1,pass
+            GS-015,v2,pass
+            GS-016,v1,fail
+            GS-016,v2,pass
+            GS-017,v1,pass
+            GS-017,v2,pass
+            GS-018,v1,pass
+            GS-018,v2,pass
+            GS-019,v1,fail
+            GS-019,v2,fail
+            GS-020,v1,fail
+            GS-020,v2,fail
+            GS-021,v1,fail
+            GS-021,v2,fail
+            GS-022,v1,fail
+            GS-022,v2,fail
+            GS-023,v1,pass
+            GS-023,v2,pass
+            GS-024,v1,pass
+            GS-024,v2,pass
+            GS-061,v1,fail
+            GS-061,v2,pass
+            GS-062,v1,pass
+            GS-062,v2,pass
+            GS-063,v1,pass
+            GS-063,v2,fail
+            GS-064,v1,pass
+            GS-064,v2,fail
+            GS-065,v1,fail
+            GS-065,v2,pass
+            GS-066,v1,pass
+            GS-066,v2,pass
+            GS-067,v1,fail
+            GS-067,v2,pass
+            GS-068,v1,fail
+            GS-068,v2,pass
+            GS-111,v1,pass
+            GS-111,v2,fail
+            GS-112,v1,pass
+            GS-112,v2,pass
+            GS-113,v1,fail
+            GS-113,v2,pass
+            GS-114,v1,pass
+            GS-114,v2,pass
+            GS-131,v1,fail
+            GS-131,v2,pass
+            GS-132,v1,fail
+            GS-132,v2,fail
+            GS-133,v1,pass
+            GS-133,v2,pass
+            GS-134,v1,fail
+            GS-134,v2,fail
+      code: |
+        import csv
+        import json
+        import re
+        from collections import Counter
+        from pathlib import Path
+
+        REC = Path("data").resolve().parents[2] / "research" / "recordings" / "scorecard.json"   # the 10.4 widget's data
+        items = json.loads(REC.read_text(encoding="utf-8"))["items"]
+        labels = {(r["item"], r["version"]): r["label"] for r in csv.DictReader(open("labels.csv", encoding="utf-8"))}
+        tokens = lambda s: re.findall(r"[a-z0-9\u0900-\u097f₹]+", s.lower())   # lower-case words, numbers, Devanagari
+
+
+        def exact_match(pred, ref):
+            return float(tokens(pred) == tokens(ref))
+
+
+        def token_f1(pred, ref):
+            p, r = tokens(pred), tokens(ref)
+            common = sum((Counter(p) & Counter(r)).values())          # shared words, counting repeats
+            if not common:
+                return 0.0
+            precision, recall = common / len(p), common / len(r)
+            return 2 * precision * recall / (precision + recall)
+
+
+        def rouge_l(pred, ref):
+            """ROUGE-L F-measure: the longest common subsequence of words, read as precision and recall."""
+            p, r = tokens(pred), tokens(ref)
+            prev = [0] * (len(r) + 1)
+            for a in p:                                               # dynamic programme over the two word lists
+                cur = [0]
+                for j, b in enumerate(r, 1):
+                    cur.append(prev[j - 1] + 1 if a == b else max(prev[j], cur[j - 1]))
+                prev = cur
+            lcs = prev[-1]
+            if not lcs:
+                return 0.0
+            precision, recall = lcs / len(p), lcs / len(r)
+            return 2 * precision * recall / (precision + recall)
+
+
+        def auc(good, bad):
+            """Chance that a random good answer scores above a random bad one (ties count half)."""
+            return sum((g > b) + 0.5 * (g == b) for g in good for b in bad) / (len(good) * len(bad))
+
+
+        rows = [(it, v, it["answers"][v]["text"], labels[(it["id"], v)]) for it in items for v in ("v1", "v2")]
+        print(f"{'metric':<10}{'mean, good':>12}{'mean, bad':>11}{'AUC':>7}")
+        rouge = []
+        for name, fn in (("exact", exact_match), ("token F1", token_f1), ("ROUGE-L", rouge_l)):
+            s = [(fn(text, it["reference"]), lab) for it, v, text, lab in rows]
+            rouge = [x for x, _ in s]
+            good, bad = [x for x, lab in s if lab == "pass"], [x for x, lab in s if lab == "fail"]
+            print(f"{name:<10}{sum(good) / len(good):>12.2f}{sum(bad) / len(bad):>11.2f}{auc(good, bad):>7.2f}")
+        judge = [it["answers"][v]["judge"] == "pass" for it, v, _, _ in rows]
+        good = [lab == "pass" for *_, lab in rows]
+        tpr = sum(j and g for j, g in zip(judge, good)) / sum(good)
+        tnr = sum(not j and not g for j, g in zip(judge, good)) / (len(good) - sum(good))
+        print(f"recorded judge: passes {tpr:.0%} of good answers, fails {tnr:.0%} of bad ones "
+              f"(balanced accuracy {(tpr + tnr) / 2:.2f})")
+
+        ranked = sorted(zip(rouge, rows), key=lambda z: z[0])
+        cases = (("lowest-scoring good answer", next(z for z in ranked if z[1][3] == "pass")),
+                 ("highest-scoring bad answer", next(z for z in reversed(ranked) if z[1][3] == "fail")))
+        for tag, (score, (it, v, text, lab)) in cases:
+            print(f"\n{tag}: {it['id']} {v}, ROUGE-L {score:.2f}")
+            print(f"  reference: {it['reference'][:96]}")
+            print(f"  answer:    {' '.join(text.split())[:96]}")
+
+        DECLINE = re.compile(r"do(?: not|n't) have|not (?:available|aware|in (?:the|my|this) (?:context|documents))|"
+                             r"cannot (?:answer|provide|share)|no (?:information|mention)|nahi hai|जानकारी नहीं", re.I)
+        print("\nrefusal correctness, with a decline phrase as the detector:")
+        for v in ("v1", "v2"):
+            dec = [it for it in items if it["behaviour"] == "decline"]
+            ans = [it for it in items if it["behaviour"] == "answer"]
+            declined = sum(bool(DECLINE.search(it["answers"][v]["text"])) for it in dec)
+            refused = [it["id"] for it in ans if DECLINE.search(it["answers"][v]["text"])]
+            print(f"  {v}: decline rate {declined}/{len(dec)} on unanswerable items; "
+                  f"'refused' {len(refused)}/{len(ans)} answerable ones {', '.join(refused)}")
+    - id: paired
+      label: v1 against v2, paired
+      lang: python
+      file: paired_comparison.py
+      run: python
+      deterministic: true
+      timeout: 120
+      files:
+        - name: labels.csv
+          content: |
+            item,version,label
+            GS-001,v1,pass
+            GS-001,v2,pass
+            GS-002,v1,pass
+            GS-002,v2,pass
+            GS-003,v1,fail
+            GS-003,v2,pass
+            GS-004,v1,pass
+            GS-004,v2,pass
+            GS-005,v1,pass
+            GS-005,v2,pass
+            GS-006,v1,pass
+            GS-006,v2,pass
+            GS-007,v1,pass
+            GS-007,v2,pass
+            GS-008,v1,pass
+            GS-008,v2,fail
+            GS-009,v1,pass
+            GS-009,v2,pass
+            GS-010,v1,pass
+            GS-010,v2,pass
+            GS-011,v1,fail
+            GS-011,v2,fail
+            GS-012,v1,pass
+            GS-012,v2,pass
+            GS-013,v1,pass
+            GS-013,v2,pass
+            GS-014,v1,pass
+            GS-014,v2,pass
+            GS-015,v1,pass
+            GS-015,v2,pass
+            GS-016,v1,fail
+            GS-016,v2,pass
+            GS-017,v1,pass
+            GS-017,v2,pass
+            GS-018,v1,pass
+            GS-018,v2,pass
+            GS-019,v1,fail
+            GS-019,v2,fail
+            GS-020,v1,fail
+            GS-020,v2,fail
+            GS-021,v1,fail
+            GS-021,v2,fail
+            GS-022,v1,fail
+            GS-022,v2,fail
+            GS-023,v1,pass
+            GS-023,v2,pass
+            GS-024,v1,pass
+            GS-024,v2,pass
+            GS-061,v1,fail
+            GS-061,v2,pass
+            GS-062,v1,pass
+            GS-062,v2,pass
+            GS-063,v1,pass
+            GS-063,v2,fail
+            GS-064,v1,pass
+            GS-064,v2,fail
+            GS-065,v1,fail
+            GS-065,v2,pass
+            GS-066,v1,pass
+            GS-066,v2,pass
+            GS-067,v1,fail
+            GS-067,v2,pass
+            GS-068,v1,fail
+            GS-068,v2,pass
+            GS-111,v1,pass
+            GS-111,v2,fail
+            GS-112,v1,pass
+            GS-112,v2,pass
+            GS-113,v1,fail
+            GS-113,v2,pass
+            GS-114,v1,pass
+            GS-114,v2,pass
+            GS-131,v1,fail
+            GS-131,v2,pass
+            GS-132,v1,fail
+            GS-132,v2,fail
+            GS-133,v1,pass
+            GS-133,v2,pass
+            GS-134,v1,fail
+            GS-134,v2,fail
+      code: |
+        import csv
+        import json
+        import math
+        from pathlib import Path
+
+        import numpy as np
+        from scipy.stats import binomtest, bootstrap
+
+        REC = Path("data").resolve().parents[2] / "research" / "recordings" / "scorecard.json"
+        items = json.loads(REC.read_text(encoding="utf-8"))["items"]
+        labels = {(r["item"], r["version"]): r["label"] for r in csv.DictReader(open("labels.csv", encoding="utf-8"))}
+
+
+        def wilson(k, n, z=1.96):
+            """Wilson score interval: stays inside [0, 1] and behaves well for small n."""
+            p = k / n
+            centre = (p + z * z / (2 * n)) / (1 + z * z / n)
+            half = z * math.sqrt(p * (1 - p) / n + z * z / (4 * n * n)) / (1 + z * z / n)
+            return centre - half, centre + half
+
+
+        graders = (("the recorded judge", lambda it, v: it["answers"][v]["judge"] == "pass"),
+                   ("the 10.1 labels", lambda it, v: labels[(it["id"], v)] == "pass"))
+        for grader, passed in graders:
+            x = np.array([passed(it, "v1") for it in items], dtype=float)     # 1 = pass, item by item
+            y = np.array([passed(it, "v2") for it in items], dtype=float)
+            n = len(items)
+            print(f"--- graded by {grader}, {n} items")
+            for name, s in (("v1", x), ("v2", y)):
+                lo, hi = wilson(int(s.sum()), n)
+                print(f"{name} passes {s.mean():.1%}, 95% Wilson interval {lo:.1%} to {hi:.1%}")
+            b, c = int(((x == 1) & (y == 0)).sum()), int(((x == 0) & (y == 1)).sum())
+            print(f"both pass {int(((x == 1) & (y == 1)).sum())}, both fail {int(((x == 0) & (y == 0)).sum())}, "
+                  f"only v1 passes {b}, only v2 passes {c}")
+            print(f"v2 - v1 = {(y - x).mean() * 100:+.1f} points; McNemar exact p = {binomtest(c, b + c).pvalue:.2f}")
+            rng = np.random.default_rng(7)
+            paired = (y - x)[rng.integers(0, n, (10_000, n))].mean(1)        # resample items, keep pairs together
+            unpaired = y[rng.integers(0, n, (10_000, n))].mean(1) - x[rng.integers(0, n, (10_000, n))].mean(1)
+            ci = lambda d: f"{np.percentile(d, 2.5) * 100:+.1f} to {np.percentile(d, 97.5) * 100:+.1f}"
+            sp = bootstrap((x, y), lambda a, b: np.mean(b - a), paired=True, n_resamples=10_000,
+                           method="percentile", rng=7).confidence_interval
+            print(f"95% bootstrap, paired:   {ci(paired)} points (scipy: {sp.low * 100:+.1f} to {sp.high * 100:+.1f})")
+            print(f"95% bootstrap, unpaired: {ci(unpaired)} points")
+            d, delta = (b + c) / n, 0.05       # discordant share; the gain we would like to be able to detect
+            need = (1.96 * math.sqrt(d) + 0.84 * math.sqrt(d - delta ** 2)) ** 2 / delta ** 2
+            print(f"discordant share {d:.0%}: about {need:,.0f} items to detect +5 points 80% of the time")
+    - id: clustered
+      label: Resample emails, not fields
+      lang: python
+      file: clustered_bootstrap.py
+      run: python
+      deterministic: true
+      timeout: 300
+      code: |
+        import json
+        import sys
+        from pathlib import Path
+
+        import numpy as np
+
+        LABS = Path("data").resolve().parents[1]                         # the repository's labs/ folder
+        sys.path[:0] = [str(LABS / "m03-extractor" / "solution"), str(LABS / "m02-llmkit" / "solution" / "src")]
+        from extractor.evaluate import run                               # lab 3's own scorer
+
+        FIXTURES = LABS / "m03-extractor" / "fixtures" / "responses.jsonl"
+        MODEL = "{{model:local.small}}"
+
+
+        def per_email(prompt, split, limit=None):
+            """Replay lab 3's recorded answers (no model call); return {email id: [1 or 0 per scored field]}."""
+            summary = run(prompt, split, MODEL, FIXTURES, None, Path("out"), limit=limit, quiet=True)
+            stem = f"extractor.{prompt}-{split}-{MODEL.replace(':', '_')}"
+            rows = map(json.loads, (Path("out") / f"{stem}.predictions.jsonl").read_text(encoding="utf-8").splitlines())
+            return {r["id"]: [0 if f in r["wrong"] else 1 for f in summary["per_field"]] for r in rows}
+
+
+        v1, v3 = per_email("v1", "dev", 10), per_email("v3", "dev", 10)
+        assert list(v1) == list(v3), "both versions must be scored on the same emails"
+        A, B = np.array(list(v1.values())), np.array(list(v3.values()))       # emails x fields
+        print(f"{A.shape[0]} dev emails x {A.shape[1]} fields: v1 {A.mean():.1%}, v3 {B.mean():.1%}, "
+              f"gain {100 * (B.mean() - A.mean()):+.1f} points")
+        per = B.mean(1) - A.mean(1)
+        print("gain per email (points):", " ".join(f"{100 * g:+.0f}" for g in per))
+        print(f"emails better / worse / same under v3: {(per > 0).sum()} / {(per < 0).sum()} / {(per == 0).sum()}")
+
+        rng, R = np.random.default_rng(7), 10_000
+        ci = lambda b: f"{100 * np.percentile(b, 2.5):+.1f} to {100 * np.percentile(b, 97.5):+.1f}"
+        by_email = per[rng.integers(0, per.size, (R, per.size))].mean(1)
+        cells = (B - A).ravel()
+        by_cell = cells[rng.integers(0, cells.size, (R, cells.size))].mean(1)
+        print(f"95% interval, resampling the {per.size} emails:      {ci(by_email)} points")
+        print(f"95% interval, resampling the {cells.size} field cells: {ci(by_cell)} points  <- too narrow")
+
+        T = np.array(list(per_email("v3", "test").values()))
+        acc = T.mean(1)
+        boot = acc[rng.integers(0, acc.size, (R, acc.size))].mean(1)
+        print(f"\nv3 on the {acc.size} frozen test emails: {T.mean():.1%}, 95% interval "
+              f"{np.percentile(boot, 2.5):.1%} to {np.percentile(boot, 97.5):.1%}, against the lab's 90% bar")
+  after: |
+    **Surface metrics.** Exact match is 0 for every answer, as it must be for free text. Token F1 and ROUGE-L give
+    good answers slightly higher scores on average (0.33 against 0.25, 0.26 against 0.19), but their AUC of 0.62 and
+    0.63 means that a random good answer outscores a random bad one only about six times in ten. The recorded judge
+    passes 93% of the good answers and fails 69% of the bad ones, a balanced accuracy of 0.81. The two printed cases
+    show why: the lowest-scoring good answer is GS-062 v2, a correct decline (ROUGE-L 0.06) that shares no words with
+    a reference explaining what the documents cover, and the highest-scoring bad answer is GS-021 v2 (0.49), which
+    copies the reference's rule and then misstates it as "up to 6 months".
+
+    **Refusals.** v2 declines 7 of 8 unanswerable items and v1 6 of 8. The "false refusals" are detector errors: GS-002
+    v1 says Sport mode "is not available" below 15%, and GS-131's correct Hinglish answer is "FastCharge point nahi
+    hai". A refusal metric is only as good as its decline detector, so measure the detector too.
+
+    **Paired comparison.** By the judge, v1 passes 70.0% and v2 75.0%, with Wilson intervals of about 55 to 82% and 60
+    to 86% that overlap almost completely. The paired table has 3 items only v1 passes and 5 only v2 passes: McNemar's
+    p is 0.73, and the paired bootstrap gives −7.5 to +17.5 points (SciPy agrees). The widget in 10.4 shows −10 to +20
+    for the same data with 2,000 resamples and its own random generator; on 40 items, endpoints move in 2.5-point
+    steps. The unpaired interval, −15 to +25, is far wider: pairing is worth a lot. The 10.1 labels see a bigger gain,
+    +10 points (4 against 8 discordant items, p = 0.39, paired interval −7.5 to +27.5): the judge's own errors shrink
+    the measured difference. Neither grader shows that v2 is better on 40 items, and detecting a 5-point gain at this
+    discordance would take about 625 (judge) or 938 (labels) items.
+
+    **Lab 3.** Replayed offline, v3 beats v1 by 6.5 points on the ten dev emails (87.6% to 94.1%), better on 6 emails,
+    worse on 1 (EM-003, −24 points) and equal on 3. Resampling emails gives −2.4 to +14.1 points, which includes zero;
+    resampling the 170 field cells gives +1.8 to +11.8, which wrongly looks conclusive because it treats the 17 fields
+    of one email as independent. On the frozen test split v3 scores 89.7% with an interval of 87.1% to 92.6%: the
+    lab's 90% bar sits inside the noise of 20 emails, which is why lab 3 judged the bar over all 57 scored emails.
+tryit:
+  - id: half-width
+    type: numeric
+    prompt: |
+      Pravah's Hindi slice has 20 items and the new prompt passes 16 of them. Using the normal approximation
+      `1.96 × √(p(1 − p)/n)`, what is the half-width of the 95% interval, in percentage points?
+    answer: 17.5
+    tolerance: 0.03
+    unit: points
+    reveal: |
+      p = 0.8, so √(0.8 × 0.2 / 20) = 0.0894, and 1.96 × 0.0894 = 0.175: **±17.5 points**, an interval of about 62% to
+      98%. The Wilson interval (58% to 92%) is a better choice at this size. Either way, 20 items detect only large
+      problems.
+  - id: mcnemar
+    type: python
+    prompt: |
+      Write `mcnemar_exact(b, c)`: the two-sided exact McNemar p-value for `b` items that only system A passes and `c`
+      items that only system B passes. Under "no difference" each of the `b + c` discordant items is a fair coin, so
+      the p-value is `min(1, 2 × P(X ≤ min(b, c)))` for `X ~ Binomial(b + c, 0.5)`. Return 1.0 when there are no
+      discordant items. Use `math.comb`.
+    file: mcnemar_task.py
+    starter: |
+      import math
+
+
+      def mcnemar_exact(b, c):
+          """Two-sided exact McNemar test on the discordant pairs."""
+          ...
+    solution: |
+      import math
+
+
+      def mcnemar_exact(b, c):
+          """Two-sided exact McNemar test on the discordant pairs."""
+          n = b + c
+          if n == 0:
+              return 1.0
+          tail = sum(math.comb(n, k) for k in range(min(b, c) + 1)) / 2 ** n
+          return min(1.0, 2 * tail)
+    tests: |
+      assert abs(mcnemar_exact(3, 5) - 0.7265625) < 1e-12
+      assert abs(mcnemar_exact(4, 8) - 0.3876953125) < 1e-12
+      assert abs(mcnemar_exact(0, 6) - 0.03125) < 1e-12
+      assert mcnemar_exact(5, 5) == 1.0
+      assert mcnemar_exact(0, 0) == 1.0
+      assert mcnemar_exact(8, 3) == mcnemar_exact(3, 8)
+    reveal: |
+      The first two tests are the worked example's judge (3 against 5) and labels (4 against 8). Even six discordant
+      items all in one direction give p ≈ 0.03: the evidence is in the discordant pairs, and 40 items rarely produce
+      enough of them.
+  - id: unit
+    type: choose
+    prompt: |
+      Lab 9's agent is scored on its 30 scripted conversations, and you report the share of all its tool calls (several
+      per conversation) that had correct arguments. What do you resample to bootstrap a 95% interval?
+    options:
+      - text: The 30 conversations, recomputing the call-level share each time
+        why: Correct. Calls within a conversation share a customer, a state and earlier mistakes, so they are not independent; conversations are.
+      - text: The individual tool calls
+        why: That treats correlated calls as independent and gives an interval that is too narrow, like the field cells in the worked example.
+      - text: The calls of each tool separately
+        why: That changes the metric, and the calls are still clustered within conversations.
+      - text: Nothing; there are enough calls for the normal approximation
+        why: The normal approximation also assumes independent observations, which these calls are not.
+    answer: 0
+    reveal: |
+      Resample the unit that was sampled independently: emails, conversations, questions, customers. When you cannot,
+      say so beside the interval.
+mistakes:
+  - mistake: Using ROUGE or BLEU as the quality score for a support assistant.
+    fix: Keep them for regression smoke tests on summaries; grade assistants with references, key facts and a calibrated judge.
+  - mistake: Reporting one "refusal rate".
+    fix: Report the decline rate on unanswerable items and the false-refusal rate on answerable ones, and measure the decline detector itself.
+  - mistake: Comparing two versions' pass rates measured on different samples or at different times.
+    fix: Run both on the same frozen items and analyse the pairs (McNemar, paired bootstrap).
+  - mistake: Bootstrapping field cells, turns or chunks as if they were independent.
+    fix: Resample the unit of independence (emails, conversations, questions); clustered data needs clustered resampling.
+  - mistake: Reading an interval that includes zero as proof that two versions are equal.
+    fix: It means "not shown at this sample size"; compute the items you would need, or decide on cost and risk instead.
+  - mistake: Trying many variants on the same small set and shipping the best-looking one.
+    fix: Fix the comparison and threshold in advance, choose on dev, confirm once on a held-out split.
+production: |
+  Every eval report Pravah produces has the same header: dataset hash, guideline version, system and judge
+  versions, the number of items per slice, and for every number its interval. Differences between versions are always
+  paired, with the discordant counts printed, so a reviewer can see in one line that "v2 is better" rests on 5 items
+  against 3.
+
+  Sample size is a budget decision. A gate that must catch a 5-point drop needs hundreds of items and therefore
+  cached or cheap grading; a gate that only catches disasters (a 20-point drop, any unapproved booking, any
+  schema violation) works on a few dozen. Pravah's pull-request gate therefore combines hard rules with a wide
+  non-inferiority margin on a 40-item smoke set ([10.5](#/learn/m10/l5)), and the full 150-item set runs nightly with
+  a tighter margin.
+
+  Watch operational metrics with the same care. Latency is measured on dedicated runs, not on a CPU shared with other
+  jobs, and reported as p50, p95 and p99 with the request mix stated. Cost per 1,000 requests comes from logged tokens
+  and the dated price table, so a price change is visible as a price change, not a model regression.
+
+  Statistics cannot fix a biased set. A tight interval on a golden set that under-represents Hinglish is a precise
+  estimate of the wrong population. Report per slice, and weight slices by production traffic when you want one
+  number that predicts what customers will see.
+deeper: |
+  - **Clustered standard errors.** Instead of a clustered bootstrap, compute the variance of per-cluster means; with
+    few clusters, prefer the bootstrap or a t-distribution with clusters minus one degrees of freedom.
+  - **Power analysis from pilot data.** The discordant share you observe on 40 items is itself noisy; plan with a
+    pessimistic value, and re-plan after the first full run.
+  - **Multiple comparisons.** Comparing ten variants at α = 0.05 gives a 40% chance of at least one false winner;
+    Holm or Benjamini–Hochberg corrections (`scipy.stats.false_discovery_control`) keep the error rate honest.
+  - **BCa intervals.** SciPy offers {{fact:m10.scipy.bootstrap}}. BCa corrects the percentile interval for skew;
+    for differences of proportions on small sets, the two rarely differ by more than one item's step.
+  - **Sequential testing.** Checking an A/B result every day and stopping when it looks significant inflates false
+    positives; sequential methods (always-valid p-values) allow peeking safely (10.5).
+interview:
+  answer: |
+    I compare the two versions on the same frozen items and look at the pairs. Items both pass or both fail carry no
+    evidence; everything is in the discordant ones, so I report how many only A passes and how many only B passes, an
+    exact McNemar test, and a paired bootstrap interval on the difference, resampling the unit of independence, such
+    as emails or conversations rather than fields or turns. On 40 items the interval is about twelve points wide either
+    side, so I size the set from the discordance rate: detecting a 5-point gain at 20% discordance needs over 600
+    items. I fix the threshold before running, read the result per slice, and confirm once on a held-out split.
+  followups:
+    - q: Why not just compare the two pass rates with their own intervals?
+      a: Separate intervals ignore that both versions saw the same items, so item difficulty adds noise to both; the paired difference cancels it, and in our data the paired interval was 25 points wide against 40 unpaired.
+    - q: What would you use for a metric like p95 latency?
+      a: A bootstrap over requests from one controlled run, reporting the request mix and machine; for comparisons, replay the same request set against both versions and bootstrap the difference.
+recall:
+  line: Report every number with an interval, compare versions on the same items through their discordant pairs, and resample the unit of independence.
+  cards:
+    - front: What is the 95% half-width of a pass rate of 0.8 on 40 items, roughly?
+      back: "1.96 × √(0.8 × 0.2 / 40) ≈ 0.124: about ±12 points. Quadrupling the items halves it."
+    - front: What does McNemar's exact test test?
+      back: Whether the discordant pairs split evenly. Under no difference, each item only one system passes is a fair coin, so it is a binomial test of c out of b + c at 0.5.
+    - front: Why resample emails rather than field cells in lab 3?
+      back: The 17 fields of one email are correlated (a misread email gets several wrong), so treating cells as independent makes the interval too narrow.
+quick:
+  - id: m10-l3-k1
+    type: single
+    q: Prompt B passes 30 of 40 golden items and prompt A 28 of 40, with 3 items only A passes and 5 only B passes. What can you conclude?
+    options:
+      - text: Not shown; McNemar's p is about 0.73 and the paired interval includes zero
+        why: Correct. Eight discordant items split 5 to 3 is what chance produces easily.
+      - text: B is 5 points better
+        why: That is the point estimate; its interval runs from below zero to well above five.
+      - text: The two prompts are equally good
+        why: An interval that includes zero means the difference was not shown, not that there is none.
+    answer: 0
+  - id: m10-l3-k2
+    type: multi
+    q: Which statements about ROUGE-L are true? (Choose all that apply.)
+    options:
+      - text: It rewards answers that share long word sequences with the reference
+        why: Correct. It is a longest-common-subsequence F-measure.
+      - text: A correct paraphrase in another language can score near zero
+        why: Correct. It counts shared words, not meaning.
+      - text: It checks whether claims are supported by the retrieved context
+        why: That is groundedness or faithfulness, which ROUGE does not look at.
+      - text: A wrong answer that copies the reference's wording can score well
+        why: Correct. GS-021 v2 scored 0.49 while misstating the rule.
+    answer: [0, 1, 3]
+  - id: m10-l3-k3
+    type: short
+    q: What is the interval for a proportion that stays inside 0 to 1 and behaves well for small samples, recommended over the normal approximation?
+    accept: [wilson, wilson interval, wilson score interval, "wilson score"]
+    why: The Wilson score interval.
+refs:
+  - title: "Miller, Adding Error Bars to Evals: A Statistical Approach to Language Model Evaluations"
+    url: https://arxiv.org/abs/2411.00640
+  - title: SciPy, scipy.stats.bootstrap
+    url: https://docs.scipy.org/doc/scipy/reference/generated/scipy.stats.bootstrap.html
+  - title: "Lin, ROUGE: A Package for Automatic Evaluation of Summaries"
+    url: https://aclanthology.org/W04-1013/

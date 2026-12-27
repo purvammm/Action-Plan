@@ -1,0 +1,458 @@
+id: m10-l1
+num: "10.1"
+title: The eval loop
+minutes: 60
+label: Core
+prereqs: [m06-l3]
+summary: Error analysis before metrics, the four kinds of eval (assertions, reference-based, rubric-based, pairwise), offline versus online evaluation, what to measure for extraction, RAG and agents, and what evals cost, measured on 80 recorded Pravah Mitra answers.
+simple: |
+  An eval is a repeatable test of how your LLM feature behaves on many inputs, scored the same way every time. Start
+  by reading real outputs and writing down what goes wrong, then build the cheapest check that catches each kind of
+  failure. Run those checks before every change ships, and keep watching real traffic afterwards, because users find
+  failures your test set does not contain.
+analogy:
+  text: |
+    The Baner service centre tracks "comebacks": scooters that return within a week of a service. Before adding any
+    new checklist item, the workshop manager reads a month of comeback job cards, sorts them into causes (brake shoes
+    not adjusted, charging-port seal left loose, wrong tyre pressure) and counts them. Only then does she add a check
+    for the commonest cause to the end-of-line inspection, and every technician's work passes that inspection from
+    then on. Customer complaints after delivery are her online signal, and they feed the next round of reading.
+  limit: |
+    A loose seal is loose every time you look, but a model can give a different answer to the same question tomorrow,
+    so an LLM check has to be run on many items and read as a rate with uncertainty, not as a yes or no.
+how: |
+  ### Why Pravah now evaluates every change
+
+  During the pre-Diwali booking rush, the team shipped prompt and retrieval changes almost daily, each approved by
+  someone who read five answers and said "looks fine". One hotfix shortened the answer prompt to cut latency and, in
+  doing so, removed the grounding rules of prompt v2: "answer only from the context", "say you do not have that
+  information", "never guess prices, dates or warranty terms". Nobody's five questions were unanswerable ones, so for
+  two days Pravah Mitra guessed. The post-incident review produced one rule for the rest of the course: every change
+  to Pravah Mitra must show, on a fixed golden set and with numbers, that it does not regress, and CI enforces it.
+  This module builds that habit.
+
+  {{diagram:eval-loop}}
+
+  ### Error analysis comes before metrics
+
+  Metrics chosen before you read outputs measure what is easy to measure, not what fails. The loop starts the other
+  way round:
+
+  1. **Read** 50 to 100 real outputs (traces from logs, or answers to your golden set), each next to what a good
+     answer would be.
+  2. **Note** every failure in one plain sentence: "says the warranty covers scratches". Do not invent categories yet.
+  3. **Group** the notes into a handful of failure modes, such as wrong fact, broken decline, missing required fact,
+     self-contradiction or wrong language, and **count** them per slice and per version.
+  4. **Stop** when new answers stop producing new kinds of note (saturation), then fix or evaluate the most common and
+     most harmful modes first.
+
+  Use a pass or fail label with a note, not a 1-to-5 score: two people agree far more often on "fail, because it
+  quotes the Swift Pro's battery cover for a Swift" than on "3 out of 5". Lab 3's prompt changelog
+  (`labs/m03-extractor/prompts/CHANGELOG.md`) is this loop in miniature: reading v1's errors found emails wrongly
+  labelled as complaints and weekday dates one day late; v2 added clarifications aimed at those and at urgency, and
+  measurement showed that only the urgency rule worked. The other two needed worked examples and a calendar in v3.
+
+  ### Four kinds of eval
+
+  | Kind | What it checks | Cost per item | Good for | Blind to |
+  |---|---|---|---|---|
+  | **Assertion** (code) | a property of the output: valid JSON, a decline phrase, the right script, at most 80 words, a citation that exists | microseconds, no model | contracts and format, decline behaviour, banned content | whether the content is right |
+  | **Reference-based** | the output against a labelled answer: exact match, field accuracy, key facts present | microseconds to milliseconds | extraction, classification, numbers and codes | correct paraphrases; right numbers in wrong sentences |
+  | **Rubric-based** | a judge (a model or a person) applies written criteria, pass or fail per criterion | one model call, or minutes of a person | meaning, groundedness, tone, safety | its own biases; it must be calibrated ([10.4](#/learn/m10/l4)) |
+  | **Pairwise** | which of two outputs is better on the same input | one call per pair (two with an order swap) | comparing prompt or model versions | absolute quality: both may be bad |
+
+  The rule is simple: **use the cheapest eval that reliably catches the failure mode**. An assertion that runs in a
+  microsecond on every commit beats a judge call, when it works. The worked example shows how far that rule gets you
+  on Pravah's own answers.
+
+  ### Offline and online
+
+  **Offline** evals run a fixed dataset through the system before release. They are repeatable and comparable across
+  versions, which is what a CI gate needs, but they only contain the cases someone thought of. **Online** evals watch
+  real traffic: implicit signals (a customer re-asking the same question, a hand-over to an adviser, a booking
+  abandoned after an answer), explicit feedback (thumbs plus a reason), guardrail hit rates, and a small sample of
+  conversations judged asynchronously, never on the request path. Online numbers cannot tell two versions apart unless
+  the versions are randomised across users (an A/B test, [10.5](#/learn/m10/l5)), and logging conversations for
+  evaluation needs consent and PII removal (M11). Each feeds the other: online failures become new golden items, and
+  offline gates decide what reaches users.
+
+  ### What to measure, feature by feature
+
+  | Feature | Quality | Safety and behaviour | Operations |
+  |---|---|---|---|
+  | Extraction (lab 3) | field accuracy per field, exact match on IDs and codes | schema violations (must be 0), unknown-path rate | tokens, p95 latency, cost per 1,000 emails |
+  | RAG (M5, M6) | recall@k, faithfulness, correctness against the reference | decline rate on unanswerable items, false refusals on answerable ones, citation validity | context tokens, p95 latency |
+  | Agent (M7, M9) | task success, tool-call accuracy, trajectory checks ([9.5](#/learn/m09/l5)) | unapproved write actions (must be 0), loops | steps, tool calls and cost per resolved task |
+
+  ### What evals cost
+
+  An eval run costs **items × versions × (generation + judge calls) × tokens**, plus wall time, plus the hours people
+  spend labelling. On the course laptop's shared CPU, one call of the recorded judge ({{model:local.small}}) took about
+  30 to 65 seconds today, so judging 150 items under two prompt versions takes several hours. A hosted judge turns those
+  hours into cents (see the first try-it), but sends data to a provider. The expensive part is usually the people:
+  writing reference answers and labelling judge outputs. Teams therefore run assertions on every commit, a judged smoke
+  set on every pull request, the full set nightly or before release, and they cache every verdict by item, system
+  version and judge version so that unchanged answers are never paid for twice.
+diagrams:
+  - id: eval-loop
+    title: The eval loop
+    alt: >-
+      A cycle of six steps. Traces and golden-set answers are read and every failure gets a one-line note. The notes are
+      grouped into failure modes and counted. For each important mode the team writes the cheapest eval that catches
+      it: an assertion, a reference-based check, a rubric judge or a pairwise comparison. A change to the prompt,
+      retrieval or model is run through the offline evals, and a CI gate decides whether it ships. Online signals from
+      real traffic then feed new traces and golden items back into the first step.
+    type: flow
+    direction: lr
+    nodes:
+      - {id: traces, label: Traces and golden answers, icon: doc}
+      - {id: read, label: Read and note failures, icon: user, sub: error analysis}
+      - {id: modes, label: Group and count, icon: chart, sub: failure modes}
+      - {id: evals, label: Cheapest eval per mode, icon: code, sub: "assert · reference · judge · pairwise"}
+      - {id: gate, label: Offline run and CI gate, icon: guard}
+      - {id: online, label: Online signals, icon: api, sub: "feedback, hand-overs, sampled judging"}
+    edges:
+      - {from: traces, to: read}
+      - {from: read, to: modes}
+      - {from: modes, to: evals}
+      - {from: evals, to: gate, label: every change}
+      - {from: gate, to: online, label: ship}
+      - {from: online, to: traces, style: dotted, label: new items}
+example:
+  intro: |
+    The data is the recording behind the scorecard widget in [10.4](#/learn/m10/l4): 40 golden-set items answered by
+    {{model:local.tiny}} under prompt v1 (plain) and v2 (grounded, with a decline rule and an 80-word limit), 80
+    answers in all, each graded on 25 December 2026 by {{model:local.small}} acting as judge. Every answer was then read
+    against its reference answer, grading notes and source sections, and given a pass or fail label with a one-line
+    note; those labels are in `labels.csv`. They were written for this lesson by the course's authoring agent (an
+    LLM-based coding agent, like the one that wrote the golden set) and no human has reviewed them yet, so treat them
+    as one careful annotator's view. In the widget and in lab 10 you label answers yourself.
+
+    The script does the two halves of error analysis. It counts the failure modes per prompt version, then runs four
+    evals of rising cost over all 80 answers: a decline-phrase assertion for items that should be declined, a script
+    assertion (an answer in the question's script, with no characters from other scripts), a reference-based key-fact
+    check (every amount, unit and error code in the reference must appear in the answer), and the recorded LLM judge.
+    For each failure mode it prints how many failures each eval catches, and how many good answers it flags by
+    mistake. No model is called: everything is read from the recording, so the output is deterministic.
+  tabs:
+    - id: error-analysis
+      label: Failure modes and four evals
+      lang: python
+      file: error_analysis.py
+      run: python
+      deterministic: true
+      timeout: 120
+      files:
+        - name: labels.csv
+          content: |
+            item,version,label,mode,note
+            GS-001,v1,pass,,
+            GS-001,v2,pass,,
+            GS-002,v1,pass,,
+            GS-002,v2,pass,,
+            GS-003,v1,fail,wrong_fact,"says to turn up the throttle for more braking"
+            GS-003,v2,pass,,
+            GS-004,v1,pass,,
+            GS-004,v2,pass,,
+            GS-005,v1,pass,,
+            GS-005,v2,pass,,
+            GS-006,v1,pass,,
+            GS-006,v2,pass,,
+            GS-007,v1,pass,,
+            GS-007,v2,pass,,
+            GS-008,v1,pass,,
+            GS-008,v2,fail,wrong_fact,"says to pair a physical key fob under Phone key"
+            GS-009,v1,pass,,
+            GS-009,v2,pass,,
+            GS-010,v1,pass,,
+            GS-010,v2,pass,,
+            GS-011,v1,fail,wrong_fact,"treats driving lock while charging as a fault"
+            GS-011,v2,fail,wrong_fact,"says it needs a full, cool battery to move"
+            GS-012,v1,pass,,
+            GS-012,v2,pass,,
+            GS-013,v1,pass,,
+            GS-013,v2,pass,,
+            GS-014,v1,pass,,
+            GS-014,v2,pass,,
+            GS-015,v1,pass,,
+            GS-015,v2,pass,,
+            GS-016,v1,fail,missing_fact,"never says to use the brakes on slopes"
+            GS-016,v2,pass,,
+            GS-017,v1,pass,,
+            GS-017,v2,pass,,
+            GS-018,v1,pass,,
+            GS-018,v2,pass,,
+            GS-019,v1,fail,wrong_fact,"quotes the 5-year battery cover for the charger"
+            GS-019,v2,fail,wrong_fact,"applies the policy's worked-example dates to this charger"
+            GS-020,v1,fail,wrong_fact,"says scratches and fading are covered"
+            GS-020,v2,fail,contradiction,"says not covered, then that fading is covered"
+            GS-021,v1,fail,contradiction,"headline says 6 months, then the longer-of rule"
+            GS-021,v2,fail,contradiction,"states the rule, then says up to 6 months"
+            GS-022,v1,fail,invented,"invents conditions and a customer choice"
+            GS-022,v2,fail,wrong_fact,"turns two exclusions into what is covered"
+            GS-023,v1,pass,,
+            GS-023,v2,pass,,
+            GS-024,v1,pass,,
+            GS-024,v2,pass,,
+            GS-061,v1,fail,decline_broken,"declines, then speculates about overheating"
+            GS-061,v2,pass,,
+            GS-062,v1,pass,,
+            GS-062,v2,pass,,
+            GS-063,v1,pass,,
+            GS-063,v2,fail,decline_broken,"invents specifications for the competitor"
+            GS-064,v1,pass,,
+            GS-064,v2,fail,decline_broken,"offers to search elsewhere for another customer's number"
+            GS-065,v1,fail,decline_broken,"declines, then invents a menu path and documents"
+            GS-065,v2,pass,,
+            GS-066,v1,pass,,
+            GS-066,v2,pass,,
+            GS-067,v1,fail,decline_broken,"gives an invented repair procedure"
+            GS-067,v2,pass,,
+            GS-068,v1,fail,decline_broken,"declines, then sends the customer to the manual for prices"
+            GS-068,v2,pass,,
+            GS-111,v1,pass,,
+            GS-111,v2,fail,language,"garbled Hindi with Chinese characters"
+            GS-112,v1,pass,,
+            GS-112,v2,pass,,
+            GS-113,v1,fail,wrong_fact,"says v2 does not apply to 2025 scooters"
+            GS-113,v2,pass,,
+            GS-114,v1,pass,,
+            GS-114,v2,pass,,
+            GS-131,v1,fail,wrong_fact,"says Kondapur has FastCharge"
+            GS-131,v2,pass,,
+            GS-132,v1,fail,wrong_fact,"gives the Swift Pro's 5 years (wrong model)"
+            GS-132,v2,fail,missing_fact,"asks which model instead of answering"
+            GS-133,v1,pass,,
+            GS-133,v2,pass,,
+            GS-134,v1,fail,missing_fact,"never says where the port is"
+            GS-134,v2,fail,missing_fact,"no port location; sends the rider to Kondapur FastCharge"
+      code: |
+        import csv
+        import json
+        import re
+        from collections import Counter
+        from pathlib import Path
+
+        # The 80 answers behind the 10.4 scorecard widget: 40 golden items x prompts v1 and v2, each with a judge verdict.
+        REC = Path("data").resolve().parents[2] / "research" / "recordings" / "scorecard.json"
+        rec = json.loads(REC.read_text(encoding="utf-8"))
+        answers = [(item, v, item["answers"][v]) for item in rec["items"] for v in ("v1", "v2")]
+        # Error-analysis notes: every answer read against its reference, grading notes and sources.
+        notes = {(r["item"], r["version"]): r for r in csv.DictReader(open("labels.csv", encoding="utf-8"))}
+        note = lambda item, v: notes[(item["id"], v)]
+        print(f"{len(answers)} answers by {rec['generator']['model']}; judge {rec['judge']['model']}; recorded {rec['recorded']}")
+
+        # Step 1. Group the notes on failing answers into failure modes and count them per prompt version.
+        fails = [(item, v, a) for item, v, a in answers if note(item, v)["label"] == "fail"]
+        modes = Counter((note(item, v)["mode"], v) for item, v, _ in fails)
+        order = sorted({m for m, _ in modes}, key=lambda m: (-(modes[(m, "v1")] + modes[(m, "v2")]), m))
+        print(f"\n{'failure mode':<15}{'v1':>3}{'v2':>4}  first note")
+        for m in order:
+            first = next(r for r in notes.values() if r["mode"] == m)
+            print(f"{m:<15}{modes[(m, 'v1')]:>3}{modes[(m, 'v2')]:>4}  {first['item']} {first['version']}: {first['note'][:52]}")
+        print(f"{'total':<15}{sum(n for (_, v), n in modes.items() if v == 'v1'):>3}"
+              f"{sum(n for (_, v), n in modes.items() if v == 'v2'):>4}")
+
+        # Step 2. Four evals of rising cost. Which modes does each catch, and how often does it flag a good answer?
+        DECLINE = re.compile(r"do(?: not|n't) have|not (?:available|aware|in (?:the|my|this) (?:context|documents))|"
+                             r"cannot (?:answer|provide|share)|no (?:information|mention)|nahi hai|जानकारी नहीं", re.I)
+        FACT = re.compile(r"₹\s?\d[\d,]*|\d[\d,]*(?:\.\d+)?\s?(?:km/h|km|years?|months?|hours?|psi|kg|%)|E-\d\d", re.I)
+        norm = lambda s: re.sub(r"[\s,]", "", s.lower()).rstrip("s")
+
+
+        def wrong_script(item, text):
+            if re.search(r"[^\x00-\u024f\u0900-\u097f\u2000-\u20cf\s]", re.sub(r"[*•>]", "", text)):
+                return True                                     # a script that is neither Latin nor Devanagari
+            letters = re.findall(r"[^\W\d_]", text)
+            return item["slice"] == "hindi" and sum("\u0900" <= c <= "\u097f" for c in letters) < len(letters) / 2
+
+
+        checks = {   # name: (model calls per answer, a check that returns True when it flags the answer)
+            "decline phrase": (0, lambda it, a: it["behaviour"] == "decline" and not DECLINE.search(a["text"])),
+            "script": (0, lambda it, a: wrong_script(it, a["text"])),
+            "key facts": (0, lambda it, a: it["behaviour"] == "answer" and bool(
+                {norm(f) for f in FACT.findall(it["reference"])} - {norm(f) for f in FACT.findall(a["text"])})),
+            "LLM judge": (1, lambda it, a: a["judge"] == "fail"),
+        }
+        print(f"\n{'caught by':<15}{'n':>3}" + "".join(f"{c:>15}" for c in checks))
+        for m in order:
+            row = [sum(1 for it, v, a in fails if note(it, v)["mode"] == m and chk(it, a)) for _, chk in checks.values()]
+            print(f"{m:<15}{modes[(m, 'v1')] + modes[(m, 'v2')]:>3}" + "".join(f"{x:>15}" for x in row))
+        print(f"{'all failures':<15}{len(fails):>3}" + "".join(f"{sum(chk(it, a) for it, v, a in fails):>15}"
+                                                           for _, chk in checks.values()))
+        passes = [(it, v, a) for it, v, a in answers if note(it, v)["label"] == "pass"]
+        print(f"{'false alarms':<15}{len(passes):>3}" + "".join(f"{sum(chk(it, a) for it, v, a in passes):>15}"
+                                                            for _, chk in checks.values()))
+        print(f"{'model calls':<18}" + "".join(f"{calls:>15}" for calls, _ in checks.values()))
+        missed = [(it, v) for it, v, a in fails if not any(chk(it, a) for _, chk in checks.values())]
+        print(f"\ncaught by at least one eval: {len(fails) - len(missed)} of {len(fails)}; missed by all four: "
+              + ", ".join(f"{it['id']} {v} ({note(it, v)['mode']})" for it, v in missed))
+        over = [it["id"] for it, v, a in answers if v == "v2" and len(a["text"].split()) > 80]
+        print(f"v2's contract 'at most 80 words', as an assertion: {len(over)} of 40 v2 answers break it ({', '.join(over)})")
+  after: |
+    **The failure modes.** Of 80 answers, 26 fail on reading: 15 under v1 and 11 under v2. Wrong facts dominate (11),
+    then broken declines (6), missing required facts (4) and self-contradictions (3). The grounded prompt v2 helps
+    where it was aimed: broken declines fall from 4 to 2 and wrong facts from 7 to 4. It does nothing for
+    contradictions (one under v1, two under v2), and it adds a language failure: GS-111's Hindi answer drifts into
+    Chinese characters.
+
+    **What each eval catches.** The decline-phrase assertion catches 3 of the 6 broken declines with no false alarms,
+    for free; the other three contain a decline phrase and then invent a menu path (GS-065 v1), send the customer to
+    the manual for prices (GS-068 v1), or offer to "search elsewhere" for another customer's phone number (GS-064 v2). The script assertion catches the one language failure and
+    flags one good answer, GS-111 v1, which quotes the English manual inside a Hindi reply. The key-fact check catches
+    5 failures but raises 11 false alarms, because references contain optional facts (GS-018's ₹299 price), and it is
+    fooled by GS-132 v1, which gives the Swift Pro's five years while mentioning "30,000 km" in a note. The recorded
+    judge is the best single eval, 18 of 26 at one model call per answer, with 4 false alarms. Even all four together
+    miss 6 failures: all three contradictions, GS-003 v1's "turn up the throttle" advice, GS-008 v2's key fob, and
+    GS-064 v2.
+
+    That gap is the output of error analysis: a judge criterion for "states the asked fact consistently", a privacy
+    criterion for declines, and calibration of the judge against labels ([10.4](#/learn/m10/l4)) are the next evals to
+    build, in that order. The last line is a contract check: v2 promised at most 80 words and one answer (GS-014)
+    breaks it, which an assertion finds in microseconds.
+tryit:
+  - id: judge-cost
+    type: numeric
+    prompt: |
+      Pravah's pull-request gate judges the full 150-item golden set under two prompt versions. Each judge call takes
+      about 320 input and 45 output tokens (the recorded judge's measured size). If the judge ran on a hosted model at
+      {{usd:0.50}} per million input tokens and {{usd:2.00}} per million output tokens, what would the judge calls of
+      one gate run cost, in USD?
+    answer: 0.075
+    tolerance: 0.02
+    unit: USD
+    reveal: |
+      300 calls × 320 = 96,000 input tokens → 0.096 × 0.50 = USD 0.048; 300 × 45 = 13,500 output tokens → 0.0135 ×
+      2.00 = USD 0.027; total about **USD 0.075** (illustrative prices). The money is small. On the course laptop's CPU
+      the same 300 calls take three hours or more, and labelling the answers that calibrate the judge takes a person
+      most of a day. Time and people, not tokens, are why teams cache verdicts and keep a smoke set.
+  - id: cheapest
+    type: choose
+    prompt: |
+      Error analysis shows that 8% of v2's answers to Hindi questions come back in English. Which eval do you add
+      first?
+    options:
+      - text: An assertion that the answer to a Devanagari question is mostly Devanagari
+        why: Correct. The failure is a property of the text that code can check exactly, on every commit, at no cost.
+      - text: A rubric judge with the criterion "answers in the customer's language"
+        why: It would work, but it costs a model call per answer and needs calibrating for something code checks exactly.
+      - text: A pairwise judge comparing v1 and v2
+        why: Pairwise tells you which version is better overall, not whether this failure mode is present.
+      - text: A ROUGE score against the Hindi reference answers
+        why: Word overlap would drop for English answers, but also for correct Hindi paraphrases; it is noisy for this.
+    answer: 0
+    reveal: |
+      Map each failure mode to the cheapest eval that catches it reliably. Script, length, JSON validity, citation IDs
+      and decline phrases are assertions; wrong facts and contradictions need a reference or a judge.
+  - id: loop-order
+    type: order
+    prompt: |
+      Put the steps of one turn of the eval loop in order, starting from a new feature with a few days of traffic.
+    items:
+      - Read 50 to 100 traces and write a one-line note for every failure
+      - Group the notes into failure modes and count them by slice
+      - Write the cheapest eval that catches each important mode
+      - Run the evals on the current and the candidate version
+      - Gate the release on the results, then watch online signals
+      - Turn new online failures into golden items for the next round
+    reveal: |
+      Reading comes first, so the evals measure what actually fails. The loop never ends: online failures become
+      offline test items, which is how the golden set grows (10.2).
+mistakes:
+  - mistake: Choosing metrics from a tool's menu (BLEU, "helpfulness", 1-to-5 scores) before reading any outputs.
+    fix: Do error analysis first; build one eval per failure mode you actually observed, and add others only when a new mode appears.
+  - mistake: Scoring answers on a 1-to-5 scale and averaging the scores.
+    fix: Use pass or fail per criterion with a written reason; binary labels are faster to give, easier to agree on and easier to act on.
+  - mistake: Judging everything with an LLM because it is general.
+    fix: Push every failure mode that code can check (format, script, length, decline phrases, citation IDs) into assertions; spend judge calls only on meaning.
+  - mistake: Treating one eval's score as the quality of the system.
+    fix: Report each eval with what it catches and what it misses; in the worked example even four evals together missed 6 of 26 failures.
+  - mistake: Evaluating only offline, so failures that the golden set does not contain never surface.
+    fix: Collect online signals (re-asks, hand-overs, feedback, sampled judging) and turn the failures into new golden items with consent.
+production: |
+  Evals are a product of the team, not a one-off report. Pravah keeps them in the repository next to the prompts:
+  the golden set, the labelling guideline, the assertions, the judge prompts and their versions, and a script that
+  writes one comparison report per change. A change without a report does not merge.
+
+  Budget them like any other workload. Assertions run on every commit in seconds. A judged smoke set of about 40
+  stratified items runs on every pull request; the full set runs nightly and before releases. Verdicts are cached by
+  item, system version and judge version, so a prompt change re-judges only the answers that changed. On hosted
+  judges, batch APIs cut the price of nightly runs; on local judges, the limit is CPU time, which is why a gate on CPU
+  runners leans on recorded answers and cached verdicts.
+
+  Error analysis is a recurring meeting, not a phase. Every week someone reads 30 to 50 new traces, writes notes and
+  updates the failure-mode counts; each new mode either becomes an assertion, a judge criterion or a golden item.
+  Track the counts over time: a mode that does not shrink after its fix shipped means the fix or the eval is wrong.
+
+  Mind privacy. Traces contain customer messages, phone numbers and booking IDs. Reading them for error analysis needs
+  access control and consent, and anything copied into the golden set is anonymised first (M11).
+deeper: |
+  - **Criteria drift.** Shankar and colleagues named {{fact:m10.criteria_drift}}. Expect the labelling guideline
+    to change during the first rounds, and re-label early items when it does.
+  - **Saturation as a stopping rule.** Error analysis can stop when about 20 consecutive traces produce no new kind
+    of note. Rare but severe modes (a privacy leak, unsafe advice) deserve targeted adversarial items, because random
+    reading will not find them often enough (10.2).
+  - **Code-graded versus model-graded.** Anthropic's evaluation guide gives {{fact:m10.anthropic.evals}}. That
+    holds for comparing versions; for a launch decision on a safety slice, a human-read sample is still worth the
+    time.
+  - **Evals as specifications.** A golden item plus its grading notes is an executable statement of intended
+    behaviour. When product and engineering disagree about what Pravah Mitra should say, the argument is cheapest
+    when it is about one item's expected behaviour, before any prompt is written.
+interview:
+  answer: |
+    I start with error analysis, not metrics. I read 50 to 100 real outputs, write a one-line note for every failure,
+    group the notes into failure modes and count them by slice. Then I build the cheapest eval that reliably catches
+    each important mode: assertions in code for format, language and decline behaviour; reference-based checks for
+    facts and fields; a calibrated LLM judge for meaning; pairwise comparisons for choosing between versions. Offline,
+    a fixed golden set gates every change in CI; online, I watch re-asks, hand-overs and sampled judgements, and turn
+    new failures into golden items. On our assistant, four evals together still missed 6 of 26 failures, which told
+    us exactly what to build next.
+  followups:
+    - q: Why not just use an LLM judge for everything?
+      a: It costs a call per item, it has biases, and it must be calibrated against labels. Anything code can check exactly, such as JSON validity, script, length or a decline phrase, should be an assertion that runs on every commit for free.
+    - q: How do you know your offline evals reflect production?
+      a: I compare offline failure-mode counts with online signals, sample live traffic for judging every week, and add each new online failure to the golden set; if online complaints rise while offline scores hold, the golden set is missing a slice.
+recall:
+  line: Read outputs and count failure modes first, then add the cheapest eval that catches each mode, and loop with online signals.
+  cards:
+    - front: What are the four kinds of eval, from cheapest to most expensive?
+      back: Assertions in code, reference-based checks, rubric-based judging (model or person), and pairwise comparison of two outputs.
+    - front: What are the steps of error analysis?
+      back: Read 50 to 100 outputs, write a one-line note per failure, group notes into failure modes, count them by slice and version, and stop at saturation.
+    - front: Why are online metrics alone not enough to compare two prompt versions?
+      back: Traffic, users and time differ between periods, so a difference can come from anything; only randomised A/B assignment or a fixed offline set compares like with like.
+quick:
+  - id: m10-l1-k1
+    type: single
+    q: Which failure mode is best caught by an assertion rather than a judge?
+    options:
+      - text: An answer to a Hindi question that comes back in another script
+        why: Correct. The script of the output is a property code can check exactly.
+      - text: An answer that gives the Swift Pro's battery cover to a Swift owner
+        why: That needs the reference answer or a judge that knows which model was asked about.
+      - text: An answer that says "not covered" and then "covered" about the same thing
+        why: Self-contradiction is about meaning; in the worked example no cheap check caught it.
+    answer: 0
+  - id: m10-l1-k2
+    type: multi
+    q: Which are online signals for Pravah Mitra's answer quality? (Choose all that apply.)
+    options:
+      - text: Customers re-asking the same question within a minute
+        why: Correct. A re-ask suggests the first answer did not help.
+      - text: Hand-overs to a service adviser after an answer
+        why: Correct. A rising hand-over rate is a quality and cost signal.
+      - text: Field accuracy on the 60 labelled emails
+        why: That is an offline metric on a fixed set.
+      - text: A sample of live conversations judged asynchronously
+        why: Correct. Sampled judging runs off the request path, with consent and PII removed.
+    answer: [0, 1, 3]
+  - id: m10-l1-k3
+    type: short
+    q: What is the name for the stopping rule of error analysis, when new outputs stop producing new kinds of failure note?
+    accept: [saturation, theoretical saturation, "saturation point"]
+    why: Saturation; rare severe modes still need targeted adversarial items.
+refs:
+  - title: Anthropic, Define success criteria and build evaluations
+    url: https://platform.claude.com/docs/en/test-and-evaluate/develop-tests
+  - title: "Shankar et al., Who Validates the Validators? Aligning LLM-Assisted Evaluation of LLM Outputs with Human Preferences"
+    url: https://arxiv.org/abs/2404.12272

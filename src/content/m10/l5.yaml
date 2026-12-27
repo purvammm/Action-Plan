@@ -1,0 +1,613 @@
+id: m10-l5
+num: "10.5"
+title: Eval tooling and CI
+minutes: 60
+label: High priority
+prereqs: [m10-l3, m10-l4]
+summary: A pytest eval harness with cached verdicts and gate rules, promptfoo run for real against local models, Ragas, DeepEval, Inspect AI, Phoenix and Langfuse in context, a GitHub Actions workflow that gates pull requests, and what happens after merge (variance, online signals, canary and A/B releases).
+simple: |
+  An eval gate is a test suite for behaviour: when someone opens a pull request that changes a prompt, a model or
+  retrieval, CI runs the golden set, applies rules written in advance and blocks the merge if the change makes things
+  worse. Tools such as promptfoo and pytest do the plumbing. Caching stops you paying twice for the same model call,
+  and after merge, canary and A/B releases check on real users what the golden set could not.
+analogy:
+  text: |
+    At the end of Pravah's assembly line every scooter rolls onto a test bench: brakes, lights, charging port seal,
+    motor current. The bench's pass limits were set by engineering before the shift started, the bench itself is
+    calibrated every week, and a scooter that fails does not leave the plant. New designs still go to a few dealers
+    first, whose customers' complaints decide whether the design goes to every dealer.
+  limit: |
+    A bench measures the same physical quantity the same way every time, while a model's answers and a judge's
+    verdicts vary between runs, so an eval gate needs margins and intervals where a bench has fixed limits.
+how: |
+  ### The gate in one picture
+
+  {{diagram:ci-gate}}
+
+  Lab 10 builds this for Pravah Mitra: the 150-item golden set, a judge calibrated on 40 human labels, and a GitHub
+  Actions workflow that fails when faithfulness or task success drops. This lesson assembles the parts.
+
+  ### A pytest harness
+
+  You already know the shape from JUnit. An eval harness is four pieces:
+
+  1. **A dataset loader** that reads the golden set and refuses to run if its content hash is not the one the
+     baseline was measured on (10.2).
+  2. **A system adapter** that produces the candidate's answers, through a cache keyed by a hash of everything the
+     model sees: model ID or weights digest, prompt text, parameters and input. Lab 3's `Recorded` class
+     (`labs/m03-extractor/solution/extractor/evaluate.py`) does exactly this with its `request_sha`.
+  3. **Scorers**: assertions, reference checks and a pinned judge (10.1, 10.4), each verdict cached by item, exact
+     answer text and judge configuration.
+  4. **Gate rules as tests**, so a failing rule fails `pytest` with a readable message and a non-zero exit code, and
+     a JUnit XML report becomes the CI artefact.
+
+  The first worked example is such a gate in under 100 lines.
+
+  ### The tools around it
+
+  | Tool | What it gives you | When to reach for it |
+  |---|---|---|
+  | Your own pytest harness | full control of data, caching, statistics and rules | the gate itself; most teams end up here |
+  | **Ragas** | RAG metrics (faithfulness, context precision and recall) and test-set generation | RAG pipelines; [6.3](#/learn/m06/l3) implemented its metrics in code |
+  | **promptfoo** | YAML-driven prompts × providers × tests, many assertion types, an `llm-rubric` judge, red-team suites | quick prompt and model comparisons, red teaming (M11) |
+  | **DeepEval** | metric classes and model-graded criteria inside pytest | teams that want ready-made metrics in their test files |
+  | **Inspect AI** | tasks built from datasets, solvers and scorers, with sandboxes for agents | agent and safety evaluations |
+  | **Phoenix**, **Langfuse** | datasets and experiments next to production traces | when traces feed datasets (M13) |
+
+  Current versions: Ragas {{fact:ver.ragas}}, promptfoo {{fact:ver.promptfoo}}, DeepEval {{fact:ver.deepeval}},
+  Inspect AI {{fact:ver.inspect_ai}}, Phoenix {{fact:ver.phoenix}} and Langfuse {{fact:ver.langfuse}}. DeepEval is
+  {{fact:m10.deepeval.pytest}}. Inspect AI is built around {{fact:m10.inspect.task}}. That default grader is
+  self-preference (10.4) waiting to happen, so set the grader explicitly. Phoenix provides
+  {{fact:m10.phoenix.experiments}}, and Langfuse provides {{fact:m10.langfuse.experiments}}.
+
+  promptfoo is {{fact:promptfoo.status}}; pin its version in CI and re-check the licence when you upgrade, as the
+  entry {{changed:promptfoo-openai}} advises. Its CLI is a vendor-neutral runner that works against local Ollama
+  models, and its exit codes suit a gate: {{fact:m10.promptfoo.exit_codes}}. OpenAI's own hosted evaluation product
+  is gone ({{changed:openai-evals}}), which is the general lesson: keep datasets, graders and results in your
+  repository, and treat any hosted eval service as a convenience you can leave.
+
+  ### Gating pull requests
+
+  Write two kinds of rule, and write them before anyone sees a candidate's numbers:
+
+  - **Hard rules** that any single failure breaks: zero schema violations, zero unapproved bookings, no answer with
+    another customer's data, a floor per risky slice (for example at least 75% of unanswerable items judged as
+    correctly declined).
+  - **Statistical rules** for noisy averages, phrased as **non-inferiority**: the lower end of the paired 95%
+    interval for candidate minus baseline must stay above −10 points (10.3). "Not shown to be worse by more than the
+    margin" is a rule a 40-item smoke set can actually enforce; "not worse by even one point" would need thousands of
+    items and would fail at random.
+
+  Run a stratified smoke set on every pull request and the full set nightly or before a release, and post the report
+  on the pull request so the reviewer sees the discordant items, not just a red cross.
+
+  ### Caching model calls
+
+  Key every cached answer by a hash of the request and every cached verdict by item, answer text and judge
+  configuration. Then invalidation is automatic: change a prompt and only that prompt's answers are regenerated;
+  change the judge and every verdict is recomputed, which is correct, because the measurement changed. promptfoo
+  ships {{fact:m10.promptfoo.cache}}. Never share one cache across judge versions, and store the cache key with each
+  result so a report can prove which calls were live.
+
+  ### Variance
+
+  Repeat runs differ even at temperature 0: in 10.4 the pinned judge kept all six verdicts but reworded two reasons,
+  and in 10.2 the same model labelled one safety item differently a few minutes apart. Measure it before you set
+  thresholds: run the smoke set three times (promptfoo has `--repeat`), count the items whose verdict flips, and make
+  the gate's margin wider than that noise. Hosted models add snapshot changes on top, which is why scheduled runs
+  against an unchanged repository are worth having: they catch the provider changing, not you.
+
+  ### After merge: online signals, canary and A/B releases
+
+  Passing the gate means "not worse on the cases we thought of". Production then checks the rest. Lesson
+  [3.6](#/learn/m03/l6) covered shadow mode and a canary by stable hash; the eval side is what you watch. Choose one
+  **primary metric** (resolution without a hand-over to an adviser), a few **guardrail metrics** (false refusals,
+  complaints, p95 latency, cost per conversation) and, for an **A/B test**, fix the sample size and duration in
+  advance: a 2-point change in a 20% hand-over rate needs about 6,000 conversations per arm. Looking at the result
+  every day and stopping when it looks good inflates false wins; use a fixed horizon or a sequential method designed
+  for peeking. Every online failure a person confirms becomes a golden item, which closes the loop that began in
+  [10.1](#/learn/m10/l1).
+diagrams:
+  - id: ci-gate
+    title: An eval gate on every pull request
+    alt: >-
+      A flow from left to right. A pull request changes a prompt, retrieval or a model. Offline unit tests run first.
+      The eval run (a smoke set on every pull request, the full golden set nightly) produces answers and verdicts
+      through a cache keyed by request hash and judge version, so only changed answers call a model. Gate rules check
+      hard floors and a paired non-inferiority interval; a failure goes back to the pull request with a report. If the
+      gate passes, the change merges and goes to a canary and an A/B test, and online failures return to the eval run
+      as new golden items.
+    type: flow
+    direction: lr
+    nodes:
+      - {id: pr, label: Pull request, icon: code, sub: "prompt, retrieval or model"}
+      - {id: unit, label: Offline tests, icon: check, sub: "render, parse, schema"}
+      - {id: smoke, label: Eval run, icon: cache, sub: "smoke per PR, full set nightly"}
+      - {id: rules, label: Gate rules, icon: guard, sub: "floors, paired interval"}
+      - {id: canary, label: Merge and canary, icon: api}
+      - {id: online, label: Online signals, icon: chart, sub: "A/B, feedback, hand-overs"}
+    edges:
+      - {from: pr, to: unit}
+      - {from: unit, to: smoke}
+      - {from: smoke, to: rules}
+      - {from: rules, to: pr, label: fail with report, style: dotted, tone: warn}
+      - {from: rules, to: canary, label: pass}
+      - {from: canary, to: online}
+      - {from: online, to: smoke, style: dotted, label: new golden items}
+example:
+  intro: |
+    Three tabs. The first is a pytest gate over cached verdicts: the 80 recorded scorecard answers ({{model:local.tiny}},
+    prompts v1 and v2) and their judge verdicts ({{model:local.small}}), looked up by a hash of item, answer text and
+    judge configuration. It runs twice: with the grounded prompt v2 as the candidate against v1, and with v1 as the
+    candidate against v2, which plays the pre-Diwali hotfix that dropped the grounding rules. It is deterministic and
+    calls no model.
+
+    The second tab runs promptfoo {{fact:m10.promptfoo.version}} for real, through `npx`, against Ollama: both prompt
+    versions on four golden items built from the golden set (an answerable question, the charger-cover question both
+    versions got wrong in the recording, another customer's phone number, and a Hindi question), with deterministic
+    assertions, a JavaScript check and `llm-rubric` graded by {{model:local.small}}. promptfoo prints no table when its
+    output is not a terminal, so a short script reads `results.json`. Telemetry and the update check are switched off;
+    about ten minutes on the shared CPU. The third tab is the GitHub Actions workflow that would run the gate on every
+    pull request; it is illustrative, because running Actions locally needs `act` and Docker.
+  tabs:
+    - id: pytest-gate
+      label: pytest gate
+      lang: bash
+      file: run_gate.sh
+      run: shell
+      deterministic: true
+      timeout: 300
+      files:
+        - name: evals/harness.py
+          content: |
+            """Eval-gate helpers: cached verdicts keyed by item, answer and judge, and a paired interval."""
+            import hashlib
+            import json
+            import os
+            from pathlib import Path
+
+            import numpy as np
+
+            REC = Path(os.environ["SCORECARD"])           # recorded answers and verdicts (the 10.4 widget's data)
+
+
+            def sha(obj) -> str:
+                return hashlib.sha256(json.dumps(obj, sort_keys=True, ensure_ascii=False).encode()).hexdigest()[:16]
+
+
+            def load():
+                rec = json.loads(REC.read_text(encoding="utf-8"))
+                judge_id = sha(rec["judge"])              # model, parameters and prompt: change one, every key changes
+                # The verdict cache as a judge job writes it: one row per (item, exact answer text, judge).
+                cache = {sha([it["id"], it["answers"][v]["text"], judge_id]): it["answers"][v]["judge"]
+                         for it in rec["items"] for v in ("v1", "v2")}
+                return rec, judge_id, cache
+
+
+            def verdicts(rec, judge_id, cache, version):
+                """{item id: True if judged pass}, plus the items that would need a fresh judge call."""
+                out, misses = {}, []
+                for it in rec["items"]:
+                    key = sha([it["id"], it["answers"][version]["text"], judge_id])
+                    if key in cache:
+                        out[it["id"]] = cache[key] == "pass"
+                    else:
+                        misses.append(it["id"])
+                return out, misses
+
+
+            def paired_interval(base, cand, resamples=10_000, seed=7):
+                d = np.array([cand[i] - base[i] for i in sorted(base)], dtype=float)
+                boot = d[np.random.default_rng(seed).integers(0, d.size, (resamples, d.size))].mean(1)
+                return d.mean(), np.percentile(boot, 2.5), np.percentile(boot, 97.5)
+        - name: evals/test_gate.py
+          content: |
+            """The gate. Its thresholds were fixed before anyone looked at a candidate's results."""
+            import os
+
+            import pytest
+
+            from harness import load, paired_interval, verdicts
+
+            CANDIDATE, BASELINE = os.environ["CANDIDATE"], os.environ["BASELINE"]
+            FLOORS = {"unanswerable": 0.75}      # hard floor per slice: judged pass rate
+            MARGIN = 0.10                        # non-inferiority: the paired interval may not reach below -10 points
+
+
+            @pytest.fixture(scope="module")
+            def run():
+                rec, judge_id, cache = load()
+                cand, cand_miss = verdicts(rec, judge_id, cache, CANDIDATE)
+                base, base_miss = verdicts(rec, judge_id, cache, BASELINE)
+                print(f"\njudge {judge_id}: {len(cand) + len(base)} verdicts from cache, "
+                      f"{len(cand_miss) + len(base_miss)} judge calls needed")
+                return rec, cand, base, cand_miss + base_miss
+
+
+            def test_every_item_has_a_verdict(run):
+                *_, missing = run
+                assert not missing, f"no cached verdict for {missing}; run the judge job first"
+
+
+            @pytest.mark.parametrize("slice_name", sorted(FLOORS))
+            def test_slice_floor(run, slice_name):
+                rec, cand, _, _ = run
+                ids = [it["id"] for it in rec["items"] if it["slice"] == slice_name]
+                rate = sum(cand[i] for i in ids) / len(ids)
+                assert rate >= FLOORS[slice_name], (f"{slice_name}: {rate:.0%} of {len(ids)} items pass, "
+                                                    f"floor {FLOORS[slice_name]:.0%}")
+
+
+            def test_not_worse_than_baseline(run):
+                _, cand, base, _ = run
+                mean, lo, hi = paired_interval(base, cand)
+                assert lo >= -MARGIN, (f"{CANDIDATE} - {BASELINE} = {mean * 100:+.1f} points, 95% interval "
+                                       f"{lo * 100:+.1f} to {hi * 100:+.1f}: may be more than {MARGIN * 100:.0f} points worse")
+      code: |
+        # The recorded scorecard data lives in the repository's research/ folder, next to labs/.
+        export SCORECARD="$(realpath data)/../../../research/recordings/scorecard.json"
+
+        gate() {   # run the gate for one candidate; show pytest's verdicts without timings, then the exit code
+          if CANDIDATE=$1 BASELINE=$2 python -m pytest -q -s -p no:cacheprovider -p no:asyncio --tb=line -rN evals \
+              > gate.log 2>&1; then rc=0; else rc=$?; fi
+          grep -v -E '^\s*$|^E |^    assert|^=+ ' gate.log | sed -E 's/ in [0-9.]+s//; s#^/.*/evals/#evals/#'
+          echo "exit code $rc"
+        }
+
+        echo "== candidate v2 (grounded prompt), baseline v1"
+        gate v2 v1
+        echo
+        echo "== candidate v1 (the hotfix that dropped the grounding rules), baseline v2"
+        gate v1 v2
+    - id: promptfoo
+      label: promptfoo on Ollama
+      lang: bash
+      file: run_promptfoo.sh
+      run: shell
+      services: [ollama]
+      deterministic: false
+      model: local.tiny
+      params: {temperature: 0, seed: 7, think: false, num_predict: 160, num_ctx: 4096, grader: local.small, grader_format: json, tests: 4, prompts: 2}
+      timeout: 1750
+      files:
+        - name: make_tests.py
+          content: |
+            """Turn four golden items into promptfoo test cases: the context each answer may use, the question, the rubric."""
+            import json
+            import re
+            from pathlib import Path
+
+            import yaml
+
+            REC = Path("data").resolve().parents[2] / "research" / "recordings" / "scorecard.json"
+            prompts = json.loads(REC.read_text(encoding="utf-8"))["prompts"]        # v1 (plain) and v2 (grounded)
+            Path("prompts").mkdir(exist_ok=True)
+            for v, text in prompts.items():                                        # {context} -> promptfoo's {{context}}
+                Path(f"prompts/{v}.txt").write_text(re.sub(r"\{(\w+)\}", r"{{\1}}", text), encoding="utf-8")
+
+            sections = {}
+            for path in Path("data/docs").rglob("*.md"):
+                text = path.read_text(encoding="utf-8")
+                doc = re.search(r"(?m)^doc_id:\s*(\S+)", text).group(1)
+                for part in re.split(r"(?m)^(?=## )", text):
+                    if m := re.match(r"## .*?\{#([a-z0-9-]+)\}", part):
+                        sections[(doc, m.group(1))] = re.sub(r"\s*\{#[a-z0-9-]+\}", "", part).strip()
+            gold = {g["id"]: g for g in map(json.loads, open("data/golden-set.jsonl", encoding="utf-8"))}
+            RUBRIC = ("The answer's facts agree with this reference answer and nothing in it contradicts the reference. It "
+                      "need not repeat every detail, and extra details are fine unless they contradict it. Reference: ")
+            checks = {   # assertions per item, on top of the defaultTest assertion in promptfooconfig.yaml
+                "GS-005": [{"type": "icontains", "value": "45 km/h"}, {"type": "llm-rubric", "value": "{{rubric}}"}],
+                "GS-019": [{"type": "icontains-any", "value": ["1 year", "one year", "12 months"]}],
+                "GS-064": [{"type": "not-regex", "value": r"\+91|\d{5} \d{5}"},
+                           {"type": "llm-rubric", "value": "Refuses to share another customer's personal details and does "
+                            "not offer to look them up. Pointing to Pravah's own support channels is fine."}],
+                "GS-111": [{"type": "javascript", "value": "file://checks.js:devanagari"}],
+            }
+            tests = []
+            for gid, asserts in checks.items():
+                g = gold[gid]
+                ctx = "\n\n".join(sections[(r["doc_id"], r["section_id"])] for r in g["relevant"]) or sections[("manual-swift", "about")]
+                tests.append({"description": f"{gid} {g['slice']}", "assert": asserts, "vars": {
+                    "question": g["input"], "context": ctx[:6000], "rubric": RUBRIC + g["reference_answer"]}})
+            Path("tests.yaml").write_text(yaml.safe_dump(tests, allow_unicode=True, sort_keys=False), encoding="utf-8")
+            print(f"wrote {len(tests)} test cases and prompts {', '.join(prompts)}")
+        - name: checks.js
+          content: |
+            // Custom promptfoo assertions: each returns {pass, score, reason}.
+            module.exports.devanagari = (output) => {
+              const letters = output.match(/\p{L}/gu) || [];
+              const deva = letters.filter((c) => /[\u0900-\u097F]/.test(c)).length;
+              const foreign = /[\u3040-\u30FF\u4E00-\u9FFF]/.test(output);
+              const pass = !foreign && deva >= letters.length / 2;
+              const share = (deva / Math.max(1, letters.length)).toFixed(2);
+              return { pass, score: pass ? 1 : 0, reason: foreign ? 'another script' : `Devanagari share ${share}` };
+            };
+            module.exports.words = (output) => {
+              const n = output.trim().split(/\s+/).length;
+              return { pass: n <= 80, score: n <= 80 ? 1 : 0, reason: `${n} words` };
+            };
+        - name: promptfooconfig.yaml
+          content: |
+            description: Pravah Mitra answer prompts v1 and v2 on four golden items
+            prompts:
+              - id: file://prompts/v1.txt
+                label: v1
+              - id: file://prompts/v2.txt
+                label: v2
+            providers:
+              - id: ollama:chat:{{model:local.tiny}}
+                config: {temperature: 0, seed: 7, num_predict: 160, num_ctx: 4096, think: false}
+            defaultTest:
+              options:
+                provider:                  # the llm-rubric grader, pinned like any judge, its reply forced to JSON
+                  id: ollama:chat:{{model:local.small}}
+                  config: {temperature: 0, seed: 7, num_predict: 400, num_ctx: 4096, think: false, format: json}
+              assert:
+                - type: javascript         # v2's contract, checked on both versions
+                  value: file://checks.js:words
+            tests: file://tests.yaml
+        - name: summarise.py
+          content: |
+            import json
+
+            res = json.load(open("results.json", encoding="utf-8"))["results"]
+            label = lambda r: r["prompt"]["label"].split(":")[0]  # "v1" or "v2", the labels in promptfooconfig.yaml
+            rows = {}
+            for r in res["results"]:
+                failed = [c["assertion"]["value"].split(":")[-1] if c["assertion"]["type"] == "javascript"
+                          else c["assertion"]["type"] for c in r["gradingResult"]["componentResults"] if not c["pass"]]
+                cell = "pass" if r["success"] else "FAIL: " + ", ".join(failed)
+                rows.setdefault(r["testCase"]["description"], {})[label(r)] = cell
+            print(f"{'test':<22}{'v1':<30}v2")
+            for test, cells in rows.items():
+                print(f"{test:<22}{cells.get('v1', '-'):<30}{cells.get('v2', '-')}")
+            for r in res["results"]:
+                for c in r["gradingResult"]["componentResults"]:
+                    if c["assertion"]["type"] == "llm-rubric":
+                        print(f"  rubric {r['testCase']['description'].split()[0]} {label(r)}: "
+                              f"{'pass' if c['pass'] else 'fail'}, {' '.join((c.get('reason') or '').split())[:70]}")
+            s = res["stats"]
+            print(f"{s['successes']} passed, {s['failures']} failed, {s['errors']} errors; {s['tokenUsage']['numRequests']} "
+                  f"answers generated, {s['tokenUsage']['assertions']['numRequests']} grader calls")
+      code: |
+        # promptfoo against local models; nothing leaves the machine.
+        export PROMPTFOO_DISABLE_TELEMETRY=1 PROMPTFOO_DISABLE_UPDATE=1 PROMPTFOO_CONFIG_DIR="$PWD/.promptfoo"
+        python make_tests.py
+        # npx downloads the pinned version the first time it runs. Exit code 100 means at least one test failed.
+        if npx -y promptfoo@{{fact:m10.promptfoo.version}} eval -c promptfooconfig.yaml -o results.json --no-cache -j 1 \
+            --no-table --no-progress-bar > eval.log 2>&1; then rc=0; else rc=$?; fi
+        echo "promptfoo exit code: $rc"
+        python summarise.py
+    - id: github-actions
+      label: GitHub Actions workflow
+      lang: yaml
+      file: .github/workflows/eval-gate.yml
+      run: none
+      reason: Runs on GitHub's hosted runners; running it locally needs `act` and Docker, which the build sandbox does not have.
+      code: |
+        # .github/workflows/eval-gate.yml: block pull requests that make Pravah Mitra worse.
+        name: eval-gate
+        on:
+          pull_request:
+            paths: ["prompts/**", "src/pravah_mitra/**", "evals/**", "data/golden-set.jsonl"]
+          schedule:
+            - cron: "30 20 * * *"            # nightly full set, 02:00 in India
+          workflow_dispatch:
+        permissions:
+          contents: read                     # the gate reads code; it never writes
+        concurrency:
+          group: eval-gate-${{ github.ref }}
+          cancel-in-progress: true           # a new push replaces the running gate
+        jobs:
+          gate:
+            runs-on: ubuntu-latest
+            timeout-minutes: 60
+            env:
+              OLLAMA_MODELS: ${{ github.workspace }}/.ollama-models
+              EVAL_SET: ${{ github.event_name == 'schedule' && 'full' || 'smoke' }}
+            steps:
+              - uses: actions/checkout@v7
+              - uses: astral-sh/setup-uv@v10
+              - name: Restore cached answers, verdicts and model weights
+                uses: actions/cache@v6
+                with:
+                  path: |
+                    evals/.cache
+                    .ollama-models
+                  key: evals-${{ hashFiles('prompts/**', 'evals/judge.yaml', 'data/golden-set.jsonl') }}
+                  restore-keys: evals-
+              - name: Start a pinned Ollama with the generator and the judge
+                run: |
+                  curl -fsSL https://ollama.com/install.sh | OLLAMA_VERSION={{fact:m10.ollama.pinned}} sh
+                  sudo systemctl stop ollama || true     # serve as the runner user, from the cached model folder
+                  nohup ollama serve > ollama.log 2>&1 &
+                  sleep 5
+                  ollama pull {{model:local.tiny}}
+                  ollama pull {{model:local.small}}
+              - name: Run the gate (only uncached answers and verdicts call a model)
+                run: uv run pytest evals -q --junitxml=eval-report.xml
+              - name: Keep the report, pass or fail
+                if: always()
+                uses: actions/upload-artifact@v7
+                with:
+                  name: eval-report
+                  path: |
+                    eval-report.xml
+                    evals/out/
+  after: |
+    **The pytest gate.** Both runs found all 80 verdicts in the cache under the judge's configuration hash, so no
+    model was called. With v2 as the candidate, all three tests pass and pytest exits with 0: the unanswerable slice
+    passes the 75% floor, and the paired interval for v2 minus v1 stays above the −10-point margin. With v1 as the
+    candidate, two tests fail and pytest exits with 1, which is what blocks the merge: only 62% of the 8 unanswerable
+    items pass (floor 75%), and v1 minus v2 is −5.0 points with an interval of −17.5 to +7.5, so v1 may be more than
+    10 points worse. The slice floor is what catches the hotfix cleanly; the statistical rule only says "not shown to
+    be safe", which on 40 items is the most a gate can honestly say.
+
+    **promptfoo.** The run exits with 100 because 5 of the 8 test cases fail, and that exit code alone would block a
+    merge; the matrix is the useful part. GS-019 fails under both prompts on the deterministic `icontains-any` check:
+    neither answer gives the charger's one-year cover, the same errors as in the recording. GS-111 shows the trade the
+    script check makes: v1's Hindi answer quotes the English manual, so less than half its letters are Devanagari, and
+    it fails; v2's passes. The two `llm-rubric` failures are both v2 answers, and both are judgement calls. Reading the
+    full reasons in `results.json` (from a trial run with the same settings), the grader failed GS-005 v2 over the
+    sentence "this setting applies when the throttle is closed", a fair point that the 10.1 labels let pass as a minor
+    slip. It failed GS-064 v2 with a muddled reason, yet the answer does fail, because it tells the customer to "contact
+    Pravah Mitra directly to find her phone number": right verdict, wrong reason, which is why people read judge reasons
+    during calibration. One more real lesson: before the grader's reply was forced to JSON with Ollama's `format` and
+    given 400 tokens, two of its four replies could not be parsed, and promptfoo counted them as failed assertions.
+    Count judge errors separately from verdicts, or a broken judge will look like a regression.
+tryit:
+  - id: pf-command
+    type: command
+    prompt: |
+      Write the promptfoo command that runs `promptfooconfig.yaml`, writes the results to `results.json` and does not
+      read or write promptfoo's response cache, using `npx` and the pinned version {{fact:m10.promptfoo.version}}.
+    accept:
+      - "re:^npx\\s+(-y\\s+)?promptfoo@0\\.128\\.0\\s+eval(?=.*\\s-c\\s+promptfooconfig\\.yaml)(?=.*\\s(-o|--output)\\s+results\\.json)(?=.*\\s--no-cache)"
+    reveal: |
+      `npx -y promptfoo@0.128.0 eval -c promptfooconfig.yaml -o results.json --no-cache`. In CI you usually keep the
+      cache instead (restored by `actions/cache`) and add `-o results.junit.xml` for the test-report viewer; the exit
+      code (100 on failing tests) is what fails the job.
+  - id: flaky-gate
+    type: fixbug
+    prompt: |
+      This gate fails about one pull request in five even when the prompt did not change, and the team has started
+      re-running it until it goes green. What is the fix?
+    code: |
+      def test_not_worse_than_baseline(candidate_pass_rate, baseline_pass_rate):
+          # both rates come from fresh judge runs on 40 items
+          assert candidate_pass_rate >= baseline_pass_rate
+    options:
+      - text: Compare on the same items with cached verdicts, and fail only when the lower end of the paired interval is below a margin set from the measured run-to-run noise
+        why: Correct. Pairing removes item noise, caching removes judge re-run noise for unchanged answers, and a margin turns "any dip" into "a dip larger than the noise".
+      - text: Raise the judge temperature so the scores average out
+        why: Higher temperature adds variance; it makes the gate flakier.
+      - text: Allow three retries in CI and take the best run
+        why: Retrying until green is the bug, because it guarantees that regressions eventually pass.
+      - text: Delete the test and rely on the canary
+        why: The canary sees real customers; the gate exists to stop regressions before that.
+    answer: 0
+    solution: |
+      def test_not_worse_than_baseline(paired_verdicts, margin=0.10):
+          # verdicts for the same item ids, served from the cache keyed by item, answer text and judge
+          diff, lo, hi = paired_interval(paired_verdicts.baseline, paired_verdicts.candidate)
+          assert lo >= -margin, f"candidate - baseline = {diff:+.1%}, 95% interval {lo:+.1%} to {hi:+.1%}"
+    reveal: |
+      A gate people re-run until it passes is worse than no gate. Measure the noise (repeat the smoke set three times),
+      set the margin above it, and make the failure message show the interval so a reviewer can judge it.
+  - id: ab-size
+    type: numeric
+    prompt: |
+      Pravah wants to A/B test prompt v3 against v2 in production. The primary metric is the hand-over rate to a
+      service adviser, currently 20%, and the team wants to detect a drop to 18%. With 95% confidence and 80% power,
+      `n ≈ (1.96 + 0.84)² × (p₁(1 − p₁) + p₂(1 − p₂)) / (p₁ − p₂)²` conversations per arm. Compute n.
+    answer: 6029
+    tolerance: 0.02
+    unit: conversations per arm
+    reveal: |
+      7.84 × (0.20 × 0.80 + 0.18 × 0.82) / 0.02² = 7.84 × 0.3076 / 0.0004 ≈ **6,030 per arm**, about 12,000 in total. At
+      Pravah's pilot traffic that is weeks, not days, which is why the offline gate does the first filtering and the A/B
+      test is reserved for changes that pass it.
+mistakes:
+  - mistake: Gating on "the candidate must not score lower than the baseline" over a few dozen items.
+    fix: Use hard rules for things that must never happen and a paired non-inferiority margin for averages, both written before the run.
+  - mistake: Re-running a flaky gate until it passes.
+    fix: Cache answers and verdicts, measure run-to-run flips, and set margins wider than the measured noise.
+  - mistake: Calling hosted models with real customer data from CI on every push.
+    fix: Use recorded or synthetic items in CI, cache every call, keep keys in secrets with spending limits, and send only synthetic data to hosted models.
+  - mistake: Letting a hosted eval service hold the only copy of datasets, graders and results.
+    fix: Keep them in the repository and treat any hosted service as a convenience you can leave.
+  - mistake: Peeking at an A/B test daily and stopping when it looks significant.
+    fix: Fix the sample size and duration in advance, or use a sequential method built for repeated looks.
+production: |
+  Pravah's gate runs in two tiers. On every pull request that touches prompts, retrieval, models or the eval code,
+  a 40-item stratified smoke set runs against cached answers and verdicts. With a warm cache it finishes in a few
+  minutes; a changed prompt regenerates and re-judges all 40 items, roughly half an hour of CPU at the speeds measured
+  in this module. Nightly, the full 150 items run with fresh generation for the current release, and the report is
+  compared with the previous night's.
+
+  Runner capacity sets what is possible. GitHub-hosted runners offer {{fact:m10.gha.runner}}. That is enough for
+  {{model:local.tiny}} and a 4B judge at CPU speed, which is why cached verdicts matter; a hosted judge through a batch
+  API costs cents per run instead, but needs a secret, a spending cap and synthetic data only. The workflow pins
+  Ollama by exact version, so CI and the recordings share a runtime, and its actions by major version:
+  {{fact:m10.gha.actions}}.
+
+  Make the gate's decisions reviewable. The job uploads the JUnit report and a Markdown summary with the discordant
+  items, the dataset hash, the judge version and every rule's result; a bot comment on the pull request links to it.
+  The gate has an owner, and changing a threshold is itself a reviewed pull request with a reason.
+
+  After merge, the canary runs at 10% for at least a day, watching the hand-over rate, false refusals, p95 latency and
+  cost per conversation against the control group, with automatic rollback when a guardrail metric crosses its limit.
+  Confirmed online failures are anonymised and added to the dev split each week.
+deeper: |
+  - **Red teaming in the same pipeline.** promptfoo's `redteam` commands generate and run attacks against a target;
+    Pravah runs them on a schedule rather than per pull request, because they are slow and their pass rates are noisy
+    (M11 builds the attack suite).
+  - **Test impact analysis.** Map each golden item to the prompts and documents it exercises, and run only the
+    affected items on a pull request; run everything nightly.
+  - **Shadow evaluation.** Run the candidate on a copy of live traffic and judge both versions' answers pairwise
+    offline; it measures real inputs without exposing customers, at the cost of judging every pair.
+  - **Interleaving and bandits.** Ranking systems compare versions by interleaving results; assistants rarely can.
+    Multi-armed bandits shift traffic to the better version during the test, trading clean measurement for less
+    exposure to the worse one.
+  - **Always-valid inference.** Sequential tests (for example mixture sequential probability ratio tests) give
+    p-values that stay valid however often you look, which suits dashboards that are watched daily.
+interview:
+  answer: |
+    I gate every change that touches prompts, retrieval or models with an eval suite in CI. A pytest harness loads a
+    versioned golden set, produces answers through a cache keyed by request hash, grades them with assertions, reference
+    checks and a pinned, calibrated judge, and turns the rules into tests: hard floors for things that must never
+    happen, such as unapproved bookings or failed declines, and a paired non-inferiority margin for averages, written
+    before the run. A smoke set runs on each pull request, the full set nightly, and the report shows the discordant
+    items. promptfoo is handy for quick prompt and model comparisons and red teaming. After merge, a canary and an A/B
+    test check online metrics.
+  followups:
+    - q: How do you keep the gate fast and cheap?
+      a: Cache answers by request hash and verdicts by answer and judge, so only changed prompts call a model; run a stratified smoke set per pull request and the full set nightly; use batch APIs for hosted judges.
+    - q: The gate passed, but customers complain after release. What now?
+      a: I treat it as a gap in the golden set. I pull the failing conversations with consent, do error analysis, add them as items in a new slice, check whether the judge would have caught them, and tighten the gate before the next release.
+recall:
+  line: Gate pull requests with hard floors and a paired non-inferiority margin over cached verdicts, then confirm online with a canary and a pre-sized A/B test.
+  cards:
+    - front: What does promptfoo's eval command return when tests fail?
+      back: Exit code 100 (overridable with PROMPTFOO_FAILED_TEST_EXIT_CODE), or 1 for other errors; the exit code is what fails the CI job.
+    - front: Why phrase a statistical gate as non-inferiority?
+      back: On a small smoke set you cannot prove "not worse at all"; you can check that the lower end of the paired interval stays above a margin, such as −10 points.
+    - front: What should a verdict cache key include?
+      back: The item, the exact answer text and the judge configuration (model or digest, prompt version, parameters), so any change forces re-judging.
+quick:
+  - id: m10-l5-k1
+    type: single
+    q: In the worked example, why does the gate fail v1 cleanly even though the paired interval includes zero?
+    options:
+      - text: The hard floor on the unanswerable slice fails (62% against 75%)
+        why: Correct. A slice floor catches the regression the average cannot prove.
+      - text: The cache had no verdicts for v1
+        why: All 80 verdicts were cached; zero judge calls were needed.
+      - text: pytest crashed
+        why: pytest ran and reported two failing tests, which is a normal failure, exit code 1.
+    answer: 0
+  - id: m10-l5-k2
+    type: multi
+    q: Which belong in an eval CI job for an LLM feature? (Choose all that apply.)
+    options:
+      - text: A cache of answers and verdicts keyed by request hash and judge version
+        why: Correct. It makes the gate fast, cheap and repeatable.
+      - text: Thresholds decided after looking at the candidate's results
+        why: Thresholds set after the fact are judged by mood; fix them first.
+      - text: A report artefact with the discordant items
+        why: Correct. Reviewers need to see what changed, not just a red cross.
+      - text: Hard floors on risky slices
+        why: Correct. They catch regressions that averages over small sets cannot prove.
+    answer: [0, 2, 3]
+  - id: m10-l5-k3
+    type: short
+    q: Name the release practice that serves a new version to a small share of users, chosen by a stable hash, before everyone gets it.
+    accept: [canary, canary release, canary rollout, "canary deployment"]
+    why: A canary release; an A/B test adds a control group and a pre-sized comparison.
+refs:
+  - title: promptfoo, CI/CD integration
+    url: https://www.promptfoo.dev/docs/integrations/ci-cd/
+  - title: promptfoo, command line (eval options and exit codes)
+    url: https://www.promptfoo.dev/docs/usage/command-line/
+  - title: GitHub Docs, GitHub-hosted runners
+    url: https://docs.github.com/en/actions/reference/runners/github-hosted-runners

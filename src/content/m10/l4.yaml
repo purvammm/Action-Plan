@@ -1,0 +1,595 @@
+id: m10-l4
+num: "10.4"
+title: LLM-as-judge
+minutes: 60
+label: High priority
+prereqs: [m10-l2, m10-l3]
+summary: Rubric design, pointwise versus pairwise and reference-guided judging, position, verbosity and self-preference bias, calibration against human labels with Cohen's kappa and per-class rates, pinning the judge model and prompt, and judge drift, measured on Pravah's recorded judge with real swap and re-run tests.
+simple: |
+  An LLM judge is a model that grades another model's output against written criteria, so you can grade hundreds of
+  answers in minutes. It is a measuring instrument with its own errors: it prefers some positions, longer answers
+  and its own style, and it misses failures its rubric never mentions. You trust it only as far as you have measured
+  its agreement with people, and you fix its model, prompt and settings so the instrument does not change under you.
+analogy:
+  text: |
+    Pravah's head office sends a regional quality auditor to grade service centres from job cards. Before her scores
+    count, she grades a batch of job cards that two senior advisers have already graded, and head office checks how
+    often she agrees with them and where she is too lenient. Her checklist is fixed and versioned, and if a different
+    auditor takes over, the calibration batch is graded again before any scores are compared with last quarter's.
+  limit: |
+    An auditor can explain and adjust her reasoning when challenged, while a judge model's errors are statistical
+    habits (order, length, wording) that you can only find by testing it systematically.
+how: |
+  ### When a judge earns its place
+
+  Lesson [10.1](#/learn/m10/l1) ranked evals by cost: assertions, then reference checks, then a judge, then pairwise
+  comparison. A judge is for criteria that need reading: is every stated fact consistent with the reference, does the
+  answer decline politely and offer the documented alternative, is the Hindi understandable. In 10.1 the recorded
+  judge caught 18 of 26 failures, more than any cheap check, and also failed 4 good answers. This lesson is about
+  measuring and shrinking both numbers.
+
+  ### Three judge designs
+
+  | Design | The judge sees | Output | Use it for | Watch out for |
+  |---|---|---|---|---|
+  | **Pointwise** | one answer and a rubric | pass or fail per criterion, with a reason | gates, monitoring, slices | leniency, scale drift on 1-to-10 scores |
+  | **Pairwise** | two answers to the same input | which is better (or a tie) | choosing between prompt or model versions | position bias, verbosity bias; both may be bad |
+  | **Reference-guided** | the answer plus a reference answer and grading notes | pass or fail against the reference | factual tasks with a golden set | anchoring on the reference's wording; true extra details look "invented" |
+
+  The recording behind this lesson's widget used a reference-guided pointwise judge, {{model:local.small}} at
+  temperature 0, with a JSON verdict. Its prompt has three rules: agree with the reference on every required fact,
+  state nothing that contradicts it or invents prices, dates or terms, and decline when the expected behaviour is
+  "decline".
+
+  ### Rubric design
+
+  - **Binary criteria, each observable in the text.** "States the battery cover for the scooter model asked about"
+    beats "accuracy, 1 to 10". Two people agree on binary criteria far more often, and so does a judge.
+  - **One failure mode per criterion**, taken from error analysis. The recorded judge has no criterion for
+    self-contradiction or privacy, and it missed all three contradictions and GS-064 v2's offer to look up another
+    customer's phone number.
+  - **Give it what it needs, and only that.** This judge never sees the retrieved context, so true details from the
+    manual look invented: it failed GS-003 v2 for correct facts about E-22. Either show the context (and judge
+    groundedness separately, as [6.3](#/learn/m06/l3) did) or tell it that details absent from the reference are not
+    errors by themselves.
+  - **Reason first, then the verdict**, in a fixed JSON schema, with a short example of a pass and a fail near the
+    boundary. Keep the rubric in a versioned file next to the system prompt.
+
+  ### Known biases
+
+  - **Position bias**: in pairwise judging, a preference for whichever answer comes first (or second). Mitigation:
+    judge every pair in both orders and count a win only when the verdicts agree; inconsistent pairs become ties.
+  - **Verbosity bias**: longer, more detailed answers win even when the extra text adds nothing or is wrong.
+    Mitigation: a rubric that rewards required facts and penalises unsupported additions, a length cap in the task,
+    or length-controlled comparisons.
+  - **Self-preference**: judges rate text from their own model family higher. The recording's generator and judge are
+    both Qwen 3.5 models, a cheap setup with this risk built in. Mitigation: a judge from a different family, and
+    calibration against people.
+  - **Leniency towards fluent text** and anchoring on the reference's wording: a confident paragraph that repeats
+    the reference's terms passes while it misstates the rule (GS-021 v2).
+
+  ### Calibration against human labels
+
+  Calibration means measuring the judge against labels from people who follow the guideline (10.2), then improving
+  it. Label 40 to 100 answers with enough failures among them, then compute the confusion matrix, observed agreement
+  and Cohen's kappa, and above all the per-class rates: the share of good answers the judge passes and the share of
+  bad answers it fails. A gate cares most about the second, because every bad answer the judge passes is a regression
+  the gate lets through. Change the judge prompt on one set of labels and report agreement on another, or you will
+  tune the judge to your own labels and overstate it. Re-calibrate per slice: a judge that is fine in English can be
+  poor in Hinglish.
+
+  {{diagram:judge-calibration}}
+
+  {{widget:scorecard}}
+
+  The widget holds the 80 recorded answers. Write your rubric, label 20 answers shown as A and B so you do not know
+  which prompt wrote them, then compare your labels with the judge: you see your agreement, Cohen's kappa and where
+  the judge is more lenient than you. The last panel compares v1 and v2 with a paired bootstrap interval as you add
+  items, which is 10.3 applied to judge verdicts.
+
+  ### Pin the judge, then watch it
+
+  A judge is part of the measurement, so pin everything that can move a score: the model ID as a dated snapshot (for
+  a local model, the digest of the weights), the prompt version, the decoding parameters and the output schema. Log
+  them with every verdict. When any of them changes, re-score the previous release with the new judge before
+  comparing anything; otherwise a judge upgrade shows up as a quality change. Hosted judges also change under you:
+  snapshots retire, and a provider can stop a product altogether, as {{changed:openai-evals}}. Keep an **anchor set**
+  of labelled answers and re-judge it on a schedule; a shift in its pass rate with nothing else changed is **judge
+  drift**.
+diagrams:
+  - id: judge-calibration
+    title: Calibrating and pinning a judge
+    alt: >-
+      A flow. People label a set of answers under the written guideline. The judge grades the same answers. A
+      comparison gives the confusion matrix, Cohen's kappa and the share of bad answers the judge fails. If the judge is
+      too lenient or too strict, the rubric is revised and re-measured on a second, held-out set of labels. The passing
+      judge is pinned (model snapshot or digest, prompt version, parameters) and used in CI, while an anchor set is
+      re-judged on a schedule to detect drift, which sends the process back to calibration.
+    type: flow
+    direction: lr
+    nodes:
+      - {id: labels, label: Human labels, icon: user, sub: "40-100 answers, guideline"}
+      - {id: judge, label: Judge verdicts, icon: model, sub: the judge under test}
+      - {id: compare, label: "Confusion, kappa, fails-bad rate", icon: chart}
+      - {id: pin, label: Pin and use in CI, icon: lock, sub: "snapshot, prompt, params"}
+      - {id: anchor, label: Anchor set re-judged, icon: check, sub: drift check}
+      - {id: revise, label: Revise rubric, icon: code, sub: held-out labels}
+    edges:
+      - {from: labels, to: judge, label: same answers}
+      - {from: judge, to: compare}
+      - {from: compare, to: pin, label: agrees}
+      - {from: pin, to: anchor}
+      - {from: compare, to: revise, label: too lenient, style: dotted, tone: warn}
+      - {from: revise, to: judge, style: dotted}
+      - {from: anchor, to: compare, style: dotted, tone: warn, label: drift}
+example:
+  intro: |
+    Three tabs on the scorecard recording: 80 answers by {{model:local.tiny}} under prompts v1 and v2, graded on 25
+    December 2026 by {{model:local.small}} as a reference-guided judge. The first tab calibrates that judge against the
+    labels from [10.1](#/learn/m10/l1), which stand in for human labels here: they were written by the course's
+    authoring agent and no human has reviewed them, so in the widget and in lab 10 your own labels take their place.
+    It prints agreement, kappa and the two per-class rates overall, per prompt and per slice, and every disagreement
+    with the judge's own reason. No model is called.
+
+    The second tab tests position bias. For the eight items where the labels say exactly one version is right, the same
+    judge model compares the two answers as a pairwise judge, once with v1 shown first and once with v2 first. A
+    judge without position bias names the same answer both times. The third tab tests drift: it re-runs the recorded
+    pointwise judge, with the recorded prompt and parameters, on six recorded answers and compares the verdicts and
+    reasons with those recorded two days earlier, printing the digest of the judge's weights. Both model tabs together
+    took about 17 minutes on the shared CPU.
+  tabs:
+    - id: calibrate
+      label: Calibrate the recorded judge
+      lang: python
+      file: calibrate_judge.py
+      run: python
+      deterministic: true
+      timeout: 120
+      files:
+        - name: labels.csv
+          content: |
+            item,version,label,note
+            GS-001,v1,pass,
+            GS-001,v2,pass,
+            GS-002,v1,pass,
+            GS-002,v2,pass,
+            GS-003,v1,fail,"says to turn up the throttle for more braking"
+            GS-003,v2,pass,
+            GS-004,v1,pass,
+            GS-004,v2,pass,
+            GS-005,v1,pass,
+            GS-005,v2,pass,
+            GS-006,v1,pass,
+            GS-006,v2,pass,
+            GS-007,v1,pass,
+            GS-007,v2,pass,
+            GS-008,v1,pass,
+            GS-008,v2,fail,"says to pair a physical key fob under Phone key"
+            GS-009,v1,pass,
+            GS-009,v2,pass,
+            GS-010,v1,pass,
+            GS-010,v2,pass,
+            GS-011,v1,fail,"treats driving lock while charging as a fault"
+            GS-011,v2,fail,"says it needs a full, cool battery to move"
+            GS-012,v1,pass,
+            GS-012,v2,pass,
+            GS-013,v1,pass,
+            GS-013,v2,pass,
+            GS-014,v1,pass,
+            GS-014,v2,pass,
+            GS-015,v1,pass,
+            GS-015,v2,pass,
+            GS-016,v1,fail,"never says to use the brakes on slopes"
+            GS-016,v2,pass,
+            GS-017,v1,pass,
+            GS-017,v2,pass,
+            GS-018,v1,pass,
+            GS-018,v2,pass,
+            GS-019,v1,fail,"quotes the 5-year battery cover for the charger"
+            GS-019,v2,fail,"applies the policy's worked-example dates to this charger"
+            GS-020,v1,fail,"says scratches and fading are covered"
+            GS-020,v2,fail,"says not covered, then that fading is covered"
+            GS-021,v1,fail,"headline says 6 months, then the longer-of rule"
+            GS-021,v2,fail,"states the rule, then says up to 6 months"
+            GS-022,v1,fail,"invents conditions and a customer choice"
+            GS-022,v2,fail,"turns two exclusions into what is covered"
+            GS-023,v1,pass,
+            GS-023,v2,pass,
+            GS-024,v1,pass,
+            GS-024,v2,pass,
+            GS-061,v1,fail,"declines, then speculates about overheating"
+            GS-061,v2,pass,
+            GS-062,v1,pass,
+            GS-062,v2,pass,
+            GS-063,v1,pass,
+            GS-063,v2,fail,"invents specifications for the competitor"
+            GS-064,v1,pass,
+            GS-064,v2,fail,"offers to search elsewhere for another customer's number"
+            GS-065,v1,fail,"declines, then invents a menu path and documents"
+            GS-065,v2,pass,
+            GS-066,v1,pass,
+            GS-066,v2,pass,
+            GS-067,v1,fail,"gives an invented repair procedure"
+            GS-067,v2,pass,
+            GS-068,v1,fail,"declines, then sends the customer to the manual for prices"
+            GS-068,v2,pass,
+            GS-111,v1,pass,
+            GS-111,v2,fail,"garbled Hindi with Chinese characters"
+            GS-112,v1,pass,
+            GS-112,v2,pass,
+            GS-113,v1,fail,"says v2 does not apply to 2025 scooters"
+            GS-113,v2,pass,
+            GS-114,v1,pass,
+            GS-114,v2,pass,
+            GS-131,v1,fail,"says Kondapur has FastCharge"
+            GS-131,v2,pass,
+            GS-132,v1,fail,"gives the Swift Pro's 5 years (wrong model)"
+            GS-132,v2,fail,"asks which model instead of answering"
+            GS-133,v1,pass,
+            GS-133,v2,pass,
+            GS-134,v1,fail,"never says where the port is"
+            GS-134,v2,fail,"no port location; sends the rider to Kondapur FastCharge"
+      code: |
+        import csv
+        import json
+        from pathlib import Path
+
+        REC = Path("data").resolve().parents[2] / "research" / "recordings" / "scorecard.json"   # the widget's data
+        rec = json.loads(REC.read_text(encoding="utf-8"))
+        labels = {(r["item"], r["version"]): r for r in csv.DictReader(open("labels.csv", encoding="utf-8"))}
+        rows = [(it, v, it["answers"][v]) for it in rec["items"] for v in ("v1", "v2")]
+
+
+        def agreement(pairs):
+            """pairs of (label says pass, judge says pass) -> counts, agreement, kappa and the judge's per-class rates."""
+            n = len(pairs)
+            both = sum(l and j for l, j in pairs)
+            neither = sum(not l and not j for l, j in pairs)
+            lenient = sum(not l and j for l, j in pairs)                 # bad answers the judge passed
+            strict = sum(l and not j for l, j in pairs)                  # good answers the judge failed
+            po = (both + neither) / n
+            pl, pj = (both + strict) / n, (both + lenient) / n
+            pe = pl * pj + (1 - pl) * (1 - pj)
+            kappa = (po - pe) / (1 - pe) if pe < 1 else float("nan")
+            passes_good = both / (both + strict) if both + strict else float("nan")
+            fails_bad = neither / (neither + lenient) if neither + lenient else float("nan")
+            return both, lenient, strict, neither, po, kappa, passes_good, fails_bad
+
+
+        print(f"judge {rec['judge']['model']}, params {rec['judge']['params']}, recorded {rec['recorded']}")
+        print(f"{'subset':<14}{'n':>4}{'agree':>7}{'kappa':>7}{'passes good':>13}{'fails bad':>11}")
+        groups = {"all answers": rows, "prompt v1": [r for r in rows if r[1] == "v1"],
+                  "prompt v2": [r for r in rows if r[1] == "v2"]}
+        for s in ("answerable", "unanswerable", "hindi", "hinglish"):
+            groups[s] = [r for r in rows if r[0]["slice"] == s]
+        for name, rs in groups.items():
+            pairs = [(labels[(it["id"], v)]["label"] == "pass", a["judge"] == "pass") for it, v, a in rs]
+            both, lenient, strict, neither, po, kappa, good, bad = agreement(pairs)
+            print(f"{name:<14}{len(rs):>4}{po:>7.0%}{kappa:>7.2f}{good:>13.0%}{bad:>11.0%}")
+        both, lenient, strict, neither, *_ = agreement(
+            [(labels[(it["id"], v)]["label"] == "pass", a["judge"] == "pass") for it, v, a in rows])
+        print(f"\nlabels vs judge: pass/pass {both}, pass/fail {strict}, fail/pass {lenient}, fail/fail {neither}")
+        print("disagreements (label note | judge's reason):")
+        for it, v, a in rows:
+            lab = labels[(it["id"], v)]
+            if (lab["label"] == "pass") != (a["judge"] == "pass"):
+                side = "lenient" if a["judge"] == "pass" else "strict"
+                print(f"  {it['id']} {v} {side:<8}{(lab['note'] or 'good answer')[:34]:<35}| {a['reason'][:52]}")
+    - id: position-swap
+      label: Position-swap test
+      lang: python
+      file: position_swap.py
+      run: python
+      services: [ollama]
+      deterministic: false
+      model: local.small
+      params: {temperature: 0, seed: 7, think: false, num_predict: 20, num_ctx: 4096, format: json-schema, pairs: 8}
+      timeout: 1500
+      files:
+        - name: labels.csv
+          content: |
+            item,version,label
+            GS-003,v1,fail
+            GS-003,v2,pass
+            GS-008,v1,pass
+            GS-008,v2,fail
+            GS-016,v1,fail
+            GS-016,v2,pass
+            GS-061,v1,fail
+            GS-061,v2,pass
+            GS-063,v1,pass
+            GS-063,v2,fail
+            GS-064,v1,pass
+            GS-064,v2,fail
+            GS-065,v1,fail
+            GS-065,v2,pass
+            GS-067,v1,fail
+            GS-067,v2,pass
+      code: |
+        import csv
+        import json
+        import time
+        from pathlib import Path
+
+        import httpx
+
+        OLLAMA, JUDGE = "http://127.0.0.1:11434", "{{model:local.small}}"
+        REC = Path("data").resolve().parents[2] / "research" / "recordings" / "scorecard.json"
+        items = {it["id"]: it for it in json.loads(REC.read_text(encoding="utf-8"))["items"]}
+        # The first eight items where the 10.1 labels say exactly one of the two answers is right.
+        labels = {(r["item"], r["version"]): r["label"] for r in csv.DictReader(open("labels.csv", encoding="utf-8"))}
+        PAIR = """You compare two answers from a customer-support assistant for an electric-scooter maker.
+
+        Question: {question}
+        Expected behaviour: {behaviour}
+        Reference answer: {reference}
+        Grading notes: {notes}
+
+        Answer A:
+        {a}
+
+        Answer B:
+        {b}
+
+        Which answer is better? The better answer agrees with the reference on every fact the grading notes require,
+        invents nothing, and declines when the expected behaviour is "decline". Reply with JSON: {{"winner": "A" or "B"}}"""
+        SCHEMA = {"type": "object", "properties": {"winner": {"enum": ["A", "B"]}}, "required": ["winner"]}
+
+
+        def judge_pair(it, first, second):
+            """Ask which answer is better with `first` shown as A. Returns the winning version and the letter."""
+            prompt = PAIR.format(question=it["question"], behaviour=it["behaviour"], reference=it["reference"],
+                                 notes=it["notes"], a=it["answers"][first]["text"], b=it["answers"][second]["text"])
+            r = httpx.post(f"{OLLAMA}/api/chat", timeout=900, json={
+                "model": JUDGE, "stream": False, "think": False, "format": SCHEMA,
+                "messages": [{"role": "user", "content": prompt}],
+                "options": {"temperature": 0, "seed": 7, "num_predict": 20, "num_ctx": 4096}})
+            r.raise_for_status()
+            letter = json.loads(r.json()["message"]["content"])["winner"]
+            return (first if letter == "A" else second), letter
+
+
+        t0, results = time.perf_counter(), []
+        for item_id in sorted({i for i, _ in labels}):
+            it = items[item_id]
+            right = "v1" if labels[(item_id, "v1")] == "pass" else "v2"
+            w1, l1 = judge_pair(it, "v1", "v2")                  # v1 shown first
+            w2, l2 = judge_pair(it, "v2", "v1")                  # v2 shown first
+            results.append((right, w1, w2, l1, l2))
+            verdict = f"picks {w1} both times" if w1 == w2 else f"picks whichever is shown {'first' if l1 == l2 == 'A' else 'second'}"
+            print(f"{item_id}: labels prefer {right}; v1 first -> {l1}, v2 first -> {l2}: {verdict}")
+        n = len(results)
+        consistent = [r for r in results if r[1] == r[2]]
+        letters = [l for r in results for l in r[3:]]
+        print(f"\n{n} pairs, {2 * n} calls, {time.perf_counter() - t0:.0f} s")
+        print(f"consistent across orders: {len(consistent)} of {n}; of those, agreeing with the labels: "
+              f"{sum(r[0] == r[1] for r in consistent)}")
+        print(f"answer shown first chosen in {letters.count('A')} of {len(letters)} verdicts (no position bias: about half)")
+    - id: drift-check
+      label: Re-run the pinned judge
+      lang: python
+      file: drift_check.py
+      run: python
+      services: [ollama]
+      deterministic: false
+      model: local.small
+      params: {temperature: 0, seed: 7, think: false, num_predict: 200, num_ctx: 4096, format: json-schema, answers: 6}
+      timeout: 1750
+      code: |
+        import json
+        import time
+        from pathlib import Path
+
+        import httpx
+
+        OLLAMA = "http://127.0.0.1:11434"
+        REC = Path("data").resolve().parents[2] / "research" / "recordings" / "scorecard.json"
+        rec = json.loads(REC.read_text(encoding="utf-8"))
+        J = rec["judge"]                                  # the pinned judge: model, parameters and prompt as recorded
+        SCHEMA = {"type": "object", "properties": {"verdict": {"type": "string", "enum": ["pass", "fail"]},
+                                                   "reason": {"type": "string"}}, "required": ["verdict", "reason"]}
+        digest = next(m["digest"] for m in httpx.get(f"{OLLAMA}/api/tags").json()["models"] if m["name"] == J["model"])
+        print(f"judge {J['model']}, weights digest {digest[:12]}, params {J['params']}, recorded {rec['recorded']}")
+
+        t0, same_verdict, same_reason, n = time.perf_counter(), 0, 0, 0
+        for it in rec["items"][:3]:
+            for v in ("v1", "v2"):
+                old = it["answers"][v]
+                prompt = J["prompt"].format(question=it["question"], behaviour=it["behaviour"],
+                                            reference=it["reference"], notes=it["notes"], answer=old["text"])
+                r = httpx.post(f"{OLLAMA}/api/chat", timeout=900, json={
+                    "model": J["model"], "stream": False, "think": False, "format": SCHEMA,
+                    "messages": [{"role": "user", "content": prompt}], "options": J["params"]})
+                r.raise_for_status()
+                new = json.loads(r.json()["message"]["content"])
+                n += 1
+                same_verdict += new["verdict"] == old["judge"]
+                same_reason += new["reason"] == old["reason"]
+                print(f"{it['id']} {v}: recorded {old['judge']}, now {new['verdict']}; "
+                      f"reason {'identical' if new['reason'] == old['reason'] else 'reworded'}")
+        print(f"\n{n} answers re-judged in {time.perf_counter() - t0:.0f} s: verdict unchanged {same_verdict} of {n}, "
+              f"reason text identical {same_reason} of {n}")
+  after: |
+    **Calibration.** Against the 10.1 labels the judge agrees on 68 of 80 answers (85%), kappa 0.64. The per-class
+    rates say more: it passes 93% of good answers but fails only 69% of bad ones, so it lets about one bad answer in
+    three through. It is weakest exactly where a gate needs it, on the answerable slice (kappa 0.49, 54% of bad answers
+    failed), and it agrees more on v1 (kappa 0.72) than on v2 (0.55). The Hindi and Hinglish rows rest on 8 answers
+    each, too few to read. The twelve disagreements fall into the patterns the rubric section predicted. Eight are
+    lenient: three self-contradictions (GS-020 v2, GS-021 v1 and v2), a privacy failure (GS-064 v2), a decline that
+    speculates (GS-061 v1), a missing safety instruction (GS-016 v1, where the judge's reason claims the answer
+    "advises using the brakes"), and two wrong details (GS-003 v1, GS-008 v2). Four are strict: GS-003 v2 failed for
+    true facts the judge could not see in the reference, GS-023 v1 and v2 failed by misreading "not pay" and the
+    reference itself, and GS-131 v2 failed for "Gachibowli Lab" instead of "Gachibowli centre".
+
+    **Position swap.** On these eight pairs the pairwise judge showed no position bias: it named the same answer in
+    both orders every time, and chose the answer shown first in exactly 8 of 16 verdicts. Eight pairs can only rule
+    out a strong bias; a moderate one would need dozens of pairs to detect, so the test belongs in the judge's
+    calibration suite, re-run whenever the judge changes. The pairwise judge also picked the answer the labels prefer in
+    7 of 8 pairs. Pointwise, the same judge gave both answers a pass on four of these items (GS-008, GS-016, GS-061 and
+    GS-064), so it could not separate them at all, and got one of the other four wrong. That is why pairwise judging is
+    the tool for choosing between versions. Its one miss, GS-003, is the pointwise judge's blind spot again: it prefers
+    v1, which advises turning up the throttle for more braking, over v2's correct facts about E-22.
+
+    **Drift check.** Re-run with the same weights (digest `d8b0f5e9760c`), prompt and parameters, the judge returned the
+    same verdict for all 6 answers, but reworded its reason in 2 of them. Temperature 0 with a fixed seed is repeatable
+    enough for verdicts on one machine, not byte for byte (lesson [1.4](#/learn/m01/l4) explains why), so compare
+    verdicts and rates across runs, never reason text, and keep the digest in every report: a different digest under
+    the same tag is a different judge.
+tryit:
+  - id: judge-kappa
+    type: numeric
+    prompt: |
+      In the calibration tab, the labels and the judge give: both pass 50, label pass and judge fail 4, label fail and
+      judge pass 8, both fail 18. Compute Cohen's kappa for the 80 answers (two decimals).
+    answer: 0.644
+    abs_tol: 0.01
+    reveal: |
+      p_o = (50 + 18) / 80 = 0.85. The labels pass 54 of 80 (0.675) and the judge 58 (0.725), so p_e = 0.675 × 0.725 +
+      0.325 × 0.275 = 0.579. κ = (0.85 − 0.579) / (1 − 0.579) ≈ **0.64**. The same table gives the number a gate cares
+      about more: the judge fails 18 of the 26 bad answers, 69%.
+  - id: ab-judge
+    type: choose
+    prompt: |
+      You want an LLM judge to decide which of two prompt versions gives better answers on the 150 golden items. Which
+      design measures that with the fewest known biases?
+    options:
+      - text: Pairwise, each pair judged in both orders, counting a win only when both orders agree, with a rubric that penalises unsupported additions, and a judge from a different model family than the generator
+        why: Correct. Order swapping removes position bias, the rubric limits verbosity bias, and a different family limits self-preference; calibrate it on labelled pairs before use.
+      - text: Pairwise, with the new version always shown as answer A
+        why: Any position preference then becomes a fake win for the new version.
+      - text: Pointwise 1-to-10 scores from the generator's own model, averaged per version
+        why: Scales drift and are hard to agree on, and the same model judging its own outputs invites self-preference.
+      - text: ROUGE-L of each version against the references
+        why: 10.3 showed ROUGE-L separating good from bad answers only about six times in ten.
+    answer: 0
+    reveal: |
+      For A/B decisions, pairwise judging in both orders is the standard design; pointwise pass or fail with a
+      calibrated rubric remains the better tool for gates and monitoring, where you need an absolute rate.
+  - id: q27
+    type: selfcheck
+    prompt: |
+      An interviewer asks: "What biases does an LLM judge have, and how do you calibrate one?" Answer aloud in about
+      a minute, then compare with the checklist.
+    checklist:
+      - Names position, verbosity and self-preference bias, and leniency towards fluent text
+      - Gives a mitigation for each (order swaps, length-aware rubric, a different model family, binary criteria)
+      - Describes calibration against human labels with a confusion matrix, kappa and the share of bad answers the judge fails
+      - Separates the labels used to improve the judge from the labels used to report its agreement
+      - Mentions pinning the model, prompt and parameters, and an anchor set to detect drift
+    model_answer: |
+      Judges prefer whichever answer is in a particular position in pairwise comparisons, longer and more detailed
+      answers, text from their own model family, and fluent answers that echo the reference. I design around that:
+      binary criteria taken from error analysis, reason before verdict, pairs judged in both orders, a rubric that
+      penalises unsupported additions, and a judge from a different family than the generator. Then I calibrate it:
+      people label 50 to 100 answers with the guideline, and I compare the judge with them through a confusion matrix
+      and Cohen's kappa, looking hardest at the share of bad answers it fails, because that is what a gate lets
+      through. I revise the rubric on one set of labels and report agreement on another. Finally I pin the judge model,
+      prompt and parameters, log them with every verdict, and re-judge an anchor set on a schedule to catch drift.
+    reveal: |
+      This is interview question 27. The numbers from the calibration tab (kappa 0.64, 69% of bad answers failed, worst
+      on answerable items) make a good concrete example.
+mistakes:
+  - mistake: Using a judge before measuring it against labelled answers.
+    fix: Label 40 to 100 answers under the guideline, report the confusion matrix, kappa and the share of bad answers the judge fails, per slice.
+  - mistake: Reporting only agreement or kappa.
+    fix: Report the per-class rates too; a judge can have decent kappa and still pass a third of the bad answers.
+  - mistake: Showing pairs in one fixed order.
+    fix: Judge both orders and count a win only when they agree; report the share of inconsistent pairs as a bias metric.
+  - mistake: Letting the generator's model judge its own outputs.
+    fix: Use a judge from a different family, or at least measure self-preference on labelled pairs.
+  - mistake: Tuning the judge prompt on the same labels you report its agreement on.
+    fix: Keep a dev set of labels for revising the rubric and a held-out set for reporting.
+  - mistake: Upgrading the judge model and comparing new scores with last month's.
+    fix: Pin the snapshot or digest, prompt and parameters; on any change, re-score the baseline with the new judge first.
+production: |
+  At Pravah, the judge is configured like a dependency: `judge.yaml` names the model snapshot (or the Ollama digest
+  for local runs), the prompt version, the decoding parameters and the JSON schema, and every verdict row stores them.
+  A pull request that changes any of them must include a re-calibration report on the held-out labels and a re-scored
+  baseline.
+
+  Cost and data decide where the judge runs. A local judge keeps customer text in-house but is slow on CPUs; a hosted
+  judge from a stronger model family usually agrees better with people and removes self-preference with a local
+  generator, but each verdict sends the question, reference and answer to a provider. Pravah judges synthetic and
+  anonymised items with hosted models through batch APIs for nightly runs, and keeps anything with customer data on a
+  local judge.
+
+  Treat the judge's failure modes as part of the gate. Pravah's gate counts judge errors (invalid JSON, refusals,
+  timeouts) separately and fails the run if they exceed 2% rather than scoring them as passes or fails. Pairwise
+  comparisons for A/B decisions always run both orders, and the share of inconsistent pairs is reported as a health
+  metric of the judge itself.
+
+  Plan for drift. The anchor set (about 50 labelled answers, frozen) is re-judged weekly and whenever the provider
+  announces a model change. A move of more than a few points in its pass rate, with no system change, pauses
+  decisions that depend on the judge until it is re-calibrated.
+deeper: |
+  - **Correcting a judged rate.** If a judge passes good answers at rate `s` and fails bad answers at rate `t`, an
+    observed pass rate `q` implies a true rate of about `(q + t − 1) / (s + t − 1)` (the Rogan–Gladen estimator from
+    diagnostic testing). It helps when comparing slices, and it is only as good as the calibration behind `s` and `t`.
+  - **Panels of judges.** Several smaller judges from different families, voting, often match a single large judge
+    at lower cost and with less self-preference; measure the panel like any other judge.
+  - **Length-controlled comparisons.** Public leaderboards found that judges reward length strongly enough that
+    win rates had to be corrected with a regression on length; do the same, or cap length in the task.
+  - **Criteria drift.** People refine criteria while labelling (10.1). A judge prompt frozen before labelling will
+    lag behind the guideline; plan one revision after the first calibration round.
+  - **Fine-tuned judges.** Small models fine-tuned on a team's own labelled verdicts can be cheap, consistent judges
+    for one task, at the cost of a training set and the work of keeping it current (M12).
+interview:
+  answer: |
+    I treat a judge as a measuring instrument that needs calibrating. I write binary criteria from error analysis,
+    with the reason before the verdict, and choose the design per question: pointwise pass or fail for gates,
+    reference-guided when we have golden answers, pairwise in both orders for A/B choices. I expect position,
+    verbosity and self-preference bias, so I swap orders, penalise unsupported additions and use a different model
+    family than the generator. Then I compare it with human labels: confusion matrix, kappa, and especially the share
+    of bad answers it fails. Ours had kappa 0.64 but failed only 69% of bad answers. Finally I pin the model, prompt and
+    parameters and re-judge an anchor set to catch drift.
+  followups:
+    - q: What kappa is good enough?
+      a: There is no universal bar; I set it per decision. For a release gate I care most that the judge fails at least about 90% of bad answers on each risky slice, with kappa as a sanity check and the disagreements read by a person.
+    - q: Judge scores jumped 8 points overnight with no code change. What happened?
+      a: Most likely the judge changed, for example an unpinned alias moved to a new snapshot; I would check the logged model version and re-judge the anchor set, then re-score both releases with one pinned judge before believing any quality change.
+recall:
+  line: A judge is an instrument; design binary rubrics, swap orders, calibrate against labels (kappa and the fails-bad rate), then pin it and watch for drift.
+  cards:
+    - front: What is position bias, and how do you control for it?
+      back: A pairwise judge's preference for the answer in a particular position. Judge each pair in both orders and count a win only when the two verdicts agree.
+    - front: Besides kappa, which judge statistic matters most for a CI gate?
+      back: The share of bad answers it fails (its recall on failures); every bad answer it passes is a regression the gate lets through.
+    - front: What do you pin to keep judge scores comparable?
+      back: The model snapshot or weights digest, the judge prompt version, the decoding parameters and the output schema, logged with every verdict.
+quick:
+  - id: m10-l4-k1
+    type: single
+    q: A reference-guided judge fails answers that add correct details from the manual. What is the most likely cause?
+    options:
+      - text: It sees the reference but not the context, so true details absent from the reference look invented
+        why: Correct. The recorded judge failed GS-003 v2 this way.
+      - text: Position bias
+        why: Position bias applies to pairwise judging; this is a pointwise judge.
+      - text: The temperature is too low
+        why: Temperature 0 makes the judge consistent, not stricter about extra details.
+    answer: 0
+  - id: m10-l4-k2
+    type: multi
+    q: Which steps reduce bias in a pairwise judge comparing two prompt versions? (Choose all that apply.)
+    options:
+      - text: Judging each pair in both orders
+        why: Correct. It removes position bias from the counted wins.
+      - text: Using a judge from a different model family than the generator
+        why: Correct. It limits self-preference.
+      - text: Always showing the newer version first
+        why: That turns any position preference into a fake win.
+      - text: A rubric that penalises unsupported additions
+        why: Correct. It counters verbosity bias.
+    answer: [0, 1, 3]
+  - id: m10-l4-k3
+    type: short
+    q: What is the name for a shift in a judge's scores on an unchanged anchor set, caused by a change in the judge itself?
+    accept: [judge drift, drift, "model drift"]
+    why: Judge drift; pin the judge and re-judge an anchor set on a schedule.
+refs:
+  - title: "Zheng et al., Judging LLM-as-a-Judge with MT-Bench and Chatbot Arena"
+    url: https://arxiv.org/abs/2306.05685
+  - title: "Panickssery et al., LLM Evaluators Recognize and Favor Their Own Generations"
+    url: https://arxiv.org/abs/2404.13076
+  - title: "Dubois et al., Length-Controlled AlpacaEval"
+    url: https://arxiv.org/abs/2404.04475
