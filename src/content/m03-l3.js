@@ -120,7 +120,7 @@ Quotas shape designs: by default a security group can hold 60 inbound and 60 out
   ],
   deeper: [
     `### Connection tracking details
-Security groups track connections, but some traffic is *untracked* (for example when inbound and outbound rules both allow all traffic for a protocol), and tracked connections have idle timeouts (for TCP, by default several days for established connections; shorter for other states). Very high connection rates through an interface can hit tracking limits; ENA metrics such as \`conntrack_allowance_exceeded\` reveal it.
+Security groups track connections, but some traffic is *untracked* (for example when inbound and outbound rules both allow all traffic for a protocol), and tracked connections have idle timeouts. An idle established TCP connection stays tracked for 432,000 seconds (five days) by default on most instance types, but only 350 seconds on Nitro v6 types such as M8i, C8i and M8a; UDP flows time out after 30 or 180 seconds. You can set these timeouts per network interface or in the launch template (TCP from 60 seconds up), and TCP keep-alives more often than every five minutes keep long-lived connections, such as a JDBC pool, tracked. Very high connection rates through an interface can hit tracking limits; ENA metrics such as \`conntrack_allowance_exceeded\` reveal it.
 
 ### Security groups and load balancers
 An Application Load Balancer's nodes have their own SG (kl-alb-sg). Health checks come from the load balancer nodes, so the app SG must allow the health-check port from kl-alb-sg too; forgetting that makes every target unhealthy (you will debug exactly this in the Phase 2 checkpoint). Network Load Balancers can now have security groups as well, which simplifies rules for NLB targets.

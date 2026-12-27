@@ -169,7 +169,7 @@ At KiranaLoop the usual causes are the invoices bucket's Deny for requests witho
 2. **The caller's own permissions.** Across accounts, the caller's identity policy must allow \`sts:AssumeRole\` on the target role's ARN, and its permissions boundary, session policy and SCPs must not block it.
 3. **The request itself.** A trust policy that requires MFA needs \`--serial-number\` and \`--token-code\`, and one that requires an external ID needs \`--external-id\`. A \`DurationSeconds\` above the role's maximum, or above one hour in a role chain, also fails, but with a validation error rather than AccessDenied.
 
-At KiranaLoop, a script that assumes \`kl-developer\` without the MFA parameters fails in exactly this way. If the target role was deleted and re-created with the same name, a trust policy elsewhere that named it still holds the old role's unique ID, so I save that policy again. CloudTrail records the denied AssumeRole in both accounts, with the caller's ARN and the error, which settles which side to fix.`,
+At KiranaLoop, a script that assumes \`kl-developer\` without the MFA parameters fails in exactly this way. If the target role was deleted and re-created with the same name, a trust policy elsewhere that named it still holds the old role's unique ID, so I save that policy again. CloudTrail in the caller's account records the denied AssumeRole with the caller's ARN and the error, which usually says which side to fix; the target role's account logs nothing for a denied cross-account assumption.`,
     followups: [
       { q: `How do you require MFA for assuming \`kl-developer\`?`,
         a: `Add \`"Bool": {"aws:MultiFactorAuthPresent": "true"}\` to the trust policy, and optionally a maximum MFA age with \`aws:MultiFactorAuthAge\`. The CLI profile then needs \`mfa_serial\`, so it asks for a code and caches the session.` },
@@ -440,14 +440,14 @@ Take KiranaLoop's role \`kl-analytics\` in account A (111122223333) reading repo
 
 S3 calls KMS on the caller's behalf, so if either KMS statement is missing the read fails with an AccessDenied that names \`kms:Decrypt\`; the bucket policy alone was never enough. If the bucket uses S3 Bucket Keys, any encryption context condition must use the bucket ARN, and SCPs or RCPs in either organisation can still deny.
 
-The alternative is a role in B that the job assumes, so only B's policies apply, at the price of the job's own permissions in A. To debug, I read the error, which names the action and key, and B's CloudTrail, where the denied Decrypt shows A's role.`,
+The alternative is a role in B that the job assumes, so only B's policies apply, at the price of the job's own permissions in A. To debug, I read the error, which names the action and key, and A's CloudTrail, because KMS logs a denied cross-account Decrypt only in the caller's account.`,
     followups: [
       { q: `Why use \`kms:ViaService\` in the key policy statement?`,
         a: `It limits the external role to using the key through S3 in ap-south-1. Without it the role could call Decrypt directly on any ciphertext under that key, which is more than the use case needs.` },
       { q: `Where would you see the failed decrypt?`,
-        a: `In CloudTrail in both accounts. KMS logs cross-account operations in the caller's account and in the key owner's account, with the caller, the key ARN and the encryption context.` }
+        a: `In CloudTrail in account A, the caller's account, with the caller, the key ARN and the encryption context. KMS logs successful cross-account operations in both accounts, but requests denied for lack of access only in the caller's account, so B's trail shows nothing.` }
     ],
-    why: `It states the precondition and then names all three policies with their exact principals, actions and conditions, which is what this question checks. The details about aliases, Bucket Keys and CloudTrail in both accounts show someone who has debugged it rather than recited "add a bucket policy".`
+    why: `It states the precondition and then names all three policies with their exact principals, actions and conditions, which is what this question checks. The details about aliases, Bucket Keys and which account's CloudTrail shows the denial show someone who has debugged it rather than recited "add a bucket policy".`
   },
   {
     id: 'iv-iam-26', cat: 'iam', module: 'm02', type: 'concept', difficulty: 2, freq: 'common',

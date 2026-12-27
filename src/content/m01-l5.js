@@ -23,7 +23,7 @@ When you sign up, AWS creates the **root user**: the email address and password 
 ### Who you are day to day
 Every person and program should use an identity with only the permissions it needs (*least privilege*, Module 2). There are two standard ways:
 
-- **IAM Identity Center** (successor to AWS SSO) is the recommended way for people: one sign-in portal, MFA, and *permission sets* that become short-lived role credentials in each account. Its full power needs an **AWS organization**, and creating one on a Free plan account moves it to the Paid plan and ends the credits. Identity Center's standalone *account instance* cannot grant access to the AWS account itself.
+- **IAM Identity Center** (successor to AWS SSO) is the recommended way for people: one sign-in portal, MFA, and *permission sets* that become short-lived role credentials in each account. Its full power needs an **AWS organization**, and creating one on a Free plan account moves it to the Paid plan and ends its Free Tier credits (an ordinary upgrade would keep them until they expire). Identity Center's standalone *account instance* cannot grant access to the AWS account itself.
 - **An IAM user with console access and MFA** works without an organization. This course uses it on the Free plan: user \`purvam\`, a strong password, MFA, membership of an admin group for the setup lab, and **no access keys**.
 
 You will meet Identity Center again in Module 13 (multi-account governance) and as the normal choice in every company account you work in.

@@ -31,7 +31,7 @@ Run \`aws sts get-caller-identity\` in the same environment (same shell, same co
 Management events appear in **event history** within minutes. Filter by event name or by username, open the event and read \`userIdentity\` (the real principal and how it authenticated), \`eventSource\` and \`eventName\`, \`errorCode\` and \`errorMessage\`, \`requestParameters\`, \`sourceIPAddress\` and \`vpcEndpointId\`. Data events (for example S3 GetObject) appear only if a trail records them.
 
 ### Step 4: test the policies
-- **IAM policy simulator** (console or \`aws iam simulate-principal-policy\`): evaluates the principal's real attached policies against an action, resource and context values, and shows which statement matched. Note its limits: it does not include SCPs and RCPs unless you are in the organisation context, and resource policies only for some services.
+- **IAM policy simulator** (console or \`aws iam simulate-principal-policy\`): evaluates the principal's real attached policies against an action, resource and context values, and shows which statement matched. Note its limits: it includes SCPs only when the account is a member of an organisation (and never shows which SCP statement matched), it does not support RCPs at all, and it uses a resource policy only when you supply it (the console can fetch it for S3 buckets, SQS queues, SNS topics and Glacier vaults).
 - **IAM Access Analyzer** helps around the edges: *policy validation* finds errors and risky patterns as you write; *external and internal access analysers* list resources and roles reachable from outside your account or organisation; *unused access* findings show permissions nobody uses (a paid feature); *policy generation* builds a least-privilege policy from CloudTrail history; *custom policy checks* answer "does this change grant new access?" in pipelines.
 
 ### The ten most common causes
@@ -128,7 +128,7 @@ aws iam put-role-policy --role-name kl-app-role --policy-name orders --policy-do
   mistakes: [
     { mistake: `Granting AdministratorAccess "to see if that fixes it".`, fix: `It hides the cause and may not even help (an explicit Deny or SCP still wins). Follow the routine and change one layer.` },
     { mistake: `Ignoring the principal in the message.`, fix: `Check it first: a Lambda function on the wrong execution role, or a shell on the wrong profile, is the cause surprisingly often.` },
-    { mistake: `Expecting the policy simulator to include SCPs and every resource policy.`, fix: `Know its limits: confirm organisation policies with your platform team or the Organizations console, and resource policies on the resource itself.` },
+    { mistake: `Expecting the policy simulator to include RCPs and every resource policy.`, fix: `Know its limits: it evaluates SCPs only for organisation members and RCPs never, so confirm RCPs with your platform team or the Organizations console, and resource policies on the resource itself.` },
     { mistake: `Retrying immediately after changing a policy and concluding the change did not work.`, fix: `IAM changes are eventually consistent; wait a few seconds and retry.` },
     { mistake: `Looking only at IAM when the resource is encrypted.`, fix: `For S3 objects, secrets or tables with a customer managed KMS key, the principal also needs permission in the key policy (or a grant) to use the key.` }
   ],

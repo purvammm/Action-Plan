@@ -268,7 +268,7 @@ COURSE.extendModule('m02', {
 **Statement 2, in the role's identity policy in account A:**
 \`{"Sid":"DecryptReportsKey","Effect":"Allow","Action":"kms:Decrypt","Resource":"arn:aws:kms:ap-south-1:444455556666:key/<key-id>"}\`
 
-**Why both:** reading an SSE-KMS object makes S3 call KMS Decrypt on the caller's behalf. Cross-account, the key's account must allow the external principal (key policy) and the caller's account must grant its own principal (identity policy). The bucket policy only covered \`s3:GetObject\`. Evidence: the AccessDenied names \`kms:Decrypt\` and B's key ARN; B's CloudTrail shows the denied Decrypt with A's role as the principal; after the fix, the same event succeeds.`
+**Why both:** reading an SSE-KMS object makes S3 call KMS Decrypt on the caller's behalf. Cross-account, the key's account must allow the external principal (key policy) and the caller's account must grant its own principal (identity policy). The bucket policy only covered \`s3:GetObject\`. Evidence: the AccessDenied names \`kms:Decrypt\` and B's key ARN; A's CloudTrail shows the denied Decrypt with A's role as the principal (KMS logs a denied cross-account request only in the caller's account, so B's trail has no entry); after the fix, the same event succeeds and appears in both accounts.`
     }
   }
 });

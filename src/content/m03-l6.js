@@ -7,7 +7,7 @@ COURSE.addLessons('m03', [{
   label: 'Core',
   prereqs: ['m03-l5'],
   exam: ['3.4', '2.2', '4.4'],
-  simple: `Sometimes one VPC must talk to another VPC, or to an office or warehouse network. VPC peering is a private link between exactly two VPCs. A transit gateway is a hub that many VPCs, VPN tunnels and Direct Connect circuits plug into. Site-to-Site VPN is an encrypted tunnel over the internet; Direct Connect is a private circuit into AWS. Route 53 Resolver endpoints make names resolve across these links in both directions.`,
+  simple: `Sometimes one VPC must talk to another VPC, or to an office or warehouse network. VPC peering is a private link between exactly two VPCs. A transit gateway is a hub that many VPCs, VPN tunnels and Direct Connect circuits plug into. Site-to-Site VPN is an encrypted tunnel over the internet; Direct Connect is a private circuit into AWS. Route 53 VPC Resolver (formerly Route 53 Resolver) endpoints make names resolve across these links in both directions.`,
   analogy: {
     text: `Peering is a private footbridge between two buildings: quick, and free to walk across, but every pair of buildings needs its own bridge, and you cannot walk through building B to reach building C. A transit gateway is a metro interchange: every line connects at one station, and the station's route maps decide which lines can reach which.`,
     limit: `A metro interchange does not bill each line by the hour; a transit gateway charges for every attachment per hour and for every GB that passes through it.`
@@ -55,8 +55,8 @@ Pricing is {{price:vpc.tgw.attachment.hour}} per attachment-hour plus {{price:vp
     ] },
     `KiranaLoop's Pune warehouse runs its warehouse management system on premises. A Site-to-Site VPN to the transit gateway is enough today; Direct Connect becomes worth it when the traffic is large and steady or latency must be predictable.
 
-### Hybrid DNS with Route 53 Resolver
-Every VPC has the {{term:Route 53 Resolver}} at its base address plus two (10.20.0.2 in kl-vpc). It answers public names, VPC names and the private hosted zones associated with the VPC, but only for clients inside the VPC. Two kinds of endpoint extend it:
+### Hybrid DNS with Route 53 VPC Resolver
+Every VPC has the {{term:Route 53 VPC Resolver}} ("the Resolver" for short) at its base address plus two (10.20.0.2 in kl-vpc). It answers public names, VPC names and the private hosted zones associated with the VPC, but only for clients inside the VPC. Two kinds of endpoint extend it:
 - An **inbound endpoint** gives the Resolver IP addresses in your subnets (at least two, in two AZs). The warehouse DNS servers conditionally forward aws.kiranaloop.internal to those addresses, so on-premises systems can resolve private names in AWS.
 - An **outbound endpoint** plus **forwarding rules** send queries for on-premises names, such as wms.pune.kiranaloop.local, from the VPC to the warehouse DNS servers. Rules can be shared with other accounts through AWS RAM.
 

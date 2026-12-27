@@ -18,7 +18,7 @@ COURSE.addLessons('m02', [{
       ['Resource-based', 'Resources: S3 buckets, KMS keys, SQS queues, SNS topics, Lambda functions, secrets; role trust policies', 'Yes (names principals)', 'Who may use this resource, including other accounts'],
       ['Permissions boundary', 'A user or role (a managed policy set as the boundary)', 'No, only limits identity-based grants', 'Let developers create roles that can never exceed a ceiling'],
       ['Service control policy (SCP)', 'Organizations: root, OUs or accounts', 'No, only limits principals in member accounts', 'Organisation-wide guardrails (Regions, protect CloudTrail)'],
-      ['Resource control policy (RCP)', 'Organizations: root, OUs or accounts', 'No, only limits access to resources in member accounts', 'Data perimeter: only our organisation may reach our S3, KMS, SQS, STS and Secrets Manager resources (check the current list of supported services)'],
+      ['Resource control policy (RCP)', 'Organizations: root, OUs or accounts', 'No, only limits access to resources in member accounts', 'Data perimeter: only our organisation may reach our S3 buckets, KMS keys, SQS queues, secrets and DynamoDB tables. RCPs now cover more than 80 services, including STS, SNS, ECR, EFS, EBS, CloudFront and CloudWatch Logs, but not, for example, Lambda, API Gateway or RDS: check the current list'],
       ['Session policy', 'Passed when a role is assumed or a user federates', 'No, only limits that session', 'Hand out narrower temporary credentials, such as one S3 prefix'],
       ['ACLs (legacy)', 'S3 buckets and objects (disabled by default), some network resources', 'Yes, coarsely', 'Avoid; use policies']
     ] },
@@ -144,7 +144,7 @@ A data perimeter combines three ideas: only trusted identities (\`aws:PrincipalO
       { front: 'Which policy types grant permissions?', back: 'Identity-based and resource-based policies (and legacy ACLs). Boundaries, SCPs, RCPs and session policies only limit.' },
       { front: 'Identity allows, SCP allows, boundary silent: decision?', back: 'Implicit deny: the boundary does not allow the action.' },
       { front: 'Same account vs cross-account with a resource policy', back: 'Same account: a resource policy that allows the principal can grant on its own. Cross-account: the caller\'s identity policy AND the resource policy must both allow.' },
-      { front: 'What does an RCP protect?', back: 'Resources in member accounts: it caps who can access them (for example only principals in the organisation), for supported services such as S3, KMS, SQS, STS and Secrets Manager.' }
+      { front: 'What does an RCP protect?', back: 'Resources in member accounts: it caps who can access them (for example only principals in the organisation), for the more than 80 supported services, such as S3, KMS, SQS, STS, Secrets Manager and DynamoDB (not Lambda or RDS).' }
     ]
   },
   quick: [

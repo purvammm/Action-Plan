@@ -444,7 +444,7 @@ What I check: that the application trusts \`X-Forwarded-Proto\` so it builds \`h
 
 Then timing. The defaults (every 30 seconds, unhealthy after 2 failures, healthy after 5 successes) can mark a slow-starting Java service unhealthy before it is ready, so the Auto Scaling group needs a health check grace period. And when every target is unhealthy, the ALB fails open and sends traffic to all of them, which hides the problem until users see errors.`,
     followups: [
-      { q: `Should the load balancer's health check test the database?`, a: `No. A shallow check (the process is up and can serve) avoids removing every instance when the database has a blip. Deep checks belong in monitoring and in Route 53 failover health checks.` },
+      { q: `Should the load balancer's health check test the database?`, a: `No. A shallow check (the process is up and can serve) avoids failing every target, and replacing healthy instances, when the database has a blip. Deep checks belong in monitoring and in Route 53 failover health checks.` },
       { q: `How do you see health check failures over time?`, a: `The \`UnHealthyHostCount\` and \`HealthyHostCount\` metrics per target group and AZ, and the ALB's health check logs in S3, which record each check's result and reason.` }
     ],
     why: `Starting from the reason code is the move interviewers want, because it turns a vague symptom into one of three layers. The localhost binding, the default path and success code, the grace period and fail-open behaviour separate someone who has fixed this from someone guessing.`
@@ -496,7 +496,7 @@ Then a {{term:web ACL}} on the distribution, created in us-east-1:
 
 Shield Standard is free and already absorbs network-layer floods at the edge. Shield Advanced, at {{price:shield.advanced.month}} with a one-year commitment, adds the response team, cost protection and automatic application-layer mitigation; I recommend it only when downtime costs justify it.
 
-The basic setup costs {{price:waf.webacl.month}} for the web ACL, {{price:waf.rule.month}} for each rule and {{price:waf.requests.million}}.`,
+The basic setup costs {{price:waf.webacl.month}} for the web ACL, {{price:waf.rule.month}} for each rule and {{price:waf.requests.million}}; from 1 February 2027 the web ACL and rule fees go, replaced by {{price:waf.protected.resource.hour}} for the distribution.`,
     followups: [
       { q: `Why are WAF rate limits not exact quotas?`, a: `WAF estimates request rates and acts near the limit, with some delay, so a client can briefly exceed it. Exact per-customer quotas belong in API Gateway usage plans for REST APIs, or in the application.` },
       { q: `What would you log and alarm on?`, a: `WAF logs to CloudWatch Logs, S3 or Firehose, plus the \`BlockedRequests\` and per-rule \`CountedRequests\` metrics. Alarms on a sudden rise in blocked requests and on the origin's 5xx rate show whether the rules work or are blocking real users.` }
@@ -609,7 +609,7 @@ For each terabyte that is {{cost:s3.standard.gbmonth * 1024}} a month in Standar
 Two things decide whether this saves money. Object size: Standard-IA and Glacier Instant Retrieval bill at least 128 KB per object, and every transition is a billed request, so millions of small log files should first be combined into larger objects (Firehose can batch them). Access pattern: if old logs are scanned in full more than about once a month, retrieval fees eat the saving. When nobody knows the pattern, {{term:Intelligent-Tiering}} is the safe default: no retrieval fees, a small monitoring fee per object.`,
     followups: [
       { q: `Why not write the logs straight into Standard-IA from day one?`, a: `They are read often in the first month, so every read pays the retrieval fee, and anything deleted or compacted within 30 days is still billed for 30 days. Standard is cheaper while data is hot.` },
-      { q: `The log bucket is versioned. What else must the lifecycle configuration contain?`, a: `NoncurrentVersionExpiration, otherwise expired logs live on as billed noncurrent versions, plus ExpiredObjectDeleteMarker and AbortIncompleteMultipartUpload.` }
+      { q: `The log bucket is versioned. What else must the lifecycle configuration contain?`, a: `NoncurrentVersionExpiration, otherwise expired logs live on as billed noncurrent versions, plus AbortIncompleteMultipartUpload, and ExpiredObjectDeleteMarker in a rule of its own, because S3 rejects it next to an Expiration with \`Days\`.` }
     ],
     why: `It ties each class to the access pattern with real prices and minimum durations, then names the traps that decide whether the plan saves money: the 128 KB minimum, transition requests and retrieval fees. Offering Intelligent-Tiering for unknown patterns shows judgement rather than a memorised table.`
   },
@@ -626,7 +626,7 @@ Other things that hide storage:
 - **Object Lock:** lifecycle cannot remove versions under retention or legal hold.
 - **Another writer**, such as replication, adding data faster than expiry removes it.
 
-The fix for the versioned case is a complete configuration: NoncurrentVersionExpiration after the window in which we may need to undo mistakes (a day for KiranaLoop's exports, the retention period for invoices), optionally keeping the newest few with NewerNoncurrentVersions; ExpiredObjectDeleteMarker to remove lone delete markers; and AbortIncompleteMultipartUpload after 7 days. Lifecycle works asynchronously, but billing for expired objects stops at their expiry time, so the bill falls from the next day.`,
+The fix for the versioned case is a complete configuration: NoncurrentVersionExpiration after the window in which we may need to undo mistakes (a day for KiranaLoop's exports, the retention period for invoices), optionally keeping the newest few with NewerNoncurrentVersions; ExpiredObjectDeleteMarker, in a separate rule because S3 does not allow it beside the 30-day \`Days\`, to remove lone delete markers; and AbortIncompleteMultipartUpload after 7 days. Lifecycle works asynchronously, but billing for expired objects stops at their expiry time, so the bill falls from the next day.`,
     followups: [
       { q: `Can lifecycle remove a delete marker that still hides older versions?`, a: `No. ExpiredObjectDeleteMarker removes only markers with no noncurrent versions behind them. Expire the versions first, and the markers become expired and are removed.` },
       { q: `How quickly does a new rule act?`, a: `S3 evaluates lifecycle rules about once a day and acts asynchronously, with action times rounded up to midnight UTC, so expect a day or two rather than minutes.` }

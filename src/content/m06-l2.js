@@ -44,7 +44,7 @@ A {{term:lifecycle rule}} lives in the bucket's lifecycle configuration (up to 1
 - **Expiration** expires current versions N days after creation.
 - **NoncurrentVersionTransitions** and **NoncurrentVersionExpiration** act on old versions N days after they were replaced, optionally keeping the newest few (\`NewerNoncurrentVersions\`).
 - **AbortIncompleteMultipartUpload** aborts uploads still incomplete N days after they started.
-- **ExpiredObjectDeleteMarker** removes delete markers that no longer hide any version ({{lesson:m06-l3}}).
+- **ExpiredObjectDeleteMarker** removes delete markers that no longer hide any version ({{lesson:m06-l3}}). It cannot sit in the same rule as an Expiration with \`Days\`, so give it a rule of its own; an Expiration with \`Days\` already removes such markers once they are old enough.
 
 S3 rounds each action time up to the next midnight UTC and acts asynchronously, but billing follows the rule: you stop paying for an expired object from its expiry time, even if the removal happens later.
 
@@ -232,7 +232,7 @@ The pattern: colder classes win for data that is **big, long-lived and rarely re
   ],
   mistakes: [
     { mistake: `Moving small objects (thumbnails, JSON, delivery notes) to Standard-IA or Glacier Instant Retrieval, sometimes forcing it with \`ObjectSizeGreaterThan: 0\`.`, fix: `Under 128 KB they are billed as 128 KB, and every transition is a billed request. Keep small objects in Standard (or Intelligent-Tiering, which does not monitor or charge for them), or bundle them into larger files before archiving.` },
-    { mistake: `Adding an Expiration rule to a versioned bucket and watching storage keep growing.`, fix: `Expiration only adds delete markers there. Add NoncurrentVersionExpiration (with \`NewerNoncurrentVersions\` if you want to keep a few), ExpiredObjectDeleteMarker and AbortIncompleteMultipartUpload.` },
+    { mistake: `Adding an Expiration rule to a versioned bucket and watching storage keep growing.`, fix: `Expiration only adds delete markers there. Add NoncurrentVersionExpiration (with \`NewerNoncurrentVersions\` if you want to keep a few) and AbortIncompleteMultipartUpload, and put ExpiredObjectDeleteMarker in a separate rule: S3 rejects it next to \`Days\` in the same rule.` },
     { mistake: `Archiving data the application still reads to Glacier Flexible Retrieval, then getting \`InvalidObjectState\` errors on the product page.`, fix: `Use Glacier Instant Retrieval (or Intelligent-Tiering) for anything that must be readable in milliseconds. Flexible Retrieval and Deep Archive need an asynchronous restore first.` },
     { mistake: `Writing short-lived data (exports, temporary files, test uploads) directly to Standard-IA or a Glacier class to save money.`, fix: `The 30-, 90- and 180-day minimums bill the remaining days when you delete early. Short-lived data belongs in Standard with an Expiration rule.` },
     { mistake: `Having no AbortIncompleteMultipartUpload rule, so parts of failed uploads accumulate where no listing shows them.`, fix: `Add a bucket-wide rule (7 days is common) to every bucket that receives large uploads, and check S3 Storage Lens for incomplete multipart upload bytes.` }

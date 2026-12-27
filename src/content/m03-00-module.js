@@ -14,7 +14,7 @@ You will design KiranaLoop's VPC (10.20.0.0/16 across two Availability Zones, wi
     'Explain what makes a subnet public, private or isolated, and predict which route wins with longest-prefix match.',
     'Write security group and network ACL rules for a three-tier application, including ephemeral ports.',
     'Choose between NAT gateways, VPC endpoints and IPv6 egress on cost and security, using real ap-south-1 prices.',
-    'Choose between VPC peering, Transit Gateway, PrivateLink, VPN and Direct Connect, and set up hybrid DNS with Route 53 Resolver.',
+    'Choose between VPC peering, Transit Gateway, PrivateLink, VPN and Direct Connect, and set up hybrid DNS with Route 53 VPC Resolver (formerly Route 53 Resolver).',
     'Trace a failing connection with Flow Logs and Reachability Analyzer in the order route, NACL, security group, OS firewall, application.'
   ],
   lessons: []

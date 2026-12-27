@@ -2,9 +2,9 @@
 # create-org.sh: the optional extension, PAID PLAN ONLY. It turns your account into the management account of a
 # new organisation, creates one member account and attaches one SCP, kl-region-guardrail, to that account only.
 #
-#   Creating an organisation moves a Free plan account to the Paid plan at once and for good: usage beyond your
-#   credits is charged to your card, and the account no longer closes when the Free plan ends. Do not run this
-#   "to try it". Organizations, SCPs and an empty member account cost nothing in themselves.
+#   Creating an organisation moves a Free plan account to the Paid plan at once and for good, and the account can
+#   no longer use or earn Free Tier credits: every charge goes to your card, and the account no longer closes when
+#   the Free plan ends. Do not run this "to try it". Organizations, SCPs and an empty member account cost nothing in themselves.
 #
 #   MEMBER_EMAIL=you+kl-dr-sandbox@example.com I_ACCEPT_PAID_PLAN=yes ./create-org.sh
 #     MEMBER_EMAIL        an address that no other AWS account uses; it becomes the member account's root user
@@ -33,7 +33,7 @@ read -r PLAN STATUS CREDITS <<<"$(aws freetier get-account-plan-state --region u
   --query '[accountPlanType, accountPlanStatus, accountPlanRemainingCredits.amount]' 2> /dev/null || echo "unknown unknown unknown")"
 echo "plan $PLAN, status $STATUS, remaining credits USD $CREDITS"
 if [ "$PLAN" = "FREE" ]; then
-  echo "This account is on the Free plan. Creating an organisation moves it to the Paid plan permanently."
+  echo "This account is on the Free plan. Creating an organisation moves it to the Paid plan permanently and ends its Free Tier credits."
 fi
 [ "${I_ACCEPT_PAID_PLAN:-no}" = "yes" ] || stop "set I_ACCEPT_PAID_PLAN=yes only if you accept the Paid plan; otherwise stop here (./test-scp.sh needs no organisation)."
 [ -n "${MEMBER_EMAIL:-}" ] || stop "set MEMBER_EMAIL to an address that no other AWS account uses."

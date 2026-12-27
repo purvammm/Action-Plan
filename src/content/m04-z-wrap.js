@@ -81,7 +81,7 @@ COURSE.extendModule('m04', {
         ['Targets\' security group', 'Allow only kl-alb-sg on the app and health check ports ({{lesson:m03-l3}})']
       ] },
       { type: 'table', caption: 'TLS and ACM certificates', head: ['Question', 'Answer'], rows: [
-        ['Which certificate?', 'ACM public certificate: no charge with ALB, CloudFront or API Gateway; the private key never leaves AWS; valid 198 days and renewed automatically'],
+        ['Which certificate?', 'ACM public certificate: no charge with ALB, CloudFront or API Gateway; the private key never leaves AWS; valid 198 days and renewed automatically from 45 days before expiry, while it is in use and the validation CNAME stays'],
         ['Validation', 'DNS: a CNAME in the public zone, left in place for every renewal. Email needs a person each time; HTTP validation exists only for CloudFront certificates'],
         ['Which Region?', 'ALB: its own Region (ap-south-1). CloudFront: us-east-1'],
         ['Wildcard', '`*.kiranaloop.example` covers one label: request the apex too, and add deeper names as extra SANs'],
@@ -139,11 +139,11 @@ COURSE.extendModule('m04', {
         ['Names', 'The new console says protection pack; the API, CLI and CloudFormation say web ACL'],
         ['Evaluation', 'Rules by priority, lowest first; Allow and Block stop; Count records and carries on; CAPTCHA and Challenge; default action Allow for a public site'],
         ['Managed rule groups', 'Core rule set 700 WCUs (SizeRestrictions_BODY blocks bodies over 8 KB), known bad inputs 200, IP reputation 25; Bot Control and fraud groups cost extra. Add in Count, read sampled requests, then enforce'],
-        ['Capacity', 'Up to 1,500 WCUs in the base price; a simple rate-based rule uses 2'],
+        ['Capacity', 'Up to 1,500 WCUs in the base price (2,500 from 1 February 2027); a simple rate-based rule uses 2'],
         ['Rate-based rule', 'Window 60, 120, 300 or 600 s (300 by default); limit at least 10; key: IP, forwarded IP, custom keys or all requests (with a scope-down); any action except Allow; estimated, acts within about 30 s; editing resets counts'],
         ['Rate rule traps', 'Carrier-grade NAT puts many stores on one IP; a rule on kl-alb behind CloudFront sees CloudFront\'s addresses (use the CloudFront web ACL or the forwarded IP)'],
         ['Watch', 'CloudWatch `AWS/WAFV2` `BlockedRequests` and `AllowedRequests` (dimensions WebACL and Rule), sampled requests, logs'],
-        ['Cost', '{{price:waf.webacl.month}} per web ACL a month + {{price:waf.rule.month}} per rule or rule group a month + {{price:waf.requests.million}} per million requests, prorated by the hour']
+        ['Cost', '{{price:waf.webacl.month}} per web ACL a month + {{price:waf.rule.month}} per rule or rule group a month + {{price:waf.requests.million}} per million requests, prorated by the hour, until 31 January 2027. From 1 February 2027: {{price:waf.protected.resource.hour}} (any resource associated with a web ACL) + the same request price; web ACLs and rules free']
       ] },
       { type: 'table', caption: 'AWS Shield', head: ['', 'Shield Standard', 'Shield Advanced'], rows: [
         ['Price', 'Included for every AWS customer; nothing to enable', '{{price:shield.advanced.month}} a month for the organisation, 1-year commitment, plus data transfer out for protected resources'],
@@ -152,7 +152,7 @@ COURSE.extendModule('m04', {
         ['People and money', 'None', 'Shield Response Team 24/7, DDoS cost protection, standard WAF fees for protected resources (up to 1,500 WCUs and 50 billion requests a month)'],
         ['Buy it when', 'Always on', 'Downtime or attack-driven scaling would cost more than the subscription; a distribution with it cannot use a flat-rate plan']
       ] },
-      { type: 'callout', kind: 'cost', md: 'Anchors for one month (730 hours): kl-alb with two public IPv4 addresses {{cost:(elb.alb.hour + 2 * vpc.ipv4.hour) * 730}} before LCUs; one accelerator {{cost:ga.accelerator.hour * 730}} before the per-GB premium; kl-edge-acl with four rules and 30 million requests {{cost:waf.webacl.month + waf.rule.month * 4 + waf.requests.million * 30}}; 2,000 GB and 50 million HTTPS requests from India edge locations {{cost:cloudfront.india.gb * 2000 + cloudfront.india.https.10k * 5000}} before the always-free allowance. The hourly items keep charging when a lab is forgotten.' },
+      { type: 'callout', kind: 'cost', md: 'Anchors for one month (730 hours): kl-alb with two public IPv4 addresses {{cost:(elb.alb.hour + 2 * vpc.ipv4.hour) * 730}} before LCUs; one accelerator {{cost:ga.accelerator.hour * 730}} before the per-GB premium; kl-edge-acl with four rules and 30 million requests {{cost:waf.webacl.month + waf.rule.month * 4 + waf.requests.million * 30}} (from 1 February 2027, on one distribution, {{cost:waf.protected.resource.hour * 730 + waf.requests.million * 30}}); 2,000 GB and 50 million HTTPS requests from India edge locations {{cost:cloudfront.india.gb * 2000 + cloudfront.india.https.10k * 5000}} before the always-free allowance. The hourly items keep charging when a lab is forgotten.' },
       '### Commands',
       { type: 'code', lang: 'bash', illustrative: 'a command reference with placeholder variables such as $ZONE_ID and $TG_ARN, not a runnable script', code: `# DNS: what the world sees, and what Route 53 answers
 dig +noall +answer www.kiranaloop.example
