@@ -1,0 +1,572 @@
+id: m09-l2
+num: "9.2"
+title: LangGraph fundamentals
+minutes: 60
+label: Core
+prereqs: [m09-l1, m07-l2]
+summary: "LangGraph's building blocks: a typed state with reducers, nodes that return updates, fixed and conditional edges, the prebuilt agent (`create_agent`) versus your own graph, the stream modes, and subgraphs, run on Pravah with a local model."
+simple: |
+  A LangGraph program is a drawing of your agent that the computer can run. Boxes, called nodes, each do one job,
+  such as calling the model or running tools. Arrows, called edges, say which box runs next, and some arrows decide
+  at run time. All the boxes read and update one shared record of the conversation, and rules attached to that
+  record say how each update is merged in.
+analogy:
+  text: |
+    A service job card moving between desks at the Baner centre. Reception writes the complaint on the card, the
+    diagnostics bay adds its findings, and the adviser decides whether the card goes to the workshop, back to the
+    customer for approval, or to the cashier. The card has rules printed on it: notes are always added below the
+    previous ones, while the odometer reading is crossed out and replaced. A battery replacement is a separate
+    process with its own card that hands a summary back to the main one.
+  limit: |
+    Desks handle a card one at a time; LangGraph can run several nodes in the same step, and its merge rules decide
+    what happens when two of them update the same field at once.
+how: |
+  ### State: a schema plus merge rules
+
+  A graph starts with a **state schema**, usually a `TypedDict` (a Pydantic model or dataclass also works). Each
+  key is a channel that nodes read and write. A node does not return the whole state; it returns a **partial
+  update**, a dict with only the keys it changed, and LangGraph merges it in.
+
+  How it merges is the key's **reducer**, attached with `Annotated[type, reducer]`:
+
+  | Declaration | Merge rule | Pravah use |
+  |---|---|---|
+  | `customer: str` | no reducer: the last write wins | the signed-in customer |
+  | `model_calls: Annotated[int, operator.add]` | updates are added | a step counter for the budget |
+  | `tools_used: Annotated[list[str], operator.add]` | lists are concatenated | an audit of tool names |
+  | `messages: Annotated[list[AnyMessage], add_messages]` | appends; converts dicts to message objects; a message whose `id` already exists **replaces** it | the conversation |
+
+  Reducers matter most when nodes run in parallel. If two nodes in the same step write a key with no reducer,
+  LangGraph cannot choose and raises `InvalidUpdateError`. To reset a key that has a reducer, return
+  `Overwrite(value)`. You can also give a graph separate input and output schemas, and private keys that only some
+  nodes see.
+
+  ### Nodes: functions that return updates
+
+  A node is an ordinary Python function (or `async` function) that takes the state and returns an update. It may
+  also ask for the run's `config` or a `runtime` object, which carries a typed **context** passed at invoke time:
+  the right place for the customer's API token, because context is not saved in checkpoints. Keep nodes small:
+  one model call, one batch of tool calls, one piece of code. Small nodes are easy to test without a model, and in
+  lesson [9.3](#/learn/m09/l3) they decide what re-runs after a crash. The prebuilt `ToolNode` runs the tool calls
+  of the last model message and returns one `ToolMessage` per call.
+
+  ### Edges, conditional edges and super-steps
+
+  `add_edge("tools", "agent")` is fixed. `add_conditional_edges("agent", route)` calls your **router** after the
+  node and goes wherever it points: a node name, `END`, a list of nodes to run in parallel, or `Send` objects for
+  map-reduce. A node can also return `Command(update=..., goto=...)` to update state and route in one go.
+
+  Execution moves in **super-steps**. In each one, every node scheduled by the previous step runs, possibly in
+  parallel; their updates are merged through the reducers; then the next nodes are chosen. With a checkpointer a
+  snapshot is saved after every super-step. `compile()` checks the wiring (unknown nodes, nodes with no way out)
+  and attaches the checkpointer, store and static breakpoints.
+
+  {{diagram:custom-agent-graph}}
+
+  The router is where M7's policy lives: no tool calls means the answer is ready; a spent step budget goes to a
+  hand-over written by code; anything else runs the tools. The framework draws and runs the loop, and your code
+  still decides when it stops.
+
+  ### The prebuilt agent versus your own graph
+
+  LangChain 1.x's `create_agent(model, tools, system_prompt=...)` compiles the standard model-and-tools loop into a
+  LangGraph graph with two nodes, `model` and `tools`, and runs each tool call as its own parallel task. You extend
+  it with **middleware**: human approval, model and tool call limits, retries, summarisation of long histories.
+  `langgraph.prebuilt.create_react_agent` still ships but is deprecated ({{fact:m09.create_agent}}).
+
+  | | `create_agent` | Your own `StateGraph` |
+  |---|---|---|
+  | Code to write | a few lines | nodes, router and wiring |
+  | Stop rules | none of its own: recursion limit 9,999 unless you add call-limit middleware | your router: budgets, loop detection, a planned hand-over |
+  | Approvals | `HumanInTheLoopMiddleware` (approve, edit, reject, respond) | an approval node that shows Pravah's own card |
+  | Non-chat steps | through middleware hooks | ordinary nodes: retrieval, validation, code-only steps |
+  | Good for | standard tool loops, prototypes, subagents | the booking flow with its approvals, budgets and resumable writes |
+
+  Start with the prebuilt agent when the loop really is standard, and write the graph when the control flow is
+  the product, as it is for Pravah's bookings.
+
+  ### Streaming modes
+
+  `graph.stream(...)` emits events while the run progresses. Pass `version="v2"` and every event is a dict with
+  `type`, `ns` (which graph or subgraph emitted it) and `data` ({{fact:m09.stream.v2}}).
+
+  | Mode | Emits | Use |
+  |---|---|---|
+  | `updates` | each node's update after it runs | progress in the app, logs |
+  | `values` | the full state after each step | debugging (large) |
+  | `messages` | model tokens with the node that produced them | typing effect in the chat |
+  | `custom` | whatever a node writes with `get_stream_writer()` | "Checking slots at Baner..." |
+  | `checkpoints`, `tasks`, `debug` | checkpoint and task events | tooling, replay |
+  | `tools` | tool calls starting, streaming and finishing | tool progress |
+
+  Ask for several modes at once and filter on `type`.
+
+  ### Subgraphs
+
+  A compiled graph can be a node of another graph. When parent and child share state keys, pass the compiled graph
+  straight to `add_node`; when their schemas differ, call it inside a node and map the state in and out. Events
+  and checkpoints from inside carry a namespace such as `booking_agent:<task id>`. By default a subgraph keeps no
+  memory between calls; compile it with `checkpointer=True` when it must remember across a thread
+  ({{fact:m09.subgraph.persistence}}). Subgraphs are how lesson [9.4](#/learn/m09/l4) builds a supervisor with
+  specialist agents, and how two teams can own two parts of one graph.
+diagrams:
+  - id: custom-agent-graph
+    title: Pravah's booking agent as a LangGraph subgraph
+    alt: >-
+      Kavya's question enters the parent graph at an intake node, which sets the customer. It then enters the
+      booking_agent subgraph at the agent node, which calls the model. A router after the agent node chooses one of
+      three edges: tool calls go to the tools node, whose results return to the agent node; a spent step budget goes
+      to a hand-over node with a reply written by code; no tool calls means the answer is final and the run ends.
+    type: flow
+    direction: lr
+    nodes:
+      - {id: q, label: Kavya's question, icon: user}
+      - {id: intake, label: intake, icon: code, sub: sets customer}
+      - {id: agent, label: agent, icon: model, sub: "model call, +1 model_calls"}
+      - {id: tools, label: tools, icon: tool, sub: runs calls, streams progress}
+      - {id: handover, label: handover, icon: code, sub: reply written by code}
+      - {id: done, label: Answer, icon: check}
+    edges:
+      - {from: q, to: intake}
+      - {from: intake, to: agent}
+      - {from: agent, to: tools, label: tool calls}
+      - {from: tools, to: agent, label: results}
+      - {from: agent, to: done, label: no calls}
+      - {from: agent, to: handover, label: budget spent, tone: warn}
+      - {from: handover, to: done}
+    groups:
+      - {label: booking_agent (subgraph), nodes: [agent, tools, handover]}
+example:
+  intro: |
+    Kavya Joshi asks one question with two parts: is her Swift Pro's battery still under warranty, and what is the
+    first free morning slot at Baner on Tuesday 19 January? (The fake API's January fortnight replays pre-Diwali
+    demand, so Baner has few free places.) Both tabs use the same two tools, prompt and model from
+    `pravah_tools.py` (open "Files used by this example"): typed `@tool` functions over the fake Pravah API, with
+    `Literal` types that become enums in the tool schema, {{model:local.small}} through `langchain-ollama` at
+    temperature 0 and seed 7.
+
+    The first tab builds the graph from the diagram, runs it as a subgraph of a small parent graph and streams three
+    modes at once with `subgraphs=True`. It then reruns the request with a budget of one model call, and shows the
+    `add_messages` reducer on its own. The second tab runs LangChain's prebuilt `create_agent` on the same request.
+    Extra packages beyond LangGraph: `langchain` (second tab) and `langchain-ollama`.
+  tabs:
+    - id: custom-graph
+      label: Your own graph, as a subgraph
+      lang: python
+      file: custom_graph.py
+      run: python
+      services: [ollama]
+      deterministic: false
+      model: local.small
+      params: {temperature: 0, seed: 7, num_predict: 250, reasoning: false, max_model_calls: 6}
+      timeout: 900
+      files:
+        - &pravah_tools
+          name: pravah_tools.py
+          content: |
+            """Two read tools for Kavya's session, the system prompt and the model (shared by both tabs)."""
+            import sys
+            from pathlib import Path
+            from typing import Literal
+
+            from langchain_core.tools import tool
+            from langchain_ollama import ChatOllama
+
+            sys.path.insert(0, str(Path("data").resolve().parents[1] / "shared" / "pravah_api" / "src"))  # labs/shared/pravah_api
+            from pravah_api import ApiError, PravahClient, Store, demo_token
+
+            api = PravahClient(Store.memory(), token=demo_token("CUS-0001"))      # Kavya's own token stays in the tool layer
+            Centre = Literal["PNQ-BNR", "PNQ-HDP", "BLR-HSR", "BLR-WFD", "HYD-GCB", "HYD-KDP"]   # becomes a JSON Schema enum
+
+
+            def safe(fn, **args):
+                try:
+                    return {"ok": True, **fn(**args)}
+                except ApiError as e:                                             # errors go back to the model as results
+                    return {"ok": False, "code": e.code, "hint": e.hint}
+
+
+            @tool
+            def check_warranty(vehicle_id: str, component: Literal["battery", "charger", "vehicle", "water_damage"]) -> dict:
+                """Check the warranty cover of one component of the customer's scooter."""
+                r = safe(api.check_warranty, vehicle_id=vehicle_id, component=component)
+                return r if not r["ok"] else {"ok": True, "status": r["status"], "until": r["cover"]["end_date"],
+                                              "km_left": r["cover"]["km_left"]}
+
+
+            @tool
+            def find_slots(centre: Centre, date_from: str, date_to: str,
+                           time_window: Literal["any", "morning", "afternoon"] = "any") -> dict:
+                """Find free drop-off slots at one centre between two dates (YYYY-MM-DD, at most 14 days ahead).
+                Centres: PNQ-BNR Baner, PNQ-HDP Hadapsar (Pune); BLR-HSR HSR Layout, BLR-WFD Whitefield (Bengaluru);
+                HYD-GCB Gachibowli, HYD-KDP Kondapur (Hyderabad)."""
+                r = safe(api.find_slots, centre=centre, date_from=date_from, date_to=date_to, time_window=time_window, limit=3)
+                return r if not r["ok"] else {"ok": True, "total_free": r["total_free_slots"],
+                                              "first": [s["slot_id"] for s in r["slots"]]}
+
+
+            TOOLS = {t.name: t for t in (check_warranty, find_slots)}
+            SYSTEM = """You are Pravah Mitra, the assistant of Pravah Electric. Today is Monday 11 January 2027.
+            The signed-in customer is Kavya Joshi (CUS-0001): Swift Pro PRVSP25A0000871, usual centre Baner (PNQ-BNR).
+            Use the tools for warranty and slots; never guess. Reply in at most three short sentences."""
+            QUESTION = ("Is my Swift Pro's battery still under warranty, and what is the first free morning slot at Baner "
+                        "on Tuesday 19 January?")
+            model = ChatOllama(model="{{model:local.small}}", temperature=0, seed=7, num_predict=250, reasoning=False)
+
+
+            def show_calls(message):
+                return ", ".join(f"{c['name']}({', '.join(map(str, c['args'].values()))})" for c in message.tool_calls)
+      code: |
+        import json
+        import operator
+        from typing import Annotated, Literal, TypedDict
+
+        from langchain_core.messages import AIMessage, AnyMessage, HumanMessage, SystemMessage, ToolMessage
+        from langgraph.config import get_stream_writer
+        from langgraph.graph import END, START, StateGraph
+        from langgraph.graph.message import add_messages
+
+        from pravah_tools import QUESTION, SYSTEM, TOOLS, model, show_calls
+
+        model_with_tools = model.bind_tools(list(TOOLS.values()))   # tool schemas from type hints and docstrings
+
+
+        class State(TypedDict):
+            messages: Annotated[list[AnyMessage], add_messages]    # reducer: append; a message with a known id replaces it
+            model_calls: Annotated[int, operator.add]               # reducer: every update adds its number
+            tools_used: Annotated[list[str], operator.add]          # reducer: lists are concatenated
+            customer: str                                           # no reducer: the last write wins
+
+
+        def agent(state: State):
+            reply = model_with_tools.invoke([SystemMessage(SYSTEM), *state["messages"]])
+            return {"messages": [reply], "model_calls": 1}
+
+
+        def tools(state: State):
+            writer = get_stream_writer()                            # custom stream events, for a progress line in the app
+            calls = state["messages"][-1].tool_calls
+            results = []
+            for call in calls:
+                writer({"status": f"checking {call['name']} for {state['customer']}"})
+                results.append(ToolMessage(json.dumps(TOOLS[call["name"]].invoke(call["args"])),
+                                           tool_call_id=call["id"], name=call["name"]))
+            return {"messages": results, "tools_used": [c["name"] for c in calls]}
+
+
+        def handover(state: State):
+            return {"messages": [AIMessage("Sorry, I could not finish this here. Please call Baner on +91 98765 41001.")]}
+
+
+        def build(max_model_calls):
+            def route(state: State) -> Literal["tools", "handover", "__end__"]:
+                if not state["messages"][-1].tool_calls:
+                    return END                                      # an answer: stop
+                if state["model_calls"] >= max_model_calls:
+                    return "handover"                               # our step budget, not the recursion limit
+                return "tools"
+
+            g = StateGraph(State)
+            g.add_node("agent", agent)
+            g.add_node("tools", tools)
+            g.add_node("handover", handover)
+            g.add_edge(START, "agent")
+            g.add_conditional_edges("agent", route)                 # the router decides the next node
+            g.add_edge("tools", "agent")
+            g.add_edge("handover", END)
+            booking_agent = g.compile()
+
+            parent = StateGraph(State)                              # the agent becomes one node of a larger graph
+            parent.add_node("intake", lambda state: {"customer": "CUS-0001"})
+            parent.add_node("booking_agent", booking_agent)         # a compiled graph as a node: a subgraph
+            parent.add_edge(START, "intake")
+            parent.add_edge("intake", "booking_agent")
+            parent.add_edge("booking_agent", END)
+            return booking_agent, parent.compile()
+
+
+        booking_agent, app = build(max_model_calls=6)
+        print("agent edges:", ", ".join(f"{e.source}->{e.target}{' (conditional)' if e.conditional else ''}"
+                                        for e in booking_agent.get_graph().edges))
+        start = {"messages": [HumanMessage(QUESTION)], "model_calls": 0, "tools_used": []}
+        chunks, final = 0, None
+        for part in app.stream(start, stream_mode=["updates", "custom", "messages"], subgraphs=True, version="v2"):
+            where = part["ns"][0].split(":")[0] if part["ns"] else "parent"   # ns: which (sub)graph emitted it
+            if part["type"] == "messages":
+                chunks += 1                                         # one streamed piece of model output
+            elif part["type"] == "custom":
+                print(f"[custom   {where:13}] {part['data']['status']}")
+            else:
+                for node, update in part["data"].items():
+                    msgs = (update or {}).get("messages", [])
+                    if node == "booking_agent":
+                        final = update
+                        print(f"[updates  {where:13}] {node}: finished, state keys {sorted(update)}")
+                    elif msgs and isinstance(msgs[-1], AIMessage):
+                        print(f"[updates  {where:13}] {node}: " + (f"calls {show_calls(msgs[-1])}" if msgs[-1].tool_calls else "answer"))
+                    elif msgs:
+                        print(f"[updates  {where:13}] {node}: " + " | ".join(f"{m.name} -> {m.content}" for m in msgs))
+                    else:
+                        print(f"[updates  {where:13}] {node}: {update}")
+        usage = [m.usage_metadata for m in final["messages"] if isinstance(m, AIMessage) and m.usage_metadata]
+        print(f"[messages] {chunks} streamed chunks of model output")
+        print(f"\nmodel_calls={final['model_calls']} (sum reducer), tools_used={final['tools_used']} (list reducer), "
+              f"{len(final['messages'])} messages, {sum(u['input_tokens'] for u in usage):,} input + "
+              f"{sum(u['output_tokens'] for u in usage)} output tokens")
+        print("answer:", final["messages"][-1].content)
+
+        _, tight = build(max_model_calls=1)                         # the same request with a budget of one model call
+        out = tight.invoke(start)
+        print(f"\nbudget of 1 model call: {out['model_calls']} call, tools_used={out['tools_used']}, "
+              f"reply: {out['messages'][-1].content}")
+
+        first = AIMessage("Slot at 10:00", id="msg-1")
+        print("\nadd_messages, same id:", [m.content for m in add_messages([first], [AIMessage("Slot at 10:30", id="msg-1")])])
+        print("add_messages, new id: ", [m.content for m in add_messages([first], [AIMessage("Booked", id="msg-2")])])
+    - id: prebuilt-agent
+      label: The prebuilt create_agent
+      lang: python
+      file: prebuilt_agent.py
+      run: python
+      services: [ollama]
+      deterministic: false
+      model: local.small
+      params: {temperature: 0, seed: 7, num_predict: 250, reasoning: false}
+      timeout: 900
+      files:
+        - *pravah_tools
+      code: |
+        from langchain.agents import create_agent
+        from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+
+        from pravah_tools import QUESTION, SYSTEM, TOOLS, model, show_calls
+
+        agent = create_agent(model, tools=list(TOOLS.values()), system_prompt=SYSTEM)   # LangChain 1.x prebuilt agent
+        print("nodes:", list(agent.get_graph().nodes))
+        final = None
+        for part in agent.stream({"messages": [HumanMessage(QUESTION)]}, stream_mode=["updates", "values"], version="v2"):
+            if part["type"] == "values":
+                final = part["data"]                                # the full state after each step
+                continue
+            for node, update in part["data"].items():
+                m = (update or {}).get("messages", [None])[-1]
+                if isinstance(m, AIMessage):
+                    print(f"[updates] {node}: " + (f"calls {show_calls(m)}" if m.tool_calls else "answer"))
+                elif isinstance(m, ToolMessage):
+                    print(f"[updates] {node}: {m.name} -> {m.content}")
+        ai = [m for m in final["messages"] if isinstance(m, AIMessage)]
+        print(f"\n{len(ai)} model calls, {sum(m.usage_metadata['input_tokens'] for m in ai):,} input + "
+              f"{sum(m.usage_metadata['output_tokens'] for m in ai)} output tokens, {len(final['messages'])} messages")
+        print("answer:", ai[-1].content)
+  after: |
+    **Your own graph.** The edge list is the diagram: one fixed edge into `agent`, three conditional ones out of it
+    (to `tools`, `handover` or `END`) and the loop back from `tools`. The model asked for both tools in one reply,
+    `check_warranty(PRVSP25A0000871, battery)` and `find_slots(PNQ-BNR, 2027-01-19, 2027-01-19, morning)`, so the
+    run needed only two model calls. The `custom` events are the progress lines the tools node wrote, and every
+    event from inside the agent carries the `booking_agent` namespace, while `intake` and the finished subgraph
+    report as `parent`. The model's output arrived as 49 streamed chunks.
+
+    The reducers did their jobs: `model_calls` is 2 because two updates of 1 were added, `tools_used` concatenated
+    both tool names, and `messages` holds five entries (the question, the reply with two calls, two tool results,
+    the answer). The answer is correct and grounded: the battery is covered until 17 March 2030 (the model said
+    "March 2030") and the first free morning slot is 09:30, the first of five. The two model calls used 1,581 input
+    and 182 output tokens.
+
+    **The budget.** With `max_model_calls=1`, the router saw a reply with tool calls and a spent budget and sent the
+    run to `handover`. No tool ran, and the reply was written by code. That reply leaves the model's two tool calls
+    unanswered in the history, which the next turn must repair (see Common mistakes).
+
+    **The reducer on its own.** `add_messages` replaced the message whose `id` already existed (10:00 became 10:30)
+    and appended the one with a new `id`. That replace-by-ID rule is what lets an approval card edit the model's
+    proposed booking in lesson [9.3](#/learn/m09/l3).
+
+    **The prebuilt agent.** `create_agent` built a graph with `model` and `tools` nodes, made the same two calls and
+    gave the same answer with the same 1,581 input tokens. It ran the two tool calls as two separate parallel tasks,
+    so `tools` reported twice. Four lines replaced about forty, but nothing in it stops a loop before 9,999 steps,
+    and it has no hand-over, no approval card and no place for Pravah's rules unless you add middleware.
+tryit:
+  - id: parallel-reducers
+    type: predict
+    prompt: |
+      Two nodes run in the same super-step. Before the step, the state is
+      `{"model_calls": 2, "tools_used": ["find_slots"], "customer": "CUS-0001"}`. Node A returns
+      `{"model_calls": 1, "tools_used": ["check_warranty"]}` and node B returns
+      `{"model_calls": 1, "tools_used": ["lookup_vehicle"], "customer": "CUS-0002"}`, with the reducers from the
+      worked example. What happens?
+    options:
+      - text: "`model_calls` becomes 4, `tools_used` has three names and `customer` becomes CUS-0002"
+        why: Correct. Both counter updates are added, both lists are concatenated, and only one node wrote `customer`, so its value wins.
+      - text: "`model_calls` becomes 3, because the second update overwrites the first"
+        why: "`operator.add` adds every update; overwriting happens only for keys without a reducer."
+      - text: The step fails with `InvalidUpdateError`
+        why: That happens only if both nodes wrote `customer`, a key with no reducer, in the same step.
+    answer: 0
+    reveal: |
+      Reducers make parallel updates safe and predictable. Keys without a reducer accept one write per step; if node A
+      had also returned a `customer`, LangGraph would raise `InvalidUpdateError` rather than pick a winner silently.
+  - id: router
+    type: python
+    prompt: |
+      Write the router for Pravah's booking graph as a pure function. `state["messages"][-1]` is the last model
+      message as a dict with a `tool_calls` list (each call has a `name`). Return `"__end__"` when there are no tool
+      calls; `"handover"` when `state["model_calls"]` has reached `max_model_calls`; `"approval"` when any call is a
+      write that needs the customer's approval (`book_slot` or `cancel_booking`); otherwise `"tools"`. The budget
+      check comes before the approval check, so a spent budget never shows an approval card.
+    file: router.py
+    starter: |
+      END = "__end__"
+      NEEDS_APPROVAL = {"book_slot", "cancel_booking"}
+
+
+      def route(state, max_model_calls=6):
+          """Return "__end__", "handover", "approval" or "tools"."""
+          ...
+    solution: |
+      END = "__end__"
+      NEEDS_APPROVAL = {"book_slot", "cancel_booking"}
+
+
+      def route(state, max_model_calls=6):
+          """Return "__end__", "handover", "approval" or "tools"."""
+          calls = state["messages"][-1].get("tool_calls") or []
+          if not calls:
+              return END
+          if state["model_calls"] >= max_model_calls:
+              return "handover"
+          if any(c["name"] in NEEDS_APPROVAL for c in calls):
+              return "approval"
+          return "tools"
+    tests: |
+      def s(calls, n=1):
+          return {"messages": [{"role": "assistant", "tool_calls": [{"name": c} for c in calls]}], "model_calls": n}
+      assert route(s([])) == "__end__"
+      assert route({"messages": [{"role": "assistant"}], "model_calls": 1}) == "__end__"
+      assert route(s(["find_slots"])) == "tools"
+      assert route(s(["find_slots", "book_slot"])) == "approval"
+      assert route(s(["cancel_booking"], n=2)) == "approval"
+      assert route(s(["find_slots"], n=6)) == "handover"
+      assert route(s(["book_slot"], n=6)) == "handover"
+      assert route(s(["book_slot"], n=3), max_model_calls=3) == "handover"
+    reveal: |
+      The router is plain code, so you test it without a model or a graph. Order matters: the budget check runs first
+      so that a turn that is out of budget ends with a hand-over instead of asking the customer to approve a booking
+      the agent can no longer finish.
+  - id: wiring
+    type: fill
+    prompt: Fill in the blanks to wire the loop from the diagram.
+    code: |
+      g = StateGraph(State)
+      g.add_node("agent", agent)
+      g.add_node("tools", tools)
+      g.add_edge(START, "agent")
+      g.add_conditional_edges("agent", ____)        # the function that picks the next node
+      g.add_edge("tools", ____)                      # where tool results go
+      app = g.____()                                 # validate and build the runnable graph
+    blanks: [[route, "route"], ["\"agent\"", "'agent'", agent], [compile]]
+    reveal: |
+      `add_conditional_edges("agent", route)`, `add_edge("tools", "agent")` and `g.compile()`. Compiling checks the
+      wiring and is where you attach a checkpointer (`compile(checkpointer=...)`) in lesson 9.3.
+mistakes:
+  - mistake: Returning the whole state from a node, or changing the state object in place.
+    fix: Return a dict with only the keys the node changed; LangGraph merges it through the reducers.
+  - mistake: Leaving out a reducer on a key that parallel nodes write, then meeting `InvalidUpdateError` or lost updates.
+    fix: Give every key written by parallel branches a reducer, such as `operator.add` for lists and counters.
+  - mistake: Using `operator.add` for the message list, so an edited message is appended instead of replaced.
+    fix: Use `add_messages`, which replaces a message with the same `id` and accepts plain dicts.
+  - mistake: Ending a turn through a hand-over while the last model message still has unanswered tool calls.
+    fix: Before the next turn, add a tool result for each pending call saying it was not run because the budget ran out, or remove the calls; otherwise the next model call fails on an invalid history.
+  - mistake: Shipping `create_agent` with its defaults and no limits.
+    fix: Add `ModelCallLimitMiddleware` and `ToolCallLimitMiddleware` (or a custom router with a budget), and pass a small `recursion_limit`.
+  - mistake: Streaming `values` to the browser, which sends the whole state after every step.
+    fix: Stream `updates` and `messages` (and `custom` for status lines), and keep `values` for debugging.
+production: |
+  Treat the graph as code with tests. Routers and code-only nodes are pure functions, so unit-test them with plain
+  dicts as in the try-it; test model nodes with recorded responses; and keep one end-to-end scenario per path
+  through the graph. `get_graph().draw_mermaid()` prints the wiring for design reviews and documentation, which
+  catches unreachable nodes and missing exits early.
+
+  Latency comes from model calls, not from the graph. Two levers follow from this lesson: parallel tool calls in one
+  model step (two calls here, one model round trip saved), and streaming. Stream `messages` for the typing effect and
+  `custom` status lines such as "Checking slots at Baner" so a 15-second CPU turn, or a 2-second hosted one, never
+  looks frozen. Each streamed event should carry a request ID so that the trace (M13) and the chat UI agree.
+
+  Put identity in the runtime context, not in state. State is saved in every checkpoint and, in M13, may reach
+  traces; the customer's API token belongs in `context=`, which nodes can read and checkpoints never store. The model
+  should not see it at all.
+
+  Pin versions and watch deprecations: the 1.x line replaced `create_react_agent` with `create_agent` and added the
+  v2 stream format. Read the release notes and run the scenario suite before upgrading, because a changed default
+  changes behaviour without changing your code.
+deeper: |
+  - **Channels under the hood.** Each state key compiles to a channel: a last-value channel for plain keys and a
+    binary-operator channel for reducers. Nodes subscribe to channels, and a write to a channel triggers its
+    subscribers in the next super-step. That is the Pregel model from lesson 9.1.
+  - **Send for map-reduce.** A router can return `[Send("check_centre", {"centre": c}) for c in centres]` to run one
+    node per item in parallel with its own input, then collect the results through a reducer, for example to search
+    all three Pune-area alternatives at once.
+  - **Command from nodes.** `return Command(update={...}, goto="approval")` lets a node route without a separate
+    router function, and `Command(graph=Command.PARENT, goto=...)` lets a subgraph hand control to a node in its
+    parent: the handoff primitive of lesson 9.4.
+  - **RemainingSteps.** A managed state value that tells a node how many steps remain before the recursion limit, so
+    it can route to a graceful finish rather than fail with `GraphRecursionError`.
+  - **Typed outputs.** With Pydantic state and `version="v2"`, outputs come back as model instances, which helps when
+    the graph's result feeds Java services in M14.
+interview:
+  answer: |
+    A LangGraph graph has a typed state, nodes and edges. The state is a schema whose keys have reducers: messages
+    append and replace by ID, counters add, plain keys keep the last write. Nodes are functions that return partial
+    updates. Edges are fixed or conditional; a router function after the model node sends the run to the tools, to
+    a hand-over when the step budget is spent, or to the end. Execution runs in super-steps with a checkpoint after
+    each one, and I stream updates, tokens and custom status events with the v2 format. I use the prebuilt
+    `create_agent` for standard loops and write my own graph when approvals, budgets and routing are the product.
+  followups:
+    - q: What happens when two parallel nodes update the same key?
+      a: The key's reducer merges both updates, for example concatenating lists. If the key has no reducer, LangGraph raises `InvalidUpdateError` instead of picking one silently.
+    - q: When would you use a subgraph?
+      a: When a part of the graph is a unit of its own, such as a specialist agent or a reusable booking flow owned by another team. It can share keys with the parent or map state in and out, and its events and checkpoints carry their own namespace.
+recall:
+  line: State with reducers, nodes that return updates, routers on conditional edges, super-steps with checkpoints, v2 streams, and subgraphs as nodes; the prebuilt agent is the standard loop without your policy.
+  cards:
+    - front: What does the `add_messages` reducer do that `operator.add` does not?
+      back: It replaces a message whose `id` already exists (and converts dicts to message objects), so edits update the history instead of duplicating it.
+    - front: Name four LangGraph stream modes and what each emits.
+      back: "`updates` (each node's update), `values` (full state per step), `messages` (model tokens with metadata), `custom` (events written by nodes); also checkpoints, tasks, debug and tools."
+    - front: Where should a per-customer API token live in a LangGraph app, and why?
+      back: In the runtime context passed with `context=` at invoke time, because state is saved in checkpoints and may reach traces, while context is not persisted.
+quick:
+  - id: m09-l2-k1
+    type: single
+    q: Which call adds a router that chooses the next node after `agent`?
+    options:
+      - text: "`g.add_conditional_edges(\"agent\", route)`"
+        why: Correct. The router returns a node name, a list of nodes, `Send` objects or `END`.
+      - text: "`g.add_edge(\"agent\", route)`"
+        why: "`add_edge` takes a fixed target node name, not a function."
+      - text: "`g.add_node(\"route\", route)`"
+        why: That adds a node; routing needs a conditional edge (or a node returning `Command`).
+    answer: 0
+  - id: m09-l2-k2
+    type: multi
+    q: Which statements about LangGraph 1.x streaming are true? (Choose all that apply.)
+    options:
+      - text: With `version="v2"`, every event is a dict with `type`, `ns` and `data`
+        why: Correct. One shape whatever the modes or subgraph settings.
+      - text: "`messages` mode streams model tokens with the node that produced them"
+        why: Correct.
+      - text: "`custom` mode carries events a node writes with `get_stream_writer()`"
+        why: Correct.
+      - text: "`values` mode is the cheapest choice for a chat UI"
+        why: It sends the whole state after every step; prefer `updates` and `messages`.
+    answer: [0, 1, 2]
+  - id: m09-l2-k3
+    type: short
+    q: What is the name of one tick of a LangGraph run, in which all scheduled nodes execute and a checkpoint is saved afterwards?
+    accept: [super-step, superstep, "super step", "a super-step", "a superstep"]
+    why: A super-step; checkpoints sit between super-steps, never inside one.
+refs:
+  - title: LangGraph, Define and update state (reducers and messages)
+    url: https://docs.langchain.com/oss/python/langgraph/graph-api-state
+  - title: LangGraph, Streaming
+    url: https://docs.langchain.com/oss/python/langgraph/streaming
+  - title: LangGraph, Subgraphs
+    url: https://docs.langchain.com/oss/python/langgraph/use-subgraphs

@@ -1,0 +1,779 @@
+id: m09-l3
+num: "9.3"
+title: Persistence and human-in-the-loop
+minutes: 60
+label: Core
+prereqs: [m09-l2, m07-l3]
+summary: "Checkpointers (SQLite and Postgres) and threads, interrupts and resume, editing a proposed action on the approval card, time travel, durability modes, and idempotent side effects across retries and resumes: a real approval interrupt before `book_slot` resumed by another process, and a killed process that resumes without double-booking."
+simple: |
+  When the agent wants to book a slot, it stops and saves exactly where it is in a database. The customer approves
+  in the app, perhaps an hour later, and whichever server is free picks the conversation up from that saved point.
+  If a server dies halfway through a step, another one repeats that step from the last save. Because a step can
+  repeat, every booking carries a label that lets the booking system recognise the repeat and do nothing twice.
+analogy:
+  text: |
+    A cheque that needs a manager's second signature at a bank branch. The clerk fills it in, puts it in the
+    "awaiting signature" tray with its reference number and goes home. The manager signs it the next morning, and
+    whichever clerk is on duty processes it from the tray. If that clerk is called away halfway through paying it,
+    the next clerk checks the reference number against the ledger before paying, so the cheque is never paid twice.
+  limit: |
+    A bank ledger records a payment the moment it happens; LangGraph saves only between steps, so work done inside a
+    step that dies is invisible to it, and only the booking system's own record, found through the idempotency key,
+    can say that the booking was made.
+how: |
+  ### Checkpointers and threads
+
+  Compile a graph with a **checkpointer** and LangGraph saves a snapshot of the state after every super-step,
+  filed under the `thread_id` you pass in the config. A thread is one conversation, not one customer: Arjun's
+  booking chat today is `conv-CUS-0002-0001`, and tomorrow's question gets a new thread. Each snapshot records the
+  state values, the nodes that run next (`next`), pending interrupts, the step number and a `checkpoint_id`, so you
+  can read any thread with `get_state(config)` and list its past with `get_state_history(config)`, newest first.
+
+  | Saver | Package ({{fact:m09.ver.checkpointers}}) | Use it for |
+  |---|---|---|
+  | `InMemorySaver` | `langgraph-checkpoint` | tests; lost when the process ends |
+  | `SqliteSaver` | `langgraph-checkpoint-sqlite` | development and single-process tools; one file |
+  | `PostgresSaver` | `langgraph-checkpoint-postgres` | production: every process shares the threads, with backups and access control |
+
+  `PostgresSaver.from_conn_string(url)` opens the saver and `.setup()` creates its four tables once
+  ({{fact:m09.postgres.setup}}). Each saver has an async twin for `ainvoke` and `astream`.
+
+  The input you pass decides what a call does to a thread ({{fact:m09.continue_thread}}): new input starts a new turn
+  from `START`; `None` continues unfinished work after an error; `Command(resume=value)` answers an interrupt; and
+  `None` with an old snapshot's config replays history. Identity does not belong in state. The customer's API token
+  travels in the **runtime context** (`context=` on every call, read with `get_runtime()`), which is never saved; the
+  worked example checks the Postgres tables to prove it.
+
+  ### Interrupts: pause, save, resume anywhere
+
+  Calling `interrupt(card)` inside a node stops the run. LangGraph saves the checkpoint with the interrupt pending
+  and hands the card to the caller, which with `version="v2"` finds it in `result.interrupts`, each with its own id.
+  The process can now exit. Later, any process that opens the same saver and calls
+  `invoke(Command(resume=decision), config)` continues the thread: the interrupted node **starts again from its
+  first line**, and this time `interrupt()` returns the decision instead of pausing ({{fact:m09.interrupt.rerun}}).
+
+  {{diagram:approval-across-processes}}
+
+  Three rules follow from the restart. Code before `interrupt()` runs twice, so it may read (re-reading the slot and
+  the price is good practice after a long wait) but must not write. Keep interrupt calls in a fixed order within a
+  node, because resume values are matched by position. Never wrap `interrupt()` in a bare `try/except`, which would
+  swallow the pause. Validate what comes back as strictly as model output: `interrupt(card,
+  response_schema=Decision)` checks the decision against a Pydantic model, and in the sandbox an invalid answer
+  raised `ValidationError` while the thread stayed paused ({{fact:m09.interrupt.schema}}).
+
+  ### Approve, edit or deny
+
+  Pravah's approval card offers three decisions, the same set that LangChain's approval middleware uses
+  ({{fact:m09.hitl.middleware}}). Code builds the card from the proposed call's arguments and a fresh read of the
+  slot, never from the model's prose, and the system prompt tells the model that approval happens in the app, so it
+  proposes the booking instead of asking "shall I book it?" in chat.
+
+  - **Approve**: route to the tools node.
+  - **Edit**: Arjun picks 15:00 instead of 12:30. The approval node returns an `AIMessage` with the **same id** and
+    the edited arguments, so `add_messages` replaces the proposal (lesson [9.2](#/learn/m09/l2)) and the history shows
+    what was really booked. Check the edit too: only slots at the same centre on the same day.
+  - **Deny**: return one `ToolMessage` per pending call saying the customer declined, then route back to the model,
+    which explains. The history stays valid and nothing is written.
+
+  Staff corrections use `update_state(config, values, as_node=...)`, which writes a new checkpoint as if that node
+  had produced the values; lesson [9.1](#/learn/m09/l1) used it to fix a wrong centre code.
+
+  ### Durable execution and where it stops
+
+  Checkpoints make a run durable **between** steps. How soon a checkpoint is written is the **durability mode**
+  ({{fact:m09.durability}}): `sync` writes before the next step starts, `async` (the default) writes while the next
+  step runs and can lose the newest checkpoint in a crash, and `exit` writes only when the run ends or pauses. When
+  parallel nodes share a step and one fails, the others' results are kept as pending writes and do not run again
+  ({{fact:m09.pending_writes}}). A `retry_policy` re-runs the whole node ({{fact:m09.retry.default}}).
+
+  Inside a node nothing is durable. If the process dies after `book_slot` has committed but before the node
+  returns, the checkpoint still says "next: book", and the resumed run calls `book_slot` again. Durable execution is
+  **at-least-once**. The API must turn it into exactly-once effects.
+
+  ### Idempotent side effects across retries and resumes
+
+  M7 created one idempotency key per approved action (lesson [7.3](#/learn/m07/l3)). Here the key must also survive
+  the process. The fault-tolerance guide puts it plainly: derive the key from state that is already durable before
+  the side effect runs, or reserve it in a node of its own with `sync` durability ({{fact:m09.idempotency}}). Pravah
+  hashes three durable values: the thread ID, the tool-call ID and the approved arguments. A retry or a resume in any
+  process rebuilds the same key, and the API returns the first booking as a replay. An edited slot or a forked run
+  produces new arguments and so a new key; in the sandbox, reusing a key for different arguments was refused with
+  `409 idempotency_key_reused`.
+
+  Two more habits complete the picture. Put each side effect in its own node, after the approval, so that a re-run
+  repeats one write and nothing else. And after a long pause, re-read anything the decision depended on (slot,
+  price, policy) before writing.
+
+  ### Time travel
+
+  `get_state_history` lists every checkpoint. Invoking with an old snapshot's config **replays** from it: nodes after
+  that point run again, including model calls, API requests and interrupts. `update_state` on an old checkpoint
+  **forks** a new branch and keeps the original ({{fact:m09.time_travel}}). It is the best debugger an agent has:
+  reproduce the step that went wrong, change one value and watch the new path. It is not an undo button. Time travel
+  rewinds the graph's state, not the world: a booking made on the original branch stays in the API, and the only
+  undo is a new, approved `cancel_booking`.
+diagrams:
+  - id: approval-across-processes
+    title: An approval that outlives the process
+    alt: >-
+      Sequence between Arjun's app, agent process 1, the Postgres checkpointer, agent process 2 and the Pravah API.
+      Arjun asks for the first free slot after lunch on 19 January. Process 1 calls find_slots, saves a checkpoint
+      after each step, reaches the approval node and returns an interrupt with the approval card for 12:30; process 1
+      may now exit. An hour later the app sends Arjun's decision, an edit to 15:00, to process 2. Process 2 loads the
+      thread from Postgres, re-runs the approval node, calls book_slot with an idempotency key built from the approved
+      call, saves a checkpoint and replies with booking PRV-BLR-2027-002217.
+    type: sequence
+    actors:
+      - {id: app, label: "Arjun's app", icon: user}
+      - {id: p1, label: Agent process 1, icon: agent}
+      - {id: pg, label: Postgres checkpoints, icon: sql}
+      - {id: p2, label: Agent process 2, icon: agent}
+      - {id: api, label: Pravah API, icon: api}
+    steps:
+      - {from: app, to: p1, label: "Book the first slot after lunch on 19 January"}
+      - {from: p1, to: api, label: "find_slots (read)"}
+      - {from: p1, to: pg, label: "checkpoint after every step"}
+      - {from: p1, to: app, label: "interrupt: approval card for 12:30", note: "process 1 may exit"}
+      - {from: app, to: p2, label: "an hour later: edit to 15:00 and approve"}
+      - {from: p2, to: pg, label: "load thread conv-CUS-0002-0001"}
+      - {from: p2, to: api, label: "book_slot with key from the approved call"}
+      - {from: p2, to: pg, label: "checkpoint after the tools step"}
+      - {from: p2, to: app, label: "Booked PRV-BLR-2027-002217"}
+example:
+  intro: |
+    Two runs, one with a model and one without. The first is the approval path from the diagram, for real: Arjun Rao
+    asks Pravah Mitra for the first free slot after lunch at Whitefield on Tuesday 19 January (during the replayed
+    pre-Diwali rush, Whitefield has few free places). Process 1 runs {{model:local.small}} through `langchain-ollama`
+    (temperature 0, seed 7) with a `PostgresSaver`, pauses at the approval interrupt and exits. Process 2, started
+    afterwards as a separate Python process, moves the fake API's clock on by an hour, loads the thread from
+    Postgres and resumes it with Arjun's decision from the card: he changes the time to 15:00 and approves. The agent
+    code is in `booking_agent.py` and the second process in `resume.py` (open "Files used by this example").
+
+    The second tab needs no model. It kills the booking process with `SIGKILL` right after `book_slot` has written to
+    the API and before the node returns, then resumes the thread in a new process, with two ways of making the
+    idempotency key and two durability modes, and finishes with time travel. The model's proposal is scripted, so
+    every number is repeatable, and the checkpoints go to a `SqliteSaver` file. Both tabs use the fake Pravah API
+    from `labs/shared/pravah_api` with a file store that every process shares. Extra packages beyond LangGraph:
+    `langchain-ollama` and `langgraph-checkpoint-postgres` (first tab) and `langgraph-checkpoint-sqlite` (second
+    tab). The second tab sends `SIGKILL`, so run it on Linux, macOS or WSL.
+  tabs:
+    - id: approval-postgres
+      label: Approve on another process (Postgres)
+      lang: python
+      file: approval_postgres.py
+      run: python
+      services: [ollama, pg]
+      deterministic: false
+      model: local.small
+      params: {temperature: 0, seed: 7, num_predict: 250, reasoning: false, max_model_calls: 6}
+      timeout: 900
+      files:
+        - name: booking_agent.py
+          content: |
+            """Arjun's booking agent: two tools, an approval interrupt before book_slot, keys rebuilt from durable state."""
+            import hashlib
+            import json
+            import operator
+            import sys
+            from dataclasses import dataclass
+            from pathlib import Path
+            from typing import Annotated, Literal, TypedDict
+
+            from langchain_core.messages import AIMessage, AnyMessage, SystemMessage, ToolMessage
+            from langchain_core.tools import InjectedToolArg, tool
+            from langchain_ollama import ChatOllama
+            from langgraph.graph import END, START, StateGraph
+            from langgraph.graph.message import add_messages
+            from langgraph.runtime import get_runtime
+            from langgraph.types import Command, interrupt
+            from pydantic import BaseModel
+
+            sys.path.insert(0, str(Path("data").resolve().parents[1] / "shared" / "pravah_api" / "src"))  # labs/shared/pravah_api
+            from pravah_api import ApiError, PravahClient, Store
+
+            STORE = Store("pravah.db")                     # a file, so both processes see the same bookings
+            NEEDS_APPROVAL = {"book_slot"}
+            Centre = Literal["PNQ-BNR", "PNQ-HDP", "BLR-HSR", "BLR-WFD", "HYD-GCB", "HYD-KDP"]
+
+
+            @dataclass
+            class Session:                                 # runtime context: sent with every invoke, never checkpointed
+                customer_id: str
+                token: str
+
+
+            class Decision(BaseModel):                     # what the approval card may send back
+                decision: Literal["approve", "edit", "deny"]
+                slot_id: str | None = None
+
+
+            def api():
+                return PravahClient(STORE, token=get_runtime(Session).context.token)
+
+
+            def safe(fn, **args):
+                try:
+                    return {"ok": True, **fn(**args)}
+                except ApiError as e:
+                    return {"ok": False, "code": e.code, "hint": e.hint}
+
+
+            @tool
+            def find_slots(centre: Centre, date_from: str, date_to: str,
+                           time_window: Literal["any", "morning", "afternoon"] = "any") -> dict:
+                """Find free drop-off slots at one centre between two dates (YYYY-MM-DD). BLR-WFD is Whitefield."""
+                r = safe(api().find_slots, centre=centre, date_from=date_from, date_to=date_to, time_window=time_window, limit=3)
+                return r if not r["ok"] else {"ok": True, "slots": [f"{s['slot_id']} ({s['weekday']} {s['time']})" for s in r["slots"]]}
+
+
+            @tool
+            def book_slot(slot_id: str, vehicle_id: str, service_type: Literal["periodic_service", "battery_health_check"],
+                          idempotency_key: Annotated[str, InjectedToolArg]) -> dict:
+                """Book one drop-off slot. The app shows the customer an approval card first, so call this directly."""
+                r = safe(api().book_slot, slot_id=slot_id, vehicle_id=vehicle_id, service_type=service_type,
+                         idempotency_key=idempotency_key)
+                return r if not r["ok"] else {"ok": True, "booking_id": r["booking_id"], "date": r["date"], "time": r["time"]}
+
+
+            TOOLS = {t.name: t for t in (find_slots, book_slot)}       # the key is injected by code; the model never sees it
+            SYSTEM = """You are Pravah Mitra, the assistant of Pravah Electric. Today is Monday 11 January 2027.
+            The signed-in customer is Arjun Rao: Swift PRVSW25A0001234, usual centre Whitefield (BLR-WFD).
+            Use the tools; never guess. The app asks the customer to approve every booking on a card, so do not ask for
+            confirmation in chat: call book_slot for the slot that fits the request. Reply in at most two short sentences."""
+            model = ChatOllama(model="{{model:local.small}}", temperature=0, seed=7, num_predict=250,
+                               reasoning=False).bind_tools(list(TOOLS.values()))
+
+
+            class State(TypedDict):
+                messages: Annotated[list[AnyMessage], add_messages]
+                model_calls: Annotated[int, operator.add]
+
+
+            def agent(state: State):
+                return {"messages": [model.invoke([SystemMessage(SYSTEM), *state["messages"]])], "model_calls": 1}
+
+
+            def route(state: State):
+                calls = state["messages"][-1].tool_calls
+                if not calls:
+                    return END
+                if state["model_calls"] >= 6:
+                    return "handover"
+                return "approval" if any(c["name"] in NEEDS_APPROVAL for c in calls) else "tools"
+
+
+            def approval(state: State):
+                print("   [approval] node starts: re-reads the slot and builds the card", flush=True)
+                ai = state["messages"][-1]
+                call = next(c for c in ai.tool_calls if c["name"] in NEEDS_APPROVAL)
+                slot = call["args"]["slot_id"]                                   # e.g. BLR-WFD-20270119-1230
+                day = f"{slot[8:12]}-{slot[12:14]}-{slot[14:16]}"
+                fresh = api().find_slots(slot[:7], day, day, service_type=call["args"]["service_type"], limit=50)
+                card = {"action": "book_slot", "centre": fresh["centre_name"], "slot_id": slot,
+                        "free_places": next((s["free"] for s in fresh["slots"] if s["slot_id"] == slot), 0),
+                        "service": fresh["service"], "estimate_inr": fresh["estimate_inr"]["swift"]}
+                answer = interrupt(card, response_schema=Decision)               # the run stops here; the process may exit
+                if answer.decision == "deny":
+                    return Command(goto="agent", update={"messages": [
+                        ToolMessage(json.dumps({"ok": False, "code": "declined_by_customer"}), tool_call_id=c["id"], name=c["name"])
+                        for c in ai.tool_calls]})
+                if answer.decision == "edit":                                    # same message id: add_messages replaces it
+                    if not answer.slot_id.startswith(slot[:16]):
+                        raise ValueError("the card offers only slots at the same centre on the same day")
+                    edited = [{**c, "args": {**c["args"], "slot_id": answer.slot_id}} if c["id"] == call["id"] else c
+                              for c in ai.tool_calls]
+                    return Command(goto="tools", update={"messages": [AIMessage(ai.content, id=ai.id, tool_calls=edited)]})
+                return Command(goto="tools")
+
+
+            def idempotency_key(thread_id: str, call: dict) -> str:
+                """The same approved action gives the same key in any process; new arguments give a new key."""
+                raw = json.dumps([thread_id, call["id"], call["args"]], sort_keys=True)
+                return "apv-" + hashlib.sha256(raw.encode()).hexdigest()[:24]
+
+
+            def tools(state: State, config):
+                results = []
+                for c in state["messages"][-1].tool_calls:
+                    args = dict(c["args"])
+                    if c["name"] in NEEDS_APPROVAL:
+                        args["idempotency_key"] = idempotency_key(config["configurable"]["thread_id"], c)
+                        print(f"   [tools] book_slot({c['args']['slot_id']}) with key {args['idempotency_key'][:12]}...", flush=True)
+                    results.append(ToolMessage(json.dumps(TOOLS[c["name"]].invoke(args)), tool_call_id=c["id"], name=c["name"]))
+                return {"messages": results}
+
+
+            def build(checkpointer):
+                g = StateGraph(State, context_schema=Session)
+                g.add_node("agent", agent)
+                g.add_node("approval", approval, destinations=("tools", "agent"))
+                g.add_node("tools", tools)
+                g.add_node("handover", lambda state: {"messages": [AIMessage("Sorry, I could not finish this. Please call Whitefield.")]})
+                g.add_edge(START, "agent")
+                g.add_conditional_edges("agent", route)
+                g.add_edge("tools", "agent")
+                g.add_edge("handover", END)
+                return g.compile(checkpointer=checkpointer)
+
+
+            def show(update):
+                """One line per node update: tool calls, tool results, the edited proposal, the answer, the pause."""
+                for node, data in update.items():
+                    if node == "__interrupt__":
+                        print(f"   [paused] interrupt {data[0].id[:8]}, card: {data[0].value}")
+                        continue
+                    for m in (data or {}).get("messages", []):
+                        calls = ", ".join(f"{c['name']}({', '.join(map(str, c['args'].values()))})"
+                                          for c in getattr(m, "tool_calls", []))
+                        if node == "approval" and calls:
+                            print(f"   [approval] the edit replaces the proposal (same message id): {calls}")
+                        elif calls:
+                            print(f"   [{node}] model calls {calls}")
+                        elif isinstance(m, AIMessage):
+                            print(f"   [{node}] model answers: {m.content}")
+                        else:
+                            print(f"   [{node}] {m.name} -> {m.content}")
+        - name: resume.py
+          content: |
+            """Process 2: the app sends Arjun's decision from the approval card, an hour later."""
+            import os
+            import sys
+
+            import psycopg
+            from langchain_core.messages import AIMessage
+            from langgraph.checkpoint.postgres import PostgresSaver
+            from langgraph.types import Command
+
+            from booking_agent import STORE, Session, build, show
+            from pravah_api import demo_token
+
+            CONFIG = {"configurable": {"thread_id": sys.argv[1]}}
+            SESSION = Session("CUS-0002", demo_token("CUS-0002"))
+            STORE.advance_clock(60)                                                  # the API's clock moves on an hour
+            print("process 2 (the app, an hour later): Arjun changes the time to 15:00 on the card and approves")
+            with PostgresSaver.from_conn_string(os.environ["DATABASE_URL"]) as saver:
+                app = build(saver)                                                   # a fresh graph object in a new process
+                snap = app.get_state(CONFIG)
+                print(f"   loads the thread from Postgres: next={snap.next}, pending card for {snap.interrupts[0].value['slot_id']}")
+                decision = {"decision": "edit", "slot_id": "BLR-WFD-20270119-1500"}
+                for part in app.stream(Command(resume=decision), CONFIG, context=SESSION, stream_mode="updates", version="v2"):
+                    show(part["data"])
+                state = app.get_state(CONFIG).values
+                usage = [m.usage_metadata for m in state["messages"] if isinstance(m, AIMessage) and m.usage_metadata]
+                history = list(app.get_state_history(CONFIG))
+            print(f"\n{state['model_calls']} model calls in the turn, {sum(u['input_tokens'] for u in usage):,} input + "
+                  f"{sum(u['output_tokens'] for u in usage)} output tokens; {len(history)} checkpoints in the thread")
+            booked = [(b["booking_id"], b["time"], b["created_at"][11:16]) for b in STORE.bookings(customer_id="CUS-0002")
+                      if b["date"] == "2027-01-19"]
+            print(f"API: Arjun's bookings on 19 January (id, slot, created at): {booked}")
+            with psycopg.connect(os.environ["DATABASE_URL"]) as conn:
+                saved = b"".join(r[0] for r in conn.execute("SELECT blob FROM checkpoint_blobs WHERE blob IS NOT NULL"))
+                saved += "".join(r[0] for r in conn.execute("SELECT checkpoint::text FROM checkpoints")).encode()
+            print("Arjun's API token found in the saved checkpoints:", SESSION.token.encode() in saved)
+      code: |
+        import os
+        import subprocess
+        import sys
+
+        from langchain_core.messages import HumanMessage
+        from langgraph.checkpoint.postgres import PostgresSaver
+
+        from booking_agent import Session, build, show
+        from pravah_api import demo_token
+
+        THREAD = "conv-CUS-0002-0001"                                            # one thread per conversation
+        CONFIG = {"configurable": {"thread_id": THREAD}}
+        SESSION = Session("CUS-0002", demo_token("CUS-0002"))                    # Arjun Rao, signed in to the app
+        QUESTION = "Book my Swift's periodic service at Whitefield on Tuesday 19 January, in the first free slot after lunch."
+
+        print("process 1 (chat request):", QUESTION)
+        with PostgresSaver.from_conn_string(os.environ["DATABASE_URL"]) as saver:
+            saver.setup()                                                        # creates the checkpoint tables once
+            app = build(saver)
+            for part in app.stream({"messages": [HumanMessage(QUESTION)], "model_calls": 0}, CONFIG, context=SESSION,
+                                   stream_mode="updates", version="v2"):
+                show(part["data"])
+            snap = app.get_state(CONFIG)
+            print(f"   process 1 exits: next={snap.next}, {len(list(app.get_state_history(CONFIG)))} checkpoints saved\n")
+
+        sys.stdout.flush()
+        subprocess.run([sys.executable, "resume.py", THREAD], check=True)       # any process can resume the thread
+    - id: kill-and-resume
+      label: Kill after the write, resume, book once
+      lang: python
+      file: kill_and_resume.py
+      run: python
+      services: []
+      deterministic: true
+      timeout: 300
+      files:
+        - name: worker.py
+          content: |
+            """One process of the booking service: start a turn, approve it, resume it, or travel back in time."""
+            import hashlib
+            import json
+            import os
+            import signal
+            import sqlite3
+            import sys
+            import uuid
+            from pathlib import Path
+            from typing import Annotated, TypedDict
+
+            from langchain_core.messages import AIMessage, AnyMessage, HumanMessage
+            from langgraph.checkpoint.sqlite import SqliteSaver
+            from langgraph.graph import END, START, StateGraph
+            from langgraph.graph.message import add_messages
+            from langgraph.types import Command, interrupt
+
+            sys.path.insert(0, str(Path("data").resolve().parents[1] / "shared" / "pravah_api" / "src"))  # labs/shared/pravah_api
+            from pravah_api import PravahClient, Store, demo_token
+
+            key_mode, durability, action = sys.argv[1:4]
+            api = PravahClient(Store("pravah.db"), token=demo_token("CUS-0002"))      # Arjun Rao, Whitefield
+            CALL = {"id": "call_7", "name": "book_slot",                               # what the model proposed (scripted here)
+                    "args": {"slot_id": "BLR-WFD-20270119-1300", "vehicle_id": "PRVSW25A0001234", "service_type": "periodic_service"}}
+
+
+            class State(TypedDict, total=False):
+                messages: Annotated[list[AnyMessage], add_messages]
+                decision: str
+                booking_id: str
+
+
+            def propose(state):
+                return {"messages": [AIMessage("", id="ai-1", tool_calls=[CALL])]}
+
+
+            def approval(state):
+                return {"decision": interrupt({"action": "book_slot", **CALL["args"]})["decision"]}
+
+
+            def book(state, config):
+                call = state["messages"][-1].tool_calls[0]
+                if key_mode == "fresh":
+                    key = uuid.uuid4().hex                                             # new on every attempt
+                else:                                                                  # rebuilt from checkpointed state
+                    raw = json.dumps([config["configurable"]["thread_id"], call["id"], call["args"]], sort_keys=True)
+                    key = "apv-" + hashlib.sha256(raw.encode()).hexdigest()[:24]
+                b = api.book_slot(**call["args"], idempotency_key=key)
+                print(f"book_slot -> {b['booking_id']}{' (idempotent replay)' if b['idempotent_replay'] else ''}", end="")
+                if action == "approve_then_crash":
+                    print("; killed before the node returned", flush=True)
+                    os.kill(os.getpid(), signal.SIGKILL)                               # no checkpoint for this step
+                return {"booking_id": b["booking_id"]}
+
+
+            g = StateGraph(State)
+            g.add_node("propose", propose)
+            g.add_node("approval", approval)
+            g.add_node("book", book)
+            g.add_node("reply", lambda s: {"messages": [AIMessage(f"Booked: {s['booking_id']}" if s.get("booking_id") else "Not booked.")]})
+            g.add_edge(START, "propose")
+            g.add_edge("propose", "approval")
+            g.add_conditional_edges("approval", lambda s: "book" if s["decision"] == "approve" else "reply")
+            g.add_edge("book", "reply")
+            g.add_edge("reply", END)
+            app = g.compile(checkpointer=SqliteSaver(sqlite3.connect("checkpoints.db", check_same_thread=False)))
+            cfg = {"configurable": {"thread_id": f"arjun-{key_mode}-{durability}"}}
+            run = {"config": cfg, "durability": durability, "version": "v2"}
+
+            if action == "start":
+                out = app.invoke({"messages": [HumanMessage("Book my periodic service at Whitefield, Tuesday 13:00.")]}, **run)
+                print(f"card shown for {out.interrupts[0].value['slot_id']}, next={app.get_state(cfg).next}", end="")
+            elif action in ("approve_then_crash", "approve"):
+                app.invoke(Command(resume={"decision": "approve"}), **run)
+            elif action == "resume":
+                print(f"loads next={app.get_state(cfg).next}; ", end="")
+                out = app.invoke(None, **run)
+                print("the card is shown again" if out.interrupts else f"; reply: {out.value['messages'][-1].content}", end="")
+            elif action == "travel":
+                history = list(app.get_state_history(cfg))                             # newest first
+                print("checkpoints (step:next)", " | ".join(f"{s.metadata['step']}:{s.next[0] if s.next else 'END'}"
+                                                            for s in reversed(history)))
+                before = [s for s in history if s.next == ("approval",)][-1]           # the checkpoint where the card was shown
+                out = app.invoke(None, before.config, durability=durability, version="v2")
+                print(f"   replay from step {before.metadata['step']}: {'the card is shown again' if out.interrupts else 'no card'}; "
+                      f"this time Arjun denies it")
+                out = app.invoke(Command(resume={"decision": "deny"}), **run)
+                print(f"   the thread now ends with '{out.value['messages'][-1].content}', booking_id={out.value.get('booking_id')}, "
+                      f"{len(list(app.get_state_history(cfg)))} checkpoints (the first branch is kept)", end="")
+      code: |
+        import subprocess
+        import sys
+        from pathlib import Path
+
+        sys.path.insert(0, str(Path("data").resolve().parents[1] / "shared" / "pravah_api" / "src"))  # labs/shared/pravah_api
+        from pravah_api import Store
+
+
+        def process(name, *args):
+            p = subprocess.run([sys.executable, "worker.py", *args], capture_output=True, text=True)   # a new process each time
+            if p.returncode not in (0, -9):
+                raise SystemExit(p.stderr)
+            print(f"   process {name}: {p.stdout.strip()}{'; exit code -9 (SIGKILL)' if p.returncode == -9 else ''}")
+
+
+        def bookings():
+            store = Store("pravah.db")
+            found = [b["booking_id"] for b in store.bookings(customer_id="CUS-0002") if b["date"] == "2027-01-19"]
+            store.close()
+            return f"   API: {len(found)} booking(s) for Arjun's Swift on 19 January {found}"
+
+
+        def fresh_world():
+            for f in Path(".").glob("*.db*"):                                    # checkpoints and the API store
+                f.unlink()
+            Store("pravah.db", reset=True).close()
+
+
+        cases = [("1. Idempotency key made inside the node with uuid4(), durability='sync'", "fresh", "sync", ["resume"]),
+                 ("2. Key rebuilt from checkpointed state (thread, call id, arguments), durability='sync'", "durable", "sync", ["resume"]),
+                 ("3. The same key, durability='exit'", "durable", "exit", ["resume", "approve"])]
+        for title, key_mode, durability, after in cases:
+            fresh_world()
+            print(title)
+            process("A", key_mode, durability, "start")
+            process("B", key_mode, durability, "approve_then_crash")
+            for name, action in zip("CD", after):
+                process(name, key_mode, durability, action)
+            print(bookings())
+
+        fresh_world()
+        print("4. Time travel on a finished thread (durability='sync', no crash)")
+        for name, action in zip("EFG", ("start", "approve", "travel")):
+            process(name, "durable", "sync", action)
+        print(bookings())
+  after: |
+    **Approve on another process.** Process 1 ran the model twice. First it called
+    `find_slots(BLR-WFD, 2027-01-19, 2027-01-19, afternoon)` and got three slots from 12:30; then it proposed
+    `book_slot` for 12:30, the first of them, without asking in chat, as the system prompt told it. The router sent
+    the proposal to the approval node, which re-read the slot (one free place, ₹899 estimate) and paused. Process 1
+    exited with `next=('approval',)` and five checkpoints in Postgres.
+
+    Process 2 built a new graph object, loaded the thread and found the same pending card. Its first line is the
+    proof of the restart rule: `[approval] node starts` printed a second time, because the interrupted node ran again
+    from the top before `interrupt()` returned Arjun's decision. The edit replaced the proposal under the same
+    message id, the tools node booked 15:00 with a key rebuilt from the thread, the call ID and the approved
+    arguments, and the model's third call confirmed `PRV-BLR-2027-002217`. The whole turn used 1,598 input and 142
+    output tokens and eight checkpoints. The API holds exactly one booking for Arjun on 19 January, created at 11:00
+    on its clock, an hour after the question. His token appears nowhere in the checkpoint tables, because it
+    travelled in the runtime context.
+
+    **Kill after the write.** In every case process B wrote booking 002217 and died with exit code -9 before its
+    checkpoint was saved.
+
+    - **Case 1** shows the bug. Process C resumed at `next=('book',)`, so the booking node ran again, made a new
+      `uuid4()` key and wrote a second booking, 002218. Arjun now has two bookings for one scooter in one slot.
+    - **Case 2** shows the fix. The same resume rebuilt the same key from checkpointed state, and the API answered
+      with the first booking as an idempotent replay. One booking.
+    - **Case 3** shows what `durability='exit'` does to the same crash. Nothing had been saved since the pause, so
+      process C found the thread still waiting at the card and showed it again, although the booking existed. When
+      Arjun approved a second time (process D), only the durable key prevented a duplicate. With `async`, the default,
+      the same crash would usually have resumed like case 2, but the docs give no guarantee.
+    - **Case 4** is time travel. The finished thread had six checkpoints, from step -1 to the end. Replaying from
+      step 1 showed the card again, and this time Arjun denied it. The thread now ends with "Not booked." on a new
+      branch of nine checkpoints, while the API still holds booking 002217. Time travel rewound the graph, not the
+      world.
+tryit:
+  - id: sms-before-interrupt
+    type: predict
+    prompt: |
+      A colleague adds one line at the top of the approval node: `send_sms(customer, "Please approve your booking in
+      the app")`, before `interrupt(card)`. Arjun gets the card, edits the time once on the card and approves. How
+      many SMS messages does he receive for this one booking?
+    options:
+      - text: "2"
+        why: Correct. The node ran once to reach the pause and again from its first line on resume, as `[approval] node starts` did in the worked example.
+      - text: "1"
+        why: That would be true only if the code before `interrupt()` ran once; a resumed node restarts from its first line.
+      - text: "3, one for the pause, one for the edit and one for the approval"
+        why: The edit and the approval arrive together as one resume value, so the node restarts once.
+    answer: 0
+    reveal: |
+      Code before `interrupt()` runs on every resume. Send the SMS from a node that runs before the approval node, with
+      an idempotency key of its own, or have the app send the notification when it receives the interrupt. The same
+      rule applies to tickets, e-mails and anything else that writes.
+  - id: durable-key
+    type: python
+    prompt: |
+      Write `idempotency_key(thread_id, call)` for the tools node. `call` is a tool call such as
+      `{"id": "call_7", "name": "book_slot", "args": {...}}`. The key must be the same for the same thread, call ID and
+      arguments in any process (whatever the order of the keys in `args`), different when any of the three changes,
+      and acceptable to the Pravah API: 8 to 128 characters from letters, digits, dots, colons, hyphens and
+      underscores.
+    file: durable_key.py
+    starter: |
+      import hashlib
+      import json
+      import re
+
+
+      def idempotency_key(thread_id: str, call: dict) -> str:
+          """Return the same key for the same approved action, in any process."""
+          ...
+    solution: |
+      import hashlib
+      import json
+      import re
+
+
+      def idempotency_key(thread_id: str, call: dict) -> str:
+          """Return the same key for the same approved action, in any process."""
+          raw = json.dumps([thread_id, call["id"], call["args"]], sort_keys=True, separators=(",", ":"))
+          return "apv-" + hashlib.sha256(raw.encode()).hexdigest()[:24]
+    tests: |
+      call = {"id": "call_7", "name": "book_slot",
+              "args": {"slot_id": "BLR-WFD-20270119-1500", "vehicle_id": "PRVSW25A0001234", "service_type": "periodic_service"}}
+      same = {"id": "call_7", "name": "book_slot",
+              "args": {"service_type": "periodic_service", "vehicle_id": "PRVSW25A0001234", "slot_id": "BLR-WFD-20270119-1500"}}
+      key = idempotency_key("conv-CUS-0002-0001", call)
+      assert key == idempotency_key("conv-CUS-0002-0001", same)
+      assert re.fullmatch(r"[A-Za-z0-9.:_-]{8,128}", key)
+      assert idempotency_key("conv-CUS-0002-0001", {**call, "args": {**call["args"], "slot_id": "BLR-WFD-20270119-1300"}}) != key
+      assert idempotency_key("conv-CUS-0002-0002", call) != key
+      assert idempotency_key("conv-CUS-0002-0001", {**call, "id": "call_8"}) != key
+      assert len({idempotency_key("conv-CUS-0002-0001", call) for _ in range(5)}) == 1
+    reveal: |
+      `sort_keys=True` makes the JSON, and so the hash, independent of argument order; including the arguments means an
+      edited slot or a forked run gets a new key instead of a `409 idempotency_key_reused`; a hash keeps the key short
+      and free of characters the API rejects. Never use `uuid4()` or the clock inside the node that writes: the
+      crashed attempt's key was never checkpointed, so the retry cannot know it.
+  - id: stale-approval
+    type: choose
+    prompt: |
+      During the pre-Diwali rush, Kavya opens an approval card 26 hours after the agent proposed a 09:30 slot at Baner.
+      Overnight the slot may have filled and the price list may have changed. She taps Approve. What should the resumed
+      run do?
+    options:
+      - text: Re-read the slot and the price before writing; if either changed, show a new card with the current values instead of booking
+        why: Correct. Approval covers what the customer saw; a materially different action needs a new approval.
+      - text: Book immediately, because the customer approved
+        why: She approved yesterday's slot and price; booking a changed action on that approval is not consent.
+      - text: Ask the model whether the old approval is still valid
+        why: Validity is a rule about slots, prices and time, so code checks it; the model has no fresher information.
+      - text: Expire every thread after one hour so cards can never be stale
+        why: Some expiry is sensible, but one hour would drop many genuine approvals from riders who are on the road.
+    answer: 0
+    reveal: |
+      Re-reading before the write is the interrupt guide's advice for long pauses. Pravah also stamps each card with
+      its creation time and refuses approvals older than a configured limit, and `book_slot` itself refuses a full
+      slot with `409 slot_full`, so the last line of defence sits in the system of record.
+mistakes:
+  - mistake: Sending a notification, creating a ticket or writing anything else before `interrupt()` in the same node.
+    fix: The node restarts from its first line on resume, so move writes after the interrupt or into their own earlier node, and make them idempotent.
+  - mistake: Generating the idempotency key inside the node that writes, with `uuid4()` or a timestamp.
+    fix: Rebuild it from checkpointed state (thread ID, tool-call ID, approved arguments), or reserve it in a node of its own with `sync` durability.
+  - mistake: Using `InMemorySaver`, or one SQLite file per pod, in production.
+    fix: Use Postgres shared by every process, so any instance can resume any thread; keep SQLite for development and single-process tools.
+  - mistake: Keeping the customer's token, or their whole profile, in graph state.
+    fix: Pass identity in the runtime context, keep only IDs in state, and encrypt the checkpoints.
+  - mistake: Treating time travel or a fork as an undo for actions already taken.
+    fix: Undo with a new, approved compensating action such as `cancel_booking`; time travel changes checkpoints, not the API.
+  - mistake: Asking for consent in chat ("Shall I book it?") and treating the customer's "yes" as approval.
+    fix: Make approval an interrupt with a card built by code from the call's arguments, and tell the model in the prompt that the app asks for approval.
+production: |
+  The checkpoint tables grow with traffic. Arjun's single booking turn wrote eight checkpoints. During the
+  pre-Diwali rush, at, say, 30,000 turns a day, that is about 240,000 rows a day plus their blobs and writes, so plan a
+  retention job that deletes threads once they are finished and older than the conversation-log policy allows
+  (DPDP and GDPR, M11). The tables hold names, vehicle IDs and tool results: encrypt them with LangGraph's encrypting
+  serializer ({{fact:m09.checkpoint.encryption}}), restrict who can read them and back them up like any customer
+  table.
+
+  Choose durability per path. `sync` costs one checkpoint write per step before the next step starts, which lesson
+  [9.1](#/learn/m09/l1) measured at one to two milliseconds on SQLite. That is noise next to a model call, so use it
+  on every thread that can write. A resume is also a request like any other: the app's resume endpoint must check
+  that the signed-in customer owns the thread, or anyone who learns a thread ID could approve someone else's booking.
+
+  Approvals go stale. Stamp each card with its creation time, refuse old ones, and re-read the slot and price
+  before writing. Expect duplicate taps on the Approve button too. The interrupt's own ID lets you refuse an answer to
+  a card that has already been answered, and the idempotency key catches the rest.
+
+  Deploying new code while threads are paused means old checkpoints meet new code. Renaming or removing a node that
+  a paused thread will resume into breaks it; adding edges does not, because edges are not saved in checkpoints
+  ({{fact:m09.backward_compat}}). Keep node names stable, add state fields as optional, and test resuming a thread
+  saved by the previous release before every deployment.
+
+  Finally, monitor the pause itself: the number of threads waiting for approval and their age, resumes that fail,
+  and the rate of idempotent replays. A jump in replays means processes are crashing mid-write, even though every
+  customer still sees one booking.
+deeper: |
+  - **Exactly-once is a property of the pair, not of the runtime.** LangGraph gives at-least-once execution of a node;
+    the API's idempotency store turns repeated requests into one effect. If a downstream system has no idempotency
+    keys, use an outbox: write the intended action and its key to your own table in the same step, and let a worker
+    deliver it and mark it done.
+  - **Admission.** A crash before a thread's first durable checkpoint leaves no trace, and `invoke(None, config)` then
+    raises `EmptyInputError`. If you must tell "never accepted" from "accepted but lost", record the request in your
+    own table before calling `invoke`.
+  - **The Functional API.** `@entrypoint` and `@task` give the same persistence to ordinary functions: completed
+    tasks' results are saved and not re-run when the entrypoint replays, so a side effect wrapped in its own task
+    runs once per successful completion. Adding or reordering tasks before the resume point breaks in-flight runs.
+  - **Static breakpoints.** `compile(interrupt_before=["tools"])` pauses before a node without code changes. Use it
+    to step through a graph while debugging. For approvals use `interrupt()`, which carries a card and a decision.
+  - **Interrupt IDs and stale answers.** Since 1.2.20 every `interrupt()` call has its own ID, and a strict resume
+    mode refuses answers to interrupts that are no longer pending ({{fact:langgraph.breaking}}). That defends against
+    a card answered twice from two devices.
+  - **Smaller checkpoints.** By default every super-step stores the full value of each channel, so a long conversation
+    rewrites its whole history at every step. `DeltaChannel` (beta) stores only the increments.
+interview:
+  answer: |
+    I make approval a pause in the graph, not a chat message. The model proposes `book_slot`; a router sends every
+    write to an approval node that calls `interrupt()` with a card built by code from the call's arguments.
+    LangGraph checkpoints the thread in Postgres and the process can exit. When the customer decides in the app,
+    any process resumes the thread with `Command(resume=...)`, and an edit replaces the proposed call. For crash
+    recovery I rely on checkpoints after every step, with sync durability on write paths. Execution is at-least-once,
+    so every write carries an idempotency key rebuilt from durable state: thread, call ID and approved arguments. I
+    prove it by killing the process after the write: the audit log shows one booking.
+  followups:
+    - q: What happens to code that runs before `interrupt()` in a node?
+      a: It runs again on every resume, because the interrupted node restarts from its first line and only then does `interrupt()` return the decision. Reads are fine there; writes must move after the interrupt or into their own node, with idempotency keys.
+    - q: Can time travel undo a booking the agent made?
+      a: No. Replaying or forking creates new checkpoints and leaves the original branch in the history, but the booking stays in the booking system. The undo is a new approved action, `cancel_booking`, with its own key and audit entry.
+recall:
+  line: "Checkpoint every step in Postgres, pause writes with `interrupt()`, resume from any process with `Command(resume=...)`, and assume at-least-once: keys come from durable state, and time travel rewinds the graph, not the world."
+  cards:
+    - front: What does an interrupted LangGraph node do when the run is resumed?
+      back: It starts again from its first line, and this time `interrupt()` returns the resume value instead of pausing; so code before the interrupt must not write.
+    - front: Where must the idempotency key for an approved booking come from?
+      back: From state that was checkpointed before the write (thread ID, tool-call ID, approved arguments), never from `uuid4()` or the clock inside the writing node.
+    - front: Name LangGraph's three durability modes and the risk of each.
+      back: "`exit` saves only at the end or a pause (a crash loses the run's progress); `async`, the default, saves while the next step runs (a crash can lose the newest checkpoint); `sync` saves before the next step (safest, a little slower)."
+    - front: Does replaying a thread from an old checkpoint cancel bookings made after it?
+      back: No. Time travel changes the graph's checkpoints; side effects in other systems stay. Compensate with a new approved action.
+quick:
+  - id: m09-l3-k1
+    type: single
+    q: A thread paused at the approval interrupt, and the server that ran it was restarted. How does the app continue it?
+    options:
+      - text: Call `invoke(Command(resume=decision), config)` with the same `thread_id`, from any process that uses the same checkpointer
+        why: Correct. The pending interrupt is in Postgres; the resumed node re-runs and `interrupt()` returns the decision.
+      - text: Send the customer's original message again on the same thread
+        why: New input starts a new turn from `START`; it does not answer the pending interrupt.
+      - text: It cannot; the pause died with the server
+        why: Only with `InMemorySaver`. A database checkpointer keeps the pause.
+    answer: 0
+  - id: m09-l3-k2
+    type: multi
+    q: Which make a killed-and-resumed booking turn safe from double-booking? (Choose all that apply.)
+    options:
+      - text: An idempotency key rebuilt from the thread ID, the tool-call ID and the approved arguments
+        why: Correct. Every retry and resume sends the same key.
+      - text: A booking API that returns the first booking when it sees the same key and request again
+        why: Correct. The key is useless unless the system of record honours it.
+      - text: "`sync` durability on the write path, so the approval is saved before the write starts"
+        why: Correct. With `exit`, the worked example showed the card again although the booking existed.
+      - text: A higher `recursion_limit`
+        why: The recursion limit stops loops; it does nothing for crashes.
+    answer: [0, 1, 2]
+  - id: m09-l3-k3
+    type: short
+    q: Which method of a compiled graph lists every saved checkpoint of a thread, newest first?
+    accept: [get_state_history, "graph.get_state_history", "get_state_history(config)", "app.get_state_history"]
+    why: "`get_state_history(config)` returns snapshots with `next`, step numbers and configs you can replay or fork from."
+refs:
+  - title: LangGraph, Interrupts
+    url: https://docs.langchain.com/oss/python/langgraph/interrupts
+  - title: LangGraph, Checkpointers (threads, durability modes, time travel)
+    url: https://docs.langchain.com/oss/python/langgraph/checkpointers
+  - title: LangGraph, Fault tolerance (retries and idempotency keys)
+    url: https://docs.langchain.com/oss/python/langgraph/fault-tolerance

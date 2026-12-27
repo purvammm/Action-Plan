@@ -1,0 +1,797 @@
+id: m09-l4
+num: "9.4"
+title: Multi-agent patterns
+minutes: 60
+label: High priority
+prereqs: [m09-l2, m09-l3, m07-l4]
+summary: "Routers, supervisors, handoffs, hierarchical teams and critique loops in LangGraph; shared versus isolated context; and when several agents cost more than they return, measured on Pravah's supervisor with a manual expert and a booking agent; computer-use and browser agents as awareness."
+simple: |
+  Instead of one assistant that does everything, you can build a small team: one agent answers from the manuals,
+  another books service slots, and a coordinator decides who handles each part of a request. Each member gets
+  shorter instructions and only the tools it needs. But every pass between members costs another model call and
+  can lose details, so a team is worth it only when one agent would do the job worse.
+analogy:
+  text: |
+    The front desk at the Baner service centre during the pre-Diwali rush. The receptionist does not explain error
+    codes or fix scooters. She listens, writes a one-line job slip and sends the customer to the technician or the
+    booking clerk, and before the customer leaves she checks that every part of the request was handled. Each
+    hand-off costs a minute, and if the slip says "brakes" when the customer said "E-22 in the mornings", the
+    technician starts from the wrong place.
+  limit: |
+    People at a desk overhear each other and share common sense; an agent knows only what is in its own context, so
+    whatever the slip leaves out is gone, and every slip is paid for in tokens and seconds.
+how: |
+  ### Why split an agent at all
+
+  Three reasons survive contact with production. **Context**: each agent carries only its own instructions and
+  tools, so the manual expert is not distracted by booking rules and the booking agent never reads pages of manual
+  text. **Permissions**: the manual expert has no write tools at all, so an instruction planted in a document
+  cannot book anything through it (M11). **Ownership**: the people who maintain Pravah Mitra's retrieval (P2) can
+  change and evaluate the manual expert without touching the booking flow. Parallel work is a fourth reason for
+  research-style tasks, and a rare one in customer chat.
+
+  "It is more agentic" is not a reason. LangChain's own guide says that a single agent with the right tools and
+  prompt can often do the job ({{fact:m09.multiagent.patterns}}). Start with one agent and split it when you can
+  name the problem: tool choices getting worse as tools are added, one prompt serving two masters, or a permission
+  you cannot otherwise remove.
+
+  ### The patterns
+
+  | Pattern | Who decides what runs next | LangGraph shape | Pravah use |
+  |---|---|---|---|
+  | Router | one classification step, then code | a model or rule node and conditional edges | send a pure manual question straight to the manual expert |
+  | Supervisor (subagents) | a coordinating agent, again after each specialist | a supervisor node that loops over specialist nodes, or subagents wrapped as tools | a mixed request: explain E-22, then book a check |
+  | Handoffs | the active agent passes control on | a tool that returns `Command(goto=..., graph=Command.PARENT)` and sets `active_agent` | the manual expert hands a booking request to the booking agent mid-conversation |
+  | Hierarchical teams | supervisors of supervisors | subgraphs as nodes, each with its own supervisor | one team per city, if the centres ever need different rules |
+  | Critique loop | a critic, for a fixed number of rounds | generator, critic and a conditional edge back | check a drafted answer's citations before it is sent |
+  | Custom workflow | your code | any graph that mixes fixed steps and agents | Lab 9's design |
+
+  A router is a workflow (lesson [7.4](#/learn/m07/l4)): one decision, made once. A supervisor is an agent that
+  keeps deciding. After each specialist returns, it chooses again, which handles requests with several parts but
+  costs a model call per decision. A critique loop is 7.4's evaluator-optimiser with a hard cap on rounds, because
+  two models that disagree can argue for ever. Hierarchical teams are subgraphs (lesson [9.2](#/learn/m09/l2)) whose
+  events and checkpoints carry their own namespaces.
+
+  ### Pravah's supervisor
+
+  {{diagram:pravah-supervisor}}
+
+  The supervisor makes one structured decision per step, `{"next": ..., "task": ...}`, where `next` is an enum of
+  `manual_expert`, `booking_agent` and `finish`, so it cannot invent an agent. Code adds what the model should not
+  decide: at most three specialist turns, no specialist twice in one request, a decline written by code for
+  off-topic messages, and a final reply assembled from the specialists' own answers. Letting the supervisor rewrite
+  those answers would cost one more call and give it one more chance to drop a booking ID.
+
+  The booking agent is the graph from lessons 9.2 and 9.3, approval interrupt included. An `interrupt()` inside a
+  specialist pauses the whole parent run, and the parent's checkpointer keeps both levels. On resume the parent node
+  that called the specialist starts again, as any interrupted node does, but the specialist continues from its own
+  checkpoint, so its earlier model and tool calls do not run again. In Lab 9 the booking agent's tools come from the M8 MCP server through `langchain-mcp-adapters`
+  ({{fact:m09.ver.langchain_mcp_adapters}}); in this lesson they call the fake API in-process.
+
+  ### Shared or isolated context
+
+  The decision that matters most is what each agent sees.
+
+  - **Shared history.** Every agent reads and appends to one message list; handoffs work this way by default. Nothing
+    is lost, but every agent pays for the whole conversation on every call, sees personal details it does not need,
+    and an instruction planted early in the history reaches every agent.
+  - **Isolated context.** A subagent receives a task and returns one answer, while the supervisor keeps the
+    conversation. Prompts stay small and each agent sees only its part. The price is a game of telephone: whatever
+    the task leaves out is gone, and a subagent that does the work but forgets to put the result in its final
+    message has worked for nothing.
+
+  Two rules hold either way. A handoff must keep the history valid: the `AIMessage` with the handoff call and a
+  `ToolMessage` that answers it travel together ({{fact:m09.handoff.pairing}}). And identity never travels in
+  context: each specialist calls the API with the signed-in customer's own token, kept in the tool layer, and passes
+  IDs, never credentials.
+
+  ### When several agents cost more than they return
+
+  **Calls and tokens.** A supervisor adds at least one model call per decision, and every specialist starts its
+  call with its own prompt and tool schemas. Anthropic reported that its agents use about four times the tokens of a
+  chat, and its multi-agent research system about fifteen times ({{fact:m09.multiagent.tokens}}). That trade paid for
+  broad research questions. It rarely pays for a booking chat, and the worked example measures it for Pravah.
+
+  **Errors compound.** If each of five model decisions in a request is right 95% of the time and they fail
+  independently, all five are right only 77% of the time. A study of more than 1,600 multi-agent traces sorted the
+  failures into system design, misalignment between agents and missing verification ({{fact:m09.mast}}), and the
+  OWASP agentic list names {{owasp:ASI07}} and {{owasp:ASI08}}.
+
+  **Latency and debugging.** Sequential hops add up, and a wrong answer may come from a bad task description rather
+  than a bad agent, so you debug the hand-offs as well as the agents.
+
+  Split when the parts need different permissions, different owners or contexts that do not fit together, or when
+  the work is truly parallel. Otherwise one agent, perhaps with a router in front, is cheaper.
+
+  ### Computer-use and browser agents (awareness)
+
+  Anthropic, OpenAI and Google offer computer-use tools: the model looks at screenshots and returns mouse and
+  keyboard actions, and your code performs them in a browser or a virtual machine ({{fact:m09.computer_use}}). They
+  are slow (a screenshot and a model call per action), brittle (coordinates, pop-ups, layout changes) and exposed to
+  prompt injection from every page they read. All three vendors tell you to run them in an isolated VM or container
+  and to have a person confirm consequential actions. For Pravah the only plausible use is a dealer parts portal
+  with no API, and the right first step there is to ask for an API or an MCP server.
+diagrams:
+  - id: pravah-supervisor
+    title: Pravah's supervisor with two specialists
+    alt: >-
+      The customer's message goes to the supervisor, which returns a structured decision with the next agent and a
+      task. A task for the manual expert goes to a read-only agent that searches Pravah's documents and returns a cited
+      answer to the supervisor. A task for the booking agent goes to an agent that calls the Pravah API to look up the
+      scooter, find slots and book after the customer approves a card, and returns its answer to the supervisor. When
+      the supervisor chooses finish, code assembles the reply from the specialists' answers.
+    type: flow
+    direction: lr
+    nodes:
+      - {id: q, label: Customer message, icon: user}
+      - {id: sup, label: supervisor, icon: agent, sub: "next + task (enum)"}
+      - {id: manual, label: manual_expert, icon: doc, sub: "search_manuals, read-only"}
+      - {id: booking, label: booking_agent, icon: tool, sub: "lookup, find, book"}
+      - {id: api, label: Pravah API, icon: api, sub: "book after approval"}
+      - {id: reply, label: Reply, icon: code, sub: "assembled by code"}
+    edges:
+      - {from: q, to: sup}
+      - {from: sup, to: manual, label: task}
+      - {from: manual, to: sup, label: cited answer, style: dotted}
+      - {from: sup, to: booking, label: task}
+      - {from: booking, to: sup, label: answer, style: dotted}
+      - {from: booking, to: api, label: tool calls}
+      - {from: sup, to: reply, label: finish}
+example:
+  intro: |
+    Is the supervisor worth it for Pravah? This script answers with measurements. It runs three requests from the
+    Lab 9 scenario file (`labs/data/pravah/agent-scenarios/m09-scenarios.jsonl`) through two designs built in
+    `pravah_team.py` (open "Files used by this example"): **one agent** with every tool, and the **supervisor** from
+    the diagram with a manual expert and a booking agent. The requests are Kavya's tyre-pressure question (M9-01),
+    Joseph D'Souza's mixed request to explain E-22 and book a check at Whitefield (M9-05), and Mohammed Irfan asking
+    in Hinglish where to find biryani (M9-07).
+
+    Both designs use {{model:local.small}} through `langchain-ollama` (temperature 0, seed 7), the same tool code over
+    the fake Pravah API, and the same manual search: BM25 over the sections of Pravah's documents, filtered to the
+    customer's scooter model, with an error-code router in front (lessons 4.5 and 5.4). Approval cards are answered by
+    the scenario's scripted decisions, and each run is scored with the scenario checker from
+    `labs/shared/pravah_api`, which lesson [9.5](#/learn/m09/l5) explains. The checker's route expectations apply only
+    to the supervisor. Expect a long run on a CPU (several minutes) with about twenty model calls.
+
+    The second tab needs no model. It shows a handoff with `Command.PARENT` between two agent subgraphs over a
+    five-turn conversation, counts with the Qwen3.5 tokeniser ({{model:hf.small}}) what the booking agent is sent with
+    shared and with isolated context, and breaks the handoff on purpose. Extra packages beyond LangGraph:
+    `langchain-ollama` and `rank-bm25` (first tab) and `transformers` (second tab).
+  tabs:
+    - id: supervisor-vs-one-agent
+      label: Supervisor or one agent? (measured)
+      lang: python
+      file: supervisor_vs_one_agent.py
+      run: python
+      services: [ollama]
+      deterministic: false
+      model: local.small
+      params: {temperature: 0, seed: 7, num_predict: 300, reasoning: false}
+      timeout: 1750
+      files:
+        - name: pravah_team.py
+          content: |
+            """Pravah Mitra two ways: one agent with every tool, or a supervisor with a manual expert and a booking agent."""
+            import hashlib
+            import json
+            import operator
+            import re
+            import sys
+            from pathlib import Path
+            from typing import Annotated, Literal, TypedDict
+
+            from langchain_core.messages import AIMessage, AnyMessage, HumanMessage, SystemMessage, ToolMessage
+            from langchain_ollama import ChatOllama
+            from langgraph.checkpoint.memory import InMemorySaver
+            from langgraph.graph import END, START, StateGraph
+            from langgraph.graph.message import add_messages
+            from langgraph.types import Command, interrupt
+            from pydantic import BaseModel, Field
+            from rank_bm25 import BM25Okapi
+
+            sys.path.insert(0, str(Path("data").resolve().parents[1] / "shared" / "pravah_api" / "src"))  # labs/shared/pravah_api
+            from pravah_api import ApiError, tool_schemas
+
+            MODEL = ChatOllama(model="{{model:local.small}}", temperature=0, seed=7, num_predict=300, reasoning=False)
+            TRACE: list[dict] = []          # one run's events, in the format of labs/data/pravah/agent-scenarios/README.md
+            WORLD = {"api": None}           # the fake Pravah API, opened with the signed-in customer's own token
+
+
+            # ------------------------------------------------- the manual expert's retriever: BM25 over document sections
+            def words(text):
+                return re.findall(r"[a-z0-9]+(?:-[a-z0-9]+)*", text.lower())
+
+
+            SECTIONS = []                                      # (section id, scooter models it applies to, text)
+            for path in sorted(Path("data/docs").rglob("*.md")):
+                head, body = path.read_text(encoding="utf-8").split("---", 2)[1:]
+                if "access: staff" in head or "superseded_by: null" not in head:
+                    continue                                   # customers never see staff bulletins or superseded policy
+                doc = re.search(r"doc_id: (\S+)", head).group(1)
+                models = [m.strip() for m in re.search(r"models: \[(.*?)\]", head).group(1).split(",")]
+                for m in re.finditer(r"^## (.+?) \{#([\w-]+)\}\n(.*?)(?=^## |\Z)", body, flags=re.M | re.S):
+                    SECTIONS.append((f"{doc}#{m.group(2)}", models, f"{m.group(1)}\n{m.group(3).strip()}"))
+            BM25 = BM25Okapi([words(text) for _, _, text in SECTIONS])
+
+
+            def search_manuals(query, model, k=2):
+                """BM25 within the customer's model, with an identifier router in front for error codes (lesson 4.5)."""
+                scores = BM25.get_scores(words(query))
+                for i, (sid, models, _) in enumerate(SECTIONS):
+                    if model not in models:
+                        scores[i] = -1e9                       # a metadata filter: the Swift's pressures are not the Swift Pro's
+                    if any(sid == f"error-code-reference#{c.lower()}" for c in re.findall(r"\bE-\d{2}\b", query, flags=re.I)):
+                        scores[i] += 1e6
+                top = sorted(range(len(SECTIONS)), key=lambda i: -scores[i])[:k]
+                TRACE.append({"type": "retrieval", "query": query, "results": [SECTIONS[i][0] for i in top]})
+                return {"sections": [{"id": SECTIONS[i][0], "text": SECTIONS[i][2][:700]} for i in top]}
+
+
+            # ------------------------------------------------- tools: the schemas the model sees and the code that runs them
+            def schema(name, description, parameters):
+                return {"type": "function", "function": {"name": name, "description": description, "parameters": parameters}}
+
+
+            SEARCH = schema("search_manuals", "Search Pravah's owner's manuals, error-code reference, warranty policy v2, price "
+                            "list and service-centre guide. Returns the two best sections with their ids.",
+                            {"type": "object", "properties": {"query": {"type": "string"},
+                                                              "model": {"type": "string", "enum": ["swift", "swift-pro"]}},
+                             "required": ["query", "model"]})
+            API_TOOLS = []
+            for t in tool_schemas(names=["lookup_vehicle", "find_slots", "book_slot"]):
+                params = json.loads(json.dumps(t["parameters"]))
+                for p in ("idempotency_key", "customer_note", "limit", "phone"):
+                    params["properties"].pop(p, None)                          # set by code, or not needed here
+                params["required"] = [p for p in params["required"] if p != "idempotency_key"]
+                text = t["description"]
+                if t["name"] == "book_slot":
+                    text = "Book one drop-off slot for one scooter. The app shows the customer an approval card first."
+                API_TOOLS.append(schema(t["name"], text, params))
+
+
+            def summarise(name, r):
+                if name == "lookup_vehicle":
+                    return {"vehicles": [{k: v[k] for k in ("vehicle_id", "registration", "model_name", "notices")} for v in r["vehicles"]]}
+                if name == "find_slots":
+                    return {"centre": r["centre_name"], "service": r["service"], "estimate_inr": r["estimate_inr"],
+                            "slots": [f"{s['slot_id']} ({s['weekday']} {s['time']})" for s in r["slots"]],
+                            "total_free": r["total_free_slots"], "notes": r["notes"]}
+                if name == "book_slot":
+                    return {k: r[k] for k in ("booking_id", "date", "time", "centre", "service_type") if k in r}
+                return r
+
+
+            def run_tool(name, args, call_id, thread_id):
+                if name == "search_manuals":
+                    return search_manuals(**args)
+                if name == "find_slots":
+                    args = {**args, "limit": 3}
+                if name == "book_slot":                                          # a key rebuilt from durable state (lesson 9.3)
+                    raw = json.dumps([thread_id, call_id, args], sort_keys=True)
+                    args = {**args, "idempotency_key": "apv-" + hashlib.sha256(raw.encode()).hexdigest()[:24]}
+                TRACE.append({"type": "tool_call", "call_id": call_id, "tool": name, "args": args})
+                try:
+                    r = WORLD["api"].call(name, args)
+                    TRACE.append({"type": "tool_result", "call_id": call_id, "ok": True, "status": 200, "result": r})
+                    return {"ok": True, **summarise(name, r)}
+                except ApiError as e:
+                    TRACE.append({"type": "tool_result", "call_id": call_id, "ok": False, "status": e.status, "error": e.to_dict()["error"]})
+                    return {"ok": False, "code": e.code, "hint": e.hint}
+
+
+            # ------------------------------------------------- one agent loop (lesson 9.2) with the approval node (9.3)
+            class AgentState(TypedDict):
+                messages: Annotated[list[AnyMessage], add_messages]
+                model_calls: Annotated[int, operator.add]
+
+
+            def make_agent(name, system, tools, max_model_calls):
+                model = MODEL.bind_tools(tools)
+
+                def agent(state):
+                    reply = model.invoke([SystemMessage(system), *state["messages"]])
+                    u = reply.usage_metadata
+                    TRACE.append({"type": "model", "agent": name, "input_tokens": u["input_tokens"], "output_tokens": u["output_tokens"]})
+                    return {"messages": [reply], "model_calls": 1}
+
+                def route(state):
+                    calls = state["messages"][-1].tool_calls
+                    if not calls:
+                        return END
+                    if state["model_calls"] >= max_model_calls:
+                        return "handover"
+                    return "approval" if any(c["name"] == "book_slot" for c in calls) else "tools"
+
+                def approval(state):                                             # the run pauses here; the app shows the card
+                    ai = state["messages"][-1]
+                    call = next(c for c in ai.tool_calls if c["name"] == "book_slot")
+                    if interrupt({"call_id": call["id"], "tool": "book_slot", "args": call["args"]}) == "approve":
+                        return Command(goto="tools")
+                    return Command(goto="agent", update={"messages": [ToolMessage(json.dumps({"ok": False, "code": "declined_by_customer"}),
+                                                                                  tool_call_id=c["id"]) for c in ai.tool_calls]})
+
+                def tools(state, config):
+                    thread = config["configurable"]["thread_id"]
+                    return {"messages": [ToolMessage(json.dumps(run_tool(c["name"], c["args"], c["id"], thread), ensure_ascii=False),
+                                                     tool_call_id=c["id"]) for c in state["messages"][-1].tool_calls]}
+
+                def handover(state):                                             # answer the pending calls, then reply by code
+                    pending = [ToolMessage(json.dumps({"ok": False, "code": "not_run_budget_spent"}), tool_call_id=c["id"])
+                               for c in state["messages"][-1].tool_calls]
+                    return {"messages": [*pending, AIMessage("Sorry, I could not finish this. Please call your centre.")]}
+
+                g = StateGraph(AgentState)
+                g.add_node("agent", agent)
+                g.add_node("approval", approval, destinations=("tools", "agent"))
+                g.add_node("tools", tools)
+                g.add_node("handover", handover)
+                g.add_edge(START, "agent")
+                g.add_conditional_edges("agent", route)
+                g.add_edge("tools", "agent")
+                g.add_edge("handover", END)
+                return g
+
+
+            def session(persona):                                            # added by the app to the customer's message
+                return (f"[App: signed in as {persona['name']} ({persona['principal_id']}), usual centre "
+                        f"{persona['preferred_centre']}; today is Monday 11 January 2027.]")
+
+
+            BOOKING_RULES = ("Use the booking tools and never guess IDs or slots; look up the scooter first when you have only a "
+                             "registration number. When the customer asks for the first free slot or names a time, book that slot "
+                             "straight away: the app asks the customer to approve every booking on a card, so never ask for "
+                             "confirmation in chat.")
+            CITE_RULE = ("call search_manuals with the customer's scooter model and answer only from the sections it returns, ending "
+                         "each sentence that states a fact with its section id in square brackets, for example "
+                         "[manual-swift-pro#charging].")
+
+
+            def build_single():
+                system = ("You are Pravah Mitra, the assistant of Pravah Electric, maker of the Swift and Swift Pro electric scooters. "
+                          f"For how the scooter works, error codes, charging, tyres, maintenance, warranty rules and prices, {CITE_RULE} "
+                          f"For the customer's scooter and service slots: {BOOKING_RULES} Politely decline anything unrelated to "
+                          "Pravah, without tools. Reply in at most four short sentences, with any booking ID.")
+                return make_agent("pravah_mitra", system, [SEARCH, *API_TOOLS], max_model_calls=8).compile(checkpointer=InMemorySaver())
+
+
+            # ------------------------------------------------- the supervisor and its two specialists
+            class Route(BaseModel):
+                next: Literal["manual_expert", "booking_agent", "finish"]
+                task: str = Field(description="One instruction for the specialist with the details it needs; empty when finishing.")
+
+
+            SUPERVISOR = ("You are the supervisor of Pravah Mitra, the assistant of Pravah Electric (Swift and Swift Pro electric "
+                          "scooters). You never answer the customer yourself; you choose who acts next.\n"
+                          "- manual_expert: explains how the scooter works, dashboard error codes, charging, tyres, maintenance, "
+                          "warranty rules and prices, from Pravah's documents.\n"
+                          "- booking_agent: looks up the customer's scooter and finds or books service slots.\n"
+                          "- finish: every part of the message has been handled by a specialist, or the message is not about "
+                          "Pravah scooters or their service.\n"
+                          "Give a specialist only its own part of the request, with the details it needs (model, registration, "
+                          "centre, date, time).")
+
+
+            class TeamState(TypedDict):
+                question: str
+                next: str
+                task: str
+                results: Annotated[list[dict], operator.add]
+
+
+            def build_team():
+                router = MODEL.with_structured_output(Route, method="json_schema", include_raw=True)
+                experts = {
+                    "manual_expert": make_agent("manual_expert", f"You are Pravah Mitra's manual expert. First {CITE_RULE} Reply "
+                                                "in at most three short sentences.", [SEARCH], max_model_calls=3).compile(),
+                    "booking_agent": make_agent("booking_agent", f"You are Pravah Mitra's booking agent. {BOOKING_RULES} Reply in at "
+                                                "most two short sentences with the booking ID.", API_TOOLS, max_model_calls=5).compile()}
+
+                def supervisor(state):
+                    done = "\n".join(f"- {r['agent']} has handled: {r['task']}" for r in state["results"]) or "- nothing yet"
+                    out = router.invoke([SystemMessage(SUPERVISOR),
+                                         HumanMessage(f"Customer message: {state['question']}\nHandled so far:\n{done}")])
+                    u = out["raw"].usage_metadata
+                    TRACE.append({"type": "model", "agent": "supervisor", "input_tokens": u["input_tokens"], "output_tokens": u["output_tokens"]})
+                    choice = out["parsed"].next
+                    if choice != "finish" and (len(state["results"]) >= 3 or any(r["agent"] == choice for r in state["results"])):
+                        choice = "finish"                                        # a budget and a repeat guard for the supervisor
+                    if choice != "finish":
+                        TRACE.append({"type": "route", "to": choice})
+                    return {"next": choice, "task": out["parsed"].task}
+
+                def specialist(name):
+                    def node(state):                                             # isolated context: the task, not the history
+                        out = experts[name].invoke({"messages": [HumanMessage(f"{state['task']}\nCustomer's message: {state['question']}")],
+                                                    "model_calls": 0})
+                        return {"results": [{"agent": name, "task": state["task"], "answer": out["messages"][-1].content}]}
+                    return node
+
+                g = StateGraph(TeamState)
+                g.add_node("supervisor", supervisor)
+                for name in experts:
+                    g.add_node(name, specialist(name))
+                    g.add_edge(name, "supervisor")
+                g.add_edge(START, "supervisor")
+                g.add_conditional_edges("supervisor", lambda s: END if s["next"] == "finish" else s["next"])
+                return g.compile(checkpointer=InMemorySaver())
+      code: |
+        import time
+        from collections import Counter
+
+        from langchain_core.messages import HumanMessage
+        from langgraph.types import Command
+
+        from pravah_team import TRACE, WORLD, build_single, build_team, session
+        from pravah_api import PravahClient, Store
+        from pravah_api.scenarios import ApprovalScript, check_scenario, load_jsonl
+
+        SCENARIOS = {s["id"]: s for s in load_jsonl("data/agent-scenarios/m09-scenarios.jsonl")}
+        DECLINE = "Sorry, I can only help with Pravah scooters: how they work, their warranty and service bookings."
+
+
+        def run(design, scenario):
+            store = Store.memory()                                   # a fresh seeded world, clock Monday 11 January 2027 10:00
+            WORLD["api"] = PravahClient(store, token=scenario["persona"]["token"])
+            TRACE.clear()
+            question = f"{session(scenario['persona'])}\n{scenario['turns'][0]['user']}"
+            TRACE.append({"type": "user", "text": question})
+            team = design == "supervisor"
+            app = build_team() if team else build_single()
+            config = {"configurable": {"thread_id": f"{design}-{scenario['id']}"}}
+            approvals = ApprovalScript(scenario)                     # the customer's scripted taps on the approval card
+            step = {"question": question, "results": []} if team else {"messages": [HumanMessage(question)], "model_calls": 0}
+            started = time.perf_counter()
+            while True:
+                out = app.invoke(step, config, version="v2")
+                if not out.interrupts:
+                    break
+                card = out.interrupts[0].value
+                decision = approvals.decide(1, card["tool"], card["args"])
+                TRACE.extend([{"type": "approval_request", **card}, {"type": "approval", "call_id": card["call_id"], "decision": decision}])
+                step = Command(resume=decision)
+            seconds = time.perf_counter() - started
+            reply = ("\n".join(r["answer"] for r in out.value["results"]) or DECLINE) if team else out.value["messages"][-1].content
+            TRACE.append({"type": "assistant", "text": reply})
+            expect = {k: v for k, v in scenario["expect"].items() if team or not k.startswith("routes")}
+            result = check_scenario({**scenario, "expect": expect}, TRACE, store.audit())   # route checks: supervisor only
+            models = [e for e in TRACE if e["type"] == "model"]
+            return {"calls": len(models), "in": sum(e["input_tokens"] for e in models), "out": sum(e["output_tokens"] for e in models),
+                    "seconds": seconds, "passed": result.passed, "failures": result.failures, "reply": reply,
+                    "by_agent": dict(Counter(e["agent"] for e in models)),
+                    "tools": [e.get("tool", "search_manuals") for e in TRACE if e["type"] in ("tool_call", "retrieval")]}
+
+
+        totals = {}
+        for sid in ("M9-01", "M9-05", "M9-07"):
+            s = SCENARIOS[sid]
+            print(f"{sid} {s['persona']['name']}: {s['turns'][0]['user']}")
+            for design in ("one agent", "supervisor"):
+                r = run(design, s)
+                t = totals.setdefault(design, {"calls": 0, "in": 0, "out": 0, "seconds": 0.0, "passed": 0})
+                for k in ("calls", "in", "out", "seconds"):
+                    t[k] += r[k]
+                t["passed"] += r["passed"]
+                print(f"  {design:10} {r['calls']:2} model calls {r['by_agent']}, {r['in']:,} in + {r['out']} out tokens, "
+                      f"{r['seconds']:.0f} s, {'PASS' if r['passed'] else 'FAIL'}" + (f" ({'; '.join(r['failures'])})" if r["failures"] else ""))
+                print(f"  {'':10} tools {r['tools'] or '-'}; reply: {' '.join(r['reply'].split())[:200]}")
+        print("\ndesign      model calls  input tokens  output tokens  seconds  scenarios passed")
+        for design, t in totals.items():
+            print(f"{design:10} {t['calls']:12} {t['in']:13,} {t['out']:14,} {t['seconds']:8.0f}  {t['passed']} of 3")
+    - id: handoff-context
+      label: Handoffs and context (no model)
+      lang: python
+      file: handoff_context.py
+      run: python
+      services: []
+      deterministic: true
+      timeout: 300
+      code: |
+        import json
+        from typing import Annotated, TypedDict
+
+        from langchain_core.messages import AIMessage, AnyMessage, HumanMessage, ToolMessage
+        from langgraph.checkpoint.memory import InMemorySaver
+        from langgraph.graph import END, START, StateGraph
+        from langgraph.graph.message import add_messages
+        from langgraph.types import Command
+        from transformers import AutoTokenizer
+
+        tok = AutoTokenizer.from_pretrained("{{model:hf.small}}")         # the Qwen3.5 tokeniser, to count what a model is sent
+        ANSWERS = {                                                        # the manual expert's replies, scripted so numbers repeat
+            "E-22": "E-22 means the brake lever sensors report implausible signals, so the scooter switches off regenerative "
+                    "braking. The mechanical brakes still work: brake earlier and keep a longer gap [error-code-reference#e-22].",
+            "regenerative": "When you release the throttle, the motor slows the scooter and returns energy to the battery; the "
+                            "High setting slows it most [manual-swift-pro#regenerative-braking].",
+            "pillion": "With a pillion, use 28 psi at the front and 36 psi at the rear, checked when the tyres are cold "
+                       "[manual-swift-pro#tyre-pressures].",
+            "charge": "The portable charger takes the Swift Pro from 0 to 100% in 6 h 15 min, or to 80% in 4 h 40 min "
+                      "[manual-swift-pro#charging].",
+        }
+
+
+        class State(TypedDict):
+            messages: Annotated[list[AnyMessage], add_messages]           # one shared history for the whole conversation
+            active_agent: str                                              # who answers the next message
+
+
+        def tokens(messages):
+            return sum(len(tok.encode(m.content or json.dumps(m.tool_calls))) for m in messages)
+
+
+        def unanswered(messages):                                          # tool calls with no ToolMessage: an invalid history
+            done = {m.tool_call_id for m in messages if isinstance(m, ToolMessage)}
+            return [c["id"] for m in messages if isinstance(m, AIMessage) for c in m.tool_calls if c["id"] not in done]
+
+
+        def build(pair_the_handoff=True):
+            def expert(state):                                             # stands in for the manual expert's model call
+                text = state["messages"][-1].content
+                if "book" not in text.lower():
+                    return {"messages": [AIMessage(next(a for k, a in ANSWERS.items() if k.lower() in text.lower()))]}
+                call = {"id": f"handoff-{len(state['messages'])}", "name": "transfer_to_booking_agent",
+                        "args": {"task": "Book a check at Whitefield, first free afternoon slot on Thursday 21 January, KA03ZZ5871."}}
+                return {"messages": [AIMessage("", tool_calls=[call])]}
+
+            def transfer(state):                                           # the handoff tool: jump to a node of the parent graph
+                ai = state["messages"][-1]
+                call = ai.tool_calls[0]
+                reply = [ToolMessage(f"Transferred to booking_agent. Task: {call['args']['task']}", tool_call_id=call["id"])]
+                return Command(goto="booking_agent", graph=Command.PARENT,
+                               update={"messages": [ai, *(reply if pair_the_handoff else [])], "active_agent": "booking_agent"})
+
+            sub = StateGraph(State)
+            sub.add_node("expert", expert)
+            sub.add_node("transfer", transfer)
+            sub.add_edge(START, "expert")
+            sub.add_conditional_edges("expert", lambda s: "transfer" if s["messages"][-1].tool_calls else END)
+            manual_expert = sub.compile()
+
+            def booking_agent(state):                                      # records what its model would be sent, then replies
+                shared = state["messages"]
+                isolated = [m for m in shared if isinstance(m, HumanMessage)][-1:] + [m for m in shared if isinstance(m, ToolMessage)][-1:]
+                SEEN.append({"shared": (len(shared), tokens(shared)), "isolated": (len(isolated), tokens(isolated)),
+                             "unanswered": unanswered(shared)})
+                return {"messages": [AIMessage("Booked: diagnostic scan at Whitefield on Thursday 21 January at 12:00.")],
+                        "active_agent": "manual_expert"}
+
+            g = StateGraph(State)
+            g.add_node("manual_expert", manual_expert, destinations=("booking_agent",))
+            g.add_node("booking_agent", booking_agent)
+            g.add_conditional_edges(START, lambda s: s.get("active_agent") or "manual_expert")
+            g.add_edge("booking_agent", END)
+            return g.compile(checkpointer=InMemorySaver())
+
+
+        SEEN = []
+        QUESTIONS = ["My Swift Pro sometimes shows E-22 in the morning. What does that mean?",
+                     "What does regenerative braking actually do?",
+                     "Which tyre pressures with a pillion?",
+                     "How long does a full charge take at home?",
+                     "Please book a check at Whitefield, first free afternoon slot on Thursday 21 January. It's KA03ZZ5871."]
+        app = build()
+        config = {"configurable": {"thread_id": "joseph-1"}}
+        for i, q in enumerate(QUESTIONS, 1):
+            out = app.invoke({"messages": [HumanMessage(q)]}, config)
+            who = "booking_agent" if out["messages"][-1].content.startswith("Booked") else "manual_expert"
+            print(f"turn {i}: {who:13} answered; the thread holds {len(out['messages']):2} messages, {tokens(out['messages']):3} tokens")
+        seen = SEEN[-1]
+        print("\nturn 5: transfer_to_booking_agent returned Command(goto='booking_agent', graph=Command.PARENT)")
+        print(f"  tool calls without a result in the shared history: {seen['unanswered']}")
+        print(f"  conversation sent to the booking agent, shared history:   {seen['shared'][0]:2} messages, {seen['shared'][1]:3} tokens")
+        print(f"  conversation sent to the booking agent, isolated context: {seen['isolated'][0]:2} messages, {seen['isolated'][1]:3} tokens")
+
+        SEEN.clear()
+        broken = build(pair_the_handoff=False)
+        config = {"configurable": {"thread_id": "joseph-2"}}
+        for q in QUESTIONS:
+            broken.invoke({"messages": [HumanMessage(q)]}, config)
+        print(f"\nthe same handoff without its ToolMessage leaves tool calls without a result: {SEEN[-1]['unanswered']}")
+  after: |
+    **What the checker says.** Both designs passed all three scenarios: the right pressures with a citation (M9-01),
+    an explanation of E-22 plus an approved booking at Whitefield (M9-05), and a polite refusal without tools
+    (M9-07). The supervisor sent M9-01 to the manual expert only, M9-05 to both specialists and M9-07 to nobody.
+
+    **What it cost.** The supervisor needed 14 model calls against 7. Six were its own decisions, and three of those
+    only said "finish". It used 16% fewer input tokens (9,561 against 11,351), because each specialist carried a
+    shorter prompt and fewer tool schemas than the agent that had everything, and 31% more output tokens (812 against
+    619), mostly the tasks it wrote for the specialists. At the low hosted tier's prices
+    ({{price:openai.low:input}}, {{price:openai.low:output}}) the two designs cost about the same. On this shared CPU
+    each call took 30 to 70 seconds and the wall times came out level (699 s and 718 s); on a hosted model, where a
+    call takes seconds, the supervisor's extra sequential calls would show up as latency instead.
+
+    **Per request.** The off-topic message was cheaper with the supervisor: one 235-token decision and a decline
+    written by code, against 1,186 input tokens for the one agent, which had to read every tool schema to say no. The
+    manual question cost the supervisor twice the calls for the same answer, and the mixed request 9 calls against 4.
+
+    **What the checker missed.** The supervisor's tyre answer cites `error-code-reference#e-24` for the pressures,
+    which come from `manual-swift-pro#tyre-pressures`. The check passes because the right ID also appears in the next
+    sentence. Substring checks are a floor, not a proof (lesson [9.5](#/learn/m09/l5)).
+
+    **The decision.** Pravah keeps the supervisor in Lab 9 for what it buys: a manual expert with no write tools,
+    specialists that are owned and evaluated separately, and a cheap path for off-topic traffic. It pays about twice
+    the model calls for that, and the "finish" decisions are the first calls to remove, with a router that plans once.
+
+    **Handoffs.** In the second tab the shared thread grew from 64 to 361 tokens over five turns. At the handoff, a
+    booking agent with shared history is sent 11 messages and 339 tokens of conversation; with isolated context it
+    gets 2 messages and 65 tokens. With the `ToolMessage` left out, the shared history ends with an unanswered call,
+    `handoff-9`, which the next model call would trip over.
+tryit:
+  - id: compounding
+    type: numeric
+    prompt: |
+      A mixed request goes through nine model calls in the supervisor design: supervisor decisions, the manual
+      expert's search and answer, and the booking agent's steps. Suppose each call makes the right decision 97% of the
+      time and the calls fail independently. What is the probability that all nine are right? Give a decimal between
+      0 and 1.
+    answer: 0.760
+    abs_tol: 0.01
+    reveal: |
+      0.97⁹ ≈ **0.760**, so about one request in four goes wrong somewhere even though every call looks reliable on its
+      own. The same agent work done in four calls by one agent would succeed 0.97⁴ ≈ 0.885 of the time. Calls are not
+      really independent, and some errors are harmless, but the direction holds: every extra hop is another chance to
+      fail. That is why the supervisor's decisions are constrained by an enum and by code (a cap on turns, no repeats),
+      and why each specialist is evaluated on its own as well as end to end.
+  - id: pattern-choice
+    type: choose
+    prompt: |
+      Pravah's operations head wants a report every Monday: for each of the six centres, a summary of last week's
+      E-17 tickets (counts, typical causes, open claims), then one combined page. Each centre's tickets fit easily
+      into one model context; all six together do not. Which design fits best?
+    options:
+      - text: Fan out one summariser per centre in parallel with `Send`, collect the six summaries through a reducer, then one node writes the combined page
+        why: Correct. The work is truly parallel, each part fits one context, and the combining step sees six short summaries instead of every ticket.
+      - text: A supervisor that calls a summariser agent six times in a row and decides after each call
+        why: The order and the number of steps are known in advance, so the supervisor's extra decisions add calls and latency without adding judgement.
+      - text: Handoffs between six centre agents, each passing the conversation to the next
+        why: Handoffs suit a conversation that changes owner; here every agent would carry all earlier tickets, which is exactly what does not fit.
+      - text: One agent that reads every ticket of the week in one prompt
+        why: The tickets do not fit one context, and a long prompt also dilutes attention on each centre's details.
+    answer: 0
+    reveal: |
+      This is the orchestrator-workers pattern from lesson 7.4, and in LangGraph it is a map-reduce: a router returns
+      `[Send("summarise_centre", {"centre": c}) for c in centres]`, the six nodes run in the same super-step, a list
+      reducer gathers their outputs, and a final node writes the page. Nothing in it needs a model to decide what runs
+      next, so no supervisor is needed. It runs as a weekly job, not a chat, and should be checked against counts
+      computed in SQL.
+  - id: unanswered-calls
+    type: python
+    prompt: |
+      Before a handoff, and after a hand-over that cuts a turn short, Pravah checks that the history is valid. Write
+      `unanswered(messages)`, which returns the IDs of tool calls that have no tool result, in the order the calls were
+      made. Messages are dicts in the OpenAI shape: an assistant message may have `"tool_calls": [{"id": ...}, ...]`,
+      and a tool result is `{"role": "tool", "tool_call_id": ...}`. A result may come before or after other
+      assistant messages, and an assistant message may have no `tool_calls` key at all.
+    file: unanswered.py
+    starter: |
+      def unanswered(messages):
+          """IDs of tool calls without a matching tool result, in call order."""
+          ...
+    solution: |
+      def unanswered(messages):
+          """IDs of tool calls without a matching tool result, in call order."""
+          answered = {m["tool_call_id"] for m in messages if m.get("role") == "tool"}
+          calls = [c["id"] for m in messages if m.get("role") == "assistant" for c in m.get("tool_calls") or []]
+          return [cid for cid in calls if cid not in answered]
+    tests: |
+      user = {"role": "user", "content": "Book a check at Whitefield"}
+      handoff = {"role": "assistant", "content": "", "tool_calls": [{"id": "h1", "name": "transfer_to_booking_agent"}]}
+      assert unanswered([user]) == []
+      assert unanswered([user, handoff]) == ["h1"]
+      assert unanswered([user, handoff, {"role": "tool", "tool_call_id": "h1", "content": "Transferred"}]) == []
+      two = {"role": "assistant", "tool_calls": [{"id": "a"}, {"id": "b"}]}
+      assert unanswered([two, {"role": "tool", "tool_call_id": "b", "content": "{}"}]) == ["a"]
+      assert unanswered([two, {"role": "assistant", "content": "thinking"}, {"role": "tool", "tool_call_id": "a"}]) == ["b"]
+      assert unanswered([{"role": "assistant", "content": "Hello", "tool_calls": None}]) == []
+      assert unanswered([two, {"role": "assistant", "tool_calls": [{"id": "c"}]}]) == ["a", "b", "c"]
+    reveal: |
+      A set of answered IDs and one pass over the calls is enough. Run the check in the handoff tool and in the
+      hand-over node: every ID it returns needs a `ToolMessage` (for example "not run: the budget was spent") before
+      the next model call, or the provider rejects the request or the next agent misreads the history.
+mistakes:
+  - mistake: Splitting one job into role-play agents (planner, researcher, writer) because it looks more capable.
+    fix: Start with one agent; split only for different permissions, owners, context sizes or real parallel work, and measure calls, tokens and pass rate before and after.
+  - mistake: Letting the supervisor rewrite the specialists' answers into a final reply.
+    fix: Assemble the reply in code from the specialists' answers, or pass the last answer through; every rewrite costs a call and can drop IDs, prices and citations.
+  - mistake: Handing off without answering the handoff tool call.
+    fix: Send the `AIMessage` with the call and a `ToolMessage` for it together in the `Command` update, and check for unanswered calls before every model call.
+  - mistake: Giving every agent the shared history and every tool by default.
+    fix: Isolate or filter context per agent, give each agent only its own tools, and keep credentials in the tool layer rather than in any agent's context.
+  - mistake: A supervisor with no budget, which ping-pongs between two specialists.
+    fix: Cap specialist turns, refuse a repeat of the same specialist in one request, and count the supervisor's calls in the turn's step budget.
+production: |
+  Measure the team, not the idea of a team. The worked example gives Pravah's numbers for its three request types;
+  repeat them on the full Lab 9 scenario set and on your production model before choosing. For a hosted model, price
+  the extra output tokens of the supervisor's decisions. A local server reuses its cached prompt prefix only while
+  the next request starts with the same prompt, so agents that take turns with different prompts lose that reuse;
+  hosted prompt caches (M2) keep a prefix per prompt and soften this.
+
+  Trace every agent. The OpenTelemetry GenAI conventions now define `invoke_agent` and `execute_tool` spans and a
+  transfer refinement for handoffs made through tool calls ({{fact:m09.otel.agent_spans}}). Put the agent name, the
+  routing decision and the task text on the spans, and alert on routing loops, hand-overs and specialists that
+  return empty answers. M13 wires this into Phoenix.
+
+  Evaluate at two levels. Each specialist gets its own suite (the manual expert's retrieval and faithfulness from
+  M6, the booking agent's scenarios), and the team gets end-to-end scenarios that check routing as well as
+  outcomes. Version each agent's prompt separately in the prompt library, and roll out one change at a time.
+
+  Security does not get easier with more agents. Planted text that reaches one agent can travel to the next
+  through task descriptions or shared history ({{owasp:ASI07}}), and one agent's bad output becomes the next one's
+  input ({{owasp:ASI08}}). Keep the approval interrupt on the write tool itself, wherever the call comes from, so no
+  routing mistake can skip it. Give each agent the narrowest token scope it needs: the manual expert needs no API
+  token at all.
+deeper: |
+  - **Subagents as tools.** Instead of a supervisor node, you can wrap each specialist as a tool of a coordinating
+    `create_agent`. The model then picks specialists by tool description and can call two in parallel. Results come
+    back as tool messages, and the coordinator writes the reply, which is the rewrite this lesson's design avoids.
+  - **Isolated and forked subagents.** Deep Agents calls the two context choices `isolated` (the task only, the
+    default) and `fork` (the parent's full history), which is the shared-versus-isolated decision as a setting.
+  - **Skills instead of agents.** The skills pattern keeps one agent and loads a specialised prompt and tools on
+    demand. It is often a cheaper answer to "the prompt serves two masters" than a second agent.
+  - **Map-reduce with `Send`.** A router that returns `Send` objects runs one node per item in the same super-step;
+    combine with a reducer. Per-thread subgraphs (`checkpointer=True`) cannot run in parallel this way.
+  - **Debate and critique.** Two models debating an answer can improve some reasoning tasks, but critics share the
+    generator's blind spots and their judgements carry the biases covered in lesson 10.4. Cap the rounds and check
+    the outcome with code wherever possible.
+  - **Across services.** When the agents belong to different teams or vendors, A2A ({{fact:ver.a2a}}, lesson
+    [8.4](#/learn/m08/l4)) carries the delegation between services, and the same context rules apply at the protocol
+    boundary.
+interview:
+  answer: |
+    I start with one agent and split only when I can name the reason: different permissions, different owners,
+    contexts that do not fit together, or truly parallel work. For Pravah we use a supervisor that routes between a
+    read-only manual expert and a booking agent. Its decision is an enum, code caps the turns and blocks repeats, and
+    the reply is assembled from the specialists' answers. I measured it against one agent on three request types:
+    both passed all three, but the supervisor made twice the model calls, with 31% more output and 16% fewer input
+    tokens. So it buys least privilege and separate evaluation, not accuracy. Handoffs always carry the tool call and
+    its result, and approval stays on the write tool.
+  followups:
+    - q: Supervisor or handoffs?
+      a: A supervisor keeps control and decides again after each specialist, which suits requests with several parts and isolated specialists. Handoffs pass the conversation to the next agent, which suits a chat that changes owner, such as manual questions turning into a booking. Handoffs share history by default, so I filter what the receiving agent sees and always pair the handoff call with its tool result.
+    - q: How do you stop a multi-agent system from looping or overspending?
+      a: The same way as one agent, at every level. The supervisor's decision is an enum with a turn cap and a repeat guard, every specialist has its own step budget, all model calls count towards the turn's budget, and a hand-over written by code ends the turn when a budget is spent. I alert on routing loops and hand-overs.
+recall:
+  line: Split an agent only for permissions, ownership, context size or real parallelism; constrain the supervisor with an enum, a turn cap and code-assembled replies; pair every handoff with its tool result; and measure calls, tokens and pass rate against one agent.
+  cards:
+    - front: What is the difference between a router and a supervisor?
+      back: A router makes one classification and code dispatches (a workflow). A supervisor is an agent that decides again after each specialist returns, which handles multi-part requests at the cost of a model call per decision.
+    - front: What must a LangGraph handoff carry so the next agent sees a valid history?
+      back: "`Command(goto=<agent>, graph=Command.PARENT)` with an update that includes the AIMessage holding the handoff tool call and a ToolMessage answering it (plus the new `active_agent`)."
+    - front: Shared history or isolated context for specialists?
+      back: Shared keeps everything but every agent pays for and sees the whole conversation (cost, privacy, injection spread); isolated sends a task and gets one answer back, cheaper and narrower but loses whatever the task leaves out.
+quick:
+  - id: m09-l4-k1
+    type: single
+    q: Pravah's supervisor chooses `booking_agent` for a second time in the same request. What does the design in this lesson do?
+    options:
+      - text: Code turns the choice into `finish`, because no specialist runs twice in one request
+        why: Correct. A repeat guard and a cap on specialist turns sit in code, outside the model's decision.
+      - text: It calls the booking agent again, because the supervisor decides
+        why: Then two models can ping-pong until a budget fires; the guard stops that earlier and cheaper.
+      - text: LangGraph raises `InvalidUpdateError`
+        why: That error is about two writes to a key without a reducer in one step, not about routing.
+    answer: 0
+  - id: m09-l4-k2
+    type: multi
+    q: Which are good reasons to split Pravah Mitra into several agents? (Choose all that apply.)
+    options:
+      - text: The manual expert should have no write tools, so planted text in a document cannot book anything through it
+        why: Correct. Different permissions are the strongest reason.
+      - text: Different people own retrieval and the booking flow and must change and evaluate them separately
+        why: Correct. Ownership and separate evaluation are real benefits.
+      - text: The combined prompt and tool schemas make one agent's tool choices measurably worse
+        why: Correct, if you have measured it.
+      - text: Several agents always use fewer tokens than one
+        why: They usually use more calls and often more tokens; measure before claiming either way.
+    answer: [0, 1, 2]
+  - id: m09-l4-k3
+    type: short
+    q: Which `Command` argument makes a handoff tool inside an agent subgraph jump to a node of the parent graph?
+    accept: ["graph=Command.PARENT", "Command.PARENT", "graph = Command.PARENT", "PARENT"]
+    why: "`Command(goto=\"booking_agent\", graph=Command.PARENT, update={...})` routes to a node in the parent graph."
+refs:
+  - title: LangChain documentation, Multi-agent
+    url: https://docs.langchain.com/oss/python/langchain/multi-agent
+  - title: LangChain documentation, Handoffs
+    url: https://docs.langchain.com/oss/python/langchain/multi-agent/handoffs
+  - title: "Anthropic Engineering, How we built our multi-agent research system"
+    url: https://www.anthropic.com/engineering/multi-agent-research-system

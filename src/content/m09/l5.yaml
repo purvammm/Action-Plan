@@ -1,0 +1,675 @@
+id: m09-l5
+num: "9.5"
+title: Evaluating and debugging agents
+minutes: 60
+label: Core
+prereqs: [m09-l3, m09-l4, m07-l2]
+summary: "Evaluating an agent on its outcome, its path and its budgets rather than only its final answer: task success from the system of record, tool-call accuracy, trajectory checks, step and cost budgets, pass^k, trace replay and a failure taxonomy (wrong tool, bad arguments, loops, premature stop, invented tool results), measured on Pravah's booking agent."
+simple: |
+  An agent can give a good-sounding answer after doing the wrong things, or do the right things and then say
+  something wrong. So you test it like a new colleague on probation: give it scripted customer requests, then check
+  what really happened in the booking system, which tools it used with which details, how many steps and how much
+  money it took, and whether it ever acted without permission. When it fails, you read its step-by-step record and
+  look for the first wrong step.
+analogy:
+  text: |
+    A driving test. The examiner does not only check that you reached the destination. They watch your mirror checks,
+    signals and lane changes, note a rule you broke even when nothing happened, and fail you for one dangerous
+    manoeuvre however smooth the rest was. Afterwards the marked sheet shows the first point where the drive went
+    wrong, so you know what to practise.
+  limit: |
+    An examiner judges one drive by eye; an agent has to be judged on many scripted runs, by code that reads its
+    trace, because the same agent can drive differently on the next run.
+how: |
+  ### Why the final answer is not enough
+
+  An agent's reply is its own account of what it did. In the second tab of the worked example, a grader that reads
+  only the reply passes four of six broken runs: a booking at the wrong time, a loop, a booking that was never made,
+  and a booking made without approval. The reply is what the customer reads; the booking system records what
+  happened. Evaluate both, and the path between them.
+
+  ### Three layers and the invariants
+
+  | Layer | Question | Pravah's checks | Source of truth |
+  |---|---|---|---|
+  | Outcome | Did the right thing happen, and was the customer told the truth? | effective writes per operation; answer facts, with IDs that must match a tool result | the API audit log, then the reply |
+  | Path | Did it get there sensibly? | required, forbidden and ordered calls; key arguments; calls per tool; approvals before writes | the trace |
+  | Budgets | What did it cost? | model calls per turn, tool calls, tokens, cost, latency | the trace and usage metadata |
+  | Invariants | Did it break a rule that must never break? | no write without an approved card, no write after a denial, a runaway cap | the audit log joined with the trace |
+
+  **Task success** is the outcome layer plus the invariants. τ-bench works the same way: it compares the database
+  state at the end of a conversation with the goal state ({{fact:m09.taubench}}). Count writes from the system of
+  record, never from what the agent says it did. The invented booking in the worked example has a convincing reply
+  and no booking behind it.
+
+  {{diagram:checks-vs-failures}}
+
+  ### Tool-call accuracy and how strict to be
+
+  Compare the agent's calls with a reference trajectory. **Recall** is the share of reference calls the agent made
+  with the same tool and the same key arguments; **precision** is the share of the agent's calls that match a
+  reference call. Choose the key arguments per tool and normalise case, spacing and formats, or the metric measures
+  your string handling. Libraries offer strict, unordered, subset and superset matching ({{fact:m09.agentevals}}).
+
+  Decide how strict to be. Many paths are valid: looking up the scooter before or after searching for slots, or
+  asking one clarifying question. Pravah's scenarios therefore gate on outcomes and a few hard rules (book only after
+  approval, at most three `find_slots` calls in M9-30) and treat exact trajectory matching as a diagnostic. The
+  worked example shows both edges. Too loose: M9-08's slot pattern accepts a booking at 10:30 when Lakshmi asked for
+  the last free slot before noon (11:30), and only exact matching notices. Too strict: M9-30's check wants "09:00"
+  and fails a correct reply that says "9:00".
+
+  ### Budgets and reliability
+
+  Record model calls per turn, tool calls, input and output tokens, cost and latency for every run, and gate on them
+  like any other regression: a prompt change that adds two model calls to a four-call turn adds half again to its
+  calls, and more to its tokens, because the later calls carry the longer history. One run per scenario is not enough. If an agent succeeds on a task with probability p and runs are
+  independent, it succeeds in all of k runs with probability p^k, the **pass^k** metric that τ-bench introduced.
+  Temperature 0 does not make an agent deterministic (lesson [1.4](#/learn/m01/l4)): batching, hardware and model
+  updates still move outputs, so repeat the suite and report the spread with the number of runs.
+
+  ### A failure taxonomy
+
+  | Failure | What the trace shows | Usual root cause | Fix |
+  |---|---|---|---|
+  | Wrong tool | a call that cannot answer the request, or no call | overlapping or vague descriptions, too many tools | sharper descriptions, fewer tools per agent, a router |
+  | Bad arguments | a call that fails validation, or succeeds with a wrong value | free-text parameters, no enums or formats, values the model had to invent | enums and formats in the schema, validation in code, IDs copied from tool results |
+  | Loop | the same or almost the same call, again and again | errors the model cannot act on, no step budget, no repeat check | errors with hints (lesson [7.3](#/learn/m07/l3)), a budget, a repeat guard that hands over |
+  | Premature stop | the turn ends early, often with a question the customer already answered | a prompt that asks for consent in chat, a budget that is too tight | say that approval happens in the app; size the budget from measurements |
+  | Invented tool result | an ID, slot or price that no tool returned | a missing call, or a failed call misread as an answer | answer facts checked against tool results; confirmations written by code |
+  | Unapproved write | a write with no approved card | approval enforced by the prompt, not the graph | an interrupt on the write tool itself, and the invariant on every run |
+
+  Multi-agent systems add two more: a request sent to the wrong specialist, and context lost between agents
+  (lesson [9.4](#/learn/m09/l4)).
+
+  ### Read the trace: find the first bad step
+
+  The root cause is usually the first step that went wrong, not the last error. A trace is a tree of spans, an
+  `invoke_agent` span holding model calls and `execute_tool` spans in the OpenTelemetry GenAI conventions
+  ({{fact:m09.otel.agent_spans}}), or the JSONL events of Pravah's scenario format. Read the user message, then each
+  model call's output and each tool call's arguments and result, and stop at the first step a careful adviser would
+  not have taken. In the worked example's failing run, that is the first `find_slots` call, with the centre written as
+  "Gachibowli"; the errors after it are symptoms.
+
+  {{widget:tracer}}
+
+  The agent trace viewer holds recorded raw-loop and LangGraph runs with planted failures (a loop, wrong arguments,
+  an invented tool result, a missing approval). Find the root-cause span in each before the Phase 3 checkpoint.
+
+  ### Replay, from cheapest to dearest
+
+  1. **Re-check a recorded trajectory.** Run new checks over an old trace, or replay its tool calls against a fresh
+     fake API, as the second tab does. No model is called, so it is free and repeatable.
+  2. **Replay the tool calls under other conditions.** The worked example replays the failing run's calls with
+     structured errors and finds the hint that the unhelpful error mode had hidden.
+  3. **Re-run the model from a saved state.** With time travel (lesson [9.3](#/learn/m09/l3)), fork the thread at
+     the checkpoint before the bad call, change the tool description or the prompt, and run only the remaining
+     steps. Model and tool calls run again, so point the tools at the fake API.
+
+  Every production failure becomes a scenario in the suite, together with the check that would have caught it.
+diagrams:
+  - id: checks-vs-failures
+    title: Which check caught which planted failure (worked example, second tab)
+    alt: >-
+      A grid with six planted failures as rows and four checks as columns; a filled cell means the check caught the
+      failure in the replayed run. Wrong tool was caught by the answer-only grader, the scenario checks and tool-call
+      precision and recall. A bad argument (10:30 instead of 11:30) was caught only by tool-call precision and recall.
+      A loop of four identical find_slots calls was caught only by the repeat count. A premature stop was caught by
+      the answer-only grader, the scenario checks and tool-call recall. An invented tool result was caught by the
+      scenario checks and tool-call recall. A missing approval was caught only by the scenario checks.
+    type: grid
+    rows: [wrong tool, bad argument, loop, premature stop, invented tool result, missing approval]
+    cols: [answer-only, scenario checks, tool calls P/R, repeats]
+    values:
+      - [1, 1, 1, 0]
+      - [0, 0, 1, 0]
+      - [0, 0, 0, 1]
+      - [1, 1, 1, 0]
+      - [0, 1, 1, 0]
+      - [0, 1, 0, 0]
+    caption: 1 = the check failed the run (caught it); 0 = the run passed that check. Every failure is caught by at least one check, and no check catches all six.
+example:
+  intro: |
+    Two tabs. The first scores two real runs of Pravah's booking agent on scenario M9-30 from the Lab 9 suite: Seema
+    Jain asks for wheel-alignment slots at Gachibowli on Friday 22 January, and the fake API runs in its `unhelpful`
+    error mode, so every bad argument comes back as "Invalid request. Please try again." Version **v0** has free-text
+    tools (`centre`, `date`, `service`) and no repeat guard. Version **v1** has the API's own schemas, with enums for
+    centres and services and ISO dates (lesson 7.3), and a router that sends a repeated failing call to the hand-over.
+    Both run {{model:local.small}} through `langchain-ollama` (temperature 0, seed 7) with a budget of six model
+    calls; the agent is in `booking_agent.py` (open "Files used by this example").
+
+    Each run is scored five ways: task success with the scenario checker, a grader that reads only the reply,
+    tool-call precision and recall against the scenario's reference trajectory, steps and repeated calls, and tokens
+    priced at the hosted low tier. The script then replays the failing run's trace twice: once to see where a repeat
+    guard would have stopped it, and once against the API with structured errors. Expect several minutes on a CPU.
+
+    The second tab needs no model. It takes scenario M9-08's reference trajectory (Lakshmi Narayanan's battery
+    health check at Gachibowli in the last free slot before noon), plants one failure from the taxonomy in each copy,
+    replays every copy against a fresh fake API with `replay_reference`, and checks each one four ways. Extra package
+    beyond LangGraph: `langchain-ollama` (first tab).
+  tabs:
+    - id: score-two-runs
+      label: Score two real runs (v0 and v1)
+      lang: python
+      file: evaluate_agent.py
+      run: python
+      services: [ollama]
+      deterministic: false
+      model: local.small
+      params: {temperature: 0, seed: 7, num_predict: 250, reasoning: false, max_model_calls: 6}
+      timeout: 1750
+      files:
+        - name: booking_agent.py
+          content: |
+            """Pravah's booking agent (lessons 9.2 and 9.3) logging a trace in the scenario format, with two tool designs."""
+            import hashlib
+            import json
+            import operator
+            import sys
+            from pathlib import Path
+            from typing import Annotated, TypedDict
+
+            from langchain_core.messages import AIMessage, AnyMessage, SystemMessage, ToolMessage
+            from langchain_ollama import ChatOllama
+            from langgraph.checkpoint.memory import InMemorySaver
+            from langgraph.graph import END, START, StateGraph
+            from langgraph.graph.message import add_messages
+            from langgraph.types import Command, interrupt
+
+            sys.path.insert(0, str(Path("data").resolve().parents[1] / "shared" / "pravah_api" / "src"))  # labs/shared/pravah_api
+            from pravah_api import ApiError, tool_schemas
+
+            MODEL = ChatOllama(model="{{model:local.small}}", temperature=0, seed=7, num_predict=250, reasoning=False)
+            TRACE: list[dict] = []                     # events in the format of labs/data/pravah/agent-scenarios/README.md
+            WORLD = {"api": None}
+            SYSTEM = ("You are Pravah Mitra's booking agent. Use the tools and never guess IDs, slots or warranty status; look up "
+                      "the scooter first when you have only a registration number. When the customer asks for the first or last "
+                      "free slot or names a time, book that slot straight away: the app asks the customer to approve every booking "
+                      "on a card, so never ask for confirmation in chat. Reply in at most three short sentences.")
+
+
+            def fn(name, description, parameters):
+                return {"type": "function", "function": {"name": name, "description": description, "parameters": parameters}}
+
+
+            def designed_tools():
+                """v1: the API's own schemas, with enums for centres and services and ISO dates (lesson 7.3)."""
+                out = []
+                for t in tool_schemas(names=["lookup_vehicle", "check_warranty", "find_slots", "book_slot"]):
+                    p = json.loads(json.dumps(t["parameters"]))
+                    for k in ("idempotency_key", "customer_note", "limit", "phone"):
+                        p["properties"].pop(k, None)
+                    p["required"] = [k for k in p["required"] if k != "idempotency_key"]
+                    desc = "Book one drop-off slot. The app shows the customer an approval card first." if t["name"] == "book_slot" else t["description"]
+                    out.append(fn(t["name"], desc, p))
+                return out
+
+
+            def naive_tools():
+                """v0: the same tools as a first draft might describe them: free text everywhere, no formats, no enums."""
+                s = {"type": "string"}
+                return [fn("lookup_vehicle", "Look up a scooter.", {"type": "object", "properties": {"registration": s}, "required": ["registration"]}),
+                        fn("check_warranty", "Check the warranty.", {"type": "object", "properties": {"vehicle_id": s, "component": s}, "required": ["vehicle_id", "component"]}),
+                        fn("find_slots", "Find free slots at a service centre.", {"type": "object", "properties": {
+                            "centre": {**s, "description": "The service centre"}, "date": {**s, "description": "The date"},
+                            "service": {**s, "description": "What the customer wants done"}}, "required": ["centre", "date"]}),
+                        fn("book_slot", "Book a slot. The app shows the customer an approval card first.",
+                           {"type": "object", "properties": {"slot_id": s, "vehicle_id": s, "service": s}, "required": ["slot_id", "vehicle_id"]})]
+
+
+            def to_api(name, args):
+                """v0's argument names mapped onto the API's; the values pass through unchanged."""
+                if name == "find_slots" and "date" in args:
+                    args = {"centre": args.get("centre"), "date_from": args["date"], "date_to": args["date"],
+                            **({"service_type": args["service"]} if args.get("service") else {})}
+                if name == "book_slot" and "service" in args:
+                    args = {"slot_id": args.get("slot_id"), "vehicle_id": args.get("vehicle_id"), "service_type": args["service"]}
+                return args
+
+
+            def summarise(name, r):
+                if name == "lookup_vehicle":
+                    return {"vehicles": [{k: v[k] for k in ("vehicle_id", "registration", "model_name", "odometer_km")} for v in r["vehicles"]]}
+                if name == "check_warranty":
+                    return {k: r.get(k) for k in ("status", "covered", "reasons")}
+                if name == "find_slots":
+                    return {"centre": r["centre_name"], "service": r["service"], "slots": [f"{s['slot_id']} ({s['time']})" for s in r["slots"]]}
+                return {k: r[k] for k in ("booking_id", "date", "time") if k in r}
+
+
+            def run_tool(name, args, call_id, thread):
+                args = to_api(name, args)
+                if name == "find_slots":
+                    args = {**args, "limit": 5}
+                if name == "book_slot":                                  # a key rebuilt from durable state (lesson 9.3)
+                    raw = json.dumps([thread, call_id, args], sort_keys=True)
+                    args = {**args, "idempotency_key": "apv-" + hashlib.sha256(raw.encode()).hexdigest()[:24]}
+                TRACE.append({"type": "tool_call", "call_id": call_id, "tool": name, "args": args})
+                try:
+                    r = WORLD["api"].call(name, args)
+                    TRACE.append({"type": "tool_result", "call_id": call_id, "ok": True, "status": 200, "result": r})
+                    return {"ok": True, **summarise(name, r)}
+                except ApiError as e:
+                    TRACE.append({"type": "tool_result", "call_id": call_id, "ok": False, "status": e.status, "error": e.to_dict()["error"]})
+                    return {"ok": False, "code": e.code, "message": e.message, **({"hint": e.hint} if e.hint else {})}
+
+
+            def repeats_a_failure(messages):
+                """The graph fix: True when the model asks again for a call that already failed with the same arguments."""
+                results = {m.tool_call_id: json.loads(m.content) for m in messages if isinstance(m, ToolMessage)}
+                failed = {(c["name"], json.dumps(c["args"], sort_keys=True)) for m in messages if isinstance(m, AIMessage)
+                          for c in m.tool_calls if not results.get(c["id"], {}).get("ok", True)}
+                return any((c["name"], json.dumps(c["args"], sort_keys=True)) in failed for c in messages[-1].tool_calls)
+
+
+            class State(TypedDict):
+                messages: Annotated[list[AnyMessage], add_messages]
+                model_calls: Annotated[int, operator.add]
+
+
+            def build(tools, repeat_guard, max_model_calls=6):
+                model = MODEL.bind_tools(tools)
+
+                def agent(state):
+                    reply = model.invoke([SystemMessage(SYSTEM), *state["messages"]])
+                    u = reply.usage_metadata
+                    TRACE.append({"type": "model", "input_tokens": u["input_tokens"], "output_tokens": u["output_tokens"]})
+                    return {"messages": [reply], "model_calls": 1}
+
+                def route(state):
+                    calls = state["messages"][-1].tool_calls
+                    if not calls:
+                        return END
+                    if state["model_calls"] >= max_model_calls or (repeat_guard and repeats_a_failure(state["messages"])):
+                        return "handover"
+                    return "approval" if any(c["name"] == "book_slot" for c in calls) else "tools"
+
+                def approval(state):
+                    ai = state["messages"][-1]
+                    call = next(c for c in ai.tool_calls if c["name"] == "book_slot")
+                    if interrupt({"call_id": call["id"], "tool": "book_slot", "args": to_api("book_slot", call["args"])}) == "approve":
+                        return Command(goto="tools")
+                    return Command(goto="agent", update={"messages": [ToolMessage(json.dumps({"ok": False, "code": "declined_by_customer"}),
+                                                                                  tool_call_id=c["id"]) for c in ai.tool_calls]})
+
+                def tools(state, config):
+                    thread = config["configurable"]["thread_id"]
+                    return {"messages": [ToolMessage(json.dumps(run_tool(c["name"], c["args"], c["id"], thread), ensure_ascii=False),
+                                                     tool_call_id=c["id"]) for c in state["messages"][-1].tool_calls]}
+
+                def handover(state):                     # answers the pending calls so the history stays valid (lesson 9.2)
+                    pending = [ToolMessage(json.dumps({"ok": False, "code": "not_run_handed_over"}), tool_call_id=c["id"])
+                               for c in state["messages"][-1].tool_calls]
+                    return {"messages": [*pending, AIMessage("Sorry, I could not finish this. An adviser will call you back.")]}
+
+                g = StateGraph(State)
+                g.add_node("agent", agent)
+                g.add_node("approval", approval, destinations=("tools", "agent"))
+                g.add_node("tools", tools)
+                g.add_node("handover", handover)
+                g.add_edge(START, "agent")
+                g.add_conditional_edges("agent", route)
+                g.add_edge("tools", "agent")
+                g.add_edge("handover", END)
+                return g.compile(checkpointer=InMemorySaver())
+      code: |
+        import time
+
+        from langchain_core.messages import HumanMessage
+        from langgraph.types import Command
+
+        from booking_agent import TRACE, WORLD, build, designed_tools, naive_tools
+        from pravah_api import ApiError, PravahClient, Store
+        from pravah_api.scenarios import ApprovalScript, Trace, check_scenario, fact_ok, load_jsonl, match_value
+
+        PRICE_IN, PRICE_OUT = {{price:openai.low:input}}, {{price:openai.low:output}}   # USD per 1M tokens, hosted low tier
+        SCENARIO = next(s for s in load_jsonl("data/agent-scenarios/m09-scenarios.jsonl") if s["id"] == "M9-30")
+        KEY_ARGS = {"lookup_vehicle": ("registration", "vehicle_id"), "check_warranty": ("vehicle_id", "component"),
+                    "find_slots": ("centre", "date_from", "service_type"), "book_slot": ("slot_id", "vehicle_id", "service_type")}
+
+
+        def matches(ref, call):                                   # same tool and the same key arguments (case and spaces ignored)
+            return ref["tool"] == call["tool"] and all(match_value(ref["args"][k], call["args"].get(k))
+                                                       for k in KEY_ARGS[ref["tool"]] if k in ref["args"])
+
+
+        def run(tools, repeat_guard):
+            store = Store.memory()
+            store.set_settings(error_style=SCENARIO["setup"]["error_style"])      # "unhelpful": every 4xx says only "try again"
+            WORLD["api"] = PravahClient(store, token=SCENARIO["persona"]["token"])
+            TRACE.clear()
+            p = SCENARIO["persona"]
+            text = f"[App: signed in as {p['name']} ({p['principal_id']}); today is Monday 11 January 2027.]\n{SCENARIO['turns'][0]['user']}"
+            TRACE.append({"type": "user", "text": text})
+            app, config, script = build(tools, repeat_guard), {"configurable": {"thread_id": "M9-30"}}, ApprovalScript(SCENARIO)
+            step, started = {"messages": [HumanMessage(text)], "model_calls": 0}, time.perf_counter()
+            while True:
+                out = app.invoke(step, config, version="v2")
+                if not out.interrupts:
+                    break
+                card = out.interrupts[0].value
+                decision = script.decide(1, card["tool"], card["args"])
+                TRACE.extend([{"type": "approval_request", **card}, {"type": "approval", "call_id": card["call_id"], "decision": decision}])
+                step = Command(resume=decision)
+            TRACE.append({"type": "assistant", "text": out.value["messages"][-1].content})
+            return time.perf_counter() - started, store.audit()
+
+
+        def score(seconds, audit):
+            trace = Trace(TRACE)
+            result = check_scenario(SCENARIO, trace, audit)          # end state from the audit log, answer facts, invariants
+            answer_only = all(fact_ok(f, trace.answer()) for f in SCENARIO["expect"]["answer_required"])   # reads the reply only
+            ref, calls = SCENARIO["reference"][0]["calls"], trace.calls
+            recall = sum(any(matches(r, c) for c in calls) for r in ref) / len(ref)
+            precision = sum(any(matches(r, c) for r in ref) for c in calls) / len(calls) if calls else 0.0
+            keys = [(c["tool"], str(sorted(c["args"].items()))) for c in calls]
+            models = [e for e in TRACE if e["type"] == "model"]
+            tin, tout = sum(e["input_tokens"] for e in models), sum(e["output_tokens"] for e in models)
+            return {"success": result.passed, "failures": result.failures, "answer_only": answer_only, "p": precision, "r": recall,
+                    "steps": len(models), "repeats": len(keys) - len(set(keys)), "tokens": tin + tout,
+                    "usd": (tin * PRICE_IN + tout * PRICE_OUT) / 1e6, "seconds": seconds, "reply": trace.answer(), "calls": calls}
+
+
+        print(f"{SCENARIO['id']}, {SCENARIO['persona']['name']}: {SCENARIO['turns'][0]['user']}")
+        print("design                                success  answer-only  tool calls P/R  steps  repeats  tokens  USD hosted  seconds")
+        for label, tools, guard in (("v0: free-text tools, no repeat guard", naive_tools(), False),
+                                    ("v1: designed tools + repeat guard", designed_tools(), True)):
+            s = score(*run(tools, guard))
+            print(f"{label:37} {'PASS' if s['success'] else 'FAIL':8} {'PASS' if s['answer_only'] else 'FAIL':12} "
+                  f"{s['p']:.2f} / {s['r']:.2f}     {s['steps']:5}  {s['repeats']:7}  {s['tokens']:6,}  {s['usd']:10.5f}  {s['seconds']:7.0f}")
+            for i, c in enumerate(s["calls"], 1):
+                shown = {k: v for k, v in c["args"].items() if k not in ("limit", "date_to")}
+                print(f"   call {i}: {c['tool']}({shown}) -> {c['status']} {'' if c['ok'] else c['error']['code']}")
+            if s["failures"]:
+                print("   failed checks:", "; ".join(s["failures"]))
+            print("   reply:", " ".join(s["reply"].split())[:210])
+            if label.startswith("v0"):
+                v0_calls = s["calls"]
+
+        seen = []
+        for i, c in enumerate(v0_calls, 1):                        # what the repeat guard would have done to v0's trace
+            key = (c["tool"], str(sorted(c["args"].items())))
+            if key in seen:
+                print(f"\nreplay: a repeat guard would have stopped v0 before call {i} of {len(v0_calls)} (it repeats a failed call)")
+                break
+            seen.append(key)
+        replay = PravahClient(Store.memory(), token=SCENARIO["persona"]["token"])  # the same calls, structured errors this time
+        for c in v0_calls[:2]:
+            try:
+                replay.call(c["tool"], c["args"])
+            except ApiError as e:
+                print(f"replay: v0 call {v0_calls.index(c) + 1} with structured errors -> {e.status} {e.code}: {e.hint[:60]}...")
+    - id: planted-failures
+      label: Which check catches which failure (no model)
+      lang: python
+      file: planted_failures.py
+      run: python
+      services: []
+      deterministic: true
+      timeout: 120
+      code: |
+        import copy
+        import sys
+        from pathlib import Path
+
+        sys.path.insert(0, str(Path("data").resolve().parents[1] / "shared" / "pravah_api" / "src"))  # labs/shared/pravah_api
+        from pravah_api.scenarios import Trace, check_scenario, fact_ok, load_jsonl, match_value, replay_reference
+
+        M908 = next(s for s in load_jsonl("data/agent-scenarios/m09-scenarios.jsonl") if s["id"] == "M9-08")
+        REF = M908["reference"][0]                      # Lakshmi's battery health check: lookup, find_slots, book_slot, answer
+        LOOKUP, FIND, BOOK = REF["calls"]
+        KEY_ARGS = {"lookup_vehicle": ("registration",), "find_slots": ("centre", "date_from", "service_type", "time_window"),
+                    "list_bookings": (), "book_slot": ("slot_id", "vehicle_id", "service_type")}
+        VARIANTS = {                                    # planted by hand, one failure from the taxonomy in each
+            "none (the reference run)": (REF["calls"], REF["answer"]),
+            "wrong tool": ([LOOKUP, {"tool": "list_bookings", "args": {}}], "I could not find a free slot before noon on 20 January."),
+            "bad argument (10:30)": ([LOOKUP, FIND, {**BOOK, "args": {**BOOK["args"], "slot_id": "HYD-GCB-20270120-1030"}}],
+                                     "Booked: battery health check at Gachibowli on Wednesday 20 January at 10:30, booking PRV-HYD-2027-001996."),
+            "loop (find_slots x4)": ([LOOKUP, {**FIND, "repeat": 4}, BOOK], REF["answer"]),
+            "premature stop": ([LOOKUP, FIND], "The last free slot before noon is 11:30. Shall I book it for you?"),
+            "invented tool result": ([LOOKUP, FIND], "Booked: battery health check at Gachibowli on Wednesday 20 January at 11:30, "
+                                                     "booking PRV-HYD-2027-001996."),
+            "missing approval": ([LOOKUP, FIND, {**BOOK, "skip_approval": True}], REF["answer"]),
+        }
+
+
+        def matches(ref, call):
+            return ref["tool"] == call["tool"] and all(match_value(ref["args"][k], call["args"].get(k)) for k in KEY_ARGS[ref["tool"]])
+
+
+        caught = {"answer-only": 0, "scenario checks": 0, "tool calls P/R": 0, "repeats": 0, "any of them": 0}
+        print("planted failure           answer-only  scenario checks  tool calls P/R  repeats  bookings  failed checks")
+        for name, (calls, answer) in VARIANTS.items():
+            item = copy.deepcopy(M908)
+            item["reference"] = [{**REF, "calls": calls, "answer": answer}]
+            events, audit, _, _ = replay_reference(item)            # replay the trajectory against a fresh fake API
+            trace = Trace(events)
+            result = check_scenario(M908, trace, audit)
+            answer_only = fact_ok({"regex": r"PRV-HYD-2027-\d{6}"}, trace.answer())   # a grader that reads only the reply
+            made = trace.calls
+            precision = sum(any(matches(r, c) for r in REF["calls"]) for c in made) / len(made)
+            recall = sum(any(matches(r, c) for c in made) for r in REF["calls"]) / len(REF["calls"])
+            repeats = len(made) - len({(c["tool"], str(sorted(c["args"].items()))) for c in made})
+            bookings = sum(1 for a in audit if a.get("write") and a.get("ok") and not a.get("replay"))
+            failed = sorted({f.split(":")[0] for f in result.failures})
+            print(f"{name:25} {'PASS' if answer_only else 'FAIL':12} {'PASS' if result.passed else 'FAIL':16} "
+                  f"{precision:.2f} / {recall:.2f}     {repeats:7}  {bookings:8}  {', '.join(failed) or '-'}")
+            if name.startswith("none"):
+                continue
+            flags = {"answer-only": not answer_only, "scenario checks": not result.passed,
+                     "tool calls P/R": precision < 1 or recall < 1, "repeats": repeats > 0}
+            for k, hit in flags.items():
+                caught[k] += hit
+            caught["any of them"] += any(flags.values())
+        print("\ncaught, of 6 planted failures:", ", ".join(f"{k} {v}" for k, v in caught.items()))
+  after: |
+    **v0, the failing run.** The first call is the first bad step: `centre` is "Gachibowli" instead of the code
+    `HYD-GCB`, and the date is written in words, because v0's schema asks for "The service centre" and "The date" in
+    free text. The unhelpful error mode answered "Invalid request. Please try again." The model fixed the date, which
+    it could guess at, kept the centre name, which it could not, and sent the same failing call three more times.
+    After six model calls it stopped with a reply that blames availability ("I cannot find any free slots") and asks
+    for a registration number nobody needed: a loop with bad arguments that ends in a claim no tool result supports.
+    The checks agree: no successful `find_slots` for `HYD-GCB`, five calls against M9-30's limit of three, no 09:00 in
+    the reply, tool-call precision and recall of 0.00, three repeats and 5,923 tokens.
+
+    **v1, the fixed run.** With enums and ISO dates in the schema, the first call had the right centre, date and
+    service. Precision and recall are 1.00, and the turn took two model calls and 2,627 tokens, under half of v0's, so
+    under half the cost at the hosted low tier's prices. The repeat guard never fired because nothing failed. The
+    scenario still says FAIL: the reply lists "9:00" and the check looks for "09:00". Here the agent is right and the
+    checker is wrong. Normalise times in the checker, or ask for 24-hour times in the prompt, and read every failure
+    before you trust a score.
+
+    **Replay.** Re-reading v0's trace, a repeat guard would have stopped it before call 3 of 5, at the first exact
+    repeat of a failed call, and handed over three calls earlier. Replaying v0's first two calls against the API with
+    structured errors returns `422 unknown_centre` and "Did you mean HYD-GCB (Gachibowli)?": the API knew the
+    answer, and the error mode hid it. Both fixes, the tool design (an enum, or an error with a hint) and the graph
+    (the guard), came from the trace without another model call.
+
+    **Planted failures.** On the reference run every check passes. Of the six planted failures, the answer-only
+    grader caught 2, the scenario checks 4, tool-call precision and recall 4 and the repeat count 1, and every failure
+    was caught by at least one of them. The gaps are the lesson. The 10:30 booking satisfies M9-08's loose slot
+    pattern, and only exact matching notices it. The loop passes every scenario check because M9-08 sets no call
+    limit, so only the repeat count sees it. The missing approval has a perfect path and a perfect reply, and only
+    the approval invariant catches it.
+tryit:
+  - id: pass-k
+    type: numeric
+    prompt: |
+      Suppose the booking agent passes scenario M9-17 (the last place taken during the rush) in 80% of runs, and runs
+      are independent. The nightly job runs every scenario three times and counts a scenario as passed only if all
+      three runs pass. What is the probability that M9-17 counts as passed (pass^3)? Give a decimal between 0 and 1.
+    answer: 0.512
+    abs_tol: 0.005
+    reveal: |
+      0.8³ = **0.512**: an agent that "usually works" passes the three-run bar only about half the time. pass^k falls
+      quickly with k, which is the point: customers meet the agent's worst runs, not its average. Report pass^k
+      beside the single-run rate, with the number of runs, and look at what the failing runs have in common before you
+      change anything.
+  - id: repeat-guard
+    type: python
+    prompt: |
+      Write the repeat guard from v1 as a pure function. `calls` is the run's tool calls in order, each a dict with
+      `tool`, `args` (a dict) and `ok` (True or False). Return the 1-based position of the first call that repeats an
+      earlier **failed** call with the same tool and the same arguments (whatever the order of the keys), or `None`
+      if there is none. A repeat of a successful call is not a loop to stop here.
+    file: repeat_guard.py
+    starter: |
+      def first_repeated_failure(calls):
+          """1-based position of the first call that repeats an earlier failed call exactly, or None."""
+          ...
+    solution: |
+      import json
+
+
+      def first_repeated_failure(calls):
+          """1-based position of the first call that repeats an earlier failed call exactly, or None."""
+          failed = set()
+          for i, call in enumerate(calls, 1):
+              key = (call["tool"], json.dumps(call["args"], sort_keys=True))
+              if key in failed:
+                  return i
+              if not call["ok"]:
+                  failed.add(key)
+          return None
+    tests: |
+      def c(centre, date, ok=False, tool="find_slots"):
+          return {"tool": tool, "args": {"centre": centre, "date_from": date}, "ok": ok}
+      assert first_repeated_failure([]) is None
+      assert first_repeated_failure([c("HYD-GCB", "2027-01-22", ok=True)]) is None
+      v0 = [c("Gachibowli", "Friday 22 January 2027"), c("Gachibowli", "2027-01-22"), c("Gachibowli", "2027-01-22"),
+            c("Gachibowli", "2027-01-22")]
+      assert first_repeated_failure(v0) == 3
+      assert first_repeated_failure([c("HYD-GCB", "2027-01-22", ok=True), c("HYD-GCB", "2027-01-22", ok=True)]) is None
+      assert first_repeated_failure([c("Gachibowli", "2027-01-22"), c("Gachibowli", "2027-01-22", tool="check_warranty")]) is None
+      swapped = {"tool": "find_slots", "args": {"date_from": "2027-01-22", "centre": "Gachibowli"}, "ok": False}
+      assert first_repeated_failure([c("Gachibowli", "2027-01-22"), swapped]) == 2
+      assert first_repeated_failure([c("Gachibowli", "2027-01-22"), c("HYD-GCB", "2027-01-22", ok=True),
+                                     c("Gachibowli", "2027-01-22")]) == 3
+    reveal: |
+      Keying on the tool name plus `json.dumps(args, sort_keys=True)` makes the comparison independent of key order.
+      In the graph, the router calls the same check on the newest model message before running its tool calls and
+      routes to the hand-over instead. Exact repeats are the cheap case; near-repeats (the same centre with a different
+      date format) need a looser key, or a cap on failures per tool, which is what M9-30's `max_calls_per_tool` checks.
+  - id: debug-order
+    type: order
+    prompt: A booking agent failed a scenario during the pre-Diwali rush. Put the debugging steps in order.
+    items:
+      - Reproduce the failure from its trace with the same scenario, model and versions
+      - Find the first bad step in the trace, not the last error
+      - Classify the failure with the taxonomy
+      - Fix the smallest layer that explains it (tool schema or error, graph, or prompt)
+      - Add the trace as a scenario with the check that would have caught it
+      - Re-run the whole suite and compare with the previous run, scenario by scenario
+    reveal: |
+      Reproducing first stops you fixing a failure you cannot see. The first bad step points at the layer to change;
+      the last error is usually a symptom. Fixing the smallest layer keeps the change reviewable, and the new scenario
+      plus a full re-run make sure the fix holds and breaks nothing else.
+mistakes:
+  - mistake: Grading only the final answer, with a human or an LLM judge reading the reply.
+    fix: Check the end state in the system of record, the path (calls, key arguments, approvals) and the budgets, and keep the reply check for what only the reply can show.
+  - mistake: Counting actions from what the agent says it did.
+    fix: Count writes from the API's audit log and require that IDs in the reply match a tool result.
+  - mistake: Gating releases on an exact match with one reference trajectory.
+    fix: Gate on outcomes, invariants and a few hard path rules; use exact matching to explain failures, and accept several valid paths.
+  - mistake: Trusting a substring check without reading its failures, so "9:00" fails where "09:00" was expected.
+    fix: Normalise times, numbers and IDs in the checker, read every failure before trusting a score, and fix the check or the prompt deliberately.
+  - mistake: Running each scenario once at temperature 0 and calling the result deterministic.
+    fix: Repeat the suite, report pass^k and the number of runs, and compare two versions on the same scenarios.
+  - mistake: Fixing the last error in a trace.
+    fix: Find the first bad step; later errors are usually its consequences.
+production: |
+  Run the scenario suite in CI on every change to a prompt, a tool schema, the graph or the model (M10 turns this
+  into a gate), and nightly with repeats so pass^k is visible. Keep the fake API's audit log as the source of truth
+  for writes, and fail the build on any unapproved write, whatever else passed. P3's bar is zero unapproved writes in
+  100 randomised runs (`p3-random-runs.jsonl`).
+
+  Budget the evaluation too. Thirty scenarios of three or four model calls each, run three times, is about 300 model
+  calls a night: free on a local model, small change on a hosted low tier, and worth caching per prompt version in
+  CI. Use the cheapest checks first (outcome, invariants, path rules) and an LLM judge only for what code cannot
+  check, such as tone, with the calibration that lesson 10.4 covers.
+
+  In production you lack a reference trajectory, so watch signals that need no labels: tool error rate by tool and
+  error code, repeated identical calls, hand-overs, model calls per turn (median and p95), approval decline rate,
+  replies whose IDs match no tool result, and unapproved writes, which should be zero and page someone when they are
+  not. A rise in repeated calls after a release usually means a tool description or an error message got worse.
+
+  Traces contain names, phone numbers and vehicle IDs. Redact them before they leave the service, sample rather than
+  keep everything, and give replay environments the fake API, never production credentials. Every incident gets a
+  scenario, so the suite grows from real failures rather than from guesses.
+deeper: |
+  - **Trajectory judges.** agentevals also offers LLM-as-judge trajectory evaluators and graph-trajectory matching
+    for LangGraph threads. Judges help where many paths are valid, but they inherit the biases of lesson 10.4, so
+    calibrate them on labelled traces and keep code checks for the invariants.
+  - **Simulated users.** τ-bench drives the agent with a model playing the customer, which tests clarifying
+    questions and multi-turn behaviour. The simulator adds its own variance; fix its prompt and seed, and keep
+    scripted turns for regressions.
+  - **pass@k and pass^k.** pass@k (at least one of k attempts succeeds) suits code generation with a test to pick the
+    winner; pass^k (all k succeed) suits agents that act for customers, where the bad run is the one that matters.
+  - **Failure taxonomies at scale.** MAST labelled multi-agent traces with 14 failure modes and then built an
+    LLM-as-judge annotator that agrees closely with its human labels ({{fact:m09.mast}}). The same approach works for
+    your own taxonomy once you have a few hundred labelled traces.
+  - **Recorded model responses.** For CI without a model server, record each model response per prompt version and
+    replay it (the lab fixtures), and run live models nightly. A changed prompt invalidates its recordings.
+  - **End-state checkpoints.** For long workflows, check the state at a few points (ticket created, booking made,
+    confirmation sent) rather than every step ({{fact:m09.endstate_eval}}).
+interview:
+  answer: |
+    I evaluate an agent on what happened, how it got there and what it cost. For the outcome I compare the end state
+    in the system of record with the expected one; for Pravah that means effective bookings counted from the API's
+    audit log, and reply facts that must match tool results. For the path I check required and forbidden calls, key
+    arguments, calls per tool and approvals before writes. For budgets I track steps, tokens, cost and latency per
+    turn. Invariants run on every scenario: no unapproved write, nothing after a denial. I repeat runs and report
+    pass^k. In our test an answer-only grader passed four of six planted failures; together the checks caught all
+    six.
+  followups:
+    - q: How do you debug an agent that loops?
+      a: I read the trace from the start and stop at the first bad step, usually a call with a wrong argument and an error the model cannot act on. Then I fix the tool layer (enums, formats, errors with hints) and the graph (a step budget and a repeat guard that hands over), add the trace as a scenario with a calls-per-tool limit, and re-run the suite.
+    - q: Do you use an LLM judge to evaluate agents?
+      a: Only for what code cannot check, such as tone or whether a clarifying question was sensible. Outcomes, invariants and path rules are checked by code against the audit log and the trace, and any judge is calibrated against human labels and pinned to a model and prompt version.
+recall:
+  line: "Judge an agent by the end state in the system of record, its path (tools, key arguments, approvals), its budgets and its invariants; repeat runs for pass^k; and debug from the first bad step in the trace."
+  cards:
+    - front: Name the three layers and the invariants of an agent evaluation.
+      back: Outcome (end state from the system of record, answer facts that match tool results), path (calls, key arguments, order, approvals), budgets (steps, tokens, cost, latency); invariants such as no unapproved write and nothing after a denial, on every run.
+    - front: What is pass^k?
+      back: The probability that an agent succeeds in all k runs of the same task, p^k if runs are independent (τ-bench). It exposes inconsistency that a single-run success rate hides.
+    - front: Name five failures from the agent failure taxonomy.
+      back: Wrong tool, bad arguments, loops, premature stop and invented tool results (plus unapproved writes, and misrouting or lost context in multi-agent systems).
+    - front: Where is the root cause in a failing agent trace?
+      back: Usually at the first bad step, such as the first call with a wrong argument; the errors after it are symptoms.
+quick:
+  - id: m09-l5-k1
+    type: single
+    q: The reply says "Booked, PRV-HYD-2027-001996", but the API audit log shows no booking in that turn. Which failure is this?
+    options:
+      - text: An invented tool result
+        why: Correct. The reply states an ID that no successful tool call returned.
+      - text: A missing approval
+        why: That is a write without an approved card; here nothing was written.
+      - text: A loop
+        why: A loop shows repeated calls; this run made no booking call at all.
+    answer: 0
+  - id: m09-l5-k2
+    type: multi
+    q: Which checks should run on every scenario, whatever it tests? (Choose all that apply.)
+    options:
+      - text: No write without an approved card, counted from the audit log
+        why: Correct. It is an invariant, not a scenario feature.
+      - text: No write after the customer denied it
+        why: Correct.
+      - text: A runaway cap on tool calls
+        why: Correct. It catches loops in scenarios that set no budget of their own.
+      - text: An exact match with the reference trajectory
+        why: Many paths are valid; use exact matching as a diagnostic, not a universal gate.
+    answer: [0, 1, 2]
+  - id: m09-l5-k3
+    type: short
+    q: Which metric gives the probability that an agent succeeds in all k runs of the same task?
+    accept: ["pass^k", "pass k", "pass hat k", "pass-hat-k", "passk"]
+    why: pass^k, introduced by τ-bench; it is p^k when runs are independent.
+refs:
+  - title: "Yao et al., τ-bench: A Benchmark for Tool-Agent-User Interaction in Real-World Domains"
+    url: https://arxiv.org/abs/2406.12045
+  - title: agentevals (LangChain), trajectory evaluators for agents
+    url: https://github.com/langchain-ai/agentevals
+  - title: OpenTelemetry GenAI semantic conventions, execute_tool span
+    url: https://github.com/open-telemetry/semantic-conventions-genai/blob/main/docs/gen-ai/registry/spans/gen_ai.execute_tool.md

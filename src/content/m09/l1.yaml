@@ -1,0 +1,488 @@
+id: m09-l1
+num: "9.1"
+title: Choosing a framework
+minutes: 60
+label: High priority
+prereqs: [m07-l2, m07-l4]
+summary: What an agent framework adds to the hand-written loop (state, persistence, retries, streaming, tracing, approvals) and what it costs (abstraction, lock-in, harder debugging), measured on LangGraph; why the course uses LangGraph; and the other frameworks you will meet in postings.
+simple: |
+  In M7 you wrote the whole agent yourself: the loop, the budgets, the approval step and the trace. A framework
+  gives you ready-made parts for the jobs that are hard to get right, such as saving progress after every step and
+  pausing for a person. In exchange you accept its way of doing things, its defaults and its bugs. Choose one only
+  for the parts you would otherwise build badly, and keep the rest of your code independent of it.
+analogy:
+  text: |
+    Organising a wedding yourself or hiring a wedding planner. The planner arrives with checklists, trusted
+    caterers, a backup generator and a file that records every decision, so if one helper falls ill another picks up
+    the file and carries on. You pay a fee, you follow the planner's way of working, and when something goes wrong
+    you first have to learn how their process works before you can fix it. Changing planners a week before the
+    wedding is painful, because everything is in their file and their format.
+  limit: |
+    A planner uses judgement; a framework only runs the graph you wrote, so budgets, approvals and what counts as
+    done remain your decisions, and its defaults can do things you never asked for.
+how: |
+  ### What the M7 loop made you write by hand
+
+  In M7 you wrote every part of the agent: the loop, the step and token budgets, the approval callback, one
+  idempotency key per approved action, and a JSONL trace. That code is correct for one process handling one turn in
+  a few seconds. Pravah's pre-Diwali rush breaks three of its assumptions. A turn may outlive its process, because
+  pods restart under load. Approval may arrive an hour later, because the customer is riding. And advisers need to
+  inspect a half-finished turn when a customer calls the centre. A framework earns its place when it removes code
+  you would otherwise write and get wrong, and most of that code sits around those three problems.
+
+  | Need | The M7 raw loop | What LangGraph provides |
+  |---|---|---|
+  | State | a message list and loose variables | a typed state schema, with **reducers** that decide how updates merge |
+  | Persistence | none: a crash loses the turn | a **checkpoint** after every step, per conversation thread, in SQLite or Postgres |
+  | Pausing for people | a blocking `approve()` call | `interrupt()`: the run stops, the process may exit, any process resumes it later |
+  | Retries and timeouts | hand-written around each call | retry, timeout and error-handler policies per node |
+  | Streaming | whatever you print | stream modes for state updates, model tokens and your own progress events |
+  | Tracing | your JSONL file | callbacks and integrations, plus a history of every checkpoint |
+  | Control flow | `if` and `break` inside a loop | nodes and edges that you can draw, test and resume between |
+
+  ### What it costs
+
+  **Abstraction: behaviour you did not write.** When an interrupted run resumes, LangGraph restarts the interrupted
+  node from its first line, so any side effect before the pause runs again (lesson [9.3](#/learn/m09/l3)). Reducers
+  merge updates from parallel nodes in ways you must know. Defaults matter too: a graph with no stop condition runs
+  until the recursion limit, which is {{fact:m09.recursion_limit}}. The worked example shows what that means for a
+  loop.
+
+  **Lock-in.** Your state schema, the message types and the checkpoint format belong to the framework. Moving later
+  means rewriting the orchestration and either migrating or abandoning conversations that are paused mid-turn.
+
+  **Harder debugging.** Control flow lives in edges and in the runtime, not in a loop you can step through. The
+  traceback itself stays readable (you will count its frames below). What is harder is reasoning about why a node ran
+  twice, which update won, and where a run will continue after a fix.
+
+  **Weight and churn.** Installing LangGraph pulls in dozens of distributions, including `langchain-core` and the
+  `langsmith` tracing client. Within the stable 1.x line the project has deprecated rather than removed APIs
+  ({{fact:langgraph.breaking}}), and the prebuilt agent moved to LangChain's `create_agent`
+  ({{fact:m09.create_agent}}). Pin versions and read release notes before you upgrade.
+
+  {{diagram:framework-layers}}
+
+  The diagram is the rule for the whole module: a framework replaces the middle layer, never the top one. Budgets,
+  approvals, identity and idempotency stay in your code, exactly as in M7.
+
+  ### Why this course uses LangGraph
+
+  - **A stable 1.x API.** LangGraph 1.0 shipped in October 2025; the current release is {{fact:ver.langgraph}}.
+  - **Checkpoints at the core.** Persistence is built into the runtime rather than added on, with the same API for
+    SQLite in development and Postgres in production.
+  - **Interrupts.** `interrupt()` saves the run and waits for as long as it takes, which is exactly Pravah's approval
+    card.
+  - **Provider-neutral.** Nodes are Python functions. They can call a LangChain chat model (this module uses
+    `langchain-ollama`, {{fact:m09.ver.langchain_ollama}}), the OpenAI or Anthropic SDK, or `httpx` straight to
+    Ollama as M7 did.
+  - **Low level.** You draw the loop yourself, so every idea from M7 maps onto a node or an edge.
+  - **It is what Indian postings name.** In the course's sample of 48 Indian AI-engineer postings, read on 25
+    December 2026, 17 named LangGraph, 11 LangChain and 8 Google ADK. Of 51 European postings, 3 named LangGraph,
+    where frameworks are usually "nice to have".
+
+  One honest downside: the documentation steers you towards LangSmith, LangChain's hosted tracing and deployment
+  platform. Nothing in this course needs it; M13 traces with OpenTelemetry and Phoenix.
+
+  ### The other frameworks you will meet
+
+  | Framework | Version | What it is | Consider it when |
+  |---|---|---|---|
+  | OpenAI Agents SDK | {{fact:ver.openai_agents}} | agents with tools, handoffs, guardrails, sessions, human-in-the-loop and built-in tracing; the Responses API by default, other providers through adapters | the stack is OpenAI-first and you want handoffs and tracing with little code |
+  | Pydantic AI | {{fact:ver.pydantic_ai}} | a typed agent loop from the Pydantic team with validated outputs; durable execution by running on engines such as Temporal, DBOS or Prefect | you value type checking, or you already run a workflow engine |
+  | Google ADK | {{fact:ver.google_adk}} | Google's Agent Development Kit: multi-agent orchestration, trajectory evaluation, SDKs in Python, Go, TypeScript, Java and Kotlin; other models through LiteLLM or Ollama | you deploy on Google Cloud or want a Java SDK |
+  | Microsoft Agent Framework | {{fact:ver.ms_agent_framework}} | the successor to Semantic Kernel and AutoGen: agents, sessions, middleware, telemetry and graph workflows for long-running and human-in-the-loop runs | a .NET or Azure team, or a migration from Semantic Kernel or AutoGen |
+  | CrewAI | {{fact:ver.crewai}} | role-based "crews" of agents plus event-driven "flows" | quick role-based prototypes; check the supported Python range first |
+  | Claude Agent SDK | {{fact:m09.ver.claude_agent_sdk}} | runs the Claude Code agent inside your process: built-in tools to read and edit files, run commands and search the web, plus permissions, sessions, hooks and subagents | coding or operations agents on Claude models that want a ready harness |
+  | LlamaIndex | {{fact:ver.llamaindex}} | a data framework for retrieval (RAG) with event-driven agent workflows | retrieval-heavy applications; 1 of the 48 Indian postings named it |
+
+  MCP (M8) is a protocol for exposing tools, not an agent framework. Every framework in the table can call MCP
+  servers, so tools you put behind MCP survive a change of framework.
+
+  ### How to choose, in five questions
+
+  1. **Must a run pause for people or survive a crash?** Then persistence is a requirement. Test it with a killed
+     process, not a slide.
+  2. **Is the path fixed or chosen by the model?** A fixed path is a workflow, and plain code may be enough (lesson
+     [7.4](#/learn/m07/l4)).
+  3. **Which providers and languages?** A provider's own SDK fits a single-provider stack; a neutral framework fits a
+     router across providers. A Java team may be better served by Spring AI or LangChain4j (M14).
+  4. **Where does it run and where do its traces go?** Hosted platforms change where customer data lives (DPDP and
+     GDPR, M11).
+  5. **What does leaving cost?** Keep tools, prompts and evals free of framework types, and the exit cost stays the
+     orchestration code alone.
+diagrams:
+  - id: framework-layers
+    title: What a framework replaces, and what it does not
+    alt: >-
+      Three stacked layers. The top layer, kept in your code, holds budgets, approvals, identity, idempotency keys
+      and evaluations. The middle layer, which an agent framework such as LangGraph provides, holds typed state,
+      checkpoints, interrupts, retries, streaming and traces. The bottom layer holds the model APIs and the tools:
+      Ollama or hosted models, the Pravah service API and MCP servers.
+    type: stack
+    layers:
+      - {label: "Your policy, always in your code", sub: "budgets · approvals · identity · idempotency keys · evals", tone: accent}
+      - {label: "Agent framework (LangGraph)", sub: "typed state · checkpoints · interrupts · retries · streaming · traces", tone: muted}
+      - {label: "Models and tools", sub: "Ollama or hosted APIs · Pravah service API · MCP servers"}
+example:
+  intro: |
+    Before trusting a framework, measure it. This script runs the same three read steps for Kavya Joshi (look up her
+    Swift Pro, check its battery warranty, find Tuesday-morning slots at Baner) as plain Python and as a LangGraph
+    graph with three checkpointer settings, against the fake Pravah API in-process. No model is called, so every
+    millisecond is framework or API overhead. It then counts what installing LangGraph pulls in, what one
+    checkpointed run stores, how deep a tool error's traceback goes, what resuming a failed run re-executes, and how
+    long a loop with no stop condition runs. It needs only the course venv (`langgraph` and
+    `langgraph-checkpoint-sqlite`); timings vary from machine to machine.
+  tabs:
+    - id: framework-tax
+      label: The framework tax, measured
+      lang: python
+      file: framework_tax.py
+      run: python
+      services: []
+      deterministic: false
+      timeout: 300
+      code: |
+        import importlib.metadata as md
+        import re
+        import sqlite3
+        import statistics
+        import sys
+        import time
+        import traceback
+        from pathlib import Path
+        from typing import TypedDict
+
+        from packaging.requirements import Requirement
+        from langgraph.checkpoint.memory import InMemorySaver
+        from langgraph.checkpoint.sqlite import SqliteSaver
+        from langgraph.errors import GraphRecursionError
+        from langgraph.graph import END, START, StateGraph
+
+        sys.path.insert(0, str(Path("data").resolve().parents[1] / "shared" / "pravah_api" / "src"))  # labs/shared/pravah_api
+        from pravah_api import ApiError, PravahClient, Store, demo_token
+
+        api = PravahClient(Store.memory(), token=demo_token("CUS-0001"))      # Kavya Joshi, Baner, Swift Pro
+
+
+        def closure(root):
+            """Every distribution that installing `root` pulls in (optional extras skipped)."""
+            seen, todo = set(), [root]
+            while todo:
+                req = Requirement(todo.pop())
+                name = req.name.lower().replace("_", "-")
+                if name in seen or (req.marker and not req.marker.evaluate({"extra": ""})):
+                    continue
+                seen.add(name)
+                todo += md.requires(name) or []
+            return seen
+
+
+        deps = closure("langgraph") | closure("langgraph-checkpoint-sqlite")
+        print(f"1. uv add langgraph langgraph-checkpoint-sqlite installs {len(deps)} distributions, including:")
+        print("   " + ", ".join(sorted(d for d in deps if d.startswith(("langgraph", "langchain", "langsmith", "httpx")))))
+
+
+        class State(TypedDict, total=False):           # the same three read steps, written twice
+            centre: str
+            vehicle: dict
+            warranty: dict
+            slots: dict
+
+
+        def lookup(state):
+            return {"vehicle": api.lookup_vehicle(vehicle_id="PRVSP25A0000871")["vehicles"][0]}
+
+
+        def warranty(state):
+            return {"warranty": api.check_warranty(state["vehicle"]["vehicle_id"], "battery")}
+
+
+        def slots(state):
+            return {"slots": api.find_slots(state["centre"], "2027-01-19", "2027-01-19", time_window="morning", limit=3)}
+
+
+        def plain(centre):
+            state = {"centre": centre}
+            for step in (lookup, warranty, slots):
+                state |= step(state)
+            return state
+
+
+        builder = StateGraph(State)
+        for fn in (lookup, warranty, slots):
+            builder.add_node(fn.__name__, fn)
+        builder.add_edge(START, "lookup")
+        builder.add_edge("lookup", "warranty")
+        builder.add_edge("warranty", "slots")
+        builder.add_edge("slots", END)
+
+        conn = sqlite3.connect("checkpoints.db", check_same_thread=False)
+        graphs = {"LangGraph, no checkpointer": builder.compile(),
+                  "LangGraph + InMemorySaver": builder.compile(checkpointer=InMemorySaver()),
+                  "LangGraph + SqliteSaver (file)": builder.compile(checkpointer=SqliteSaver(conn))}
+        assert plain("PNQ-BNR")["slots"] == graphs["LangGraph + SqliteSaver (file)"].invoke(
+            {"centre": "PNQ-BNR"}, {"configurable": {"thread_id": "check"}})["slots"]
+
+
+        def per_run_ms(fn, n=200):
+            times = []
+            for i in range(n):
+                t = time.perf_counter()
+                fn(i)
+                times.append((time.perf_counter() - t) * 1000)
+            return statistics.median(times)
+
+
+        print("\n2. Median time per run of the three steps (200 runs each; this machine, no model calls):")
+        print(f"   {'plain Python':32} {per_run_ms(lambda i: plain('PNQ-BNR')):6.2f} ms")
+        for name, g in graphs.items():
+            ms = per_run_ms(lambda i: g.invoke({"centre": "PNQ-BNR"}, {"configurable": {"thread_id": f"t{i}"}}))
+            print(f"   {name:32} {ms:6.2f} ms")
+
+        rows = conn.execute("SELECT COUNT(*), SUM(LENGTH(checkpoint)) FROM checkpoints WHERE thread_id = 't7'").fetchone()
+        print(f"\n3. One SQLite-checkpointed run wrote {rows[0]} checkpoints ({rows[1]:,} bytes of state) for 3 nodes.")
+        history = list(graphs["LangGraph + SqliteSaver (file)"].get_state_history({"configurable": {"thread_id": "t7"}}))
+        print("   " + " | ".join(f"step {s.metadata['step']}: next={s.next[0] if s.next else 'END'}" for s in reversed(history)))
+
+
+        def frames(exc):
+            tb = traceback.extract_tb(exc.__traceback__)
+            return len(tb), sum("/langgraph/" in f.filename for f in tb)
+
+
+        print("\n4. The same tool error (centre 'Baner' instead of 'PNQ-BNR'), as a traceback:")
+        for name, run in (("plain Python", lambda: plain("Baner")),
+                          ("LangGraph + SqliteSaver", lambda: graphs["LangGraph + SqliteSaver (file)"].invoke(
+                              {"centre": "Baner"}, {"configurable": {"thread_id": "err"}}))):
+            try:
+                run()
+            except ApiError as e:
+                total, inside = frames(e)
+                print(f"   {name:24} {total:2} frames, {inside:2} inside langgraph: {e.status} {e.code}")
+        g, cfg = graphs["LangGraph + SqliteSaver (file)"], {"configurable": {"thread_id": "err"}}
+        print(f"   the failed thread is saved: next={g.get_state(cfg).next}, vehicle and warranty already in state")
+
+        seen = len(api.admin.audit())
+        g.update_state(cfg, {"centre": "PNQ-BNR"})                 # fix the bad value in the saved state
+        out = g.invoke(None, cfg)                                    # resume: only the unfinished step runs
+        calls = [e["op"] for e in api.admin.audit()[seen:]]
+        print(f"\n5. Fixed the centre and resumed: API calls made {calls}, {out['slots']['total_free_slots']} free slots")
+
+
+        class Loop(TypedDict):
+            calls: int
+
+
+        looping = StateGraph(Loop)
+        looping.add_node("agent", lambda state: {"calls": state["calls"] + 1})
+        looping.add_node("tools", lambda state: {})
+        looping.add_edge(START, "agent")
+        looping.add_edge("agent", "tools")
+        looping.add_edge("tools", "agent")                          # a loop with no stop condition
+        looping = looping.compile()
+        print("\n6. A loop with no stop condition:")
+        for config in ({}, {"recursion_limit": 12}):
+            t = time.perf_counter()
+            try:
+                looping.invoke({"calls": 0}, config)
+            except GraphRecursionError as e:
+                n = int(re.search(r"limit of (\d+)", str(e)).group(1))
+                print(f"   recursion_limit={config.get('recursion_limit', 'default'):<8} stopped after {n:,} super-steps "
+                      f"({n // 2:,} 'model' calls) in {time.perf_counter() - t:.1f} s")
+  after: |
+    **1. Weight.** LangGraph and its SQLite checkpointer bring 41 distributions into the project, among them
+    `langchain-core`, `langsmith` (LangChain's tracing client, idle unless you set its environment variables) and
+    two HTTP clients, `httpx` and `httpx2`. That is 41 things to pin, patch and audit.
+
+    **2. Overhead.** The three API steps took about 0.5 ms in plain Python and 1.9 ms as a graph with no
+    checkpointer, so the runtime adds about half a millisecond per step. An in-memory checkpointer took 4.0 ms and a
+    SQLite file 5.8 ms, so saving state costs one to two milliseconds per step. Against a model step of several
+    seconds on this CPU, or one to two seconds on a hosted model, that is noise. Overhead is not a reason to avoid a
+    framework.
+
+    **3. What the checkpointer stores.** One run of three nodes wrote five checkpoints, about 9 KB of state: the
+    input (step -1), the start (step 0) and one after each node. Each records which node runs next, which is what
+    makes pause, resume and inspection possible.
+
+    **4. Debugging.** The tool error kept its type and message (`422 unknown_centre`). The traceback grew from 10
+    frames to 15, six of them inside LangGraph, which is still readable. The useful difference is the last line:
+    after the error, the failed thread is saved with `next=('slots',)` and the vehicle and warranty results already
+    in its state.
+
+    **5. Resume.** After fixing the centre in the saved state with `update_state`, `invoke(None, config)` made one
+    API call, `find_slots`, and found 5 free morning slots. The two steps that had succeeded did not run again. In
+    the M7 loop you would have re-run the whole turn, or written this bookkeeping yourself.
+
+    **6. Defaults.** The loop with no stop condition ran 10,007 super-steps, 5,003 "model" calls, before LangGraph
+    raised `GraphRecursionError`. With trivial nodes that took under 2 seconds; with a real model it would burn hours of
+    tokens. With `recursion_limit` set to 12 it stopped after 12. The framework's limit is a last-resort fuse, not
+    your budget: lesson [9.2](#/learn/m09/l2) puts the step budget into the graph itself.
+tryit:
+  - id: runaway-tokens
+    type: numeric
+    prompt: |
+      In step 6 the loop with no stop condition ran 5,003 "model" calls before the default recursion limit stopped
+      it. Suppose each of those were a real Pravah Mitra model call with 3,000 input tokens. How many **million**
+      input tokens would one runaway turn consume before LangGraph stops it?
+    answer: 15.009
+    tolerance: 0.02
+    unit: million tokens
+    reveal: |
+      5,003 × 3,000 = 15,009,000, about **15 million input tokens** for one customer turn, before output tokens and
+      before the history grows (in a real loop each call re-sends a longer history, so the true figure is higher).
+      On the hosted low tier ({{price:openai.low:input}}) that is 15 times the per-million price for one turn,
+      and every looping conversation pays it again. Set a step budget in
+      the graph (6 to 8 model calls per turn for Pravah, from M7's measurements), pass a small `recursion_limit` as
+      a fuse, and alert when either fires.
+  - id: keep-free
+    type: choose
+    prompt: |
+      Pravah adopts LangGraph for P3 but wants switching to another framework in two years to stay cheap. Which
+      part of the agent should stay free of any framework's types?
+    options:
+      - text: The tools (plain functions or an MCP server with JSON in and out) and the eval suite with its scenarios
+        why: Correct. Tools carry the business rules and the evals carry the evidence; both outlive the orchestration, and MCP tools work with every framework in this lesson.
+      - text: The graph's nodes and edges
+        why: Those are the orchestration itself; they are what you rewrite when you switch.
+      - text: The checkpoint tables in Postgres
+        why: Their format belongs to the checkpointer library; you migrate or retire in-flight threads instead.
+      - text: The state schema with LangChain message objects
+        why: Message types are framework types; keep them at the edge and convert to plain JSON for tools and evals.
+    answer: 0
+    reveal: |
+      Put a thin adapter at the boundary: tools take and return JSON, prompts live in the versioned prompt library
+      (M3), and the scenario suite checks the API's audit log rather than framework internals. Then a framework
+      change touches only the orchestration layer of the diagram.
+  - id: decision-record
+    type: selfcheck
+    prompt: |
+      Write a half-page decision record for P3: keep the M7 raw loop, or move to LangGraph? Use the five questions
+      from "How to choose" and at least two numbers from the worked example or from M7.
+    checklist:
+      - States the requirements first (approvals that wait, crash recovery, providers, language, hosting).
+      - Names what the framework replaces and what stays in your code (budgets, approvals, identity, keys).
+      - Quotes measured costs (overhead per step, dependency count) and a measured or planned benefit (resume without re-running steps).
+      - Names a lock-in risk and how the design limits it (plain tools or MCP, framework-free evals).
+      - Says how the decision will be tested (a killed process during the M9 lab) and when it will be revisited.
+    model_answer: |
+      **Decision:** move the P3 agent to LangGraph {{fact:ver.langgraph}} with a Postgres checkpointer.
+      **Why:** in the pre-Diwali rush an approval may wait an hour and pods restart; the M7 loop loses the turn on
+      a crash and blocks a process while it waits. LangGraph saves a checkpoint after every step and resumes from
+      the failed step (the worked example re-ran only `find_slots`), and `interrupt()` lets the process exit while
+      the approval card waits. **Costs accepted:** about 41 new dependencies to pin, one to two milliseconds per step
+      for SQLite checkpoints (Postgres measured in the lab), and runtime behaviour we must learn: interrupted nodes re-run, and
+      the default recursion limit is 10,007 super-steps, so we add our own step budget. **What stays ours:** budgets,
+      the approval policy, identity and idempotency keys, all tools (also served over MCP from M8) and the scenario
+      suite. **Test:** Lab 9's killed-process run must resume without double-booking. **Revisit** if a second team
+      needs a different language, or if LangGraph's 2.x release breaks the checkpoint format.
+    reveal: |
+      A good record is short, starts from requirements, quotes numbers rather than impressions, and names the test
+      that would prove the decision wrong. If yours lists only features, add the costs you accept and the parts of
+      the agent you are deliberately keeping out of the framework.
+mistakes:
+  - mistake: Choosing a framework from a demo, a star count or a blog comparison.
+    fix: Write down your requirements (pauses, crash recovery, providers, language, hosting) and test the riskiest one, such as resume after a killed process, before committing.
+  - mistake: Treating the framework's defaults as your budgets, for example relying on the recursion limit to stop a loop.
+    fix: Put a step budget and a hand-over in the graph, pass a small `recursion_limit` as a fuse, and alert when either fires.
+  - mistake: Letting framework types leak into tools and business logic, such as tools that take LangChain message objects.
+    fix: Keep tools as plain functions or MCP tools with JSON in and out, and convert at the boundary.
+  - mistake: Adopting a framework to avoid understanding the agent loop.
+    fix: Learn the raw loop first (M7); you will need it to read traces and to debug what the runtime did.
+  - mistake: Upgrading framework versions without pins, release notes or a regression run.
+    fix: Pin and lock versions, read the deprecations, and run the scenario suite and a resume test before every upgrade.
+  - mistake: Switching on a hosted tracing platform by default and sending customer conversations to a third party.
+    fix: Decide where traces go and what they contain before launch (M11 and M13), and redact personal data first.
+production: |
+  A framework choice is a two- or three-year bet, so treat it like a database choice: a short spike on the riskiest
+  path, numbers in a decision record, and a review date. For Pravah the risky path is a booking that is approved an
+  hour later by a different process after a pod restart, and Lab 9 tests exactly that.
+
+  Performance is rarely the deciding factor. The measured overhead is milliseconds per step against seconds per model
+  call. What grows is storage: every step writes a checkpoint, a long conversation writes hundreds, and a busy
+  assistant needs a retention job that prunes old threads. Checkpoints also hold everything in state, which for
+  Pravah means names, phone numbers, vehicle IDs and tool results. Encrypt them at rest (LangGraph offers an
+  encrypting serializer keyed from an environment variable), restrict access to the checkpoint tables, and delete
+  threads on the same schedule as conversation logs.
+
+  Operations change too. Deploying new graph code while conversations are paused means old checkpoints meet new
+  nodes; keep node names stable, add rather than rename state fields, and test resuming a thread saved by the
+  previous release. Pin the framework and its checkpointer in the lock file and upgrade deliberately.
+
+  Finally, consider the team. A framework the whole team understands beats a better one that only its author can
+  debug. If the service-desk team writes Java, the right answer for their part may be Spring AI or LangChain4j
+  calling the same MCP tools (M14), with LangGraph only where durable agent runs are needed.
+deeper: |
+  - **The runtime model.** LangGraph's runtime follows the Pregel or bulk-synchronous-parallel model: in each
+    super-step every scheduled node runs, their writes are applied to state channels through reducers, and a
+    checkpoint is saved before the next super-step. That is why parallel branches need reducers and why a
+    checkpoint always sits between steps, never inside one.
+  - **Two APIs, one runtime.** Besides the Graph API used in this module, the Functional API wraps ordinary
+    functions with `@entrypoint` and `@task` and gets the same persistence and interrupts, useful for adding
+    durability to existing code.
+  - **Checkpoints versus durable-execution engines.** Engines such as Temporal record every activity's result in an
+    event history and replay deterministic workflow code to rebuild state. LangGraph saves state at step boundaries
+    and re-runs the unfinished node. Both need idempotent side effects; Pydantic AI chose to integrate with such
+    engines instead of building its own.
+  - **Across frameworks.** Agents in different frameworks can call each other over A2A ({{fact:ver.a2a}}, lesson
+    [8.4](#/learn/m08/l4)) and share tools over MCP, so one organisation can run several frameworks without one
+    choice blocking the others.
+interview:
+  answer: |
+    I start from requirements, not from a framework. For Pravah's booking agent I need approvals that can wait an
+    hour, recovery after a crash without double-booking, any model provider, and Python. A framework earns its place
+    for persistence, interrupts, retries and streaming; the policy layer stays mine: budgets, approval rules,
+    identity and idempotency keys. We chose LangGraph because checkpoints and interrupts are its core and the 1.x
+    API is stable. I measured the costs: about 41 dependencies, milliseconds of overhead per step, and defaults to
+    override, such as a recursion limit of over ten thousand steps. Tools stay plain or behind MCP and the evals stay
+    framework-free, so switching later is affordable.
+  followups:
+    - q: When would you not use a framework at all?
+      a: For a fixed workflow or a short, single-process agent without pauses, the raw loop from M7 is less code to own and easier to debug. I add a framework when I need durable pauses, resume after crashes or complex branching.
+    - q: Why not CrewAI or the OpenAI Agents SDK?
+      a: Both are reasonable. The Agents SDK fits an OpenAI-first stack with handoffs and tracing; CrewAI fits quick role-based prototypes. I picked LangGraph for explicit control flow, checkpointed state on Postgres and provider neutrality, and because it is the framework Indian postings name most. I would test any alternative on the same killed-process scenario before switching.
+recall:
+  line: A framework replaces the plumbing (state, checkpoints, interrupts, retries, streaming), never the policy (budgets, approvals, identity, keys); measure its costs and keep tools and evals free of it.
+  cards:
+    - front: Name four things LangGraph gives you that the M7 raw loop did not.
+      back: A checkpoint after every step per thread, `interrupt()` pauses that survive the process, retry and timeout policies per node, and stream modes for updates and tokens (also typed state with reducers).
+    - front: What is LangGraph 1.3's default recursion limit, and why does it matter?
+      back: 10,007 super-steps (about 5,000 model calls in an agent loop). It is a last-resort fuse; set your own step budget and a small `recursion_limit`.
+    - front: How do you keep framework lock-in low?
+      back: Tools as plain functions or MCP tools with JSON in and out, prompts in a versioned library, and evals that check behaviour and the system of record, not framework internals.
+quick:
+  - id: m09-l1-k1
+    type: single
+    q: A failed LangGraph run with a checkpointer is resumed with `invoke(None, config)`. What runs?
+    options:
+      - text: Only the steps that had not completed, starting from the saved checkpoint
+        why: Correct. In the worked example only `find_slots` ran again; the vehicle and warranty results came from the checkpoint.
+      - text: The whole graph from `START`, with the original input
+        why: That is what a new input does; `None` means continue from the latest checkpoint.
+      - text: Nothing, because a failed run cannot be resumed
+        why: The failed thread is saved with `next` pointing at the failed node.
+    answer: 0
+  - id: m09-l1-k2
+    type: multi
+    q: Which are real costs of adopting an agent framework? (Choose all that apply.)
+    options:
+      - text: Runtime behaviour you did not write, such as nodes re-running after a resume
+        why: Correct. You must learn and test the runtime's rules.
+      - text: Lock-in through state schemas, message types and checkpoint formats
+        why: Correct. Migrating means rewriting orchestration and handling paused threads.
+      - text: Per-step overhead that dominates model latency
+        why: Measured at a few milliseconds per step, small next to seconds per model call.
+      - text: More dependencies to pin, patch and audit
+        why: Correct. LangGraph plus its SQLite checkpointer brought 41 distributions.
+    answer: [0, 1, 3]
+  - id: m09-l1-k3
+    type: short
+    q: Which LangGraph component saves a snapshot of the state after every super-step so a run can pause and resume?
+    accept: [checkpointer, "a checkpointer", "checkpoint saver", "checkpointer saver", "checkpoint savers"]
+    why: The checkpointer (InMemorySaver, SqliteSaver, PostgresSaver), keyed by thread ID.
+refs:
+  - title: LangGraph overview (LangChain documentation)
+    url: https://docs.langchain.com/oss/python/langgraph/overview
+  - title: LangGraph Graph API overview (super-steps and the recursion limit)
+    url: https://docs.langchain.com/oss/python/langgraph/graph-api
+  - title: Microsoft Agent Framework overview
+    url: https://learn.microsoft.com/en-us/agent-framework/overview/

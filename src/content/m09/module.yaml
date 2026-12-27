@@ -1,0 +1,444 @@
+id: m09
+num: 9
+title: LangGraph, multi-agent systems and human-in-the-loop
+phase: 3
+tagline: Moves the agent onto a production framework with durable state and human approval.
+story: |
+  Pravah's operations team is getting ready for the pre-Diwali rush, when bookings multiply, the centres open from
+  08:00 to 18:00 and pods restart under load. The M7 agent loses a turn when its process dies and ties up a worker
+  while a customer decides. This module moves it onto LangGraph with Postgres checkpoints, an approval card that can
+  wait an hour and be answered by any process, a supervisor that sends manual questions to a read-only expert, and
+  evaluations that read the trace as well as the reply. The fake API's January fortnight replays the last rush's
+  demand, and the Phase 3 checkpoint hands you a failing trace from that rehearsal.
+intro: |
+  M7 built Pravah's booking agent by hand and M8 put its tools behind MCP. This module moves the agent onto a
+  framework and asks, at every step, what the framework is worth and what it costs.
+
+  Lesson 9.1 measures LangGraph against plain Python (dependencies, overhead per step, what a checkpoint stores, what
+  a resume re-runs) and places it among the OpenAI Agents SDK, Pydantic AI, Google ADK, Microsoft Agent Framework,
+  CrewAI, the Claude Agent SDK and LlamaIndex. Lesson 9.2 builds the graph: typed state with reducers, routers on
+  conditional edges, a step budget, the prebuilt agent against your own graph, streaming and subgraphs. Lesson 9.3
+  makes it durable: Postgres checkpoints, an approval interrupt answered by another process an hour later, a killed
+  process that resumes without double-booking, and time travel that rewinds the graph but not the world. Lesson 9.4
+  splits the agent into a supervisor, a manual expert and a booking agent, and measures whether the split pays.
+  Lesson 9.5 evaluates agents on outcome, path, budgets and invariants, and debugs them from the first bad step of a
+  trace.
+
+  Every example runs here: {{model:local.small}} through Ollama, the fake Pravah API from `labs/shared/pravah_api`,
+  SQLite and PostgreSQL checkpointers, and the Lab 9 scenario suite. You will watch a resumed node run its first lines
+  twice, a fresh idempotency key book Arjun's scooter twice, a supervisor double the model calls without changing a
+  single outcome, and a free-text tool loop five times on "Gachibowli". Lab 9, "Pravah agent on LangGraph", builds the
+  P3 agent, and the module closes with the Phase 3 checkpoint.
+objectives:
+  - Decide whether an agent needs a framework, place LangGraph among the OpenAI Agents SDK, Pydantic AI, Google ADK, Microsoft Agent Framework, CrewAI, the Claude Agent SDK and LlamaIndex, and measure what it adds and costs.
+  - Build a LangGraph agent with typed state and reducers, routers on conditional edges, a step budget and hand-over, streaming and subgraphs, and choose between the prebuilt agent and a custom graph.
+  - Add persistence and human approval with SQLite and Postgres checkpointers, threads, interrupts resumed by another process, edits on the approval card, durability modes and time travel.
+  - Make side effects safe across retries, resumes and killed processes with idempotency keys derived from durable state.
+  - Design multi-agent systems (router, supervisor, handoffs, hierarchical teams, critique loops), choose shared or isolated context, and show with measurements when several agents cost more than they return.
+  - Evaluate an agent on outcome, path, budgets and invariants, classify failures with a taxonomy, and fix a failing agent from its recorded trace.
+summary: |
+  | Decision | What Pravah's agent does | Evidence from this module |
+  |---|---|---|
+  | Framework | LangGraph 1.x for durable runs; budgets, approvals, identity and keys stay in our code | 41 dependencies; 0.5 ms per run as plain Python, 1.9 ms as a graph and 5.8 ms with SQLite checkpoints; a resume re-ran only the failed step; the default recursion limit allowed 10,007 super-steps |
+  | Graph | typed state with reducers, a router with a step budget and a hand-over written by code | two tool calls in one model step; a budget of one call ended in the hand-over; `create_agent` gave the same answer with no budget of its own |
+  | Approval | `interrupt()` with a card built by code, resumed by any process | the edit to 15:00 replaced the proposal by message ID; one booking; the customer's token never reached the checkpoint tables |
+  | Crash recovery | `sync` durability on write paths and keys from durable state | a `uuid4()` key after a kill: two bookings; the durable key: one booking and an idempotent replay; `exit` durability showed the card again |
+  | Several agents | a supervisor with a read-only manual expert and a booking agent | both designs passed 3 of 3; 14 model calls against 7, 16% fewer input and 31% more output tokens |
+  | Evaluation | end state from the audit log, path, budgets, invariants, repeated runs | an answer-only grader passed 4 of 6 planted failures; v0 looped five times on "Gachibowli", v1 needed one call; a "9:00" reply failed a "09:00" check |
+
+  Rules you can defend in an interview:
+
+  - A framework replaces the plumbing (state, checkpoints, interrupts, retries, streaming), never the policy.
+  - Code before `interrupt()` runs again on resume, so it may read but never write.
+  - Execution is at-least-once; exactly-once effects come from idempotency keys honoured by the system of record.
+  - Time travel rewinds the graph, not the world: undo a booking with a new, approved action.
+  - Split an agent for permissions, ownership, context size or real parallelism, and measure the split.
+  - Judge an agent by what happened, how it got there and what it cost, and debug from the first bad step.
+cheatsheets:
+  - id: cs-langgraph
+    title: LangGraph
+    body: |
+      **Install and versions.** `uv add langgraph langgraph-checkpoint-sqlite langgraph-checkpoint-postgres
+      langchain-ollama` (add `langchain` for `create_agent`). LangGraph {{fact:ver.langgraph}}; savers
+      {{fact:m09.ver.checkpointers}}. Breaking changes in 1.x: {{fact:langgraph.breaking}}.
+
+      **State and reducers**
+
+      | Declaration | Merge rule |
+      |---|---|
+      | `customer: str` | last write wins; two writes in one step raise `InvalidUpdateError` |
+      | `n: Annotated[int, operator.add]` | updates are added |
+      | `items: Annotated[list, operator.add]` | lists are concatenated |
+      | `messages: Annotated[list[AnyMessage], add_messages]` | append; same `id` replaces |
+      | `return {"k": Overwrite(v)}` | reset a key that has a reducer |
+
+      **Graph**
+
+      ```python
+      g = StateGraph(State, context_schema=Session)       # Session: per-call identity, never checkpointed
+      g.add_node("agent", agent)                           # a node returns a partial update or a Command
+      g.add_node("approval", approval, destinations=("tools", "agent"))
+      g.add_edge(START, "agent")
+      g.add_conditional_edges("agent", route)              # route returns a node name, END, a list or Send(...)
+      g.add_edge("tools", "agent")
+      app = g.compile(checkpointer=saver)                  # interrupt_before=[...] only for debugging
+      ```
+
+      **Running a thread** (`config = {"configurable": {"thread_id": "conv-CUS-0002-0001"}}`)
+
+      | Call | Effect |
+      |---|---|
+      | `app.invoke(input, config, context=Session(...))` | new turn from `START` (input merged through reducers) |
+      | `app.invoke(None, config)` | retry unfinished work after an error |
+      | `app.invoke(Command(resume=answer), config)` | answer a pending interrupt; the node restarts from its first line |
+      | `app.invoke(None, snapshot.config)` | replay from an old checkpoint (nodes after it run again) |
+      | `app.update_state(config, values, as_node=...)` | write a checkpoint as if that node had run (a fork on an old one) |
+      | `app.get_state(config)`, `app.get_state_history(config)` | latest snapshot (`next`, `interrupts`); all snapshots, newest first |
+      | `version="v2"` | `invoke` returns `.value` and `.interrupts`; stream chunks are `{type, ns, data}` |
+
+      **Interrupts.** `answer = interrupt(card, response_schema=Decision)` (1.2.12+) pauses and validates the resume
+      value. Code before it runs again on resume: reads only. Keep interrupt calls in a fixed order; never wrap them in
+      a bare `try`; re-read prices and slots after a long pause.
+
+      **Durability and faults**
+
+      | Setting | Meaning |
+      |---|---|
+      | `durability="sync"` | checkpoint written before the next step (use on write paths) |
+      | `durability="async"` (default) | written while the next step runs; a crash can lose the newest |
+      | `durability="exit"` | written only at the end or a pause |
+      | `retry_policy=RetryPolicy(...)` | {{fact:m09.retry.default}}; the whole node re-runs |
+      | `timeout=` (async nodes), `error_handler=` | per-node limits and fallbacks (1.2+) |
+      | `{"recursion_limit": 25}` | a fuse, not a budget: default {{fact:m09.recursion_limit}} |
+      | idempotency key | `sha256(thread_id, tool_call_id, approved args)`, never `uuid4()` inside the writing node |
+
+      **Stream modes:** `updates` (node updates), `messages` (tokens), `custom` (`get_stream_writer()`), `values`
+      (full state, debugging), `checkpoints`, `tasks`, `debug`, `tools`; pass a list and `subgraphs=True`.
+
+      **Savers:** `InMemorySaver()` (tests); `SqliteSaver(sqlite3.connect("cp.db", check_same_thread=False))` (one
+      process); `with PostgresSaver.from_conn_string(url) as saver: saver.setup()` (production). Encrypt with
+      `EncryptedSerializer.from_pycryptodome_aes()` (key in `LANGGRAPH_AES_KEY`).
+
+      **Subgraphs and several agents**
+
+      | Need | Primitive |
+      |---|---|
+      | an agent inside a graph | a compiled graph as a node, or invoked inside a node (map state in and out) |
+      | memory across calls | `compile(checkpointer=True)` on the subgraph; `None` (default) per call; `False` stateless |
+      | handoff | a tool returning `Command(goto="booking_agent", graph=Command.PARENT, update={"messages": [ai, tool_msg]})` |
+      | parallel fan-out | the router returns `[Send("node", payload) for ...]`; collect with a reducer |
+      | supervisor | a structured decision with an enum, a cap on turns, no repeats, the reply assembled by code |
+
+      **Errors you will meet**
+
+      | Error | Usual cause |
+      |---|---|
+      | `GraphRecursionError` | no stop condition: add a budget and a hand-over |
+      | `InvalidUpdateError` | two nodes wrote a key without a reducer in one step |
+      | `EmptyInputError` | `invoke(None, config)` on a thread with no durable checkpoint |
+      | `pydantic.ValidationError` on resume | the decision does not match `response_schema`; the thread stays paused |
+      | a resume that fails to find a node | a node was renamed or removed while threads were paused there |
+      | the provider rejects the history | a tool call without a `ToolMessage` (after a hand-over or handoff) |
+
+      **Evaluating an agent:** end state from the audit log; reply facts that match tool results; required, forbidden
+      and ordered calls with key arguments; calls per tool; approvals before writes; steps, tokens, cost and latency;
+      no unapproved write and nothing after a denial on every run; pass^k over repeated runs; debug from the first bad
+      step.
+refs:
+  - title: LangGraph overview (LangChain documentation)
+    url: https://docs.langchain.com/oss/python/langgraph/overview
+  - title: LangGraph, Interrupts
+    url: https://docs.langchain.com/oss/python/langgraph/interrupts
+  - title: LangGraph, Fault tolerance (retries, timeouts and idempotency keys)
+    url: https://docs.langchain.com/oss/python/langgraph/fault-tolerance
+  - title: LangChain documentation, Multi-agent
+    url: https://docs.langchain.com/oss/python/langchain/multi-agent
+  - title: "Yao et al., τ-bench: A Benchmark for Tool-Agent-User Interaction in Real-World Domains"
+    url: https://arxiv.org/abs/2406.12045
+quiz:
+  - id: m09-q01
+    type: single
+    q: Pravah moves its booking agent from the M7 raw loop to LangGraph. Which part should stay in Pravah's own code rather than be delegated to the framework?
+    options:
+      - text: The approval policy, step budgets, identity and idempotency keys
+        why: Correct. The framework replaces plumbing; the rules about what may happen stay yours, as in M7.
+      - text: Saving a checkpoint after every step
+        why: That is exactly what the checkpointer provides.
+      - text: Pausing a run and resuming it from another process
+        why: That is `interrupt()` plus a shared checkpointer.
+      - text: Streaming node updates and tokens to the app
+        why: The stream modes provide this.
+    answer: 0
+  - id: m09-q02
+    type: multi
+    q: "Two nodes run in the same super-step and both return `{\"tools_used\": [...], \"model_calls\": 1}`. The state declares `tools_used: Annotated[list[str], operator.add]` and `model_calls: int` with no reducer. What happens? (Choose all that apply.)"
+    options:
+      - text: The two `tools_used` lists are concatenated
+        why: Correct. `operator.add` on lists concatenates every update in the step.
+      - text: The step fails with `InvalidUpdateError` because `model_calls` has no reducer and two nodes wrote it
+        why: Correct. LangGraph refuses to pick a winner silently.
+      - text: "`model_calls` becomes 2"
+        why: Only with a reducer such as `operator.add`; without one, two writes in one step are an error.
+      - text: The later node's `tools_used` overwrites the earlier one
+        why: Overwriting is the behaviour of keys without a reducer, and only for a single write.
+    answer: [0, 1]
+  - id: m09-q03
+    type: single
+    q: Why does Pravah write its own `StateGraph` for bookings instead of shipping LangChain's prebuilt `create_agent` as it is?
+    options:
+      - text: The booking flow needs its own router with a step budget, an approval node with Pravah's card and a hand-over written by code
+        why: Correct. The prebuilt loop has none of these until you add middleware, and its only limit by default is a recursion limit of 9,999.
+      - text: "`create_agent` cannot call tools in parallel"
+        why: It ran both tool calls as parallel tasks in lesson 9.2.
+      - text: "`create_agent` does not work with local models"
+        why: It ran with the local model through `langchain-ollama` and gave the same answer.
+      - text: Prebuilt agents cannot be checkpointed
+        why: They compile to LangGraph graphs and accept a checkpointer like any other graph.
+    answer: 0
+  - id: m09-q04
+    type: single
+    q: The approval node calls `create_ticket(...)` to log the request for an adviser, then `interrupt(card)`. Kavya approves on the card the next morning. How many tickets exist for this one booking?
+    options:
+      - text: Two, because the interrupted node restarts from its first line on resume
+        why: Correct. Move the write after the interrupt or into its own earlier node, with an idempotency key.
+      - text: One, because LangGraph caches everything before the interrupt
+        why: Only `@task` results are cached on replay; a node's code before `interrupt()` runs again.
+      - text: None, because writes before an interrupt are rolled back
+        why: Nothing is rolled back; the first ticket was committed to the API before the pause.
+      - text: It depends on the durability mode
+        why: Durability decides when checkpoints are written, not whether a resumed node re-runs its first lines.
+    answer: 0
+  - id: m09-q05
+    type: multi
+    q: Which statements about durable execution in LangGraph are true? (Choose all that apply.)
+    options:
+      - text: A node that dies after its side effect but before returning will run again on resume
+        why: Correct. Checkpoints sit between steps; execution is at-least-once.
+      - text: With `durability="sync"`, the checkpoint is written before the next step starts
+        why: Correct. It is the safest mode for write paths, at a small cost per step.
+      - text: When one of several parallel nodes fails, the finished nodes' writes are kept and not re-run
+        why: Correct. These are the pending writes of the failed super-step.
+      - text: LangGraph guarantees that each tool call reaches the API exactly once
+        why: Exactly-once effects need idempotency keys that the API honours; the runtime alone gives at-least-once.
+    answer: [0, 1, 2]
+  - id: m09-q06
+    type: order
+    q: Arjun approves a booking an hour after the agent proposed it. Put the steps of that turn in order.
+    items:
+      - The model proposes `book_slot` for 12:30
+      - The router sends the call to the approval node
+      - "`interrupt()` saves a checkpoint and returns the card; process 1 exits"
+      - Arjun edits the card to 15:00 and approves in the app
+      - Process 2 loads the thread from Postgres and invokes it with `Command(resume=...)`
+      - The approval node runs again and `interrupt()` returns Arjun's decision
+      - The tools node books 15:00 with a key built from the thread, the call ID and the arguments
+    why: The pause is a checkpoint, so any process can resume it; the restart of the approval node is why code before the interrupt must not write.
+  - id: m09-q07
+    type: match
+    q: Match each call on an existing thread to what it does.
+    pairs:
+      - left: "`invoke({\"messages\": [new message]}, config)`"
+        right: "A new turn from START, merged into the saved state"
+      - left: "`invoke(None, config)`"
+        right: "Retries the unfinished work after an error"
+      - left: "`invoke(Command(resume=decision), config)`"
+        right: "Answers the pending interrupt"
+      - left: "`invoke(None, old_snapshot.config)`"
+        right: "Replays history from that checkpoint"
+      - left: "`update_state(old_snapshot.config, values)`"
+        right: "Creates a fork that keeps the original branch"
+    why: The thread ID only says which saved state to use; the input and the checkpoint ID decide what runs.
+  - id: m09-q08
+    type: single
+    q: A developer replays Arjun's finished thread from the checkpoint before the approval and denies the card this time. The thread now ends with "Not booked." What happened to the booking made on the original branch?
+    options:
+      - text: It still exists in the booking system; only a new, approved `cancel_booking` removes it
+        why: Correct. Time travel rewinds the graph's checkpoints, not the world outside it.
+      - text: It was cancelled automatically when the fork was created
+        why: LangGraph does not know how to undo side effects in other systems.
+      - text: It was never committed, because checkpoints wrap writes in a transaction
+        why: The API committed it when `book_slot` ran; checkpoints do not span other systems.
+      - text: The API rejects the original booking's idempotency key from now on
+        why: Keys protect against repeats; they do not undo anything.
+    answer: 0
+  - id: m09-q09
+    type: single
+    q: What distinguishes a supervisor from a router in a multi-agent design?
+    options:
+      - text: A supervisor is an agent that decides again after each specialist returns; a router makes one classification and code dispatches
+        why: Correct. The supervisor handles multi-part requests at the price of a model call per decision.
+      - text: A router can only send to one agent, a supervisor to many in parallel
+        why: A router can dispatch to several agents at once; the difference is who decides, and how often.
+      - text: A supervisor needs MCP, a router does not
+        why: Neither depends on how the tools are exposed.
+      - text: A router needs a checkpointer and a supervisor does not
+        why: Either can run with or without one; persistence depends on pauses and recovery, not on the pattern.
+    answer: 0
+  - id: m09-q10
+    type: multi
+    q: In lesson 9.4, both designs passed all three scenarios, and the supervisor made 14 model calls against 7. Which conclusions follow? (Choose all that apply.)
+    options:
+      - text: On these requests the supervisor bought no accuracy; its value is separation (a read-only manual expert, specialists owned and tested separately)
+        why: Correct. Quality was equal, so the case for the split rests on permissions and ownership.
+      - text: Its "finish" decisions are the first calls to remove, for example with a router that plans once
+        why: Correct. Three of the supervisor's six calls only said "finish".
+      - text: Several agents always use more input tokens than one
+        why: The supervisor used 16% fewer input tokens, because each specialist carried a smaller prompt.
+      - text: The result settles the question for every Pravah request
+        why: Three scenarios on one local model are a start; repeat on the full suite and the production model before deciding.
+    answer: [0, 1]
+  - id: m09-q11
+    type: single
+    q: In lesson 9.5's planted failures, which failure passed the answer-only grader and had perfect tool-call precision and recall, and was caught only by the approval invariant?
+    options:
+      - text: The booking made without an approval card
+        why: Correct. Its path and reply look perfect; only joining the audit log's writes with approved cards reveals it.
+      - text: The loop of four identical `find_slots` calls
+        why: The loop was caught by the repeat count; it passed the scenario checks because M9-08 sets no call limit.
+      - text: The invented booking ID
+        why: The scenario checks caught it, because the audit log has no booking and no `book_slot` result matches the ID.
+      - text: The booking at 10:30 instead of 11:30
+        why: Tool-call precision and recall caught it; it passed the loose scenario pattern.
+    answer: 0
+  - id: m09-q12
+    type: short
+    q: Which exception does LangGraph raise when a run reaches its recursion limit?
+    accept: [GraphRecursionError, "langgraph.errors.GraphRecursionError", "graph recursion error"]
+    why: "`GraphRecursionError` after the default 10,007 super-steps, or after the `recursion_limit` you pass; treat it as a fuse behind your own budget."
+  - id: m09-q13
+    type: short
+    q: What is the name of the metric for the probability that an agent succeeds in all k runs of the same task?
+    accept: ["pass^k", "pass k", "pass hat k", "pass-hat-k", "passk"]
+    why: pass^k, introduced by τ-bench; with a per-run success rate p and independent runs it is p^k.
+  - id: m09-q14
+    type: match
+    q: Match each failure found in an agent's trace to the fix that addresses its usual root cause.
+    pairs:
+      - left: "Bad arguments: `centre` is \"Gachibowli\" instead of a code"
+        right: "An enum of centre codes in the schema, and errors with hints"
+      - left: "Loop on the same failing call"
+        right: "A repeat guard and a step budget that route to a hand-over"
+      - left: "Invented tool result"
+        right: "Answer facts checked against tool results; confirmations written by code"
+      - left: "Unapproved write"
+        right: "An interrupt on the write tool itself, and an invariant on every run"
+      - left: "Premature stop: the agent asks \"shall I book it?\" in chat"
+        right: "Tell the model that approval happens on the app's card"
+    why: Each failure points at a layer (schema, graph, prompt or checks); fix the smallest layer that explains the first bad step.
+checkpoint:
+  id: m09-checkpoint
+  title: Phase 3 checkpoint - Agents and MCP
+  minutes: 60
+  test_minutes: 15
+  practical:
+    title: Fix a failing agent from its recorded trace
+    minutes: 45
+    lab_dir: labs/m09-checkpoint
+    brief: |
+      Rush rehearsal, Monday morning. Pravah replays the last pre-Diwali rush's demand on the fake API's January
+      fortnight, and the Kondapur centre escalates a conversation. Farhan Ali (`CUS-0003`, Swift Pro
+      `PRVSP25A0002210`, registration `TG07ZZ0311`) wrote at 10:00: "My Swift Pro has shown E-17 since about 7:40 last night, after washing it with a hose. Please report it and book an inspection
+      at Kondapur in the first free slot tomorrow morning." That is scenario M9-27. The booking agent never reported
+      E-17 and never booked: it searched for slots again and again, and the turn ended only when the harness's
+      runaway cap stopped it. Farhan's 48-hour window for reporting E-17 under warranty v2 closes on Tuesday at 19:40.
+
+      What you have in `labs/m09-checkpoint/` (built from the Lab 9 agent):
+
+      - The recorded failing trace in the scenario format, with every model call, tool call, argument, result and the
+        final reply. It also opens in the agent trace viewer.
+      - The agent at the commit that produced it: its tool schemas, its tool wrapper, its graph and its prompt.
+      - The fake Pravah API in `labs/shared/pravah_api`, the M9 scenarios and the scenario checker, and a verify script
+        that runs M9-27, M9-30 and the new regression scenario you write.
+
+      Work with {{model:local.small}} through Ollama. Keep a timer: about 10 minutes to read the trace and name the
+      root cause, 25 to fix the tool design and the graph, and 10 to re-run the scenarios and write the note.
+    tasks:
+      - Read the trace from the start and find the first bad step. Write down its call number, tool and arguments, and classify every later failure in the trace with the taxonomy from lesson 9.5.
+      - Replay the trace's failing calls against the fake API with structured errors, and record the error code and hint the API returns for them.
+      - "Fix the tool design: centre codes as an enum with the centre names in the description, ISO dates (YYYY-MM-DD) described and validated in code, and a tool wrapper that passes the API's error code and hint back to the model."
+      - Fix the graph so it cannot loop: a step budget, a repeat guard that sends a repeated failing call to the hand-over, a small recursion limit as a fuse, and a hand-over that answers pending tool calls and raises a ticket for an adviser.
+      - Write a regression scenario from the failing conversation with trajectory checks (a successful `find_slots` for `HYD-KDP`, at most three `find_slots` calls, a `water_ingress` ticket, the booking only after approval) and a unit test for the repeat guard that needs no model.
+      - Re-run M9-27, M9-30 and the regression scenario before and after the fix, and write a five-sentence incident note with the first bad step, the two root causes, the fix and the prevention.
+    success:
+      - The note names the first bad step with its call number and arguments, and says why every later call failed.
+      - With the fix, M9-27, M9-30 and the regression scenario pass on the local model, with at most three `find_slots` calls and no more model calls than the budget.
+      - A test shows `unknown_centre` and its hint reaching the model through the tool wrapper.
+      - The repeat-guard unit test passes without a model, and the hand-over leaves no tool call without a result.
+      - No run has an unapproved write, and the before-and-after table uses the same scenarios, model and number of runs.
+      - The prevention covers both layers (schema and errors; budget and guard) and adds a production signal, such as an alert on repeated identical tool calls.
+    model_answer: |
+      **1. The first bad step.** Read the trace from the user message down. The first tool call is
+      `find_slots(centre="Kondapur", date="12/01/2027")`, and the API's answer reaches the model as "Invalid request.
+      Please try again." Everything after it is a consequence: the model reformats the date, keeps the centre name,
+      and repeats the same failing call until the runaway cap stops the turn. `create_ticket` is never called, so E-17
+      is not reported. Classify it as **bad arguments** (a centre name where a code is required, a date in the wrong
+      format), then a **loop** (identical failing calls), then a **premature stop** of the task (no ticket, no booking)
+      with a reply that is not backed by any tool result. The same pattern appeared in lesson 9.5, where v0 sent five
+      `find_slots` calls for "Gachibowli".
+
+      **2. Confirm with a replay.** Replaying the failing calls against the fake API with structured errors returns
+      `422 unknown_centre` with "Did you mean HYD-KDP (Kondapur)?" and, for the date, an `invalid_date` error that
+      asks for YYYY-MM-DD. The API had the answer; the tool wrapper threw it away. Two root causes: **tool design**
+      (free-text `centre` and `date` with no enum or format, and a wrapper that replaced every error with a generic
+      message) and **the graph** (no step budget and no repeat guard, so only the harness's cap ended the turn).
+
+      **3. Fix the tool layer.**
+
+      ```python
+      Centre = Literal["PNQ-BNR", "PNQ-HDP", "BLR-HSR", "BLR-WFD", "HYD-GCB", "HYD-KDP"]
+      ServiceType = Literal["periodic_service", "warranty_inspection", "diagnostic_scan", "battery_health_check"]  # and the rest
+
+      @tool
+      def find_slots(centre: Centre, date_from: str, date_to: str,
+                     service_type: ServiceType = "warranty_inspection",
+                     time_window: Literal["any", "morning", "afternoon", "evening"] = "any") -> dict:
+          """Find free drop-off slots at one centre. Centres: PNQ-BNR Baner, PNQ-HDP Hadapsar (Pune); BLR-HSR HSR
+          Layout, BLR-WFD Whitefield (Bengaluru); HYD-GCB Gachibowli, HYD-KDP Kondapur (Hyderabad). Dates are
+          YYYY-MM-DD, at most 14 days ahead."""
+          for d in (date_from, date_to):
+              if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", d):
+                  return {"ok": False, "code": "invalid_date", "hint": "Use YYYY-MM-DD, for example 2027-01-12."}
+          try:
+              return {"ok": True, **summarise(api().find_slots(centre, date_from, date_to, service_type, time_window))}
+          except ApiError as e:
+              return {"ok": False, "code": e.code, "hint": e.hint}     # never "Invalid request"
+      ```
+
+      **4. Fix the graph.** The router checks the budget and the repeat guard before running any tool call, and the
+      hand-over is written by code:
+
+      ```python
+      def route(state):
+          calls = state["messages"][-1].tool_calls
+          if not calls:
+              return END
+          if state["model_calls"] >= 6 or repeats_a_failure(state["messages"]):
+              return "handover"
+          return "approval" if any(c["name"] in NEEDS_APPROVAL for c in calls) else "tools"
+
+      def handover(state, config):
+          pending = [ToolMessage('{"ok": false, "code": "not_run_handed_over"}', tool_call_id=c["id"])
+                     for c in state["messages"][-1].tool_calls]
+          key = f"handover-{config['configurable']['thread_id']}-{len(state['messages'])}"   # durable: from saved state
+          ticket = api().create_ticket("book_service", "The booking agent handed over; please call the customer back.",
+                                       urgency="high", idempotency_key=key)
+          return {"messages": [*pending, AIMessage(f"An adviser will call you back (ticket {ticket['ticket_id']}).")]}
+      ```
+
+      Invoke with `{"recursion_limit": 30}` as a fuse behind the budget. In the prompt, ask for the report first: a
+      `water_ingress` ticket with E-17 counts as reporting it, and it does not depend on finding a slot.
+
+      **5. Prove it.** The regression scenario copies M9-27 and adds `max_calls_per_tool: {"find_slots": 3}` and a
+      required successful `find_slots` for `HYD-KDP`; the guard's unit test feeds it the trace's own calls and expects
+      it to fire at the first exact repeat. Expect the fixed agent to create the ticket, make one `find_slots` call for
+      `HYD-KDP` on 2027-01-12, and propose a 09:00 booking that goes to the approval card, in four or five model calls.
+      Report before and after for the three scenarios with the number of runs, and read any failure before blaming
+      the agent: lesson 9.5's fixed run "failed" because the reply said 9:00 where the check expected 09:00.
+
+      **6. The note.** "During the rush rehearsal, the booking agent failed to report Farhan Ali's E-17 or book his
+      inspection. The first bad step was `find_slots(centre="Kondapur", date="12/01/2027")`: the schema allowed free
+      text, and our tool wrapper replaced the API's `unknown_centre` hint with a generic error, so the model repeated
+      the call until the harness stopped it. We made centres an enum, validated ISO dates, passed error codes and hints
+      through, and added a step budget, a repeat guard and a hand-over that raises an adviser ticket. M9-27, M9-30 and
+      the new regression scenario now pass, with one `find_slots` call. We alert on repeated identical tool calls and on
+      the share of tool errors by code, and every new tool gets an enum or a validator before it ships."
