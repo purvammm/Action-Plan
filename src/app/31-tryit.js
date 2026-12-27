@@ -98,7 +98,8 @@
     box.querySelectorAll('.opt').forEach((row, i) => {
       row.classList.add(i === t.answer ? 'right' : (i === chosen ? 'wrong' : 'other'));
       row.querySelector('input').disabled = true;
-      row.appendChild(h('span', { class: 'why', html: (i === t.answer ? '<strong>Correct.</strong> ' : '') + (t.options[i].why_html || '') }));
+      const why = t.options[i].why_html || '';
+      row.appendChild(h('span', { class: 'why', html: (i === t.answer && !/^\s*(<strong>)?\s*correct\b/i.test(why) ? '<strong>Correct.</strong> ' : '') + why }));
     });
   }
 

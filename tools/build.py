@@ -213,6 +213,54 @@ def slug(text, seen):
     return s
 
 
+LIST_START_RE = re.compile(r"^[ \t]*(?:[-*]|1[.)])[ \t]+\S")          # items that may interrupt a paragraph
+LIST_ANY_RE = re.compile(r"^[ \t]*(?:[-*+]|\d{1,9}[.)])[ \t]+\S")     # any list item
+QUOTE_RE = re.compile(r"^[ \t]{0,3}>[ \t]?")
+
+
+def loosen_lists(text: str) -> str:
+    """Let a list start right after a paragraph line, as CommonMark allows.
+
+    Python-Markdown treats a list that follows a paragraph line without a blank line as part of the paragraph
+    ("Steps:\\n- one\\n- two" became one paragraph). This inserts that blank line before a `-` or `*` item, or an
+    ordered item numbered 1 (so a wrapped line that starts with "2026." stays prose), when the previous line is
+    paragraph text. Lines inside a list (items, indented or lazy continuation lines), headings, tables and HTML are
+    left alone; blockquotes (callouts) are handled the same way inside the quote. Fenced code never reaches this
+    function (render_md passes only the text between fences)."""
+    lines = text.split("\n")
+    out: list[str] = []
+    i = 0
+    in_list = False
+    after_blank = True
+    while i < len(lines):
+        line = lines[i]
+        if QUOTE_RE.match(line):                       # a blockquote: loosen its content, keep the prefix
+            j = i
+            while j < len(lines) and QUOTE_RE.match(lines[j]):
+                j += 1
+            inner = loosen_lists("\n".join(QUOTE_RE.sub("", ln, count=1) for ln in lines[i:j]))
+            out.extend(("> " + ln) if ln.strip() else ">" for ln in inner.split("\n"))
+            i, in_list, after_blank = j, False, False
+            continue
+        if not line.strip():
+            out.append(line)
+            after_blank = True
+            i += 1
+            continue
+        prev = out[-1] if out else ""
+        if LIST_ANY_RE.match(line):
+            if (not in_list and not after_blank and LIST_START_RE.match(line) and prev.strip()
+                    and not prev.lstrip().startswith(("#", "|", "<", ">"))):
+                out.append("")
+            in_list = True
+        elif in_list and after_blank and not line[:1].isspace():
+            in_list = False                            # a new paragraph after the list
+        out.append(line)
+        after_blank = False
+        i += 1
+    return "\n".join(out)
+
+
 def render_md(ctx: Ctx, text: str, *, scope: str = "", toc: list | None = None, seen: set | None = None,
               inline: bool = False) -> str:
     """Markdown -> HTML with tokens, callouts, embeds, table wrappers, safe external links."""
@@ -249,6 +297,7 @@ def render_md(ctx: Ctx, text: str, *, scope: str = "", toc: list | None = None, 
         if kind == "c":
             parts.append(plain_tokens(seg))
             continue
+        seg = loosen_lists(seg)
         # inline code spans
         sub, p2 = [], 0
         for m in INLINE_CODE_RE.finditer(seg):
@@ -269,11 +318,12 @@ def render_md(ctx: Ctx, text: str, *, scope: str = "", toc: list | None = None, 
         return (f'<div class="callout callout-{kind.lower()}" role="note"><p class="callout-title">{label}</p><p>')
 
     out_html = re.sub(r"<blockquote>\s*<p>\[!(\w+)\]\s*", callout, out_html)
+    out_html = out_html.replace('</p><p></p>', '</p>')   # a callout marker on its own line before a list
     # close callouts: a blockquote opened as callout closes with </blockquote>; we converted the opener only,
     # so convert the matching closers by walking the string.
     out_html = _close_callouts(out_html)
-    # 4. tables in scroll containers, external links
-    out_html = re.sub(r"<table>", '<div class="table-wrap" tabindex="0"><table>', out_html)
+    # 4. tables in scroll containers (the app makes a container a Tab stop only while it overflows), external links
+    out_html = re.sub(r"<table>", '<div class="table-wrap"><table>', out_html)
     out_html = out_html.replace("</table>", "</table></div>")
     out_html = re.sub(r'<a href="(https?://[^"]+)"', r'<a href="\1" target="_blank" rel="noopener noreferrer"', out_html)
     # 5. headings with ids for "On this page"

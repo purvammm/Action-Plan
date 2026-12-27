@@ -36,7 +36,7 @@
 
   function brand() {
     const mark = `<svg class="brand-mark" viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="9" fill="var(--accent)"/><rect x="6" y="9" width="9" height="6" rx="2" fill="var(--accent-fg)"/><rect x="17" y="9" width="9" height="6" rx="2" fill="var(--accent-fg)" opacity=".6"/><rect x="6" y="17" width="13" height="6" rx="2" fill="var(--accent-fg)" opacity=".6"/><rect x="21" y="17" width="5" height="6" rx="2" fill="var(--accent-fg)"/></svg>`;
-    const a = h('a', { class: 'brand', href: '#/today', 'aria-label': 'GenAI Engineering home' });
+    const a = h('a', { class: 'brand', href: '#/today', title: 'Today' }); // named by its visible text
     a.innerHTML = mark;
     a.appendChild(h('span', { class: 'brand-text' }, 'GenAI Engineering', h('small', null, 'LLM apps, RAG and agents')));
     return a;
@@ -252,6 +252,32 @@
     }
   };
 
+  // ------------------------------------------------------------ keyboard access to scroll boxes
+  /** Wide tables, long code and output boxes scroll inside their own container. While their content overflows they
+   *  are a Tab stop (arrow keys then scroll them, WCAG 2.1.1); when everything fits they are not. Boxes that already
+   *  contain a focusable control are left alone. */
+  const SCROLLERS = '.table-wrap, pre, .run-out, .heatmap, .scroll-box';
+  function watchScrollers(root) {
+    if (!window.ResizeObserver || !window.MutationObserver) return;
+    const focusable = 'a[href], button, input, select, textarea, [tabindex]:not([tabindex="-1"])';
+    const check = (el) => {
+      const over = el.scrollWidth > el.clientWidth + 1 || el.scrollHeight > el.clientHeight + 1;
+      if (over && !el.hasAttribute('tabindex') && !el.querySelector(focusable)) { el.tabIndex = 0; el.dataset.scrollFocus = '1'; }
+      else if (!over && el.dataset.scrollFocus) { el.removeAttribute('tabindex'); delete el.dataset.scrollFocus; }
+    };
+    const ro = new ResizeObserver((entries) => { for (const en of entries) check(en.target); });
+    const each = (n, fn) => {
+      if (n.nodeType !== 1) return;
+      if (n.matches(SCROLLERS)) fn(n);
+      n.querySelectorAll(SCROLLERS).forEach(fn);
+    };
+    const watch = (x) => ro.observe(x), unwatch = (x) => ro.unobserve(x);
+    new MutationObserver((muts) => {
+      for (const m of muts) { m.removedNodes.forEach((n) => each(n, unwatch)); m.addedNodes.forEach((n) => each(n, watch)); }
+    }).observe(document.body, { childList: true, subtree: true });
+    each(root, watch);
+  }
+
   // ------------------------------------------------------------ shell
   function init() {
     applySettings();
@@ -296,9 +322,13 @@
     sheet.appendChild(sn);
     sheet.addEventListener('keydown', (e) => { if (e.key === 'Escape') { sheet.classList.remove('open'); moreBtn.focus(); } });
     app.append(header, banners, shell, scrim, tabbar, sheet);
+    // Skip link: focus the main content without touching the route in the hash.
+    const skip = document.querySelector('.skip-link');
+    if (skip) skip.addEventListener('click', (e) => { e.preventDefault(); main.focus(); main.scrollIntoView({ block: 'start' }); });
     buildSidebar();
     renderBanners();
     applySettings();
+    watchScrollers(app);
 
     // keyboard shortcuts
     document.addEventListener('keydown', (e) => {
@@ -313,7 +343,14 @@
     let sideTimer = null;
     const refreshSide = () => { clearTimeout(sideTimer); sideTimer = setTimeout(buildSidebar, 120); };
     GA.on('change', refreshSide);
-    GA.on('external', () => { applySettings(); buildSidebar(); GA.router.resolve(); GA.ui.toast('Progress updated from another tab.'); });
+    GA.on('external', (info) => {
+      applySettings(); buildSidebar();
+      // unsaved work here (a note being typed) was merged, not replaced: keep the screen as it is
+      if (info && info.merged) { GA.ui.toast('Progress saved in another tab was merged with this tab\'s changes.'); return; }
+      store.quiet = true; // the re-render's own updates (route, widget state) must not echo back to the other tab
+      try { GA.router.resolve({ keepScroll: true }); } finally { store.quiet = false; }
+      GA.ui.toast('Progress updated from another tab.');
+    });
     store.on('blocked', renderBanners);
   }
 

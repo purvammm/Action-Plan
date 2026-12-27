@@ -34,7 +34,10 @@ Shape (the shell's build owns the details and documents them at the top of `tool
   tokens resolved (see `docs/AUTHORING.md` §5) and block embeds turned into
   `<div class="ga-diagram" data-diagram="<lesson>/<id>"></div>` and
   `<div class="ga-widget" data-widget="<id>"></div>`. Code blocks stay
-  `<pre><code class="language-x">…</code></pre>` and are highlighted at runtime.
+  `<pre><code class="language-x">…</code></pre>` and are highlighted at runtime. A list may start
+  directly after a paragraph line, as in CommonMark (`loosen_lists` in `tools/build.py`; an ordered
+  list must then start at `1.`, so a wrapped line such as "2026. It applies…" stays prose).
+  Tables are wrapped in `<div class="table-wrap">` (no tabindex: see Accessibility below).
 - `plan[]`: the 110 sessions in order: `{id, n, kind: lesson|lab|review|checkpoint, ref, module,
   phase, title, minutes}`.
 - `interview`, `reference` (glossary, cheat sheets, commands, checklists), `projects[]`,
@@ -45,10 +48,15 @@ Shape (the shell's build owns the details and documents them at the top of `tool
 
 ```js
 // Diagrams (pure: no DOM access, testable in Node)
-GA.diagram.render(spec, { narrow: false }) -> '<svg ...>...</svg>'
+GA.diagram.render(spec, { narrow: false, width }) -> '<svg ...>...</svg>'
 //   spec = one entry of a lesson's `diagrams` list (AUTHORING §7). Uses CSS variables only,
-//   role="img", <title> + <desc> from spec.title/spec.alt. Flow diagrams with narrow:true lay
-//   out top-to-bottom. Text never smaller than 12px at the rendered size.
+//   role="img", <title> + <desc> from spec.title/spec.alt. Text never smaller than 12px at the
+//   rendered size. width = the CSS px the SVG is shown at: the layout is computed for it and the
+//   frame is never wider, so text keeps its nominal size (without width: 760 wide, 340 narrow).
+//   GA.renderDiagram(el) measures the figure, passes narrow = width < 520 and redraws when the
+//   width changes by 12 px or more. Flows: left to right when every rank fits; otherwise, and
+//   always when narrow or direction: tb, top to bottom, splitting wide ranks (fan-out) into rows.
+//   GA.diagram.layoutFlow / textWidth / wrap are exported for tests/unit/diagram.test.mjs.
 
 // Syntax highlighting (pure)
 GA.highlight(code, lang) -> HTML string with <span class="tk-kw|tk-str|tk-num|tk-com|tk-fn|tk-op|tk-var|tk-prompt|tk-out">
@@ -68,6 +76,9 @@ GA.widgets.register(id, {
 //        renders Play / Pause / Step / Reset / Speed, keyboard: Space play-pause, ArrowRight step,
 //        R reset; respects reduced motion (no auto-play animation, instant steps).
 //   ctx.ui.tabs(container, [{id,label,render(el)}]), ctx.ui.toast(msg), ctx.fmt.{usd, inr, num, pct}
+//   An embed whose widget is not registered in this build ({{widget:costcalc}} before the widget
+//   exists) renders nothing: GA.ui.enhance hides the placeholder (hidden, data-missing="1") and
+//   logs nothing. Simulators list only registered widgets.
 ```
 
 ## Two shell builders, one core API
@@ -96,10 +107,12 @@ GA.esc(s) -> string                       // HTML-escape
 GA.icon(name, {size}) -> string           // inline SVG markup (icons named in AUTHORING §7 + ui icons)
 GA.data                                   // parsed #ga-data
 GA.store.state                            // current state object (read; mutate only via update)
-GA.store.update(fn)                       // fn(state) mutates; debounced save; emits 'change'
-GA.store.on(evt, fn)                      // 'change' | 'external' (other tab wrote) | 'blocked' | 'quota'
+GA.store.update(fn, {silent, ui})         // fn(state) mutates; debounced save; emits 'change' unless silent;
+                                          // ui: true = view state only (route, scroll, tab), not progress
+GA.store.on(evt, fn)                      // 'change' | 'external' ({merged}: another tab saved) | 'blocked' | 'quota'
 GA.router.register(pattern, render, {title, nav})   // '/learn/:module/:lesson'; render(params, main) -> cleanup?
 GA.router.go(path), GA.router.current() -> {path, params, query}
+GA.router.resolve({keepScroll})           // redraw the current screen; keepScroll keeps position and focus
 GA.ui.card({title, sub, body, actions, tone}) -> Element
 GA.ui.badge(text, tone)                   // tone: accent | ok | warn | muted | info
 GA.ui.progressBar(value0to1, label), GA.ui.ring(value0to1, {size, label})
@@ -109,6 +122,7 @@ GA.ui.dialog({title, body(el), actions: [{label, value, tone}]}) -> Promise<valu
 GA.ui.toast(text, {tone, action: {label, fn}})
 GA.ui.callout(kind, contentNodeOrHtml)    // tip | watch | interview | prod | note | simplified
 GA.ui.copyButton(getText) -> Element
+GA.ui.empty(msg, {href, label}?) -> Element  // intentional empty state, optionally with where to go meanwhile
 GA.ui.downloadText(filename, text, mime), GA.ui.downloadBlob(filename, blob)
 GA.ui.enhance(rootEl)                     // highlight code blocks, add copy buttons, render .ga-diagram
                                           // and .ga-widget placeholders inside build HTML
@@ -140,6 +154,42 @@ lab/project checklist items; notes per lesson; daily log and streak; mock-interv
 widget state; last route and scroll. Save debounced (~300 ms) plus on `visibilitychange` and
 `pagehide`; handle quota, blocked storage, corrupt data, `storage` events, migrations, export,
 import (replace/merge with one undo) and reset (type RESET, one undo).
+
+- Start-up writes only on a first run (no saved value), which also tests that storage works; it
+  never writes back the value it just read, which can be one write behind right after a reload.
+- Two open tabs (`storage` event): a write that changes only another tab's view state is ignored.
+  Otherwise, with no unsaved progress here, this tab adopts the other tab's state but keeps its own
+  route and scroll, and redraws in place; with unsaved progress (a note being typed), both are
+  merged with `store.merge` (completed items win, this tab's notes win) and saved. The redraw
+  after an external change runs with `store.quiet` set, so it never schedules a save: tabs do not
+  echo each other's writes.
+- Import validates before anything changes: valid JSON; the export wrapper must say
+  `app: "genai-course"`; the state must have a `profile` object and `schemaVersion`, and its main
+  sections must be objects. A refused file changes nothing.
+
+## Accessibility conventions
+
+- Scroll boxes (`.table-wrap`, `pre`, `.run-out`, `.heatmap`, `.scroll-box`) become a Tab stop
+  (`tabindex="0"`, `data-scroll-focus`) only while their content overflows and they hold no control
+  of their own (10-layout.js, a ResizeObserver plus a MutationObserver on the page). Give a new
+  scrolling container the class `scroll-box` instead of a tabindex.
+- Controls are named by their visible text (axe `label-content-name-mismatch`): add hidden words
+  around the visible text with `.visually-hidden` rather than replacing it with `aria-label`.
+- Status is never colour or opacity alone: done rows keep full contrast (WCAG 2.2 AA in both themes).
+- The plan calendar is a static `role="table"` of week rows (`role="row"`, `cell`), not a grid.
+- Fonts: the system UI stack covers ≈ ≤ ≥ → ✓ on Windows, macOS, iOS and Android; marks the app
+  draws itself (mistake crosses and ticks) are SVG icons, so they never depend on a font.
+
+## Testing
+
+`tools/test_ui.sh` builds to a scratch path (never the deliverable), runs the renderer unit tests
+(`tests/unit/diagram.test.mjs` with `diagram-fixtures.json`, `tests/unit/markdown_lists.test.py`),
+the widget unit tests and the B9 browser suite `tests/ui/run.mjs` (Playwright library, Chromium by
+default, `--browser firefox`), prints a summary and exits non-zero on any failure. The suite serves
+the built file as `http://course.localhost/<file>` through Playwright's request interception (no
+server, no network), because headless Chromium's `file://` localStorage is unreliable across
+documents under load; one test runs the double-clicked `file://` page itself. Every test fails on
+any console error or warning, uncaught exception or request other than the page itself.
 
 ## CSP
 

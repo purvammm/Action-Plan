@@ -54,7 +54,9 @@
         const right = multi ? q.answer.includes(r.i) : r.i === q.answer;
         const picked = multi ? (v || []).includes(r.i) : v === r.i;
         r.row.classList.add(right ? 'right' : picked ? 'wrong' : 'other');
-        r.row.appendChild(h('span', { class: 'why', html: `${right ? '<strong>Correct.</strong> ' : picked ? '<strong>Not this one.</strong> ' : ''}${q.options[r.i].why_html || ''}` }));
+        const why = q.options[r.i].why_html || '';
+        const labelled = /^\s*(<strong>)?\s*(correct|wrong|incorrect|not this one)\b/i.test(why); // the explanation already says it
+        r.row.appendChild(h('span', { class: 'why', html: `${labelled ? '' : right ? '<strong>Correct.</strong> ' : picked ? '<strong>Not this one.</strong> ' : ''}${why}` }));
       });
     } else if (q.type === 'order') {
       let order = GA.shuffleKeep(q.items.map((x, i) => i));

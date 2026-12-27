@@ -184,17 +184,21 @@
     return box;
   }
   function mistakesList(L) {
-    return h('div', { class: 'mistakes' }, (L.mistakes || []).map((x) => h('div', { class: 'mistake' }, h('p', { class: 'm' }, h('span', { class: 'mk', 'aria-hidden': 'true' }, '✗'), h('span', { class: 'visually-hidden' }, 'Mistake: '), h('span', { html: x.mistake_html })),
-      h('p', { class: 'f' }, h('span', { class: 'mk ok', 'aria-hidden': 'true' }, '✓'), h('span', { class: 'visually-hidden' }, 'Fix: '), h('span', { html: x.fix_html })))));
+    // the cross and tick are SVG, not text, so they show even where the fonts lack ✗ and ✓
+    const mark = (icon, cls) => { const s = h('span', { class: cls, 'aria-hidden': 'true' }); s.innerHTML = GA.icon(icon, { size: 16 }); return s; };
+    return h('div', { class: 'mistakes' }, (L.mistakes || []).map((x) => h('div', { class: 'mistake' }, h('p', { class: 'm' }, mark('x', 'mk'), h('span', { class: 'visually-hidden' }, 'Mistake: '), h('span', { html: x.mistake_html })),
+      h('p', { class: 'f' }, mark('check', 'mk ok'), h('span', { class: 'visually-hidden' }, 'Fix: '), h('span', { html: x.fix_html })))));
   }
   function recallBlock(L) {
     const box = h('div');
     box.appendChild(h('p', { class: 'recall-line' }, h('strong', null, 'Remember: '), h('span', { html: L.recall.line_html })));
     const grid = h('div', { class: 'flip-grid' });
     for (const c of L.recall.cards || []) {
-      const card = h('button', { type: 'button', class: 'flip', 'aria-pressed': 'false', 'aria-label': 'Flashcard: press to show the answer' },
-        h('span', { class: 'flip-front', html: c.front_html }), h('span', { class: 'flip-back', html: c.back_html }));
-      card.addEventListener('click', () => { const f = card.classList.toggle('flipped'); card.setAttribute('aria-pressed', String(f)); });
+      // named by the visible side plus hidden words, so the visible text is always part of the name
+      const hint = h('span', { class: 'visually-hidden' }, ' (press to show the answer)');
+      const card = h('button', { type: 'button', class: 'flip', 'aria-pressed': 'false' }, h('span', { class: 'visually-hidden' }, 'Flashcard: '),
+        h('span', { class: 'flip-front', html: c.front_html }), h('span', { class: 'flip-back', html: c.back_html }), hint);
+      card.addEventListener('click', () => { const f = card.classList.toggle('flipped'); card.setAttribute('aria-pressed', String(f)); hint.textContent = f ? ' (press to show the question)' : ' (press to show the answer)'; });
       grid.appendChild(card);
     }
     box.appendChild(grid);

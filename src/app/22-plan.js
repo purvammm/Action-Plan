@@ -45,24 +45,31 @@
     const first = new Date(y, mo, 1);
     const startDow = (first.getDay() + 6) % 7;
     const head = h('div', { class: 'btn-row', style: 'justify-content:space-between' },
-      h('button', { type: 'button', class: 'btn small', 'aria-label': 'Previous month', on: { click: () => { state.m--; if (state.m < 0) { state.m = 11; state.y--; } calendar(container, sessions, state); } } }, '‹ Prev'),
+      h('button', { type: 'button', class: 'btn small', 'aria-label': 'Previous month', on: { click: () => { state.m--; if (state.m < 0) { state.m = 11; state.y--; } calendar(container, sessions, state); } } }, '‹ Previous'),
       h('h3', { style: 'margin:0', 'aria-live': 'polite' }, GA.fmt.month(y, mo)),
       h('button', { type: 'button', class: 'btn small', 'aria-label': 'Next month', on: { click: () => { state.m++; if (state.m > 11) { state.m = 0; state.y++; } calendar(container, sessions, state); } } }, 'Next ›'));
     container.appendChild(head);
-    const grid = h('div', { class: 'cal', role: 'grid', 'aria-label': GA.fmt.month(y, mo) });
-    for (const d of GA.fmt.DAYS) grid.appendChild(h('div', { class: 'dow', role: 'columnheader' }, d));
-    for (let i = 0; i < startDow; i++) grid.appendChild(h('div', { class: 'day out', 'aria-hidden': 'true' }));
+    // A static table (rows of weeks), not an interactive grid: the session links inside are ordinary Tab stops.
+    const WORD = { done: 'done', partial: 'partly done', missed: 'missed', rest: 'rest day' };
+    const table = h('div', { class: 'cal', role: 'table', 'aria-label': GA.fmt.month(y, mo) });
+    table.appendChild(h('div', { class: 'cal-row', role: 'row' }, GA.fmt.DAYS.map((d) => h('div', { class: 'dow', role: 'columnheader' }, d))));
+    let row = h('div', { class: 'cal-row', role: 'row' });
+    const push = (cell) => { row.appendChild(cell); if (row.children.length === 7) { table.appendChild(row); row = h('div', { class: 'cal-row', role: 'row' }); } };
+    for (let i = 0; i < startDow; i++) push(h('div', { class: 'day out', role: 'cell' }));
     const days = new Date(y, mo + 1, 0).getDate();
     for (let d = 1; d <= days; d++) {
       const iso = GA.dates.iso(new Date(y, mo, d));
       const st = dayStatus(iso, byDate, today);
       const list = byDate[iso] || [];
-      const cell = h('div', { class: ['day', st, iso === today && 'today'], role: 'gridcell', 'aria-label': `${GA.fmt.day(iso)}: ${st || (list.length ? 'planned' : 'nothing planned')}${list.length ? ', ' + list.map((x) => x.title).join('; ') : ''}` },
-        h('div', { class: 'd' }, h('span', null, String(d)), list.length ? h('span', { class: 'muted' }, String(list.length)) : null));
+      const said = [GA.fmt.day(iso), iso === today ? 'today' : '', WORD[st] || '', list.length ? `${list.length} session${list.length > 1 ? 's' : ''}${list.length > 3 ? ' (first three shown)' : ''}` : 'nothing planned'].filter(Boolean).join(', ');
+      const cell = h('div', { class: ['day', st, iso === today && 'today'], role: 'cell' },
+        h('span', { class: 'visually-hidden' }, said + (list.length ? ':' : '')),
+        h('div', { class: 'd', 'aria-hidden': 'true' }, h('span', null, String(d)), list.length ? h('span', { class: 'muted' }, String(list.length)) : null));
       for (const e of list.slice(0, 3)) cell.appendChild(h('a', { class: 's', href: GA.sessionRoute(e), title: e.title }, `${e.n}. ${e.title}`));
-      grid.appendChild(cell);
+      push(cell);
     }
-    container.appendChild(grid);
+    if (row.children.length) { while (row.children.length < 7) row.appendChild(h('div', { class: 'day out', role: 'cell' })); table.appendChild(row); }
+    container.appendChild(table);
     container.appendChild(h('div', { class: 'legend' },
       h('span', null, h('i', { style: 'background:var(--ok-soft)' }), 'Done'), h('span', null, h('i', { style: 'background:var(--warn-soft)' }), 'Partly done'),
       h('span', null, h('i', { style: 'background:var(--danger-soft)' }), 'Missed'), h('span', null, h('i', { style: 'background:var(--surface-2)' }), 'Rest'),

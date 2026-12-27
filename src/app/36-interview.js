@@ -88,7 +88,7 @@
   function renderMockList(params, main) {
     const p = head('Mock interviews', 'Timed formats with sections, prompts drawn from the bank, and a self-scoring rubric (pass: average 3 or more with no 1s).');
     const formats = IV.formats || [];
-    if (!formats.length) p.appendChild(GA.ui.empty('No mock formats in this build.'));
+    if (!formats.length) p.appendChild(GA.ui.empty('Timed mock-interview formats are not in this build yet.', { href: '#/interview', label: 'Practise with the question bank meanwhile' }));
     for (const f of formats) p.appendChild(h('a', { class: 'session-row', href: `#/interview/mock/${f.id}`, style: 'text-decoration:none;color:inherit' }, h('span', { class: 'n' }, `${f.minutes}′`),
       h('div', null, h('div', { class: 't' }, f.title), h('div', { class: 'm' }, (f.structure || []).map((s) => `${strip(s.label_html || s.label)} (${s.minutes})`).join(' · '))), GA.ui.badge('Start', 'accent')));
     const past = (store.state.mocks || []).slice(-8).reverse();
@@ -159,7 +159,7 @@
     const p = head('Designs and coding', 'Full AI system designs with estimates, and coding tasks you should finish and test in 30 minutes while explaining your choices aloud.');
     const designs = IV.designs || [], coding = IV.coding || [];
     p.appendChild(h('h2', null, 'System design exercises'));
-    if (!designs.length) p.appendChild(GA.ui.empty('No design exercises in this build.'));
+    if (!designs.length) p.appendChild(GA.ui.empty('System-design exercises are not in this build yet.', { href: '#/interview', label: 'Practise with the question bank meanwhile' }));
     for (const d of designs) {
       p.appendChild(GA.ui.accordion({ title: `${d.title} (${d.minutes || 45} min)`, open: query && query.d === d.id, render: (el) => {
         if (d.prompt_html) el.appendChild(h('div', { class: 'prose', html: d.prompt_html }));
@@ -171,7 +171,7 @@
       } }));
     }
     p.appendChild(h('h2', null, 'Coding tasks'));
-    if (!coding.length) p.appendChild(GA.ui.empty('No coding tasks in this build.'));
+    if (!coding.length) p.appendChild(GA.ui.empty('Coding tasks are not in this build yet.'));
     for (const c of coding) {
       p.appendChild(GA.ui.accordion({ title: `${c.title} (${c.minutes || 30} min)`, open: query && query.c === c.id, render: (el) => {
         const task = { id: c.id, type: 'python', prompt_html: c.prompt_html || '', starter: c.starter || '', tests: c.tests || '', solution: c.solution || '', file: `${String(c.id).replace(/\W+/g, '_')}.py`, reveal_html: c.explain_html || '' };
@@ -183,7 +183,7 @@
   function renderStar(params, main) {
     const p = head('STAR stories', 'Situation, Task, Action, Result: prepare three to five stories tied to your projects, each with a measured result.');
     const star = IV.star || [];
-    if (!star.length) p.appendChild(GA.ui.empty('No STAR prompts in this build.'));
+    if (!star.length) p.appendChild(GA.ui.empty('STAR story prompts are not in this build yet; they are tied to the portfolio projects.', { href: '#/projects', label: 'See the projects' }));
     const saved = store.state.widgets.star || {};
     for (const s of star) {
       const ta = h('textarea', { rows: '6', 'aria-label': `Your story: ${strip(s.prompt_html || s.theme_html || s.id)}`, placeholder: 'S: … T: … A: … R: (with a number) …', value: saved[s.id] || '' });
@@ -195,7 +195,7 @@
   function renderCert(params, main) {
     const c = IV.cert || {};
     const p = head(c.title || 'Certification (optional)', 'No certification is required for AI-engineer roles. This page maps the course to AWS AIP-C01 for learners who want one.');
-    if (!c.domains && !c.practice) { p.appendChild(GA.ui.empty('The certification mapping is not in this build.')); main.appendChild(p); return; }
+    if (!c.domains && !c.practice) { p.appendChild(GA.ui.empty('The AIP-C01 certification mapping is not in this build yet.', { href: '#/interview', label: 'Practise with the question bank meanwhile' })); main.appendChild(p); return; }
     if (c.status_html || c.status) p.appendChild(GA.ui.callout('watch', c.status_html || GA.esc(c.status)));
     if (c.overview_html) p.appendChild(GA.ui.card({ title: 'Overview', body: GA.ui.enhance(h('div', { class: 'prose', html: c.overview_html })) }));
     if (c.domains) p.appendChild(GA.ui.card({ title: 'Domains mapped to lessons', body: h('div', { class: 'table-wrap' }, h('table', null, h('thead', null, h('tr', null, h('th', null, 'Domain'), h('th', null, 'Weight'), h('th', null, 'Lessons'), h('th', null, 'AWS services'))),

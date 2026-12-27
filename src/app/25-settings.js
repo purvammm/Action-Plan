@@ -24,7 +24,7 @@
   async function importFlow(file) {
     let incoming;
     try { incoming = store.parseBackup(await file.text()); }
-    catch (e) { GA.ui.dialog({ title: 'Cannot import this file', body: h('p', null, `${e.message || e}. Choose a .json backup exported from this course.`) }); return; }
+    catch (e) { GA.ui.dialog({ title: 'Cannot import this file', body: h('p', null, `${String((e && e.message) || e).replace(/\.$/, '')}. Nothing was changed. Choose a .json backup exported from this course.`) }); return; }
     const mode = await GA.ui.dialog({
       title: 'Import progress',
       body: (el) => {
@@ -146,16 +146,23 @@
       if (!names.length) { box.appendChild(GA.ui.empty('No sources match.')); return; }
       for (const g of names) {
         const rows = groups[g].map((r) => h('tr', { id: r.key ? `src-${r.key}` : null },
-          h('td', null, r.key && r.group === 'Facts' ? h('code', null, r.key) : (r.title || '')),
-          h('td', { html: r.value != null ? GA.esc(r.value) : (r.group === 'Facts' ? '' : GA.esc(r.key || '')) }),
-          h('td', { class: 'num' }, r.checked || ''),
-          h('td', null, GA.ui.badge(r.status || '', r.status === 'verified' ? 'ok' : r.status === 'secondary' ? 'warn' : r.status === 'sandbox' ? 'info' : 'muted')),
-          h('td', null, r.url && /^https?:/.test(r.url) ? h('a', { href: r.url, target: '_blank', rel: 'noopener noreferrer' }, shortUrl(r.url)) : (r.url || ''))));
+          h('td', null, r.key && r.group === 'Facts' ? h('code', { class: 'key', html: GA.esc(r.key).replace(/\./g, '.<wbr>') }) : (r.title || '')),
+          h('td', { html: r.group === 'Facts' && D.facts[r.key] && D.facts[r.key].value_html ? D.facts[r.key].value_html : r.value != null ? GA.esc(r.value) : (r.group === 'Facts' ? '' : GA.esc(r.key || '')) }),
+          h('td', { class: 'num', 'data-label': 'Checked' }, r.checked || ''),
+          h('td', { 'data-label': 'Status' }, GA.ui.badge(r.status || '', r.status === 'verified' ? 'ok' : r.status === 'secondary' ? 'warn' : r.status === 'sandbox' ? 'info' : 'muted')),
+          h('td', { 'data-label': 'Source' }, r.url && /^https?:/.test(r.url) ? h('a', { href: r.url, target: '_blank', rel: 'noopener noreferrer', title: r.url }, shortUrl(r.url)) : (r.url || ''))));
         box.appendChild(h('h2', null, `${g} `, h('span', { class: 'muted small' }, `(${groups[g].length})`)));
-        box.appendChild(h('div', { class: 'table-wrap' }, h('table', null, h('thead', null, h('tr', null, h('th', null, 'Item'), h('th', null, 'Value'), h('th', null, 'Checked'), h('th', null, 'Status'), h('th', null, 'Source'))), h('tbody', null, rows))));
+        box.appendChild(h('div', { class: 'table-wrap' }, h('table', { class: 'sources stack-sm' }, h('thead', null, h('tr', null, h('th', null, 'Item'), h('th', null, 'Value'), h('th', null, 'Checked'), h('th', null, 'Status'), h('th', null, 'Source'))), h('tbody', null, rows))));
       }
     };
-    const shortUrl = (u) => u.replace(/^https?:\/\//, '').slice(0, 70) + (u.length > 78 ? '…' : '');
+    // host and the last part of the path: enough to recognise the page, short enough for the column
+    const shortUrl = (u) => {
+      const s = u.replace(/^https?:\/\//, '').replace(/[?#].*$/, '').replace(/\/$/, '');
+      if (s.length <= 48) return s;
+      const parts = s.split('/');
+      const tail = parts.length > 1 ? parts[parts.length - 1].slice(-30) : '';
+      return `${parts[0]}/…/${tail}`;
+    };
     q.addEventListener('input', draw);
     draw();
     main.appendChild(page);

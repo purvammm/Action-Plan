@@ -19,12 +19,12 @@
     p.appendChild(h('div', { class: 'page-head' }, h('div', null, h('p', { class: 'eyebrow' }, 'Reference'), h('h1', null, 'Reference'), h('p', { class: 'lead', style: 'margin-bottom:0' }, 'Printable cheat sheets, the glossary, commands, the dated model matrix and the checklists.'))));
     const tiles = [
       ['reference', 'Cheat sheets', `${sheets().length} printable sheets`, '#/reference/cheatsheets'],
-      ['learn', 'Glossary', `${(R.glossary || []).length} terms, searchable by US spelling too`, '#/reference/glossary'],
-      ['list', 'Commands and APIs', `${(R.commands || []).reduce((a, g) => a + (g.items || []).length, 0)} commands`, '#/reference/commands'],
+      ['learn', 'Glossary', (R.glossary || []).length ? `${R.glossary.length} terms, searchable by US spelling too` : 'Not in this build yet', '#/reference/glossary'],
+      ['list', 'Commands and APIs', (R.commands || []).length ? `${R.commands.reduce((a, g) => a + (g.items || []).length, 0)} commands` : 'Not in this build yet', '#/reference/commands'],
       ['chart', 'Model matrix', `${((D.matrix && D.matrix.models) || []).length} models · checked ${GA.fmt.date((D.matrix && D.matrix.checked) || '')}`, '#/reference/matrix'],
       ['calendar', 'What changed in 2026', `${((D.changed && D.changed.entries) || []).length} changes`, '#/reference/changed'],
       ['notes', 'Prompt library', `${(D.prompts || []).length} versioned prompts`, '#/reference/prompts'],
-      ['check', 'Checklists', 'Design review and launch', '#/reference/checklists'],
+      ['check', 'Checklists', (R.checklists || []).length ? 'Design review and launch' : 'Not in this build yet', '#/reference/checklists'],
     ];
     p.appendChild(h('div', { class: 'grid three' }, tiles.map(([ic, t, sub, href]) => h('a', { class: 'card hub-tile', href }, GA.iconEl(ic, { size: 26 }), h('h3', { style: 'margin:.4em 0 .1em' }, t), h('p', { class: 'muted small', style: 'margin:0' }, sub)))));
     main.appendChild(p);
@@ -93,13 +93,22 @@
   function renderMatrix(params, main, query) {
     const M = D.matrix || { models: [] };
     const p = page('Model matrix', 'Model matrix', `The only place model IDs, prices and context windows live. Checked ${GA.fmt.date(M.checked)}. Prices are USD per 1 million tokens; check the provider page before you spend money.`);
+    // Eight columns so that prices stay in view on a laptop: key under the model, tier under the provider,
+    // deprecation under the features, status and source under the check date.
+    const tone = (s) => (s === 'verified' ? 'ok' : s === 'secondary' ? 'warn' : 'info');
     const rows = (M.models || []).map((m) => h('tr', { id: `model-${m.key}`, class: query && query.key === m.key ? 'hl' : '' },
-      h('td', null, h('code', null, m.key)), h('td', null, m.provider || ''), h('td', null, h('strong', null, m.name || ''), h('br'), h('code', { class: 'small' }, m.id || '')), h('td', null, m.tier || ''),
-      h('td', { class: 'num' }, m.context ? Number(m.context).toLocaleString('en-IN') : '—'), h('td', { class: 'num' }, priceCell(m.price && m.price.input)), h('td', { class: 'num' }, priceCell(m.price && m.price.cached_input)), h('td', { class: 'num' }, priceCell(m.price && m.price.output)),
-      h('td', { class: 'small' }, [m.structured_outputs, m.caching, m.batch && m.batch !== 'no' ? `batch: ${m.batch}` : ''].filter(Boolean).join(' · ')),
-      h('td', { class: 'small' }, m.deprecation || '—'), h('td', { class: 'num small' }, m.checked || ''),
-      h('td', null, GA.ui.badge(m.status || '', m.status === 'verified' ? 'ok' : m.status === 'secondary' ? 'warn' : 'info'), m.source ? h('a', { href: m.source, target: '_blank', rel: 'noopener noreferrer', class: 'small', style: 'display:block' }, 'source') : null)));
-    p.appendChild(h('div', { class: 'table-wrap' }, h('table', { class: 'matrix' }, h('thead', null, h('tr', null, ['Key', 'Provider', 'Model and ID', 'Tier', 'Context', 'Input', 'Cached input', 'Output', 'Features', 'Deprecation', 'Checked', 'Status'].map((t) => h('th', null, t)))), h('tbody', null, rows))));
+      h('td', { class: 'model', 'data-label': 'Model' }, h('strong', null, m.name || ''), h('br'), h('code', { class: 'small' }, m.id || ''), h('div', { class: 'muted small' }, 'key ', h('code', null, m.key))),
+      h('td', { 'data-label': 'Provider' }, m.provider || '', m.tier ? h('div', { class: 'muted small' }, m.tier) : null),
+      h('td', { class: 'num', 'data-label': 'Context' }, m.context ? Number(m.context).toLocaleString('en-IN') : '—'),
+      h('td', { class: 'num', 'data-label': 'Input' }, priceCell(m.price && m.price.input)),
+      h('td', { class: 'num', 'data-label': 'Cached input' }, priceCell(m.price && m.price.cached_input)),
+      h('td', { class: 'num', 'data-label': 'Output' }, priceCell(m.price && m.price.output)),
+      h('td', { class: 'small feat', 'data-label': 'Features' }, [m.structured_outputs, m.caching, m.batch && m.batch !== 'no' ? `batch: ${m.batch}` : ''].filter((x) => x && x !== 'n/a').join(' · ') || '—',
+        m.deprecation ? h('div', { style: 'color:var(--warn);font-weight:600' }, `Deprecation: ${m.deprecation}`) : null),
+      h('td', { class: 'small', 'data-label': 'Checked' }, h('span', { class: 'nowrap' }, m.checked || ''), ' ', GA.ui.badge(m.status || '', tone(m.status)),
+        m.source ? h('a', { href: m.source, target: '_blank', rel: 'noopener noreferrer', style: 'display:block' }, 'source') : null)));
+    const cols = ['Model and ID', 'Provider and tier', 'Context', 'Input', 'Cached input', 'Output', 'Features', 'Checked'];
+    p.appendChild(h('div', { class: 'table-wrap' }, h('table', { class: 'matrix stack-sm' }, h('thead', null, h('tr', null, cols.map((t, i) => h('th', { class: i >= 2 && i <= 5 ? 'num' : null }, t)))), h('tbody', null, rows))));
     if (M.notes) p.appendChild(h('p', { class: 'muted small' }, strip(M.notes)));
     p.appendChild(h('p', { class: 'muted small' }, 'Status: verified = official pricing or model page; secondary = secondary source, check before relying on it; sandbox = run in the build environment.'));
     main.appendChild(p);
@@ -108,7 +117,7 @@
 
   function renderChanged(params, main, query) {
     const C = D.changed || { entries: [] };
-    const p = page('What changed in 2026', 'What changed', 'Retirements, shutdowns and new standards that change how you build in 2026. Lessons link here instead of naming retired services.');
+    const p = page('What changed in 2026', 'What changed', C.intro_html ? '' : 'Retirements, shutdowns and new standards that change how you build in 2026. Lessons link here instead of naming retired services.');
     if (C.intro_html) p.appendChild(h('div', { class: 'prose', html: C.intro_html }));
     const entries = (C.entries || []).slice().sort((a, b) => (String(a.date) < String(b.date) ? 1 : -1));
     if (!entries.length) p.appendChild(GA.ui.empty('No entries in this build.'));

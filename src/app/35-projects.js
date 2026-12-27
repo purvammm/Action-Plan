@@ -13,7 +13,12 @@
     const page = h('div', { class: 'page' });
     page.appendChild(h('div', { class: 'page-head' }, h('div', null, h('p', { class: 'eyebrow' }, 'Projects'), h('h1', null, 'Portfolio projects'),
       h('p', { class: 'lead', style: 'margin-bottom:0' }, 'Four projects, one system: Pravah Mitra grows from a script into a production service. Each lab adds a measured improvement.'))));
-    if (!projects().length) page.appendChild(GA.ui.empty('No projects in this build.'));
+    if (!projects().length) {
+      // the briefs come later; the labs that build the projects are already here
+      const labs = D.modules.flatMap((m) => m.labs || []);
+      page.appendChild(GA.ui.empty('The project briefs (milestones, acceptance checklist, rubric, README and resume templates) are not in this build yet. The labs below already build their parts.'));
+      if (labs.length) page.appendChild(h('ul', null, labs.map((lab) => h('li', null, h('a', { href: `#/practice/lab/${lab.id}` }, `${lab.num || 'Lab'} · ${lab.title}`), h('span', { class: 'muted small' }, ` (Module ${(GA.idx.module[lab.module] || {}).num || ''})`)))));
+    }
     const grid = h('div', { class: 'grid two' });
     for (const p of projects()) {
       const n = (p.acceptance || []).length, done = GA.ui.checkCount(accKey(p));

@@ -187,7 +187,7 @@
     const total = Object.keys(store.state.cards).length;
     const boxes = [1, 2, 3, 4, 5].map((b) => Object.values(store.state.cards).filter((c) => (c.box || 1) === b).length);
     p.appendChild(h('div', { class: 'grid four' }, h('div', { class: 'stat' }, h('div', { class: 'v' }, String(GA.cards.dueCount())), h('div', { class: 'k' }, 'due now')), h('div', { class: 'stat' }, h('div', { class: 'v' }, String(total)), h('div', { class: 'k' }, 'in the deck')),
-      h('div', { class: 'stat' }, h('div', { class: 'v' }, boxes.join(' · ')), h('div', { class: 'k' }, 'cards in boxes 1–5'))));
+      h('div', { class: 'stat wide-stat' }, h('div', { class: 'v' }, boxes.join(' · ')), h('div', { class: 'k' }, 'cards in boxes 1–5 (1, 3, 7, 16 and 35 days)'))));
     const r = h('div', { style: 'margin-top:16px' });
     p.appendChild(r);
     p.appendChild(GA.cards.addForm(() => GA.router.resolve()));
@@ -198,7 +198,7 @@
   function renderDrills(params, main) {
     const p = page('Scenario drills', 'Drills', 'Timed troubleshooting drills from real failure patterns: read the evidence, write your diagnosis, then compare.');
     const drills = (D.interview && D.interview.drills) || [];
-    if (!drills.length) p.appendChild(GA.ui.empty('No drills in this build.'));
+    if (!drills.length) p.appendChild(GA.ui.empty('Scenario drills are not in this build yet.', { href: '#/interview', label: 'Practise with the question bank meanwhile' }));
     for (const d of drills) p.appendChild(h('a', { class: 'session-row', href: `#/practice/drill/${d.id}`, style: 'text-decoration:none;color:inherit' }, h('span', { class: 'n' }, `${d.minutes || 10}′`),
       h('div', null, h('div', { class: 't' }, d.title), h('div', { class: 'm' }, (d.modules || []).map((x) => (GA.idx.module[x] ? `M${GA.idx.module[x].num}` : x)).join(', '))), GA.ui.badge('Drill', 'warn')));
     main.appendChild(p);

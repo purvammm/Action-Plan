@@ -2,6 +2,7 @@
 (function () {
   'use strict';
   const GA = window.GA, h = GA.h, D = GA.data, store = GA.store;
+  const count = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
 
   function heatmap(weeks) {
     const today = GA.today();
@@ -34,10 +35,10 @@
         h('div', null, h('div', { class: 'v' }, `${done.length}/${sessions.length}`), h('div', { class: 'k' }, 'sessions'))),
       h('div', { class: 'stat' }, h('div', { class: 'v' }, `${lessonsDone.length}/${lessonsAll.length}`), h('div', { class: 'k' }, 'lessons complete')),
       h('div', { class: 'stat' }, h('div', { class: 'v' }, `${labsDone.length}/${labs.length}`), h('div', { class: 'k' }, 'labs complete')),
-      h('div', { class: 'stat' }, h('div', { class: 'v' }, GA.fmt.mins(mins)), h('div', { class: 'k' }, `logged · streak ${GA.plan.streak().days} days`))));
+      h('div', { class: 'stat' }, h('div', { class: 'v' }, GA.fmt.mins(mins)), h('div', { class: 'k' }, `logged · streak ${count(GA.plan.streak().days, 'day')}`))));
 
     const hm = heatmap(12);
-    page.appendChild(GA.ui.card({ title: 'Last 12 weeks', sub: `${GA.fmt.mins(hm.total)} over ${hm.activeDays} active days`, body: h('div', null, hm.el,
+    page.appendChild(GA.ui.card({ title: 'Last 12 weeks', sub: `${GA.fmt.mins(hm.total)} over ${count(hm.activeDays, 'active day')}`, body: h('div', null, hm.el,
       h('div', { class: 'legend' }, h('span', null, 'Less'), ...['var(--heat-0)', 'var(--heat-1)', 'var(--heat-2)', 'var(--heat-3)', 'var(--heat-4)'].map((c) => h('i', { style: `background:${c}` })), h('span', null, 'More (90+ min)'))) }));
 
     const mastery = GA.mastery && GA.mastery.byModule ? GA.mastery.byModule() : {};

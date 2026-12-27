@@ -202,7 +202,7 @@
   const isQuota = (e) => e && (e.name === 'QuotaExceededError' || e.name === 'NS_ERROR_DOM_QUOTA_REACHED' || e.code === 22 || e.code === 1014);
 
   const store = {
-    mode: 'local', blocked: '', corrupt: null, dirty: false, lastWritten: null, timer: null, listeners: {},
+    mode: 'local', blocked: '', corrupt: null, dirty: false, uiDirty: false, quiet: false, lastWritten: null, timer: null, listeners: {},
     state: null,
     on(evt, fn) { (this.listeners[evt] = this.listeners[evt] || []).push(fn); },
     emit(evt, p) { for (const fn of this.listeners[evt] || []) { try { fn(p); } catch (e) { console.error(e); } } },
@@ -216,28 +216,34 @@
           this.state._corrupt = { at: new Date().toISOString(), raw: raw.slice(0, 400000), error: String(e.message || e) };
         }
       } else this.state = defaultState();
-      if (this.mode === 'local') {
-        try { const probe = raw || JSON.stringify(this.state); window.localStorage.setItem(KEY, probe); this.lastWritten = probe; }
+      // First run: save the fresh state at once (this also tests that writes work). Otherwise do not write the value
+      // just read back: right after a reload it can be one write behind (Chromium commits writes to the browser
+      // asynchronously), and writing it back could undo the newer value; that value then arrives as a 'storage'
+      // event, which onStorage adopts. The first real save tests writability.
+      if (this.mode === 'local' && !raw) {
+        try { const probe = JSON.stringify(this.state); window.localStorage.setItem(KEY, probe); this.lastWritten = probe; }
         catch (e) { if (isQuota(e)) this.emit('quota', e); else { this.mode = 'memory'; this.blocked = (e && e.message) || 'Storage is blocked'; } }
-      }
+      } else if (raw) this.lastWritten = raw;
       if (this.state._corrupt && !this.corrupt) this.corrupt = this.state._corrupt.raw;
       window.addEventListener('storage', (e) => this.onStorage(e));
       document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') this.flush(); });
       window.addEventListener('pagehide', () => this.flush());
       return this.state;
     },
+    /** opts.silent: no 'change' event. opts.ui: only view state changed (route, scroll, tab), not progress.
+     *  While `quiet` is set (re-rendering after another tab's write) changes are kept for the next save but do not
+     *  schedule one, so two open tabs never echo each other's writes. */
     update(fn, opts) {
       try { fn(this.state); } catch (e) { console.error(e); }
-      this.dirty = true;
-      clearTimeout(this.timer);
-      this.timer = setTimeout(() => this.flush(), 300);
+      if ((opts && opts.ui) || this.quiet) this.uiDirty = true; else this.dirty = true;
+      if (!this.quiet) { clearTimeout(this.timer); this.timer = setTimeout(() => this.flush(), 300); }
       if (!(opts && opts.silent)) { this.emit('change', this.state); GA.emit('change', this.state); }
     },
     serialise() { return JSON.stringify(this.state); },
     flush() {
       clearTimeout(this.timer);
-      if (!this.dirty) return true;
-      this.dirty = false;
+      if (!this.dirty && !this.uiDirty) return true;
+      this.dirty = false; this.uiDirty = false;
       if (this.mode !== 'local') return false;
       let text = this.serialise();
       if (text.length > 480000) { this.compact(); text = this.serialise(); }
@@ -254,25 +260,48 @@
       s.ui.scroll = {};
       if (s._undo && JSON.stringify(s._undo).length > 200000) delete s._undo;
     },
+    /** Another tab saved. Its view state (route, scroll, tabs) is not progress, so a write that changes only that is
+     *  ignored. Otherwise this tab adopts the other tab's progress and keeps its own route and scroll; if this tab has
+     *  unsaved progress of its own, both are merged (completed items win, this tab's notes and settings win) and the
+     *  next save writes the union. Emits 'external' with {merged}. */
     onStorage(e) {
       if (e.key !== KEY || e.storageArea !== window.localStorage) return;
       if (e.newValue == null || e.newValue === this.lastWritten) return;
+      let incoming;
+      try { incoming = migrate(JSON.parse(e.newValue)); }
+      catch (err) { console.warn('Ignored unreadable change from another tab', err); return; }
+      const progress = (s) => JSON.stringify(Object.assign({}, s, { ui: null, _undo: null, _corrupt: null }));
+      const own = this.state;
+      if (progress(incoming) === progress(own)) return;
       if (this.dirty) {
-        GA.ui.toast('Progress also changed in another tab. This tab keeps its changes; reload to see the other tab\'s.', { tone: 'warn', action: { label: 'Reload', fn: () => location.reload() } });
-        return;
+        const merged = this.merge(own, incoming);
+        merged.notes = Object.assign({}, incoming.notes || {}, own.notes || {});
+        this.state = migrate(merged);
+      } else {
+        incoming.ui = Object.assign({}, incoming.ui, { lastRoute: own.ui.lastRoute, scroll: own.ui.scroll });
+        this.state = incoming;
+        this.lastWritten = e.newValue;
       }
-      try { this.state = migrate(JSON.parse(e.newValue)); this.lastWritten = e.newValue; this.emit('external', this.state); GA.emit('external', this.state); }
-      catch (err) { console.warn('Ignored unreadable change from another tab', err); }
+      const info = { merged: this.dirty };
+      this.emit('external', info); GA.emit('external', info);
     },
     snapshot() { const s = JSON.parse(this.serialise()); delete s._undo; delete s._corrupt; return s; },
     exportJSON() { return JSON.stringify({ app: 'genai-course', key: KEY, schemaVersion: SCHEMA, exportedAt: new Date().toISOString(), state: this.snapshot() }, null, 1); },
     downloadBackup() { GA.ui.downloadText(`genai-course-backup-${GA.today()}.json`, this.exportJSON(), 'application/json'); },
+    /** Validate a backup file (the export wrapper or a bare state) before anything is replaced. Throws a readable Error. */
     parseBackup(text) {
-      let obj = JSON.parse(text);
-      if (obj && obj.state && obj.app) obj = obj.state;
-      const s = migrate(obj);
-      if (!s.profile || typeof s.lessons !== 'object') throw new Error('This file does not look like a course backup.');
-      return s;
+      let obj;
+      try { obj = JSON.parse(text); } catch (e) { throw new Error('This file is not valid JSON'); }
+      const isObj = (x) => !!x && typeof x === 'object' && !Array.isArray(x);
+      if (isObj(obj) && 'app' in obj) {
+        if (obj.app !== 'genai-course') throw new Error(`This backup belongs to another app ("${String(obj.app).slice(0, 40)}")`);
+        obj = obj.state;
+      }
+      if (!isObj(obj) || !isObj(obj.profile) || !('schemaVersion' in obj)) throw new Error('This file does not look like a course backup');
+      for (const k of ['sessions', 'lessons', 'quiz', 'cards', 'tryit', 'checks', 'notes', 'log', 'plan', 'settings', 'widgets']) {
+        if (obj[k] != null && !isObj(obj[k])) throw new Error(`The backup's "${k}" section is damaged`);
+      }
+      return migrate(obj);
     },
     summarise(s) {
       const count = (o) => Object.keys(o || {}).length;
@@ -347,7 +376,11 @@
     },
     go(path) { if (location.hash === '#' + path) this.resolve(); else location.hash = path; },
     current: () => current,
-    resolve() {
+    /** Render the screen named by the hash. opts.keepScroll: a redraw of the same screen (after another tab's
+     *  write), so the scroll position stays and focus is not moved to the heading. */
+    resolve(opts) {
+      const keep = !!(opts && opts.keepScroll);
+      const keptY = window.scrollY;
       const { path, query } = this.parse(location.hash);
       const main = document.getElementById('main');
       if (!main) return;
@@ -373,18 +406,30 @@
       const title = (match && (typeof match.opts.title === 'function' ? match.opts.title(params) : match.opts.title)) || '';
       const h1 = main.querySelector('h1');
       document.title = `${title || (h1 && h1.textContent) || 'Course'} · ${(D.course && D.course.short_title) || 'GenAI Engineering'}`;
-      store.update((s) => { s.ui.lastRoute = location.hash; }, { silent: true });
+      store.update((s) => { s.ui.lastRoute = location.hash; }, { silent: true, ui: true });
       GA.emit('route', current);
       // scroll handling
       const wanted = query.h && document.getElementById(query.h);
-      if (wanted) { wanted.scrollIntoView(); }
+      if (keep) window.scrollTo(0, keptY);
+      else if (wanted) { wanted.scrollIntoView(); }
       else if (firstRender && store.state.ui.scroll[path] != null) { const y = store.state.ui.scroll[path]; requestAnimationFrame(() => window.scrollTo(0, y)); }
       else window.scrollTo(0, 0);
-      if (!firstRender && h1) { if (!h1.hasAttribute('tabindex')) h1.setAttribute('tabindex', '-1'); h1.focus({ preventScroll: true }); }
+      if (!firstRender && h1 && !keep) { if (!h1.hasAttribute('tabindex')) h1.setAttribute('tabindex', '-1'); h1.focus({ preventScroll: true }); }
       firstRender = false;
     },
     start() {
-      window.addEventListener('hashchange', () => this.resolve());
+      window.addEventListener('hashchange', () => {
+        // In-page anchors (the skip link's #main, a heading id) are not routes: restore the route, focus the target.
+        if (location.hash && !location.hash.startsWith('#/')) {
+          const target = document.getElementById(decodeURIComponent(location.hash.slice(1)));
+          const back = current.path ? '#' + current.path + (Object.keys(current.query || {}).length ? '?' + new URLSearchParams(current.query).toString() : '') : '#/today';
+          history.replaceState(null, '', back);
+          if (target) { if (!target.hasAttribute('tabindex')) target.setAttribute('tabindex', '-1'); target.focus(); }
+          else this.resolve();
+          return;
+        }
+        this.resolve();
+      });
       if (!location.hash && store.state.ui.lastRoute && store.state.profile.onboarded) history.replaceState(null, '', store.state.ui.lastRoute);
       this.resolve();
     },
@@ -434,7 +479,7 @@
         btns.forEach((b, j) => { b.setAttribute('aria-selected', String(j === i)); b.tabIndex = j === i ? 0 : -1; });
         panels.forEach((p, j) => { p.hidden = j !== i; });
         if (!rendered.has(i)) { rendered.add(i); tabs[i].render(panels[i]); }
-        if (key) store.update((s) => { s.ui['tab:' + key] = tabs[i].id; }, { silent: true });
+        if (key) store.update((s) => { s.ui['tab:' + key] = tabs[i].id; }, { silent: true, ui: true });
       }
       select(active);
       return { select };
@@ -508,7 +553,8 @@
       setTimeout(() => { URL.revokeObjectURL(url); a.remove(); }, 500);
     },
     downloadText(filename, text, mime) { ui.downloadBlob(filename, new Blob([text], { type: (mime || 'text/plain') + ';charset=utf-8' })); },
-    empty(msg) { return h('div', { class: 'empty' }, msg); },
+    /** An intentional empty state: what is missing and, optionally, where to go meanwhile ({href, label}). */
+    empty(msg, link) { return h('div', { class: 'empty' }, h('p', { style: 'margin:0' }, msg), link ? h('p', { style: 'margin:.5em 0 0' }, h('a', { href: link.href }, link.label)) : null); },
     seg(options, value, onChange, label) {
       const g = h('div', { class: 'seg', role: 'group', 'aria-label': label || '' });
       for (const o of options) {
@@ -556,11 +602,12 @@
         box.appendChild(pre);
       });
       root.querySelectorAll('.ga-diagram[data-diagram]').forEach((el) => GA.renderDiagram(el));
+      // Widgets: an embed whose widget is not in this build yet stays hidden and silent (widgets arrive later).
       root.querySelectorAll('.ga-widget[data-widget]').forEach((el) => {
         if (el.dataset.mounted) return;
         el.dataset.mounted = '1';
-        if (GA.widgets && GA.widgets.mount) GA.widgets.mount(el, el.dataset.widget);
-        else el.appendChild(h('p', { class: 'muted' }, `Interactive simulator: ${el.dataset.widget}. Open Practice → Simulators.`));
+        if (GA.widgets && GA.widgets.has && GA.widgets.has(el.dataset.widget)) GA.widgets.mount(el, el.dataset.widget);
+        else { el.hidden = true; el.dataset.missing = '1'; }
       });
       return root;
     },
@@ -574,25 +621,41 @@
     if (L && L.diagrams && L.diagrams[did]) return L.diagrams[did];
     return null;
   };
+  /** The SVG is laid out for the figure's measured content width, so its text keeps its nominal size (never below
+   *  12 px), and is redrawn when that width changes by 12 px or more. Layouts below 520 px are narrow (vertical). */
   GA.renderDiagram = function (el, spec) {
     spec = spec || GA.findDiagram(el.dataset.diagram);
     if (!spec) return;
     const fig = h('figure', { class: 'diagram-fig' });
-    const draw = () => {
-      const narrow = (el.clientWidth || window.innerWidth) < 700;
+    const inner = () => {
+      const w = fig.clientWidth;
+      if (!w) return 0;
+      const cs = window.getComputedStyle(fig);
+      return Math.floor(w - parseFloat(cs.paddingLeft || 0) - parseFloat(cs.paddingRight || 0));
+    };
+    let drawn = 0;
+    const draw = (measured) => {
+      // not laid out yet (detached or hidden): estimate from the viewport, then redraw once measured
+      const width = measured || Math.max(260, Math.min(684, (document.documentElement.clientWidth || window.innerWidth) - 46));
+      fig.innerHTML = '';
       if (GA.diagram && GA.diagram.render) {
-        try { fig.innerHTML = GA.diagram.render(spec, { narrow }); }
+        try { fig.innerHTML = GA.diagram.render(spec, { narrow: width < 520, width }); }
         catch (e) { console.warn('diagram', e); fig.innerHTML = ''; fig.appendChild(h('p', null, spec.alt || '')); }
       } else fig.appendChild(h('p', { class: 'muted' }, spec.alt || spec.title || ''));
       fig.appendChild(h('figcaption', null, spec.title || ''));
+      drawn = measured || 0;
     };
     el.innerHTML = '';
     el.appendChild(fig);
-    draw();
-    let lastNarrow = (el.clientWidth || window.innerWidth) < 700;
+    draw(inner());
     if (window.ResizeObserver) {
-      const ro = new ResizeObserver(() => { const n = el.clientWidth < 700; if (n !== lastNarrow) { lastNarrow = n; fig.innerHTML = ''; draw(); } });
-      ro.observe(el);
+      let raf = 0;
+      const ro = new ResizeObserver(() => {
+        if (!el.isConnected) { ro.disconnect(); return; }
+        cancelAnimationFrame(raf);
+        raf = requestAnimationFrame(() => { const w = inner(); if (w && Math.abs(w - drawn) >= 12) draw(w); });
+      });
+      ro.observe(fig);
     }
   };
 

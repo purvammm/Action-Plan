@@ -46,7 +46,8 @@
       c.box = box; c.reps = (c.reps || 0) + 1; c.last = today; c.rating = rating;
     });
   }
-  function due(date) { const d = date || GA.today(); return Object.entries(store.state.cards).filter(([, c]) => c && c.due <= d).sort((a, b) => (a[1].due > b[1].due ? 1 : -1)).map(([id]) => id); }
+  // oldest due first; cards due on the same day keep the order they joined the deck (a consistent comparator)
+  function due(date) { const d = date || GA.today(); return Object.entries(store.state.cards).filter(([, c]) => c && c.due <= d).sort((a, b) => (a[1].due < b[1].due ? -1 : a[1].due > b[1].due ? 1 : 0)).map(([id]) => id); }
   const dueCount = (date) => due(date).length;
 
   function renderReview(el, opts) {
