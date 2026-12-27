@@ -41,9 +41,11 @@
   function mdHtml(src) { return src == null || src === '' ? '' : App.md(String(src)); }
   function inl(src) { return src == null || src === '' ? '' : App.mdInline(String(src)); }
   function hl(code, lang) { return typeof HL !== 'undefined' && HL && HL.highlight ? HL.highlight(String(code), lang || 'text') : U.esc(String(code)); }
+  // The shared code-block look (.md-pre): its own horizontal scroll box, so a long line never widens the page.
   function codeBlock(code, lang, label) {
+    var name = label || ((typeof HL !== 'undefined' && HL && HL.label ? HL.label(lang || 'text') : (lang || 'Text')) + ' code');
     return h('div', { class: 'qe-code' }, label ? h('p', { class: 'qe-code-label tiny muted' }, label) : null,
-      h('pre', { tabindex: '0' }, h('code', { class: 'lang-' + (lang || 'text'), html: hl(code, lang) })));
+      h('pre', { class: 'md-pre qe-pre', tabindex: '0', 'aria-label': name }, h('code', { class: 'lang-' + (lang || 'text'), html: hl(code, lang) })));
   }
   function mark(kind, text) {
     return h('span', { class: 'qe-mark qe-mark-' + kind }, UI.icon(kind === 'ok' ? 'check' : kind === 'bad' ? 'close' : 'info'), text);

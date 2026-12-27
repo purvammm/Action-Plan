@@ -104,18 +104,19 @@
     } }) : null;
     return h('div', { class: 'stack' },
       h('p', { class: 'small muted' }, 'Keep the folder structure: the scripts call ../tools/sweep.sh, so put this folder next to labs/tools (download that folder from the Module 1 lab).'),
-      zipBtn ? h('div', { class: 'row' }, zipBtn) : null,
+      zipBtn ? h('div', { class: 'row lab-zip' }, zipBtn) : null,
       h('ul', { class: 'list card file-list' }, files.map(function (f) {
         return h('li', { class: 'row row-between' }, h('code', null, f.name),
           UI.button('Download', { size: 'sm', icon: 'download', ariaLabel: 'Download ' + f.name, onClick: function () { download(f.name.split('/').pop(), f.data); } }));
       })));
   }
 
-  function step(lab, s, i, key) {
+  function step(lab, s, i, key, onTick) {
     var id = 'lab-step-' + (i + 1);
     var cb = h('input', { type: 'checkbox', id: id + '-done', checked: App.checks.get(key, i), onchange: function () {
       App.checks.set(key, i, cb.checked);
       if (cb.checked) UI.announce('Step ' + (i + 1) + ' ticked.');
+      if (onTick) onTick();
     } });
     return h('li', { class: 'lab-step card', id: id },
       h('div', { class: 'row row-top' }, cb,
@@ -140,7 +141,14 @@
       lab.milestone || null, steps.length ? U.plural(steps.length, 'step') : null].filter(Boolean);
     var meta = h('p', { class: 'lede' });
     metaParts.forEach(function (x, i) { if (i) meta.appendChild(document.createTextNode(' · ')); meta.appendChild(typeof x === 'string' ? document.createTextNode(x) : x); });
-    var progress = UI.progressBar(steps.length ? App.checks.count(key) / steps.length : 0, { label: 'Steps ticked', text: App.checks.count(key) + ' of ' + steps.length, small: true });
+    // "Steps ticked" follows the ticks at once (it used to show the count from when the page opened).
+    var progress = h('div', { class: 'lab-progress' });
+    function drawProgress() {
+      var n = App.checks.count(key);
+      progress.innerHTML = '';
+      progress.appendChild(UI.progressBar(steps.length ? n / steps.length : 0, { label: 'Steps ticked', text: n + ' of ' + steps.length, small: true, ok: steps.length > 0 && n === steps.length }));
+    }
+    drawProgress();
     var parts = [];
     function part(id, title, children) { parts.push({ id: id, text: title, level: 2 }); return App.lv.part(id, title, children); }
 
@@ -167,11 +175,11 @@
         lab.done ? h('div', { class: 'blk-callout blk-callout-prod lab-done' }, h('strong', null, 'Done when: '), h('span', { html: App.mdInline(lab.done) })) : null,
         lab.ran ? h('details', { class: 'lab-ran card' }, h('summary', null, 'How this lab was tested'), h('div', { class: 'prose small', html: App.md(lab.ran) })) : null]),
       lab.setup ? part('setup', 'Before you start', [h('div', { html: App.lv.blocks(lab.setup, { idPrefix: 'lab-setup-' }) })]) : null,
-      part('steps', 'Steps', [h('ol', { class: 'lab-steps stack', role: 'list' }, steps.map(function (s, i) { return step(lab, s, i, key); }))]),
+      part('steps', 'Steps', [h('ol', { class: 'lab-steps stack', role: 'list' }, steps.map(function (s, i) { return step(lab, s, i, key, drawProgress); }))]),
       lab.verify ? part('verify', 'Verify', [lab.verify.md ? h('div', { class: 'prose', html: App.md(lab.verify.md) }) : null,
         lab.verify.code ? h('div', { html: App.lv.code(lab.verify.code, { idPrefix: 'lab-verify-' }) }) : null]) : null,
       (lab.failures || []).length ? part('failures', 'If something goes wrong', [h('div', { class: 'stack' }, lab.failures.map(function (f) {
-        return h('div', { class: 'card stack-sm stack' }, h('p', null, h('strong', null, 'Symptom: '), h('span', { html: App.mdInline(f.symptom || '') })),
+        return h('div', { class: 'card stack-sm stack lab-fail' }, h('p', null, h('strong', null, 'Symptom: '), h('span', { html: App.mdInline(f.symptom || '') })),
           h('p', null, h('strong', null, 'Likely cause: '), h('span', { html: App.mdInline(f.cause || '') })),
           h('p', null, h('strong', null, 'Fix: '), h('span', { html: App.mdInline(f.fix || '') })));
       }))]) : null,
