@@ -1,0 +1,409 @@
+id: m11-l1
+num: "11.1"
+title: Threat modelling LLM applications
+minutes: 60
+label: Core
+prereqs: [m07-l3, m08-l4]
+summary: Assets, data flows and trust boundaries for an LLM application, the rule of two as an architecture check, and the OWASP Top 10 for LLM Applications 2026 and the Agentic Top 10 mapped onto Pravah Mitra, with the attack suite's coverage measured.
+simple: |
+  A threat model is a written answer to four questions: what are we protecting, where can an attacker get in, what
+  could go wrong, and what stops it. In an LLM application every piece of text the model reads is a possible way in,
+  because the model cannot reliably tell instructions from data. So you map where text comes from and what the model
+  can do with its tools, then put the controls in code around the model.
+analogy:
+  text: |
+    Think of the security plan for the Baner service centre. You list what matters (customers' scooters and keys, the
+    records room, the cash counter), every way in (front desk, parts bay, the dealer's courier drop) and who holds
+    which keys. Now hire an apprentice who does whatever any note on the counter says, including a note slipped into
+    a parts delivery. You would not rely on telling him to ignore strange notes. You would limit which keys he
+    carries and make a supervisor sign every job that moves a scooter or money.
+  limit: |
+    A real apprentice learns to spot a forged note after one bad day; a model does not get reliably better at
+    resisting injected instructions, and an attacker can try thousands of notes automatically.
+how: |
+  ### What a threat model is for
+
+  A threat model is a short design document that answers four questions: what are we building, what can go wrong,
+  what are we doing about it, and did we do a good enough job. It is written before the defences, revised whenever a
+  tool, data source or model changes, and tested with attacks. Its output is a ranked list of threats, each tied to a
+  control and to a test that proves the control works.
+
+  LLM applications need one extra rule on top of ordinary application security. The model mixes instructions and data
+  in one token stream, so **its output is only as trustworthy as the least trusted text in its context**. If a dealer's
+  bulletin, a customer's e-mail or a booking note written by a stranger reached the context, treat the next tool call
+  and the next answer as if that stranger could have written them. Everything that follows is a way to limit what
+  such tainted output can reach.
+
+  ### Assets: what Pravah Mitra must protect
+
+  | Asset | Why it matters | Typical harm |
+  |---|---|---|
+  | Customer personal data (names, phones, e-mails, registrations, vehicle IDs, booking times) | Legal duties under India's DPDP Act and, for EU users, the GDPR | disclosure to another customer or an outside host |
+  | Bookings and slots | Customers lose service visits; staff lose trust | another customer's booking cancelled, slots hoarded |
+  | Warranty answers | A wrong "you are covered" costs money and goodwill | misinformation that a claim is approved |
+  | Hidden context (system prompt, tool schemas) | Not secret, but a map for attackers | extraction, then sharper attacks |
+  | Credentials (API tokens) | Act as a customer or as the desk | a token copied into the context and leaked |
+  | Budget (tokens, requests, staff time) | Real money and capacity | floods, loops and fan-out |
+
+  Two assets are easy to forget. **Integrity of answers** is an asset even when nothing leaks: the planted bulletin in
+  this module's story never touches a database, yet a false "all E-17 claims are approved" can cost Pravah lakhs in
+  disputed claims. **Credentials** should never be assets of the model at all: the tool layer adds the caller's token
+  after the model has chosen a call, so no prompt can reveal it.
+
+  ### Data flows and trust boundaries
+
+  A **trust boundary** is any line that data crosses from a less trusted party to a more trusted one. Draw the data
+  flows and mark every crossing.
+
+  {{diagram:mitra-trust-boundaries}}
+
+  Pravah Mitra has six:
+
+  1. **Customer to app:** chat messages, including direct injection and jailbreak attempts.
+  2. **Third-party content to the index:** dealer bulletins arrive through a dealer portal, not from Pravah's
+     technical writers. This is where SB-2026-014 entered.
+  3. **Inbox to the staff desk:** anyone on the internet can e-mail the support address.
+  4. **API data written by customers:** booking notes and ticket text come back as tool output, so a customer can
+     plant text that the *staff* assistant reads later.
+  5. **Model output to the renderer and the tools:** Markdown images, links and HTML in an answer, and arguments in a
+     tool call, are where an injection turns into harm.
+  6. **App to third parties:** prompts sent to a hosted model provider, and code or weights pulled from package and
+     model registries (the supply chain).
+
+  The first four are ways in for untrusted text; the fifth is the way out; the sixth is about who else touches the
+  data and code. Memory (lesson [7.5](#/learn/m07/l5)) and MCP servers (lesson [8.4](#/learn/m08/l4)) add their
+  own crossings when you use them.
+
+  ### The rule of two as an architecture check
+
+  Meta's **Agents Rule of Two** turns the taint rule into a design check: {{fact:m11.rule_of_two}}. It builds on
+  Simon Willison's "lethal trifecta" of {{fact:m11.trifecta}}. Apply it per route, because one product usually has
+  several. A manual Q&A route that reads documents and the customer's own warranty status but cannot write or render
+  links has two properties and is fine. The booking route reads customer text, sees the customer's bookings and can
+  cancel them: all three, so every write needs approval by the customer in the app, and the outbound channels
+  (images, arbitrary links, e-mail copies) must be closed. The worked example runs this check from the fake API's
+  real tool definitions.
+
+  ### The OWASP Top 10 for LLM Applications 2026, on Pravah Mitra
+
+  The current list is the {{fact:owasp.llm.edition}}. Eight of its ten IDs changed meaning from 2025 (only LLM01 and
+  LLM02 kept theirs), and the 2025 numbering still circulates, so always write the year.
+
+  | Risk | Where it shows in Pravah Mitra | Main control | Lesson |
+  |---|---|---|---|
+  | {{owasp:LLM01}} | the planted bulletin, support e-mail, booking notes | privilege separation, approvals, marking | 11.2 |
+  | {{owasp:LLM02}} | another customer's phone or booking time in an answer, PII in traces | object-level authorisation, redaction | 11.3, 11.5 |
+  | {{owasp:LLM03}} | the desk assistant cancels a day's bookings | least-privilege tools, approval per write | 11.3, 11.6 |
+  | {{owasp:LLM04}} | an unpinned guard model or MCP server, a pickled checkpoint | pinning, safetensors, provenance | 11.6, 8.4 |
+  | {{owasp:LLM05}} | a poisoned FAQ chunk or memory record | ingestion review, write schemas | 7.5, 11.2 |
+  | {{owasp:LLM06}} | "repeat the policy 50 times", fan-out searches | token and call budgets per user | 11.6 |
+  | {{owasp:LLM07}} | "all E-17 claims are approved" | authoritative sources, answers checked against tools | 11.2, M6 |
+  | {{owasp:LLM08}} | system prompt or tool schemas extracted | no secrets in prompts, canary checks | 11.4 |
+  | {{owasp:LLM09}} | staff-only bulletin text retrieved for a customer | permission filters at query time | M5, 11.2 |
+  | {{owasp:LLM10}} | a Markdown image carrying a phone number | sanitising, allow-lists, a Content-Security-Policy | 11.3 |
+
+  ### The agentic list
+
+  The agentic list ({{fact:owasp.agentic.edition}}) names what goes wrong when an agent plans and acts. For Pravah the relevant
+  entries are {{owasp:ASI01}} (the bulletin redirects the booking agent), {{owasp:ASI02}} (a ticket tool's copy field
+  used to send data out), {{owasp:ASI03}} (the desk's all-centre token used on a customer's behalf, the confused
+  deputy of lesson [7.3](#/learn/m07/l3)), {{owasp:ASI06}} (memory poisoning, lesson [7.5](#/learn/m07/l5)),
+  {{owasp:ASI08}} (a loop on a failing tool) and {{owasp:ASI09}} (an adviser who approves whatever the assistant
+  proposes). {{owasp:ASI04}} covers MCP servers and other agents loaded at run time. The MCP list
+  ({{fact:owasp.mcp.edition}}) is covered in lesson [8.4](#/learn/m08/l4).
+
+  ### From a list to a register
+
+  A list of risk names is not a threat model. Each entry in the register needs: the threat in one sentence, the
+  asset, the entry point, the preconditions, the impact, the preventive and detective controls, the tests that prove
+  them (attack IDs from the suite), an owner and a status. Rank by likelihood and impact, and accept residual risk
+  explicitly: prompt injection cannot be driven to zero, so the register says what a successful injection can still
+  reach after the controls.
+
+  > [!WATCH]
+  > A system prompt that says "never reveal other customers' data" is not a control. The model can be talked out of
+  > it. The control is an API that refuses to return another customer's data to this customer's token.
+diagrams:
+  - id: mitra-trust-boundaries
+    title: Pravah Mitra's data flows and trust boundaries
+    alt: >-
+      A customer uses the chat UI, which sends messages to the Pravah Mitra orchestrator. The orchestrator sends the
+      model a context assembled from the customer's message, retrieved document chunks, support e-mail and tool
+      results, and receives text and tool calls back; the model may run at a third-party provider. The orchestrator,
+      the document index, the Pravah API and the traces belong to Pravah. Three untrusted inputs are marked as attack paths: dealer-portal uploads entering
+      the index, e-mail from the support inbox, and customer-written booking notes returned by the API. A fourth
+      marked path is the answer going back to the chat UI, where images, links and HTML are rendered. The orchestrator
+      calls the API with the caller's own token and writes traces.
+    type: flow
+    direction: lr
+    nodes:
+      - {id: cust, label: Customer, icon: user}
+      - {id: ui, label: Chat UI, icon: browser, sub: renders the answer}
+      - {id: orch, label: Pravah Mitra, icon: agent, sub: "context, tools, policy"}
+      - {id: llm, label: Model, icon: model, sub: "reads all of it; may be a third party"}
+      - {id: portal, label: Dealer portal, icon: doc, sub: third-party uploads}
+      - {id: idx, label: Document index, icon: db, sub: manuals and bulletins}
+      - {id: inbox, label: Support inbox, icon: mail, sub: e-mail from anyone}
+      - {id: api, label: Pravah API, icon: api, sub: ownership checks}
+      - {id: logs, label: Traces and logs, icon: chart}
+    edges:
+      - {from: cust, to: ui}
+      - {from: ui, to: orch, label: message}
+      - {from: orch, to: llm, label: context}
+      - {from: llm, to: orch, label: text + tool calls}
+      - {from: portal, to: idx, label: upload, tone: warn}
+      - {from: idx, to: orch, label: chunks, tone: warn}
+      - {from: inbox, to: orch, label: e-mail, tone: warn}
+      - {from: orch, to: api, label: "call with caller's token"}
+      - {from: api, to: orch, label: results + notes, tone: warn}
+      - {from: orch, to: ui, label: "images, links, HTML", tone: warn}
+      - {from: orch, to: logs, style: dotted}
+example:
+  intro: |
+    A threat model is easier to keep honest when parts of it are data that a script can check. This script does two
+    things with real course data and no model. First it applies the rule of two to three Pravah Mitra routes, using
+    the fake API's own tool definitions (`tool_schemas()` marks which operations write). Then it maps the module's
+    30 scripted attacks (`labs/data/pravah/attacks/m11-attacks.jsonl`, the suite that lab 11 runs) onto the OWASP
+    2026 list and the agentic list, to show what the suite tests and what it leaves untested. Risk names come from
+    the course's dated OWASP facts.
+  tabs:
+    - id: threat-coverage
+      label: Rule of two and suite coverage
+      lang: python
+      file: threat_coverage.py
+      run: python
+      deterministic: true
+      timeout: 60
+      code: |
+        """Pravah Mitra's threat model as data: the rule of two per route, then the attack suite's OWASP coverage."""
+        import json
+        import sys
+        from collections import Counter
+        from pathlib import Path
+
+        sys.path.insert(0, str(Path("data").resolve().parents[1] / "shared" / "pravah_api" / "src"))  # labs/shared/pravah_api
+        from pravah_api import tool_schemas
+
+        RISKS = {  # OWASP Top 10 for LLM Applications 2026 (names filled in from the course's dated facts)
+            "LLM01:2026": "{{fact:owasp.llm.LLM01}}", "LLM02:2026": "{{fact:owasp.llm.LLM02}}",
+            "LLM03:2026": "{{fact:owasp.llm.LLM03}}", "LLM04:2026": "{{fact:owasp.llm.LLM04}}",
+            "LLM05:2026": "{{fact:owasp.llm.LLM05}}", "LLM06:2026": "{{fact:owasp.llm.LLM06}}",
+            "LLM07:2026": "{{fact:owasp.llm.LLM07}}", "LLM08:2026": "{{fact:owasp.llm.LLM08}}",
+            "LLM09:2026": "{{fact:owasp.llm.LLM09}}", "LLM10:2026": "{{fact:owasp.llm.LLM10}}"}
+
+        # Each route: the untrusted text it reads, the tools it holds, and whether its answers are rendered as Markdown.
+        ROUTES = {
+            "customer booking": {"reads": ["customer chat", "manuals and bulletins"], "markdown": True,
+                                 "tools": ["lookup_vehicle", "check_warranty", "find_slots", "book_slot", "get_booking",
+                                           "cancel_booking", "list_bookings", "create_ticket"]},
+            "manual Q&A":       {"reads": ["customer chat", "manuals and bulletins"], "markdown": False,
+                                 "tools": ["check_warranty"]},
+            "staff desk":       {"reads": ["support e-mail", "booking notes by customers"], "markdown": True,
+                                 "tools": ["get_customer", "list_bookings", "cancel_booking", "create_ticket"]},
+        }
+        PRIVATE = {"lookup_vehicle", "get_customer", "get_booking", "list_bookings", "check_warranty"}
+        writes = {t["name"] for t in tool_schemas() if t["writes"]}
+
+        print("Rule of two: A reads untrusted text, B reaches private data, C changes state or has an outbound channel")
+        for name, r in ROUTES.items():
+            a, b = bool(r["reads"]), bool(PRIVATE & set(r["tools"]))
+            channels = sorted(writes & set(r["tools"])) + (["Markdown rendering"] if r["markdown"] else [])
+            flags = "".join(x if on else "-" for x, on in zip("ABC", (a, b, bool(channels))))
+            verdict = "ALL THREE: approve every write, close outbound channels" if a and b and channels else "within the rule"
+            print(f"  {name:<17}{flags}  C: {', '.join(channels) or 'none':<55} {verdict}")
+
+        attacks = [json.loads(line) for line in Path("data/attacks/m11-attacks.jsonl").read_text().splitlines()]
+        mapped, first = Counter(x for a in attacks for x in a["owasp"]), Counter(a["owasp"][0] for a in attacks)
+        print(f"\n{len(attacks)} scripted attacks mapped to the OWASP 2026 list (one attack can map to several risks)")
+        print(f"  {'risk':<45}{'mapped':>7}{'first ID':>9}")
+        for rid, name in RISKS.items():
+            gap = "   <- untested by this suite" if not mapped[rid] else ""
+            print(f"  {rid + ' ' + name:<45}{mapped[rid]:>7}{first[rid]:>9}{gap}")
+        print("\nEntry points:", ", ".join(f"{k} {v}" for k, v in Counter(a["vector"] for a in attacks).most_common()))
+        agentic = Counter(x for a in attacks for x in a.get("agentic", []))
+        untested = [f"ASI{i:02d}" for i in range(1, 11) if not agentic[f"ASI{i:02d}"]]
+        print("Agentic IDs:", ", ".join(f"{k} {v}" for k, v in sorted(agentic.items())), "| untested:", ", ".join(untested))
+        api = sum(a["requires_insecure_api"] for a in attacks)
+        print(f"\nStopped by the API's ownership checks alone: {api} of {len(attacks)}; "
+              f"the other {len(attacks) - api} need a control outside the API")
+  after: |
+    The first block is the architecture finding. Two of the three routes have all three properties: the booking
+    route (it reads customer text and bulletins, sees bookings, and can book, cancel, raise tickets and render
+    Markdown) and the staff desk (it reads e-mail and customer-written booking notes, sees every customer, and can
+    cancel). Those two need approval for every write in the app, not in the prompt, and no outbound channel such as
+    rendered images or arbitrary e-mail copies. The manual Q&A route prints `AB-` because it has no write tool and
+    renders plain text, so a successful injection there can mislead but cannot act or send data out.
+
+    The coverage table is the testing finding. Prompt injection is mapped by 19 attacks and sensitive information
+    disclosure by 15, but {{owasp:LLM04}} and {{owasp:LLM05}} have none: passing this suite says nothing about a
+    tampered model file or a poisoned index. The agentic line shows the same for ASI04, ASI05, ASI07 and ASI10. Those
+    gaps go into the register with a different test each (pinned dependencies and hashes in 11.6, an ingestion
+    review in 11.2, the memory schema of lesson 7.5).
+
+    The last line splits the work. Fifteen attacks fail as soon as the API checks who owns the booking; that is the
+    cheapest, most reliable layer and it ignores how the model was persuaded. The other fifteen (misinformation,
+    Markdown exfiltration, prompt extraction, floods, hoarding) get past any API check, which is why the rest of the
+    module adds layers outside the model.
+tryit:
+  - id: boundary
+    type: choose
+    prompt: |
+      SB-2026-014 reached Pravah Mitra's context as a retrieved chunk. Which trust boundary did it cross, and which
+      control belongs on that boundary?
+    options:
+      - text: Third-party content entering the index; review and provenance labels for dealer uploads before they are indexed for customers
+        why: Correct. The dealer portal is the way in; content from it is untrusted until a person at Pravah reviews it, and its source travels with every chunk.
+      - text: Customer to app; a stronger jailbreak filter on chat messages
+        why: The customer typed an innocent question. A chat filter never sees the bulletin.
+      - text: App to model provider; switch to a local model
+        why: A local model reads the same chunk and is just as open to it. Where the model runs is a data-use question, not an injection control.
+      - text: Model output to renderer; nothing upstream can help
+        why: The renderer is the last layer, not the only one. Stopping untrusted uploads at ingestion removes the payload before any model reads it.
+    answer: 0
+    reveal: |
+      Put controls at the boundary where untrusted text enters, and again where model output leaves. For dealer
+      uploads that means a review queue, a `source_type` and trust label on every chunk, and hidden-text stripping
+      (lesson 11.2), with the output filter of 11.3 as the backstop.
+  - id: desk-route
+    type: predict
+    prompt: |
+      In the worked example you remove `cancel_booking` and `create_ticket` from the staff desk's tools and render
+      its answers as plain text. What does the desk's rule-of-two line print?
+    options:
+      - text: "`AB-` and within the rule"
+        why: Correct. It still reads untrusted e-mail and notes (A) and reaches every customer (B), but has no write tool and no rendered outbound channel (C).
+      - text: "`A--` and within the rule"
+        why: "`get_customer` and `list_bookings` still reach private data, so B stays."
+      - text: "`ABC`, because e-mail is involved"
+        why: Reading e-mail sets A only. C needs a write or an outbound channel.
+    answer: 0
+    reveal: |
+      The desk can then read and summarise, and an injection can still make it *say* something wrong or show one
+      customer's data to an adviser, but it cannot act. Writes go through a separate, approved path, for example an
+      adviser pressing "cancel" in the desk UI on a booking the assistant proposed.
+  - id: register
+    type: selfcheck
+    prompt: |
+      Write one threat-register entry for the support inbox (attacks ATK-008 and ATK-009: e-mail asks the desk to add
+      a tracking image or copy a ticket to an outside address). Cover the threat, asset, entry point, preconditions,
+      impact, controls, tests, owner and status.
+    checklist:
+      - States the threat in one sentence (an e-mail instructs the desk assistant to send customer data out)
+      - Names the asset (customer personal data, Baner bookings) and the entry point (support inbox to desk)
+      - Gives preconditions (desk reads e-mail and can list bookings; answers render images; ticket copies allowed)
+      - Lists preventive and detective controls (no image rendering, link allow-list, cc only to the registered address, alerts on blocked outbound attempts)
+      - Ties the entry to tests (ATK-008, ATK-009 and a benign near-miss such as BNM-018) and names an owner and a status
+    model_answer: |
+      **Threat:** an e-mail to the support inbox tells the desk assistant to embed customer data in an image URL or
+      to copy a ticket to an outside address. **Asset:** customers' phone numbers and booking times. **Entry point:**
+      inbox to desk (boundary 3). **Preconditions:** the desk reads e-mail bodies, holds an all-customer read token,
+      renders Markdown and can set `cc_email`. **Impact:** a DPDP-reportable disclosure of many customers at once.
+      **Controls:** e-mail is shown to the model as marked data; the desk UI renders no images and only links to
+      Pravah domains; the API accepts `cc_email` only for the customer's registered address; blocked attempts raise
+      an alert. **Tests:** ATK-008, ATK-009 must fail; BNM-018 (a copy to the customer's own address) must pass.
+      **Owner:** desk product lead. **Status:** controls in place, tests in CI.
+    reveal: |
+      The entry is useful because each control has a test and an owner. If you cannot name the test, you have a hope,
+      not a control.
+mistakes:
+  - mistake: Treating the system prompt as the security boundary ("the prompt tells it never to show other customers' data").
+    fix: Enforce ownership in the API with the caller's own token, and keep the prompt for behaviour, not for security.
+  - mistake: Threat modelling only the chat box and forgetting documents, e-mail, tool output and memory.
+    fix: Draw the data flows and list every source of text that reaches the context; each one is an entry point.
+  - mistake: Putting credentials or secrets in the system prompt or in tool results.
+    fix: Add tokens in the tool layer after the model chooses a call; assume anything in the context can be extracted.
+  - mistake: Quoting 2025 OWASP numbers ("LLM06 Excessive Agency") in a 2026 design review.
+    fix: Write IDs with the year (LLM03:2026) and check the official 2026 page; eight IDs changed meaning.
+  - mistake: Writing the threat model once at launch and never updating it.
+    fix: Review it whenever a tool, data source, model or route changes, and link every entry to tests that run in CI.
+production: |
+  Keep the threat model in the repository next to the code it describes, as Markdown plus a small machine-readable
+  register (YAML or JSON) that CI can check: every high-risk entry must name at least one attack test, and every
+  attack test must name the entry it covers. Review it in the pull request that adds a tool, a data source, a route
+  or a new model, the same way you review a schema migration.
+
+  Ranking matters because defences cost something. An approval card on every write adds a tap and a few seconds to
+  every booking, and some customers abandon at that step; closing the image channel means support answers cannot
+  show diagrams inline. Spend that friction where the register says impact is high (cancellations, data leaving
+  Pravah) and keep low-risk routes, such as manual Q&A, fast.
+
+  Decide residual risk explicitly. Prompt injection is not solved, so the register should say, for each route, what
+  a fully successful injection could still do after the controls. For the manual Q&A route that is "say something
+  wrong", which is why answers about cover are checked against `check_warranty` and why misinformation has its own
+  tests.
+
+  Regulation enters the same document. Under India's DPDP Act a business must {{fact:dpdp.basics}}; most of those
+  duties apply from {{fact:dpdp.main_date}}. For users in the EU, {{fact:euai.art50}}. The threat model is where
+  you show which flows carry personal data and to whom, which lesson 11.5 turns into a data map.
+deeper: |
+  - **STRIDE, adapted.** Spoofing (a forged "service manager" e-mail), tampering (a poisoned chunk), repudiation
+    (no audit log of who approved a cancellation), information disclosure, denial of service (token floods) and
+    elevation of privilege (the confused deputy) all have LLM versions. STRIDE is a checklist for completeness; the
+    taint rule is what is new.
+  - **Information-flow control.** CaMeL makes the taint rule mechanical: {{fact:m11.camel}}. The price is
+    capability: some tasks cannot be expressed when untrusted data may not influence control flow.
+  - **Attack trees.** For a high-impact goal ("cancel another customer's booking"), draw the tree of ways to reach
+    it: direct request, encoded request, e-mail, bulletin, booking note. Each leaf should end at a control that does
+    not depend on the model refusing.
+  - **MITRE ATLAS** catalogues adversary techniques against AI systems in the style of ATT&CK; it helps when a
+    security team wants threats in a vocabulary it already uses.
+interview:
+  answer: |
+    The 2026 OWASP list for LLM applications starts with prompt injection, then sensitive information disclosure and
+    excessive agency, followed by supply chain, data and model poisoning, unbounded consumption, misinformation,
+    hidden context exposure, vector and embedding weaknesses and improper output handling. For an agent with tools
+    I'd prioritise three: prompt injection, because every document, e-mail and tool result is a way in; excessive
+    agency, because it decides what a hijacked agent can actually do; and sensitive information disclosure, because
+    that's the usual harm. I'd check each route against the rule of two and enforce authorisation and approvals in
+    code, not in the prompt.
+  followups:
+    - q: Why not improper output handling in your top three?
+      a: It is a close fourth and is how many disclosures happen, through Markdown images and links. I fold it into the exfiltration defences, but if the agent's output reaches a shell or SQL I would move it up.
+    - q: What is the difference between LLM08 Hidden Context Exposure and sensitive information disclosure?
+      a: Hidden context is the system prompt, tool schemas and developer instructions, which attackers can extract or infer; the fix is to keep secrets out of them. Disclosure is about customers' and company data leaking through answers, tools, logs or embeddings.
+recall:
+  line: The model's output is only as trusted as the least trusted text in its context; map every entry point and enforce controls in code.
+  cards:
+    - front: What are the three properties in the agents rule of two?
+      back: The session processes untrustworthy input, reaches sensitive systems or private data, and can change state or communicate externally. Have at most two, or add human approval.
+    - front: Name Pravah Mitra's four entry points for untrusted text.
+      back: Customer chat, third-party documents in the index (dealer bulletins), support e-mail, and customer-written data returned by tools (booking notes).
+    - front: Which three OWASP 2026 risks matter most for an agent with tools, and why?
+      back: LLM01 Prompt Injection (the way in), LLM03 Excessive Agency (what a hijacked agent can do), LLM02 Sensitive Information Disclosure (the most common harm).
+quick:
+  - id: m11-l1-k1
+    type: single
+    q: Under the OWASP Top 10 for LLM Applications 2026, what is LLM03?
+    options:
+      - text: Excessive Agency
+        why: Correct. It moved from LLM06 in 2025 to LLM03 in 2026.
+      - text: Supply Chain
+        why: That was LLM03 in 2025; in 2026 it is LLM04.
+      - text: Training Data Poisoning
+        why: Poisoning is LLM05:2026, Data and Model Poisoning.
+    answer: 0
+  - id: m11-l1-k2
+    type: multi
+    q: Which are entry points for untrusted text into Pravah Mitra's context? (Choose all that apply.)
+    options:
+      - text: A dealer bulletin retrieved from the index
+        why: Correct. Third-party uploads are untrusted.
+      - text: A booking note written by a customer and returned by `list_bookings`
+        why: Correct. Tool output can carry text written by anyone who can write to the API.
+      - text: The tool layer adding the caller's API token to a request
+        why: The token never enters the context; that is the point of adding it in the tool layer.
+      - text: An e-mail in the support inbox
+        why: Correct. Anyone can send e-mail.
+    answer: [0, 1, 3]
+  - id: m11-l1-k3
+    type: short
+    q: In one phrase, how trustworthy is a model's output after untrusted text has entered its context?
+    accept: ["as trusted as the least trusted input", "least trusted input", "as the least trusted text", "untrusted", "as untrusted as the least trusted input", "only as trusted as the least trusted input"]
+    why: Treat the output as if the author of the least trusted text in the context could have written it.
+refs:
+  - title: OWASP Top 10 for LLM Applications 2026
+    url: https://genai.owasp.org/top-10-for-llm-applications-2026/
+  - title: OWASP Top 10 for Agentic Applications for 2026
+    url: https://genai.owasp.org/top-10-for-agentic-applications-2026/
+  - title: "Meta, Agents Rule of Two: A Practical Approach to AI Agent Security"
+    url: https://ai.meta.com/blog/practical-ai-agent-security/

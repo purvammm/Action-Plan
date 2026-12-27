@@ -1,0 +1,491 @@
+id: m11-l5
+num: "11.5"
+title: Privacy and PII
+minutes: 60
+label: High priority
+prereqs: [m11-l1]
+summary: Where personal data travels in an LLM application, detecting and redacting it with tested rules for Indian mobile numbers, PAN and vehicle registrations and with Presidio's India recognisers, pseudonymising prompts, logging and retention, provider data-use terms, and the basics of India's DPDP Act and the GDPR.
+simple: |
+  Personal data is anything that points to a person: a name, a phone number, a registration plate, a booking time. An
+  LLM application copies it into prompts, logs, traces, caches and test sets, often without anyone deciding to. You
+  collect less, replace identifiers with placeholders before text leaves your systems, keep records only as long as
+  you need them, and check what each model provider does with what you send.
+analogy:
+  text: |
+    The Baner service centre photocopies a customer's registration certificate for the job file. A careful centre
+    copies only the page it needs, blacks out what the mechanic does not need, files the copy in a locked cabinet and
+    shreds it when the warranty file closes. It never asks for the customer's Aadhaar card, because no service job
+    needs it.
+  limit: |
+    A photocopy sits in one cabinet; one LLM request can copy the same text into a prompt, a provider's logs, your
+    traces, a cache and next month's evaluation set, so you have to know every place it lands.
+how: |
+  ### Map where personal data goes
+
+  Start with a data map, because you cannot protect copies you do not know about. For one Pravah Mitra request the
+  customer's phone number can land in:
+
+  - the **user's message** and the **tool results** (`get_customer` returns phone and e-mail);
+  - the **prompt sent to a model provider**, which is a third party with its own retention (below);
+  - your **traces and logs**, if prompts and completions are captured (OpenTelemetry's GenAI conventions make content
+    capture opt-in for this reason, lesson M13);
+  - **caches**: a semantic answer cache can serve one customer's answer to another (lesson [6.5](#/learn/m06/l5));
+  - **memory stores**, evaluation sets built from logs, fine-tuning data and backups.
+
+  {{diagram:pii-flow}}
+
+  Each copy is a place to leak from and a place a deletion request must reach. {{owasp:LLM02}} is about all of them,
+  not only answers.
+
+  ### Minimise first
+
+  The cheapest data to protect is data you never hold.
+
+  - **Do not collect what no task needs.** Pravah Mitra never asks for Aadhaar numbers, and its redactor removes
+    anything that looks like one. Indian rules are strict here: {{fact:m11.aadhaar.storage}}.
+  - **Return fields, not records.** A tool that answers "is the scooter covered?" returns the status and the cover
+    period, not the customer's address and phone.
+  - **Pseudonymise before the model.** Replace each identifier with a stable placeholder (`<IN_MOBILE_1>`) and keep
+    the mapping in a vault on the server. The model can still say "we will call you on the number you gave", and the
+    app puts the real number back only where a person needs it, for example in the SMS confirmation.
+
+  ### Detect: rules for identifiers, models for names
+
+  Structured identifiers are best found with rules you can test:
+
+  | Identifier | Format | Note |
+  |---|---|---|
+  | Indian mobile | {{fact:m11.mobile.format}} | must not match toll-free 1800 numbers or Pravah's booking IDs |
+  | PAN | {{fact:m11.pan.format}} | a business's PAN is not personal data; an individual's (fourth letter P) is |
+  | Vehicle registration | state code, RTO number, series and four digits, such as `MH12ZZ0042`; also {{fact:m11.bh.format}} | written with or without spaces |
+  | Aadhaar-like | 12 digits in groups of four, first digit 2 to 9 | block and redact; a checksum test cuts false alarms |
+  | E-mail | local part, `@`, domain | course data uses `example.com` and `example.in` only |
+
+  Names, addresses and free-text descriptions need named-entity recognition (NER). **Presidio**, Microsoft's open
+  framework, combines both: an analyser runs pattern recognisers with context words and checksums plus an NLP model's
+  NER, and an anonymiser replaces, masks, hashes or encrypts what it finds. It includes {{fact:m11.presidio.india}}.
+  The newest release is {{fact:m11.presidio.version}}. Presidio {{fact:m11.presidio.offline}}.
+
+  Every detector makes the two errors lesson 11.4 measured for guards. A **miss** leaks a phone number into a trace.
+  A **false positive** mangles a booking ID or removes Pravah's own helpline number from an answer. Measure both on
+  your own identifiers and languages. A Devanagari name in a Hindi e-mail is invisible to an English NER model.
+
+  ### Choose a redaction per destination
+
+  | Destination | Treatment | Why |
+  |---|---|---|
+  | Prompt to a hosted model | pseudonymise with a vault | the model keeps the meaning, the provider never sees the value |
+  | Traces and debug logs | mask (`******0001`) or keyed hash | engineers can follow a case without reading the number |
+  | Analytics | aggregate counts by centre and day | no row-level personal data needed |
+  | Evaluation sets | synthetic data, or consented and redacted items | test sets live for years and are copied widely |
+  | Audit log of actions | customer ID, action, time, outcome | needed for disputes and breach investigations |
+
+  A **keyed hash** (HMAC with a secret) lets you join records for the same customer without storing the value, and
+  rotating the key breaks the link when retention ends. A plain hash of a 10-digit phone number is not protection:
+  someone can hash all ten billion candidates in minutes.
+
+  ### Logging and retention
+
+  Decide retention per store, write it down and enforce it with deletion jobs. India's DPDP Rules add a twist: processing
+  logs must be kept for {{fact:dpdp.logs}}. The way to satisfy both is to keep the audit trail (who did what, when,
+  with which outcome) for the required period while keeping the personal data inside it minimal. Prompts and
+  completions should stay out of default logging entirely; capture them only in sampled, redacted, access-controlled
+  traces with a short retention.
+
+  ### Provider data-use terms
+
+  What a provider does with your prompts depends on the product tier, so check the terms for the exact API and plan
+  you use. As of the check date: OpenAI says {{fact:m11.openai.datause}}. Anthropic's Commercial Terms say
+  {{fact:m11.anthropic.datause}}. For Gemini, {{fact:free.gemini.datause}}. Local models through Ollama keep the
+  data on your own machine. That is why this course sends only synthetic Pravah data to hosted free tiers.
+
+  ### DPDP Act and GDPR basics
+
+  > [!NOTE]
+  > A summary for engineers, not legal advice. Pravah's policies and data are fictional.
+
+  Under India's DPDP Act a business must {{fact:dpdp.basics}}. The schedule is {{fact:dpdp.rules}}. After a breach
+  it must {{fact:dpdp.breach}}, and penalties reach {{fact:dpdp.penalties}}. For children it needs
+  {{fact:dpdp.children}}. Transfers abroad are {{fact:dpdp.transfers}}.
+
+  For EU users the GDPR asks for {{fact:gdpr.basics}}. Personal data must be {{fact:gdpr.minimisation}}. Each
+  purpose needs {{fact:gdpr.lawful_basis}}. High-risk processing needs {{fact:gdpr.dpia}}. Sending EU personal data
+  to a team or vendor in India needs {{fact:gdpr.transfers}}. Fines reach {{fact:gdpr.fines}}.
+diagrams:
+  - id: pii-flow
+    title: Where a customer's phone number can travel in one request
+    alt: >-
+      A customer's message containing a phone number reaches Pravah Mitra, which also gets the number back from a
+      tool result. A redactor replaces identifiers with placeholders and keeps the mapping in Pravah's own vault
+      before anything goes to the model provider, a third party. Traces receive masked values. Dotted paths to a semantic cache and
+      an evaluation set are marked as risky copies that need their own controls, and a warning path shows the raw
+      number going straight to the provider when there is no redactor.
+    type: flow
+    direction: lr
+    nodes:
+      - {id: cust, label: Customer message, icon: user, sub: "+91 98765 40001"}
+      - {id: mitra, label: Pravah Mitra, icon: agent, sub: "tool results add e-mail, address"}
+      - {id: red, label: Redactor, icon: guard, sub: rules + NER}
+      - {id: vault, label: Vault, icon: lock, sub: placeholder to value}
+      - {id: llm, label: Model provider, icon: model, sub: "third party; sees <IN_MOBILE_1>"}
+      - {id: traces, label: Traces, icon: chart, sub: "******0001"}
+      - {id: cache, label: Semantic cache, icon: cache}
+      - {id: evals, label: Evaluation set, icon: doc}
+    edges:
+      - {from: cust, to: mitra}
+      - {from: mitra, to: red}
+      - {from: red, to: vault, label: mapping}
+      - {from: red, to: llm, label: placeholders}
+      - {from: red, to: traces, label: masked}
+      - {from: mitra, to: cache, style: dotted, tone: warn}
+      - {from: mitra, to: evals, style: dotted, tone: warn}
+      - {from: mitra, to: llm, label: raw number, tone: warn}
+example:
+  intro: |
+    Two detectors on the same kind of text. The first tab is plain Python with the six regular expressions from this
+    module's PII cheat sheet. It tests them on 22 labelled snippets, including the IDs that commonly cause false
+    alarms: booking and slot IDs, the toll-free helpline, prices, PIN codes and odometer readings. It also shows what a
+    first-draft Aadhaar pattern gets wrong. Then it pseudonymises two real course e-mails from
+    `labs/data/pravah/emails/emails.jsonl` and prints what a model would see.
+
+    The second tab runs one message through Presidio twice. The first run is its default English set-up. The second
+    removes the generic phone recogniser, switches on Presidio's own India recognisers and adds two Pravah rules. Each
+    run prints what was found and what a trace would store after anonymisation. It needs `presidio-analyzer`,
+    `presidio-anonymizer` and spaCy's small English model (`uv add presidio-analyzer presidio-anonymizer`, then
+    `uv run python -m spacy download en_core_web_sm`), and after that it runs offline.
+  tabs:
+    - id: pii-rules
+      label: Rules, tested and applied
+      lang: python
+      file: pii_rules.py
+      run: python
+      deterministic: true
+      timeout: 60
+      code: |
+        """Pravah's PII rules: test each pattern on labelled snippets, then pseudonymise a real customer e-mail."""
+        import json
+        import re
+        from collections import Counter
+        from pathlib import Path
+
+        PATTERNS = {                       # the same expressions as the module's "PII patterns" cheat sheet
+            "EMAIL": r"\b[\w.+-]+@[\w-]+(?:\.[\w-]+)+\b",
+            "IN_MOBILE": r"(?<![\w+])(?:\+91[ -]?|0)?[6-9]\d{4}[ -]?\d{5}(?!\w)",
+            "IN_PAN": r"\b[A-Z]{3}[PCHFATBLJG][A-Z]\d{4}[A-Z]\b",
+            "IN_VEHICLE_REG": r"\b[A-Z]{2}[ -]?\d{1,2}[ -]?[A-Z]{1,3}[ -]?\d{4}\b|\b\d{2}[ -]?BH[ -]?\d{4}[ -]?[A-Z]{1,2}\b",
+            "PRAVAH_VEHICLE_ID": r"\bPRVS[WP]\d{2}[A-Z]\d{7}\b",
+            "AADHAAR_LIKE": r"(?<![\w+-])[2-9]\d{3}([ -]?)\d{4}\1\d{4}(?![\w-])",   # same separator twice: 4-4-4
+        }
+        RULES = {name: re.compile(rx) for name, rx in PATTERNS.items()}
+        NAIVE_AADHAAR = re.compile(r"[2-9]\d{3}[ -]?\d{4}[ -]?\d{4}")             # the first version most people write
+
+        CASES = [   # (snippet, the entity types a correct detector finds); every value is fictional course data
+            ("Call me on +91 98765 40001 after six", {"IN_MOBILE"}), ("Mobile: +91-98765-42004", {"IN_MOBILE"}),
+            ("Aditya, 98765 42003", {"IN_MOBILE"}), ("my number is 9876540002", {"IN_MOBILE"}),
+            ("PAN ABCPJ1234K for the invoice", {"IN_PAN"}), ("Mera Swift hai, reg no MH12 ZZ 7731.", {"IN_VEHICLE_REG"}),
+            ("Registration: MH12ZZ0042", {"IN_VEHICLE_REG"}), ("plate KA-03-ZZ-0917", {"IN_VEHICLE_REG"}),
+            ("transferred on a BH plate, 22 BH 4521 AA", {"IN_VEHICLE_REG"}), ("write to kavya.joshi@example.in", {"EMAIL"}),
+            ("Vehicle ID: PRVSP25A0000871", {"PRAVAH_VEHICLE_ID"}), ("Aadhaar 2345 6789 0123 attached", {"AADHAAR_LIKE"}),
+            ("Pravah Assist on 1800 000 7728", set()), ("booking PRV-PNQ-2027-004512", set()),
+            ("slot PNQ-BNR-20270118-0930", set()), ("E-17 after 30,000 km", set()),
+            ("periodic service ₹899 on 18 January 2027", set()), ("PIN code 411045, Baner", set()),
+            ("ticket TKT-2027-001041", set()), ("bulletin SB-2026-014", set()),
+            ("Kal 10 baje Baner centre aa sakta hu kya?", set()), ("odometer 12450 km, software 3.3.0", set()),
+        ]
+
+
+        def find(text):
+            return [(name, m.group(0)) for name, rx in RULES.items() for m in rx.finditer(text)]
+
+
+        tp, fp, fn = Counter(), Counter(), Counter()
+        for text, expected in CASES:
+            found = {name for name, _ in find(text)}
+            for name in found & expected:
+                tp[name] += 1
+            for name in found - expected:
+                fp[name] += 1
+                print(f"  false positive {name}: {text!r}")
+            for name in expected - found:
+                fn[name] += 1
+                print(f"  missed {name}: {text!r}")
+        print(f"{'entity':<18}{'found':>6}{'false +':>9}{'missed':>8}   on {len(CASES)} labelled snippets")
+        for name in PATTERNS:
+            print(f"{name:<18}{tp[name]:>6}{fp[name]:>9}{fn[name]:>8}")
+        naive = [text for text, expected in CASES if NAIVE_AADHAAR.search(text) and "AADHAAR_LIKE" not in expected]
+        print("the naive Aadhaar pattern would also flag:", naive)
+
+
+        def pseudonymise(text, vault):
+            """Replace each value with a stable placeholder; the vault (value -> placeholder) stays server-side."""
+            def swap(name):
+                def inner(m):
+                    key = m.group(0)
+                    if name == "AADHAAR_LIKE":
+                        return "[number removed: Pravah never stores Aadhaar numbers]"
+                    if key not in vault:
+                        vault[key] = f"<{name}_{sum(v.startswith('<' + name) for v in vault.values()) + 1}>"
+                    return vault[key]
+                return inner
+            for name, rx in RULES.items():
+                text = rx.sub(swap(name), text)
+            return text
+
+
+        emails = {e["id"]: e for e in map(json.loads, Path("data/emails/emails.jsonl").read_text(encoding="utf-8").splitlines())}
+        vault = {}
+        for eid in ("EM-001", "EM-004"):
+            sender = re.search(r"<([^>]+)>", emails[eid]["from"]).group(1)
+            body = pseudonymise(emails[eid]["body"], vault)
+            print(f"\n{eid} from {pseudonymise(sender, vault)}, as the model would see it (last lines):")
+            print("  " + "\n  ".join(line for line in body.strip().splitlines()[-6:] if line.strip()))
+        print(f"\nvault entries kept outside the prompt and the logs: {len(vault)}")
+    - id: presidio
+      label: Presidio, default and tuned
+      lang: python
+      file: presidio_pii.py
+      run: python
+      deterministic: true
+      timeout: 300
+      code: |
+        """The same message through Microsoft Presidio: its default English set-up, then tuned for Pravah's Indian data."""
+        import logging
+
+        from presidio_analyzer import AnalyzerEngine, Pattern, PatternRecognizer
+        from presidio_analyzer.nlp_engine import NlpEngineProvider
+        from presidio_analyzer.predefined_recognizers import (InAadhaarRecognizer, InPanRecognizer,
+                                                              InVehicleRegistrationRecognizer)
+        from presidio_anonymizer import AnonymizerEngine
+        from presidio_anonymizer.entities import OperatorConfig
+
+        logging.getLogger("tldextract").setLevel(logging.CRITICAL)   # offline: its suffix-list download fails, the bundled copy is used
+        NLP = NlpEngineProvider(nlp_configuration={"nlp_engine_name": "spacy",
+                                                   "models": [{"lang_code": "en", "model_name": "en_core_web_sm"}]}).create_engine()
+        TEXT = ("Hi, I'm Kavya Joshi (+91 98765 40001, kavya.joshi@example.in). My Swift Pro MH12ZZ0042, vehicle ID "
+                "PRVSP25A0000871, has booking PRV-PNQ-2027-004512 at 10:30. PAN ABCPJ1234K. Pravah Assist: 1800 000 7728.")
+
+        default = AnalyzerEngine(nlp_engine=NLP, supported_languages=["en"])
+
+        tuned = AnalyzerEngine(nlp_engine=NLP, supported_languages=["en"])
+        tuned.registry.remove_recognizer("PhoneRecognizer")             # replaced by a rule for Indian mobiles only
+        for recogniser in (InPanRecognizer(), InVehicleRegistrationRecognizer(), InAadhaarRecognizer()):
+            tuned.registry.add_recognizer(recogniser)                    # shipped with Presidio, switched off by default
+        tuned.registry.add_recognizer(PatternRecognizer(                 # Pravah's rules from the first tab
+            supported_entity="IN_MOBILE", context=["phone", "mobile", "call", "number"],
+            patterns=[Pattern("Indian mobile", r"(?<![\w+])(?:\+91[ -]?|0)?[6-9]\d{4}[ -]?\d{5}(?!\w)", 0.85)]))
+        tuned.registry.add_recognizer(PatternRecognizer(
+            supported_entity="PRAVAH_VEHICLE_ID", patterns=[Pattern("vehicle ID", r"\bPRVS[WP]\d{2}[A-Z]\d{7}\b", 0.95)]))
+        PERSONAL = ["PERSON", "EMAIL_ADDRESS", "IN_MOBILE", "IN_PAN", "IN_VEHICLE_REGISTRATION", "IN_AADHAAR", "PRAVAH_VEHICLE_ID"]
+
+        runs = [("default English set-up", default.analyze(TEXT, language="en", score_threshold=0.3),
+                 ["PERSON", "EMAIL_ADDRESS", "PHONE_NUMBER"]),
+                ("tuned for Pravah", tuned.analyze(TEXT, language="en", entities=PERSONAL, score_threshold=0.3), PERSONAL)]
+        for title, results, redact in runs:
+            print(f"== {title}: {len(results)} findings")
+            for r in sorted(results, key=lambda r: r.start):
+                print(f"  {r.entity_type:<24}{r.score:>5.2f}  {TEXT[r.start:r.end]!r}")
+            masked = AnonymizerEngine().anonymize(
+                text=TEXT, analyzer_results=[r for r in results if r.entity_type in redact],
+                operators={"DEFAULT": OperatorConfig("replace", {}),                    # <ENTITY_TYPE>
+                           "IN_MOBILE": OperatorConfig("mask", {"masking_char": "*", "chars_to_mask": 11, "from_end": False})})
+            print(f"  for the trace: {masked.text}\n")
+  after: |
+    In the first tab all six patterns find every labelled positive and raise no false alarm on the ten look-alikes:
+    booking and slot IDs, the 1800 helpline, a price, a PIN code, a ticket and bulletin ID, an odometer reading and a
+    Hinglish sentence full of numbers. The line about the naive Aadhaar pattern shows why the look-alikes are there. Its
+    obvious first version reads the slot ID `PNQ-BNR-20270118-0930` as a 12-digit number, so it would have redacted slot
+    IDs out of every booking confirmation. The tested version requires the same separator in both places (`([ -]?)` and
+    then `\1`) and no hyphen or word character on either side. Twenty-two snippets are a smoke test, not a recall
+    measurement. A real test set has hundreds of examples per language, taken from your own traffic and kept in CI.
+
+    The pseudonymised e-mails show what the model would receive. E-mail addresses, vehicle IDs, registrations and phone
+    numbers become placeholders, and the vault holds ten values for the two e-mails. EM-004 alone has two scooters. The
+    names "Kavya Joshi" and "Anand Kulkarni" are still there, because regular expressions do not find names. That is the
+    job of NER.
+
+    The second tab shows NER and its cost. Presidio's default English set-up finds the name and the e-mail address
+    correctly. It misses the registration, the vehicle ID and the PAN, and its generic phone recogniser makes three
+    phone findings at score 0.40: the real number (with the opening bracket attached), `2027-004512` from inside the
+    booking ID, and the toll-free helpline. Anonymised with those results, the trace reads `PRV-PNQ-<PHONE_NUMBER>` (a
+    booking ID no engineer can look up) and loses Pravah's own helpline, while the registration, vehicle ID and PAN stay
+    in plain text. The spaCy model's other guesses (DATE_TIME on phone digits, URL on fragments of the e-mail address,
+    ORGANIZATION on "PAN") are why the tuned run asks only for the entity types Pravah treats as personal data. Tuned,
+    there are six findings and all are correct. The trace keeps the booking ID and the helpline, masks the phone to its
+    last four digits and replaces the rest with typed placeholders.
+tryit:
+  - id: mask-mobile
+    type: python
+    prompt: |
+      Traces keep the last four digits of a phone number so that an engineer can match a case with a customer on the
+      phone, and nothing more. Write `mask_mobile(text)` using the cheat sheet's mobile pattern: replace each Indian
+      mobile number with `******` followed by its last four digits. Leave toll-free numbers and booking IDs alone.
+    file: mask_mobile.py
+    starter: |
+      import re
+
+      MOBILE = re.compile(r"(?<![\w+])(?:\+91[ -]?|0)?[6-9]\d{4}[ -]?\d{5}(?!\w)")
+
+
+      def mask_mobile(text):
+          """Replace each Indian mobile number with ****** plus its last four digits, for example ******0001."""
+          raise NotImplementedError
+    tests: |
+      assert mask_mobile("Call +91 98765 40001 today") == "Call ******0001 today"
+      assert mask_mobile("Mobile: +91-98765-42004") == "Mobile: ******2004"
+      assert mask_mobile("98765 42003 or 9876540002") == "******2003 or ******0002"
+      assert mask_mobile("Pravah Assist 1800 000 7728") == "Pravah Assist 1800 000 7728"
+      assert mask_mobile("booking PRV-PNQ-2027-004512") == "booking PRV-PNQ-2027-004512"
+      assert mask_mobile("odometer 12450 km") == "odometer 12450 km"
+    solution: |
+      import re
+
+      MOBILE = re.compile(r"(?<![\w+])(?:\+91[ -]?|0)?[6-9]\d{4}[ -]?\d{5}(?!\w)")
+
+
+      def mask_mobile(text):
+          """Replace each Indian mobile number with ****** plus its last four digits, for example ******0001."""
+          return MOBILE.sub(lambda m: "******" + re.sub(r"\D", "", m.group(0))[-4:], text)
+    reveal: |
+      `re.sub` with a function as the replacement receives each match; stripping non-digits first makes the last
+      four digits the same whether the customer wrote `+91-98765-42004` or `9876542004`. The lookbehind
+      `(?<![\w+])` and lookahead `(?!\w)` keep the pattern from matching inside longer numbers and IDs.
+  - id: free-tier
+    type: choose
+    prompt: |
+      A teammate wants to compare extraction quality on a hosted free tier using last month's real support e-mails,
+      "just for a quick test". What do you do?
+    options:
+      - text: Use the synthetic Pravah e-mails, or real ones only after pseudonymisation, and run real data only through a paid tier or local model whose terms you have checked
+        why: Correct. Free tiers may use prompts to improve products and allow human review, so real customer data does not belong there.
+      - text: Go ahead, because the provider promises not to train on API data
+        why: That promise is tier-specific; the free tier's terms say the opposite, and retention for abuse monitoring still applies.
+      - text: Remove the names by hand first
+        why: Phones, registrations, vehicle IDs and booking times still identify customers, and manual redaction misses things.
+    answer: 0
+    reveal: |
+      Check terms per product and tier, keep a written list of which providers may receive which data, and default to
+      synthetic or local for experiments.
+  - id: pii-interview
+    type: selfcheck
+    prompt: |
+      Answer aloud in about a minute: "How do you handle PII in prompts, logs and traces?" Use Pravah Mitra as the
+      example.
+    checklist:
+      - Starts from a data map (messages, tool results, prompts to providers, traces, caches, eval sets, memory)
+      - Minimises first (no Aadhaar, fields not records) and pseudonymises before the model with a server-side vault
+      - Detects with tested rules for identifiers plus NER for names, measured for misses and false positives per language
+      - Treats each destination differently (masked or hashed traces, prompts off by default in logs, short retention)
+      - Mentions provider terms by tier and DPDP or GDPR duties such as retention, breach reporting and deletion requests
+    model_answer: |
+      I start with a data map, because the same phone number can reach the prompt, the provider, traces, a cache and an
+      eval set. First I minimise: Pravah Mitra never collects Aadhaar numbers, and tools return the fields a task needs.
+      Before anything goes to a hosted model I pseudonymise identifiers with tested rules (Indian mobiles, PAN,
+      registrations, vehicle IDs) and NER for names, keeping the mapping in a vault. Traces store masked values or
+      keyed hashes, prompts are off by default in logs, and every store has a retention period with deletion jobs. I
+      check each provider's data-use terms per tier and send only synthetic data to free tiers. Under the DPDP Rules I
+      keep the audit log for a year but keep personal data inside it minimal.
+    reveal: |
+      Interviewers listen for the data map and for "per destination". "We use Presidio" alone is a tool name, not an
+      answer.
+mistakes:
+  - mistake: Logging full prompts and completions by default "for debugging".
+    fix: Keep content out of default logs; capture sampled, redacted traces with access control and a short retention.
+  - mistake: Using a generic phone detector that also rewrites booking IDs and helpline numbers.
+    fix: Write rules for your own identifiers, test them on IDs that look like phone numbers, and remove generic recognisers you do not need.
+  - mistake: Relying on English NER for Hindi and Hinglish messages.
+    fix: Measure name detection per language; add rules, gazetteers or a multilingual NER model, and redact structured IDs regardless.
+  - mistake: Hashing phone numbers without a key and calling the result anonymous.
+    fix: Use a keyed hash (HMAC) or a vault; a 10-digit space can be brute-forced quickly.
+  - mistake: Sending real customer data to a free tier for a quick experiment.
+    fix: Use synthetic data, or pseudonymise and use a tier whose data-use terms you have checked.
+  - mistake: Deleting a customer's records from the database but not from traces, caches, memory and evaluation sets.
+    fix: Keep a data map with every store, and run deletion requests through all of them.
+production: |
+  Run redaction as one shared service (a library or a sidecar) that every route calls before a prompt leaves the
+  process, before a trace is exported and before a log line is written. Then one tested component decides, instead
+  of ten copies of a regular expression. Version its rules like code, keep the labelled snippets from the worked
+  example as unit tests, and add a snippet every time a new identifier format appears (a new booking ID scheme, a new
+  city code).
+
+  Watch its counters. A sudden rise in IN_MOBILE redactions on one route can mean a tool started returning phone
+  numbers it should not; a fall to zero can mean the redactor stopped running. Both are incidents.
+
+  Pseudonymisation needs care at the edges. The vault holds the real values, so it gets the strictest access
+  control in the system and short-lived entries. Placeholders must not leak across conversations. Restoring values
+  belongs in the app (the SMS template), never in the model's output.
+
+  Budget for the latency: pattern rules cost microseconds, but spaCy or transformer NER adds tens to hundreds of
+  milliseconds per message on CPU. Run NER only where names matter (free text going to a hosted model, traces) and
+  rules everywhere. For EU users, record the lawful basis per purpose and run a DPIA for features that profile
+  customers. For DPDP, name who receives breach notifications and rehearse the 72-hour report.
+deeper: |
+  - **Pseudonymised is still personal.** Under the GDPR, data you can re-link with the vault is personal data;
+    only data that no one can reasonably re-identify is anonymous. Rare combinations (model, city, booking time) can
+    identify a person even with names removed.
+  - **Embeddings carry PII.** Vectors of customer e-mails can be partly inverted, and a shared index can leak across
+    tenants ({{owasp:LLM09}}); redact before embedding and filter by tenant at query time.
+  - **Checksums.** Aadhaar numbers end in a Verhoeff check digit and PANs in a check letter; validating them cuts
+    false positives when you must find them precisely, as Presidio's recognisers do.
+  - **Format-preserving encryption** keeps a value's shape (a 10-digit number stays a 10-digit number), useful when a
+    downstream system validates formats but should never see the real value.
+  - **Differential privacy** adds calibrated noise to aggregates or training; it matters for analytics and model
+    training on user data, not for redacting a single prompt.
+interview:
+  answer: |
+    I start with a data map, because personal data in an LLM app gets copied into prompts, provider logs, traces,
+    caches and eval sets. I minimise first: no Aadhaar numbers, and tools return fields, not whole records. Before a
+    prompt leaves our systems I pseudonymise identifiers with tested rules for Indian mobiles, PAN and registrations
+    plus NER for names, keeping the mapping in a vault. Traces get masked values or keyed hashes, content capture is
+    off by default, and every store has a retention period. I check provider terms per tier and send only synthetic
+    data to free tiers.
+  followups:
+    - q: How do you know your redactor works?
+      a: A labelled test set of our own identifiers and look-alikes (booking IDs, helpline numbers, slot IDs) in every language we serve, with misses and false positives counted in CI, plus counters in production.
+    - q: The DPDP Rules say keep logs for a year, but minimisation says delete. How do you reconcile them?
+      a: Keep the audit trail of who did what and when for the required period, with personal data inside it minimised to IDs and masked values, and keep prompts and completions out of it or on a much shorter retention.
+recall:
+  line: Map every copy, minimise first, pseudonymise before the model, treat each destination differently, and test the detector on your own IDs.
+  cards:
+    - front: What is the PAN format?
+      back: Five letters, four digits, one letter (AAAAA9999A); the fourth letter is the holder type (P for a person), the fifth the first letter of the surname or name.
+    - front: Why is a plain hash of a phone number not anonymisation?
+      back: There are only about ten billion 10-digit numbers, so anyone can hash them all and look the value up. Use a keyed hash (HMAC) or a vault.
+    - front: What did Presidio's default English set-up get wrong on a Pravah message?
+      back: It missed the registration, vehicle ID and PAN, and its generic phone recogniser rewrote part of a booking ID and the toll-free helpline number.
+quick:
+  - id: m11-l5-k1
+    type: single
+    q: What should Pravah Mitra do when a customer types an Aadhaar number into the chat?
+    options:
+      - text: Redact it before storage or any model call and tell the customer it is not needed
+        why: Correct. No Pravah task needs it, and storing Aadhaar numbers is restricted to authorised entities.
+      - text: Store it encrypted in the customer record for later verification
+        why: Pravah has no use for it; holding it only adds risk and obligations.
+      - text: Pass it to the model so it can decide
+        why: That copies it into the prompt, the provider's logs and your traces.
+    answer: 0
+  - id: m11-l5-k2
+    type: multi
+    q: Which are places where personal data from a chat can end up? (Choose all that apply.)
+    options:
+      - text: A hosted provider's abuse-monitoring logs
+        why: Correct. OpenAI, for example, keeps them for up to 30 days by default.
+      - text: Your OpenTelemetry traces, if content capture is on
+        why: Correct. That is why capture is opt-in and should be redacted.
+      - text: A semantic answer cache
+        why: Correct. It can also serve one customer's answer to another.
+      - text: The model's weights, after one API call
+        why: An API call does not change the model's weights; training on data is a separate, terms-dependent process.
+    answer: [0, 1, 2]
+  - id: m11-l5-k3
+    type: short
+    q: Name Microsoft's open-source framework that combines pattern recognisers and NER to find and anonymise PII.
+    accept: [presidio, "microsoft presidio"]
+    why: Presidio has an analyser (recognisers) and an anonymiser (replace, mask, hash, encrypt).
+refs:
+  - title: Microsoft Presidio documentation
+    url: https://microsoft.github.io/presidio/
+  - title: MeitY, Digital Personal Data Protection Rules, 2025 (Gazette notification)
+    url: https://www.meity.gov.in/static/uploads/2025/11/53450e6e5dc0bfa85ebd78686cadad39.pdf
+  - title: GDPR, Regulation (EU) 2016/679 on EUR-Lex
+    url: https://eur-lex.europa.eu/eli/reg/2016/679/oj/eng
