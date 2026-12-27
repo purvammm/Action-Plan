@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# shellcheck source-path=SCRIPTDIR disable=SC2016  # jq and JMESPath expressions in single quotes are literal on purpose
 # add-origin-group.sh: puts both storefront buckets behind one CloudFront origin group.
 #   1. the replica bucket's policy: only this distribution may read objects, and only over TLS;
 #   2. the distribution: a second origin s3-hyderabad (the replica bucket, signed by the same origin access

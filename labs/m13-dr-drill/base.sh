@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# shellcheck disable=SC2016  # jq and JMESPath expressions in single quotes are literal on purpose
 # base.sh: builds the primary side of KiranaLoop in Mumbai (ap-south-1) that the drill protects. It is what the
 # Module 4 and Module 7 labs built, cut down to what a DR drill needs, and it is not this lab's topic:
 #   1. the private storefront bucket kl-storefront-<suffix> (Block Public Access, tags) with the page,

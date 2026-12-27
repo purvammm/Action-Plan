@@ -37,7 +37,7 @@ fi
 if [ -f "$DRILL/failback.json" ]; then           # the last drill is finished: keep its evidence, start a new one
   old="$DRILL/archive/$(date +%Y%m%d-%H%M%S)"
   mkdir -p "$old"
-  for f in probe.log failure.json failover.json failback.json replication-latency.json drill-result.json day orders-region; do
+  for f in probe.log failure.json failover.json failback.json replication-latency.json drill-result.json drill-record.md day orders-region; do
     if [ -f "$DRILL/$f" ]; then mv "$DRILL/$f" "$old/"; fi
   done
   echo "Archived the previous drill in $old"
@@ -77,7 +77,7 @@ web() {
   code=${out%% *}; t=${out##* }
   origin=-; beat=-
   if [ "$code" = "200" ]; then
-    if tr -d '\r' < "$W/probe-h" | grep -qi '^x-amz-replication-status: *REPLICA'; then origin=hyderabad; else origin=mumbai; fi
+    if grep -qi '^x-amz-replication-status: *REPLICA' "$W/probe-h"; then origin=hyderabad; else origin=mumbai; fi
     beat=$(jq -r '.seq // "-"' "$W/probe-b" 2> /dev/null || echo -)
   fi
   log "web ${code:-000} $origin beat=$beat ${t:-0}s"

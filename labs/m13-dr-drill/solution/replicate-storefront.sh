@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# shellcheck source-path=SCRIPTDIR disable=SC2016  # jq and JMESPath expressions in single quotes are literal on purpose
 # replicate-storefront.sh: replicates the storefront bucket from Mumbai (ap-south-1) to Hyderabad (ap-south-2).
 #   1. the replica bucket kl-storefront-dr-<suffix> in ap-south-2, private (Block Public Access) and tagged;
 #   2. versioning on both buckets: S3 Replication needs it on the source and on the destination;

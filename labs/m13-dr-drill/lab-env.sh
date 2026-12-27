@@ -28,6 +28,7 @@ ACCOUNT=$(aws sts get-caller-identity --query Account --output text)
 ON_EMULATOR=0
 if [ "$ACCOUNT" = "000000000000" ]; then ON_EMULATOR=1; fi
 EXPIRES="${EXPIRES:-$(date -u -d '+2 days' +%F)}"
+# shellcheck disable=SC2054  # each element is one tag in CLI shorthand, so the commas belong inside it
 TAGS=(Key=project,Value=kiranaloop Key=lab,Value=m13 Key=owner,Value=purvam "Key=expires,Value=$EXPIRES")
 TAGSET="TagSet=[{Key=project,Value=kiranaloop},{Key=lab,Value=m13},{Key=owner,Value=purvam},{Key=expires,Value=$EXPIRES}]"
 

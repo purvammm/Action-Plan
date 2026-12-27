@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# shellcheck source-path=SCRIPTDIR disable=SC2016  # jq and JMESPath expressions in single quotes are literal on purpose
 # add-table-replica.sh: turns kl-orders into a global table with a replica in Hyderabad (ap-south-2).
 #   1. checks that kl-orders is ACTIVE in Mumbai;
 #   2. adds the replica: DynamoDB creates kl-orders in ap-south-2 with the same keys and GSI1, copies the existing
@@ -28,13 +29,17 @@ OPT=$(aws account get-region-opt-status --region-name "$DR_REGION" --query Regio
 echo "$TABLE is $STATUS; replica in $DR_REGION: $(replica_status)"
 
 say "2. Add the replica in $DR_REGION"
+CREATED_NOW=0
 if [ "$(replica_status)" = "None" ]; then
   aws dynamodb update-table --table-name "$TABLE" --replica-updates "[{\"Create\":{\"RegionName\":\"$DR_REGION\"}}]" \
     --query 'TableDescription.[TableStatus, Replicas[].[RegionName, ReplicaStatus]]' --output text
+  CREATED_NOW=1
 else
   echo "the replica already exists"
 fi
 [ "$(replica_status)" != "None" ] || stop "EXERCISE 4 is not done: $TABLE has no replica in $DR_REGION."
+# cleanup.sh needs this: DynamoDB refuses to delete kl-orders until 24 hours after the replica was added
+if [ "$CREATED_NOW" = "1" ]; then date +%s > "$DRILL_DIR/replica-created-at"; fi
 
 say "3. Wait until the replica is ACTIVE, then tag it"
 started=$(date +%s)
