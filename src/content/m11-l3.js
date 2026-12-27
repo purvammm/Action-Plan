@@ -44,7 +44,7 @@ Resources that can be accessed have \`grant…\` methods that take any principal
 | \`bus.grantPutEventsTo(fn)\` | \`events:PutEvents\` on that bus |
 
 Each grant also adds \`kms:Decrypt\` or \`kms:Encrypt\` when the resource uses a customer managed key, which is the line people forget when they write policies by hand.`,
-    { type: 'diagram', id: 'm11-l3-d1', title: 'Two KiranaLoop stacks and the reference between them', desc: 'Two stacks. KlData holds the table kl-orders and exports its ARN and name as CloudFormation outputs. KlAsync holds the event bus kl-orders-bus, a rule that sends OrderPlaced events to the queue kl-inventory-q, the dead-letter queue kl-inventory-q-dlq that receives messages after five failed receives, the log group /aws/lambda/kl-inventory-consumer with a retention of seven days, and the Lambda function kl-inventory-consumer, which polls the queue through an SQS event source, writes to that log group, and reads and writes kl-orders. The function reaches the table through a strong cross-stack reference: its IAM policy and environment use Fn::ImportValue of the KlData exports, so KlData cannot remove those exports while KlAsync imports them.', w: 4, h: 2,
+    { type: 'diagram', id: 'm11-l3-d1', title: 'Two KiranaLoop stacks and the reference between them', desc: 'Two stacks. KlData holds the table kl-orders and exports its ARN and name as CloudFormation outputs. KlAsync holds the event bus kl-orders-bus, a rule that sends OrderPlaced events to the queue kl-inventory-q, the dead-letter queue kl-inventory-dlq that receives messages after five failed receives, the log group /aws/lambda/kl-inventory-consumer with a retention of seven days, and the Lambda function kl-inventory-consumer, which polls the queue through an SQS event source, writes to that log group, and reads and writes kl-orders. The function reaches the table through a strong cross-stack reference: its IAM policy and environment use Fn::ImportValue of the KlData exports, so KlData cannot remove those exports while KlAsync imports them.', w: 4, h: 2,
       groups: [
         { label: 'Stack KlData', from: [0, 0], to: [0, 1], kind: 'boundary' },
         { label: 'Stack KlAsync', from: [1, 0], to: [3, 1], kind: 'boundary' }
@@ -55,7 +55,7 @@ Each grant also adds \`kms:Decrypt\` or \`kms:Encrypt\` when the resource uses a
         { id: 'q', label: 'kl-inventory-q', sub: 'visibility 60 s', icon: 'queue', at: [2, 0] },
         { id: 'rule', label: 'Rule OrderPlaced', sub: 'source kl.orders', icon: 'workflow', at: [3, 0] },
         { id: 'logs', label: 'Log group', sub: 'retention 7 days', icon: 'log', at: [1, 1] },
-        { id: 'dlq', label: 'kl-inventory-q-dlq', sub: 'after 5 receives', icon: 'queue', at: [2, 1] },
+        { id: 'dlq', label: 'kl-inventory-dlq', sub: 'after 5 receives', icon: 'queue', at: [2, 1] },
         { id: 'bus', label: 'kl-orders-bus', sub: 'event bus', icon: 'bus', at: [3, 1] }
       ],
       edges: [
@@ -224,7 +224,7 @@ public class KlAsyncStack extends Stack {
 
         EventBus bus = EventBus.Builder.create(this, "OrdersBus").eventBusName("kl-orders-bus").build();
         Queue dlq = Queue.Builder.create(this, "InventoryDlq")
-                .queueName("kl-inventory-q-dlq")
+                .queueName("kl-inventory-dlq")
                 .retentionPeriod(Duration.days(14))
                 .enforceSsl(true)
                 .build();

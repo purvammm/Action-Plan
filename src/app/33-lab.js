@@ -149,7 +149,7 @@
             App.toast('Timer started. When it ends, run cleanup.sh even if you have not finished.', { kind: 'info' });
           } }), h('a', { href: '#' + (ctx.hash || '').replace(/^#/, '').split('?')[0] + '?part=cleanup' }, 'Jump to clean-up')))));
     } else if (lab.billing) {
-      billing = h('div', { class: 'blk-callout blk-callout-prod', role: 'note' }, h('strong', null, 'Not billed by the hour. '), 'Nothing in this lab keeps charging while it exists; the cost table below shows the small per-use charges, if any.');
+      billing = h('div', { class: 'blk-callout blk-callout-prod', role: 'note' }, h('strong', null, 'Not billed by the hour. '), 'Nothing in this lab has an hourly charge. Usage, storage and any monthly items (alarms, keys, secrets) are in the cost table below; clean up when you finish so none of them keeps adding up.');
     }
 
     var view = h('div', { class: 'lab-page stack-lg stack' },

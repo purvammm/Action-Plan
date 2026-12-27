@@ -307,7 +307,7 @@ public class KlAsyncStack extends Stack {
         super(scope, id, props);
         EventBus bus = EventBus.Builder.create(this, "OrdersBus").eventBusName("kl-orders-bus").build();
         Queue dlq = Queue.Builder.create(this, "InventoryDlq")
-                .queueName("kl-inventory-q-dlq")
+                .queueName("kl-inventory-dlq")
                 .retentionPeriod(Duration.days(14))
                 .build();
         Queue queue = Queue.Builder.create(this, "InventoryQueue")
@@ -345,13 +345,13 @@ public class KlAsyncStack extends Stack {
         super(scope, id, props);
         EventBus bus = EventBus.Builder.create(this, "OrdersBus").eventBusName("kl-orders-bus").build();
         Queue dlq = Queue.Builder.create(this, "InventoryDlq")
-                .queueName("kl-inventory-q-dlq")
+                .queueName("kl-inventory-dlq")
                 .retentionPeriod(Duration.days(14))
                 .enforceSsl(true)                                  // fixes AwsSolutions-SQS4
                 .build();
         Validations.of(dlq).acknowledge(Acknowledgment.builder()
                 .id("Serverless-SQSRedrivePolicy")
-                .reason("kl-inventory-q-dlq is the dead-letter queue of kl-inventory-q and of the OrderPlaced rule target. "
+                .reason("kl-inventory-dlq is the dead-letter queue of kl-inventory-q and of the OrderPlaced rule target. "
                         + "A redrive policy here would only move failed messages one queue further; they stay 14 days for inspection and redrive.")
                 .build());
         Queue queue = Queue.Builder.create(this, "InventoryQueue")

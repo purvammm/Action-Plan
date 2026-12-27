@@ -216,7 +216,7 @@ def handler(event, context):
 
   const redriveJson = String.raw`{
   "VisibilityTimeout": "12",
-  "RedrivePolicy": "{\"deadLetterTargetArn\":\"arn:aws:sqs:ap-south-1:000000000000:kl-inventory-q-dlq\",\"maxReceiveCount\":\"3\"}"
+  "RedrivePolicy": "{\"deadLetterTargetArn\":\"arn:aws:sqs:ap-south-1:000000000000:kl-inventory-dlq\",\"maxReceiveCount\":\"3\"}"
 }`;
 
   const batchCli = String.raw`aws iam create-role --role-name kl-inventory-reserve-role --query Role.Arn --output text \
@@ -224,7 +224,7 @@ def handler(event, context):
 aws iam put-role-policy --role-name kl-inventory-reserve-role --policy-name kl-inventory-reserve \
   --policy-document '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["sqs:ReceiveMessage","sqs:DeleteMessage","sqs:GetQueueAttributes","sqs:ChangeMessageVisibility"],"Resource":"arn:aws:sqs:ap-south-1:000000000000:kl-inventory-q"},{"Effect":"Allow","Action":"dynamodb:UpdateItem","Resource":"arn:aws:dynamodb:ap-south-1:000000000000:table/kl-orders"}]}'
 # The DLQ first, then kl-inventory-q: visibility timeout 6 x the 2-second function timeout, DLQ after 3 receives
-DLQ_URL=$(aws sqs create-queue --queue-name kl-inventory-q-dlq --query QueueUrl --output text)
+DLQ_URL=$(aws sqs create-queue --queue-name kl-inventory-dlq --query QueueUrl --output text)
 Q_URL=$(aws sqs create-queue --queue-name kl-inventory-q --attributes file://redrive.json --query QueueUrl --output text)
 zip -q reserve.zip reserve.py
 aws lambda create-function --function-name kl-inventory-reserve --runtime python3.15 --handler reserve.handler \
@@ -437,7 +437,7 @@ Every caller stops waiting at some point. If an inner layer can wait longer than
         ],
         after: `What to notice:
 
-- **Round 1** (no partial batch responses): the four good orders were processed **3 times each**, and all five messages, good ones included, ended in \`kl-inventory-q-dlq\`. One malformed message caused twelve reservation attempts for four orders (eight of them duplicates) and pushed four good orders into the DLQ.
+- **Round 1** (no partial batch responses): the four good orders were processed **3 times each**, and all five messages, good ones included, ended in \`kl-inventory-dlq\`. One malformed message caused twelve reservation attempts for four orders (eight of them duplicates) and pushed four good orders into the DLQ.
 - **Round 2** (\`ReportBatchItemFailures\`): the good orders were processed **once**, only \`ORD-2026-000196\` was retried, and after its third receive it alone moved to the DLQ. That is how a poison message should end: parked, visible and harmless.
 - The Java handler returned exactly the shape Lambda expects, \`{"batchItemFailures":[{"itemIdentifier":"msg-191"}]}\`, by catching each message's exception instead of letting it escape.
 - Even round 2 retried a message that could never succeed. Telling the two kinds of failure apart (a malformed message versus a busy database) and sending the first kind straight to a "rejected" queue saves retries.

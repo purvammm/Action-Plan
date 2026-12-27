@@ -164,7 +164,7 @@ jobs:
           FAIL_ON: \${{ contains(github.event.pull_request.labels.*.name, 'allow-destructive') && 'never' || 'destructive' }}
         run: |
           set +e
-          cdk diff --all --method=template --fail-on "$FAIL_ON" > diff.txt 2>&1
+          cdk diff --method=template --fail-on "$FAIL_ON" > diff.txt 2>&1
           status=$?
           set -e
           { echo "### cdk diff (fail-on $FAIL_ON, exit $status)"; echo '\`\`\`text'; cat diff.txt; echo '\`\`\`'; } >> "$GITHUB_STEP_SUMMARY"
@@ -460,7 +460,7 @@ import software.constructs.Construct;
 public class KlAsyncStack extends Stack {
     public KlAsyncStack(final Construct scope, final String id, final StackProps props) {
         super(scope, id, props);
-        Queue dlq = Queue.Builder.create(this, "InventoryDlq").queueName("kl-inventory-q-dlq")
+        Queue dlq = Queue.Builder.create(this, "InventoryDlq").queueName("kl-inventory-dlq")
                 .retentionPeriod(Duration.days(14)).enforceSsl(true).build();
         Queue.Builder.create(this, "InventoryQueue").queueName("kl-inventory-q")
                 .visibilityTimeout(Duration.seconds(60)).enforceSsl(true)

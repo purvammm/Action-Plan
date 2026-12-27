@@ -112,7 +112,7 @@ An **environment** is an account and a Region. A stack with \`env\` set is envir
         { from: 3, to: 0, label: 'stack events, outputs', style: 'dashed' }
       ] },
     `### Bootstrapping and the CDKToolkit stack
-{{term:CDK bootstrapping}} prepares one environment. \`cdk bootstrap aws://ACCOUNT/REGION\` deploys a CloudFormation stack called \`CDKToolkit\` from a template that ships with the CLI. CLI {{fact:versions.cdkCli}} ships template version {{fact:values.cdk.bootstrapVersion}}, and every name contains the qualifier \`{{fact:values.cdk.bootstrapQualifier}}\`:
+{{term:CDK bootstrapping}} prepares one environment. \`cdk bootstrap aws://ACCOUNT/REGION\` deploys a CloudFormation stack called \`CDKToolkit\` from a template that ships with the CLI. CLI {{fact:versions.cdkCli}} ships template version {{fact:values.cdk.bootstrapVersion}}, and every name contains the qualifier {{fact:values.cdk.bootstrapQualifier}}:
 
 | Resource | Name | Used for |
 | --- | --- | --- |
