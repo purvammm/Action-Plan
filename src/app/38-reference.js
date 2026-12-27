@@ -37,6 +37,33 @@
     App.lv.hydrate(ctx.el);
   }, { tab: 'more', title: 'Reference page' });
 
+  // The first lesson that links each term ({{term:…}}, by lower-case spelling), built once per course build.
+  var firstLessonIndex = null;
+  function firstLessons() {
+    if (firstLessonIndex) return firstLessonIndex;
+    firstLessonIndex = {};
+    var re = /\{\{term:([^}]+)\}\}/g;
+    App.course.lessons().forEach(function (l) {
+      var s = JSON.stringify(l), m;
+      re.lastIndex = 0;
+      while ((m = re.exec(s))) { var k = m[1].trim().toLowerCase(); if (!firstLessonIndex[k]) firstLessonIndex[k] = l.id; }
+    });
+    return firstLessonIndex;
+  }
+  // "Taught in": the entry's lesson if it names one, else the first lesson in its module that links the term,
+  // else the module itself.
+  function taughtIn(t) {
+    if (t.lesson) return h('dd', { class: 'small' }, App.lv.lessonLink(t.lesson));
+    var idx = firstLessons();
+    var names = [t.term].concat(t.aka || []).map(function (x) { return String(x).toLowerCase(); });
+    var found = null;
+    names.forEach(function (n) { var id = idx[n]; if (id && (!found || (t.module && id.indexOf(t.module + '-') === 0 && found.indexOf(t.module + '-') !== 0))) found = id; });
+    if (found) return h('dd', { class: 'small' }, 'Taught in ', App.lv.lessonLink(found));
+    var m = t.module ? App.course.module(t.module) : null;
+    if (m) return h('dd', { class: 'small' }, 'Taught in ', h('a', { href: App.href.module(m.id) }, 'Module ' + App.course.moduleNum(m) + ': ' + App.course.moduleTitle(m)));
+    return null;
+  }
+
   App.route('/reference/glossary', function (ctx) {
     var terms = (App.course.data().glossary || []).slice().sort(function (a, b) { return String(a.term).localeCompare(String(b.term)); });
     var wanted = ctx.query && ctx.query.term ? String(ctx.query.term).toLowerCase() : '';
@@ -50,7 +77,7 @@
         list.appendChild(h('div', { class: 'glossary-item card', id: 'term-' + U.slug(t.term) },
           h('dt', null, h('strong', null, t.term), t.aka && t.aka.length ? h('span', { class: 'small muted' }, ' (' + t.aka.join(', ') + ')') : null),
           h('dd', { class: 'prose', html: App.md(t.def || t.definition || '') }),
-          t.lesson ? h('dd', { class: 'small' }, App.lv.lessonLink(t.lesson)) : null));
+          taughtIn(t)));
       });
       if (!shown.length) list.appendChild(h('p', { class: 'muted' }, terms.length ? 'No term matches "' + input.value + '".' : 'The glossary is not in this build yet. Terms used in lessons are defined where they first appear.'));
     }
