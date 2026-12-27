@@ -4,7 +4,7 @@
 
 **Module:** 2 · IAM, encryption keys and secrets  
 **Time:** about 60 minutes  
-**Portfolio project:** P1 (M2 identity)
+**Portfolio project:** — (Foundation: identity, keys and secrets for every later lab)
 
 > **Hourly-billed resources.** The KMS key alias/kl-app (USD 1.00 per key per month (ap-south-1, checked 2026-12-23, https://aws.amazon.com/kms/pricing/)) and the secret kl/orders/db (USD 0.4 per secret per month (ap-south-1, checked 2026-12-23, https://aws.amazon.com/secrets-manager/pricing/)) are charged per month, prorated by the hour, from the moment they exist; on the Free plan this comes out of your credits. Run `cleanup.sh` at the end of the session: it schedules both for deletion (7 days, the shortest window, during which you can still undo it). Set a timer for 55 minutes and clean up before it ends.
 
