@@ -171,6 +171,12 @@ Record every change round 2 makes to `src/app/01–29`, `src/styles/10–39` or 
 | `src/app/38-reference.js` | glossary entries show "Taught in" (the entry's `lesson`, else the first lesson that links the term, else its `module`); reference pages render `intro` | entries carry `module`, not `lesson`; pages use `intro` |
 | `src/styles/39-print.css` | print resets the code and syntax-colour variables too | code printed from the dark theme was dark on dark |
 | `src/styles/45-quiz.css` (new) | spacing and cards for quiz-engine questions; feedback buttons wrap | questions ran into each other; long "Revise …" buttons overflowed at 390 px |
+| `src/app/30-engine.js` | try-it code blocks sit in their own scroll box | a wide code line widened the page (lesson 11.4 was 1,411 px wide at 1,280 px) |
+| `src/app/33-lab.js`, `src/styles/40-lab.css` | "Steps ticked" updates as steps are ticked; two lab texts wrap at 320 px | the count stayed stale; sideways scroll on phones |
+| `src/styles/20-layout.css` | top-bar buttons never shrink; the brand name gives way first | the search button was squeezed and the bar overflowed by 4 px with a lab timer running |
+| `src/styles/25-components.css` | print expands every collapsed section; focus rings on tabs are no longer clipped | Go deeper, follow-up answers and flashcard backs did not print |
+| `src/styles/30-views.css` | lighter glossary layout | the glossary took 70–170 ms to open and lost 40 px of width on phones |
+| `src/styles/50-renderers.css` | focus rings on code blocks are no longer clipped | keyboard focus was visible on one edge only |
 
 ## Round 2 screens (views registered after the index views)
 
