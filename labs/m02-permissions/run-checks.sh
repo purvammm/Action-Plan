@@ -46,7 +46,7 @@ attempt() {   # prints Allow, Deny or Error
   # shellcheck disable=SC2086  # the CLI arguments are meant to split into words
   out=$(aws --profile "$profile" $cli --output json 2>&1) || rc=$?
   if [ "$rc" -eq 0 ]; then echo "Allow"
-  elif printf '%s' "$out" | grep -qE 'AccessDenied|UnauthorizedOperation|not authorized|AccessDeniedException'; then echo "Deny"
+  elif grep -qE 'AccessDenied|UnauthorizedOperation|not authorized|AccessDeniedException' <<< "$out"; then echo "Deny"
   else printf 'Error: %s\n' "$(printf '%s' "$out" | head -n 1 | cut -c1-60)" >&2; echo "Error"; fi
 }
 

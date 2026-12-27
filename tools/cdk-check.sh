@@ -9,7 +9,7 @@ for dir in "$@"; do
   pushd "$dir" >/dev/null || { status=1; continue; }
   if mvn -q -B test > /tmp/cdk-check-test.log 2>&1; then echo "PASS $dir: unit tests"; else echo "FAIL $dir: unit tests"; tail -40 /tmp/cdk-check-test.log; status=1; fi
   if cdk synth --no-notices -q > /tmp/cdk-check-synth.log 2>&1 && ! grep -q "Synthesis finished with errors" /tmp/cdk-check-synth.log; then
-    echo "PASS $dir: cdk synth with cdk-nag ($(ls cdk.out/*.template.json 2>/dev/null | wc -l) template(s))"
+    echo "PASS $dir: cdk synth with cdk-nag ($(find cdk.out -maxdepth 1 -name '*.template.json' 2>/dev/null | wc -l) template(s))"
   else
     echo "FAIL $dir: cdk synth"; grep -vE '^\s+at ' /tmp/cdk-check-synth.log | tail -40; status=1
   fi

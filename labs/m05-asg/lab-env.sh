@@ -1,3 +1,5 @@
+# shellcheck shell=bash
+# shellcheck disable=SC2034  # the variables set here are for the shell that sources this file
 # lab-env.sh: source it (source ./lab-env.sh) to find this lab's resources by name and tag and set, in your shell:
 #   ACCOUNT, ON_EMULATOR          the account the CLI talks to; ON_EMULATOR=1 for AWS Emulator (000000000000)
 #   VPC_ID                        kl-vpc (tag lab=m05)

@@ -1,3 +1,5 @@
+# shellcheck shell=bash
+# shellcheck disable=SC2034  # the variables set here are for the shell that sources this file
 # lab-env.sh: source it (source ./lab-env.sh) to find this lab's resources by name and set, in your shell:
 #   DOMAIN, DIST_ID, DIST_ARN   the distribution with the comment "kl-storefront (lab m04)"
 #   BUCKET, BUCKET_URL          the storefront bucket and the direct (non-CloudFront) URL of its page

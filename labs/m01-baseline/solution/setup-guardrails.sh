@@ -30,7 +30,7 @@ TOPIC_POLICY=$(jq -n --arg topic "$TOPIC_ARN" --arg acct "$ACCOUNT_ID" '{
   }]
 }')
 aws sns set-topic-attributes --topic-arn "$TOPIC_ARN" --attribute-name Policy --attribute-value "$TOPIC_POLICY"
-if aws sns list-subscriptions-by-topic --topic-arn "$TOPIC_ARN" --query 'Subscriptions[].Endpoint' --output text | grep -qF "$EMAIL"; then
+if grep -qF "$EMAIL" <<< "$(aws sns list-subscriptions-by-topic --topic-arn "$TOPIC_ARN" --query 'Subscriptions[].Endpoint' --output text)"; then
   echo "email subscription for $EMAIL already exists"
 else
   aws sns subscribe --topic-arn "$TOPIC_ARN" --protocol email --notification-endpoint "$EMAIL" --query SubscriptionArn --output text

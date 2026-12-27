@@ -8,7 +8,7 @@ ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
 
 # The secret goes first: it is encrypted with the key. A 7-day recovery window lets you undo a mistake
 # with restore-secret; the secret is not listed or usable while it waits.
-if aws secretsmanager describe-secret --secret-id kl/orders/db --query DeletedDate --output text 2>/dev/null | grep -q None; then
+if grep -q None <<< "$(aws secretsmanager describe-secret --secret-id kl/orders/db --query DeletedDate --output text 2>/dev/null)"; then
   WHEN=$(aws secretsmanager delete-secret --secret-id kl/orders/db --recovery-window-in-days 7 --query DeletionDate --output text)
   echo "secret kl/orders/db scheduled for deletion on $WHEN (restore-secret undoes it until then)"
 else echo "secret kl/orders/db: already deleted or scheduled"; fi

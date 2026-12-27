@@ -1,3 +1,4 @@
+# shellcheck shell=bash
 # Source this file in the build sandbox: `. tools/sandbox-env.sh`
 # It points the build at tools installed under /root/.cache (the sandbox's only
 # persistent, writable location outside the repository). On your own machine you

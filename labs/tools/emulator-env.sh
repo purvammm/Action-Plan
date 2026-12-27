@@ -1,3 +1,4 @@
+# shellcheck shell=bash
 # emulator-env.sh: point this shell's AWS CLI and SDKs at AWS Emulator instead of AWS.
 #
 #   aws-emulator &                       # start it first (it serves https://127.0.0.1:9297)
@@ -12,6 +13,7 @@ _dir="$HOME/.aws/emulator/$_port"
 if [ ! -f "$_dir/emulator_credentials" ]; then
   echo "AWS Emulator does not seem to be running on port $_port (no $_dir/emulator_credentials)." >&2
   echo "Start it in another terminal with: aws-emulator" >&2
+  # shellcheck disable=SC2317  # `return` works when sourced, `exit` when run
   return 1 2>/dev/null || exit 1
 fi
 unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN AWS_PROFILE
