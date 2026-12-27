@@ -155,7 +155,7 @@
     Object.keys(s.byDomain).forEach(function (k) { var d = s.byDomain[k]; if (d.pct != null) { weighted += d.pct * d.weight; wsum += d.weight; } });
     function examLine(id, name) {
       var e = s.exams[id];
-      return h('li', null, h('span', { class: 'item-title' }, name + ': '), e.attempts ? 'best ' + U.pct(e.best) + ', last ' + U.pct(e.last) + ' (' + U.plural(e.attempts, 'attempt') + ')' : 'not taken yet',
+      return h('li', null, h('span', { class: 'item-title' }, name + ': '), e.attempts ? (e.partialOnly ? 'best ' + U.pct(e.bestAny) + ' on a shortened exam (fewer than 65 questions in this build), not counted towards readiness' : 'best ' + U.pct(e.best) + ', last ' + U.pct(e.last) + ' (' + U.plural(e.attempts, 'attempt') + ')') : 'not taken yet',
         ' ', e.best != null && e.best >= 0.8 ? UI.badge('80% or more', 'ok', 'check') : UI.badge('below 80%', 'muted'));
     }
     return UI.section({ title: 'SAA-C03 readiness', meta: have ? U.plural(have, 'practice question') + ' in the course' : 'practice questions are not in this build yet' },

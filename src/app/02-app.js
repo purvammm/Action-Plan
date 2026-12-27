@@ -530,7 +530,9 @@ var App = (function () {
         var l = ex[id] || [];
         var full = l.filter(function (a) { return a.max && !a.partial; });   // a partial exam never counts towards readiness
         var best = full.reduce(function (b, a) { return Math.max(b, a.score / a.max); }, -1);
-        exams[id] = { attempts: l.length, best: best >= 0 ? best : null, last: full.length ? full[full.length - 1].score / full[full.length - 1].max : null };
+        var bestAny = l.reduce(function (b, a) { return a.max ? Math.max(b, a.score / a.max) : b; }, -1);
+        exams[id] = { attempts: l.length, best: best >= 0 ? best : null, last: full.length ? full[full.length - 1].score / full[full.length - 1].max : null,
+          bestAny: bestAny >= 0 ? bestAny : null, partialOnly: l.length > 0 && !full.length };
       });
       return { byDomain: byDomain, exams: exams, ready: exams.exam1.best >= 0.8 && exams.exam2.best >= 0.8 };
     }
