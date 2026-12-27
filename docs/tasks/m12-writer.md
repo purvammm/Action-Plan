@@ -47,3 +47,8 @@ Notes:
 - Cheat sheets: LoRA and QLoRA settings; vLLM flags and quantisation formats.
 
 Validate with --strict (missing-lab-page errors are expected) and run all examples. Final report ≤ 250 words.
+
+Measurement note: other agents share the 8-core CPU. Record `os.getloadavg()` next to every latency or
+throughput number you report, prefer the median of several runs, run timing examples on a private Ollama server
+(`WITH_OLLAMA_PRIVATE=1 with-ollama ...`, AUTHORING §1), and say in the `after:` text that the numbers come from a
+shared CPU. Keep each tool call under 28 minutes; the LoRA example must finish in a few minutes on CPU.
