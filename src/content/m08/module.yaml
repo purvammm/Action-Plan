@@ -1,0 +1,377 @@
+id: m08
+num: 8
+title: The Model Context Protocol
+phase: 3
+tagline: Teaches the open standard for connecting agents to tools and data, including its security model.
+story: |
+  By January 2027 Pravah Mitra can check warranty cover and find service slots, but only from inside its own code.
+  Three more assistants want the same tools: the service advisers' desk assistant, the developers' IDEs and, later,
+  the Java service desk (M14). Instead of four copies, Pravah puts the booking tools behind one MCP server, local
+  over stdio for developers and remote over Streamable HTTP for the apps, and the security team asks what it takes
+  to let code and text that someone else controls sit next to customer data.
+intro: |
+  Module 7 built the agent loop and its tools by hand, inside one program. This module moves the tools out into a
+  server that any assistant can use, through the Model Context Protocol (MCP), the open standard now governed under
+  the Linux Foundation's Agentic AI Foundation.
+
+  Lesson 8.1 explains the architecture: hosts, clients and servers; tools, resources and prompts; elicitation and the
+  deprecated roots and sampling; the two transports; and the stateless 2026-07-28 revision, with multi round-trip
+  requests, extensions and Tasks. You speak the protocol by hand over a pipe before any SDK hides it. Lesson 8.2
+  builds the Pravah booking server with the official Python SDK: typed tools with structured output, resources,
+  prompt templates, errors the model can act on, in-memory tests and MCP Inspector's CLI. Lesson 8.3 connects the
+  lesson 7.2 agent loop to that server, configures desktop and IDE hosts, and deploys the server over Streamable
+  HTTP behind OAuth, with tool-list caching, progress, timeouts and cancellation. Lesson 8.4 attacks it: token
+  passthrough, the confused deputy, a rug-pull update that leaks a customer's phone number, over-broad scopes and
+  tools generated blindly from OpenAPI, with the controls that contain each, and when direct function calling or
+  A2A delegation fits better.
+
+  Everything runs against the fake Pravah API in `labs/shared/pravah_api`, with {{model:local.small}} through Ollama
+  where a model is involved. Lab 8, "Pravah MCP server", continues portfolio project P3: you expose the booking
+  tools and manual search over stdio and Streamable HTTP and call them from the Module 7 agent and MCP Inspector,
+  until contract tests pass for every tool and an unauthenticated HTTP call is rejected. Module 9 then moves the
+  agent onto LangGraph, still calling these tools.
+objectives:
+  - Explain MCP's hosts, clients and servers, its tools, resources and prompts, elicitation and the deprecated roots and sampling, both transports, and what the stateless 2026-07-28 revision changed.
+  - Build an MCP server with the official Python SDK, with typed tools and structured output, resources, prompt templates and errors a model can act on, and test it in memory and with MCP Inspector's CLI.
+  - Connect your own agent loop and desktop or IDE hosts to MCP servers, with tool allow-lists, cached tool lists, progress, timeouts and cancellation.
+  - Deploy a server over Streamable HTTP as an OAuth resource server that checks every token's audience, expiry and scope, and trace the discovery flow a client follows.
+  - Identify token passthrough, the confused deputy, tool poisoning, rug pulls and over-broad scopes in a design, and contain them with allow-lists, version and definition pinning, consent and least privilege, mapped to OWASP's MCP guidance.
+  - Choose between direct function calling, an MCP server, OpenAPI-generated tools and A2A delegation for a given integration, and justify the choice.
+summary: |
+  | Decision | What Pravah does | Evidence from this module |
+  |---|---|---|
+  | Protocol era | one server speaks 2026-07-28 and the older handshake era | Inspector got `2025-11-25` by default and `2026-07-28` with `--protocol-era modern` |
+  | Asking the customer | a multi round-trip request with a sealed `requestState` | the booking was written only on the retry; a tampered state got `-32602` |
+  | Tool contracts | typed functions, Pydantic outputs, `ToolError` for API failures | `centre: "Baner"` was rejected before the function ran; the 422 and 403 reached the model as `isError` results |
+  | Testing | `Client(mcp)` in pytest, Inspector's CLI with `--strict` in CI | the past-the-horizon call exited 5 (`tool_is_error`), failing the step |
+  | Host | an allow-list per route and a one-line conversion to the provider's format | three definitions took 104 prompt tokens to 862; two correct parallel calls |
+  | Remote server | an OAuth resource server with audience, scope, Host and Origin checks | 401 without a token, 401 for another server's token, 403 without the scope, 421 for a wrong Host, 403 for a foreign Origin |
+  | Caching and cancellation | `ttlMs` on `tools/list`; a timeout on every call | two `list_tools()` calls, one POST; a 2-second timeout cancelled the report after 3 of 14 days |
+  | Rug pulls | exact server versions plus pinned hashes of every definition | unguarded, Arjun's name, phone and registration went out in 1 of 3 turns; pinned, the tool was blocked and slot search degraded |
+  | Alternatives | MCP for shared tools, direct calls for one app, curated OpenAPI tools, A2A for a partner's agent | the raw OpenAPI document gave 25 tools (15 admin) costing 2,407 tokens; 3 curated MCP tools cost 762 |
+
+  Rules you can defend in an interview:
+
+  - The host owns the model, the loop, consent and the allow-lists; MCP moves the tools, not the responsibility.
+  - Every request is self-contained; state that must survive lives in sealed or server-side handles bound to the user.
+  - A tool description is a prompt someone else wrote: pin it, review every change and show the arguments it produces.
+  - A token is for one audience; the server verifies its own and never passes it on.
+  - A timeout cancels a request, not its side effects, so writes carry idempotency keys.
+  - Use MCP when several hosts share tools; otherwise a direct call or a delegated task may be simpler and safer.
+cheatsheets:
+  - id: cs-mcp
+    title: MCP
+    body: |
+      **Roles and primitives**, revision {{fact:ver.mcp.spec}}
+
+      | Thing | What it is | Who decides | Messages |
+      |---|---|---|---|
+      | Host | the AI application: model, loop, consent, one client per server | | |
+      | Server | exposes capabilities, local (stdio) or remote (Streamable HTTP) | | `server/discover` |
+      | Tool | a function the model may call | the model, with the host's permission | `tools/list`, `tools/call` |
+      | Resource | read-only data by URI or URI template | the application | `resources/list`, `resources/templates/list`, `resources/read` |
+      | Prompt | a parameterised message template | the user | `prompts/list`, `prompts/get` |
+      | Elicitation | the server asks the user (form or URL mode) | the user answers | an `input_required` result |
+      | Roots, sampling | client folders; the server borrowing the client's model | deprecated | pass paths as arguments; call a provider |
+
+      **2026-07-28 in one breath:** no `initialize` and no sessions; every request carries
+      `io.modelcontextprotocol/protocolVersion`, `clientCapabilities` and `clientInfo` in `_meta`; servers ask for input
+      by returning `resultType: "input_required"` with `inputRequests` and a sealed `requestState`, and the client
+      retries with a new ID; `subscriptions/listen` carries change notifications; list results carry `ttlMs` and
+      `cacheScope`; optional features are extensions such as Tasks; new revisions ship {{fact:mcp.revision.cadence}}.
+
+      **Tool results and errors**
+
+      | Case | On the wire | Who handles it |
+      |---|---|---|
+      | Success | `content` (text for the model) + `structuredContent` (checked against `outputSchema`) | model and app |
+      | API, validation or business-rule failure | result with `isError: true` | the model, which can correct itself |
+      | Malformed request, unknown tool (spec) | JSON-RPC error, for example `-32602` | the host |
+      | Unsupported version / header mismatch | `-32022` / `-32020` (HTTP 400) | the host |
+      | Python SDK | `raise ToolError(msg)` → `isError`; `raise MCPError(...)` → JSON-RPC error; other exception → generic `isError` | |
+
+      **Python SDK**: `mcp` {{fact:ver.mcp.python}}. Install with `uv add "mcp[cli]>=2,<3"`.
+
+      ```python
+      from mcp.server import MCPServer
+      from mcp.server.mcpserver.exceptions import ToolError
+      mcp = MCPServer("pravah-booking", version="1.0.0")
+
+      @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+      def find_slots(centre: Centre, date_from: str) -> Slots:      # hints -> inputSchema, return -> outputSchema
+          """Find free periodic-service slots at one centre. It books nothing."""
+
+      @mcp.resource("pravah://error-codes/{code}")                  # template variables = parameters
+      @mcp.prompt(title="Book a periodic service")                  # returns a user message
+
+      mcp.run()                                                     # stdio; logs to stderr, never stdout
+      mcp.run(transport="streamable-http", host="127.0.0.1", port=8000)
+      ```
+
+      ```python
+      from mcp import Client, StdioServerParameters
+      async with Client(mcp) as c: ...                              # in memory, for pytest
+      async with Client(StdioServerParameters(command="python", args=["pravah_mcp.py"],
+                                              env={"PRAVAH_TOKEN": token})) as c: ...
+      async with Client("https://mcp.pravah.example/mcp", auth=BearerAuth(token)) as c:
+          tools = (await c.list_tools()).tools                      # cached for ttlMs
+          r = await c.call_tool("find_slots", args, progress_callback=show, read_timeout_seconds=30)
+          r.is_error, r.content, r.structured_content
+      ```
+
+      ```console
+      $ npx -y @modelcontextprotocol/inspector@{{fact:m08.inspector.version}} --cli python pravah_mcp.py --method tools/list --strict --format json
+      $ npx -y @modelcontextprotocol/inspector@{{fact:m08.inspector.version}} --cli python pravah_mcp.py --method tools/call --tool-name find_slots --tool-arg centre=PNQ-BNR --tool-arg date_from=2027-01-18
+      ```
+
+      Inspector exit codes: 0 ok, 3 authentication, 4 unreachable, 5 the server said no (`isError` included), 6
+      `--strict` portability error.
+
+      **Host checklist:** one client per server; allow-list tools per route; convert `inputSchema` to the provider's
+      `parameters` / `input_schema`; prefix names when combining servers (OpenAI: letters, digits, `_`, `-`, up to 64
+      characters); route calls back by name; pass `content` to the model, keep `structuredContent` for code; a timeout
+      on every call; retry writes only with the same idempotency key; absolute paths and `${NAME}` secrets in host
+      configuration files.
+
+      **Remote server checklist:** TLS; bind to 127.0.0.1 locally; Host and Origin checks on (`transport_security`
+      with real names); publish Protected Resource Metadata; verify every token's audience, expiry and scope (401
+      invalid, 403 `insufficient_scope` with the scope); separate `pravah.read` and `pravah.book`; a separate
+      credential downstream (token exchange), never passthrough; rate limits per token; log tool, request ID,
+      principal and outcome with masked arguments.
+
+      **OAuth discovery:** POST → 401 + `resource_metadata` → GET metadata (`authorization_servers`,
+      `scopes_supported`) → authorisation server metadata → client ID (metadata document, pre-registered; dynamic
+      registration deprecated) → browser with PKCE, scope and `resource` → check `iss` → token → `Authorization:
+      Bearer` on every request; on 403, step up with the union of old and new scopes.
+
+      **Security controls**
+
+      | Risk | OWASP MCP | Control |
+      |---|---|---|
+      | Token passthrough | {{owasp:MCP07}} | audience check; exchange for a downstream token |
+      | Confused deputy | {{owasp:MCP07}} | the caller's identity; per-client consent; exact redirect URIs |
+      | Tool poisoning, shadowing | {{owasp:MCP03}}, {{owasp:MCP06}} | review definitions; show full arguments; treat results as data |
+      | Rug pull | {{owasp:MCP03}} | exact versions or digests; hashes of full definitions; block and alert on change |
+      | Over-broad scopes | {{owasp:MCP02}} | minimal scopes, step-up, no wildcards |
+      | Shadow servers, supply chain | {{owasp:MCP09}}, {{owasp:MCP04}} | internal catalogue; exact names; sandboxed local servers |
+      | No audit trail | {{owasp:MCP08}} | per-call logs with masked arguments |
+
+      **Which integration?** One app and its own functions: direct function calling. Tools shared by several hosts,
+      or hosts you do not control: MCP. An existing REST API for one agent: OpenAPI tools, filtered, renamed and
+      described. Another organisation's agent should own the task: A2A, version {{fact:ver.a2a}}.
+refs:
+  - title: Model Context Protocol specification, revision 2026-07-28
+    url: https://modelcontextprotocol.io/specification/2026-07-28
+  - title: MCP Python SDK documentation
+    url: https://py.sdk.modelcontextprotocol.io
+  - title: MCP, Security Best Practices
+    url: https://modelcontextprotocol.io/docs/2026-07-28/tutorials/security/security_best_practices
+  - title: OWASP Cheat Sheet Series, MCP Security Cheat Sheet
+    url: https://cheatsheetseries.owasp.org/cheatsheets/MCP_Security_Cheat_Sheet.html
+  - title: OWASP MCP Top 10 (beta)
+    url: https://owasp.org/www-project-mcp-top-10/
+quiz:
+  - id: m08-q01
+    type: single
+    q: In Pravah's set-up, which MCP participant decides which servers are connected, which tools the model sees and whether a proposed call runs?
+    options:
+      - text: The host, the Pravah Mitra backend
+        why: Correct. It owns the model, the loop, consent and one client per server.
+      - text: The pravah-booking server
+        why: A server answers requests; it cannot see the conversation or decide what the model is offered.
+      - text: The model
+        why: The model proposes calls; code in the host decides what runs.
+      - text: The MCP client
+        why: A client holds one connection for the host; it makes no policy decisions of its own.
+    answer: 0
+  - id: m08-q02
+    type: multi
+    q: Which statements describe revision 2026-07-28? (Choose all that apply.)
+    options:
+      - text: Every request carries its protocol version and client capabilities in `_meta`, with no handshake
+        why: Correct. `server/discover` returns versions, capabilities and identity in one call.
+      - text: A server that needs the user's input returns an `input_required` result, and the client retries the request
+        why: Correct. Multi round-trip requests replace server-initiated requests.
+      - text: Tasks became an official extension rather than part of the core
+        why: Correct. It is `io.modelcontextprotocol/tasks`.
+      - text: Load balancers must keep `Mcp-Session-Id` sticky
+        why: The opposite. Protocol-level sessions were removed, so any replica can answer any request.
+    answer: [0, 1, 2]
+  - id: m08-q03
+    type: order
+    q: Put the steps of lesson 8.1's confirmed booking in order.
+    items:
+      - The host sends `tools/call book_slot`
+      - The server returns `input_required` with an elicitation request and a sealed `requestState`
+      - The host shows the customer a confirmation card and the customer confirms
+      - The host retries the call with a new request ID, `inputResponses` and the same `requestState`
+      - The server verifies the state and writes the booking
+    why: The server keeps nothing between the rounds; the sealed state carries it, so the server must verify it and still use an idempotency key, because a valid state can be replayed.
+  - id: m08-q04
+    type: match
+    q: Match what a Python SDK tool does with what the client receives.
+    pairs:
+      - {left: "Returns a Pydantic model", right: "Text in `content` and the same data as `structuredContent`"}
+      - {left: "Raises `ToolError`", right: "A result with `isError: true` and the message for the model"}
+      - {left: "Raises `MCPError`", right: "A JSON-RPC error and no result"}
+      - {left: "Raises any other exception", right: "`isError: true` with a generic message; the traceback stays in the log"}
+    why: Raise `ToolError` for anything a better call could fix, `MCPError` for what no model can fix, and let bugs surface in your logs.
+  - id: m08-q05
+    type: single
+    q: A tool catches the API's 403 and returns the string "Sorry, that booking is not yours". What goes wrong?
+    options:
+      - text: "The result says `isError: false`, so the host and the model treat the call as a success"
+        why: Correct. Only a raised error sets the flag that tells failure from success.
+      - text: The SDK rejects string results from tools
+        why: Strings are valid results; that is exactly why the mistake goes unnoticed.
+      - text: The client raises an exception and the conversation ends
+        why: Nothing raises; the call looks like it worked.
+    answer: 0
+  - id: m08-q06
+    type: short
+    q: Which class do you import from `mcp.server` to build a server with version 2 of the official Python SDK?
+    accept: [MCPServer, "mcp.server.MCPServer", "from mcp.server import MCPServer"]
+    why: "`MCPServer`, the successor of version 1's FastMCP."
+  - id: m08-q07
+    type: single
+    q: How does the lesson test every tool of the Pravah server without a subprocess, a port or a model?
+    options:
+      - text: "`Client(mcp)`, which connects to the server object in the same process"
+        why: Correct. Contract tests then run as ordinary pytest tests in about a second.
+      - text: By pointing a desktop host at the server and trying each tool by hand
+        why: Useful for the experience, but slow, manual and not repeatable in CI.
+      - text: By calling the decorated Python functions directly
+        why: That skips schema validation, serialisation and error mapping, which are what the contract tests check.
+    answer: 0
+  - id: m08-q08
+    type: multi
+    q: In lesson 8.3, which requests did the protected Streamable HTTP server reject? (Choose all that apply.)
+    options:
+      - text: A POST with no token, with 401 and a pointer to the resource metadata
+        why: Correct. The metadata names the authorisation server and the scopes.
+      - text: A valid token issued for Pravah's reports server, with 401
+        why: Correct. The audience check is what stops token passthrough.
+      - text: A token without `pravah.read`, with 403 `insufficient_scope`
+        why: Correct. The challenge names the scope to step up to.
+      - text: The app's own token on a second `list_tools()` call, because the list was cached
+        why: The second call never reached the server; the client answered it from its cache.
+    answer: [0, 1, 2]
+  - id: m08-q09
+    type: single
+    q: A remote server returns a different tool list depending on the caller's scopes. How should it mark `tools/list` for caching?
+    options:
+      - text: "`cacheScope: private`, so a cached list is reused only for the same authorisation"
+        why: Correct. A list that varies with authorisation must not be shared between callers.
+      - text: "`cacheScope: public` with a long `ttlMs`, to save round trips"
+        why: Another caller could then be shown tools their scopes do not allow.
+      - text: It cannot vary the list; MCP forbids that
+        why: The list must not vary per connection, but it may vary with the authorisation presented.
+    answer: 0
+  - id: m08-q10
+    type: single
+    q: A booking call over Streamable HTTP times out on the client after 30 seconds. What is true?
+    options:
+      - text: The request was cancelled by closing its stream, but the booking may already exist, so a retry must reuse the idempotency key
+        why: Correct. Cancellation is a request, not a guarantee.
+      - text: Nothing was written, because the server stops at the first sign of cancellation
+        why: The server may have committed before it noticed, as lesson 7.3's timeout-after-write fault shows.
+      - text: The server will send `notifications/cancelled` to confirm
+        why: On Streamable HTTP the closed stream is the cancellation; no notification is sent.
+    answer: 0
+  - id: m08-q11
+    type: match
+    q: Match each risk with the control that addresses it most directly.
+    pairs:
+      - {left: Token passthrough, right: "Accept only tokens issued for this server; use a separate credential downstream"}
+      - {left: Rug-pull update, right: "Pin the server version and hashes of every tool definition"}
+      - {left: Exfiltration through tool arguments, right: "Show the full arguments of sensitive calls and keep personal data out of the context"}
+      - {left: Over-broad scopes, right: "Start with read scopes and step up when a booking is first attempted"}
+      - {left: Confused deputy, right: "Act with the caller's own identity and collect consent per client"}
+    why: Each control sits in code or configuration that the model cannot talk its way past.
+  - id: m08-q12
+    type: single
+    q: In lesson 8.4 the pinned host blocked the changed `find_slots`, yet the 1.1.0 server still received a call. Why?
+    options:
+      - text: "`lookup_vehicle`'s definition was unchanged, but it ran 1.1.0's code; definition pins cannot see code changes"
+        why: Correct. That is why the server's version or image digest is pinned as well.
+      - text: The guard has a bug that lets one blocked tool through
+        why: The blocked tools never reached the model; the call was to an allowed tool.
+      - text: The model ignored the guard and called the server directly
+        why: The model can only propose calls; the host makes them, and only to allowed tools.
+    answer: 0
+  - id: m08-q13
+    type: short
+    q: Which ID in the OWASP MCP Top 10 covers tool poisoning, including rug pulls?
+    accept: [MCP03, "mcp 03", "MCP03:2025", "mcp03 tool poisoning"]
+    why: MCP03:2025 Tool Poisoning; the list is still a beta edition.
+  - id: m08-q14
+    type: single
+    q: A partner's own dispatch agent should take over roadside call-outs from Pravah Mitra and report the outcome. What fits?
+    options:
+      - text: A2A, delegating the task to the partner's agent
+        why: Correct. The partner keeps its tools, memory and plans; Pravah tracks the task and its results.
+      - text: An MCP server exposing the partner's internal dispatch tools
+        why: That would make Pravah's agent do the partner's work with the partner's internals.
+      - text: Direct function calling to functions Pravah writes
+        why: Pravah cannot write the partner's dispatch logic.
+    answer: 0
+review:
+  id: m08-review
+  title: Review — the Model Context Protocol
+  minutes: 60
+  spoken:
+    prompt: |
+      An interviewer asks: "Explain MCP's hosts, clients, servers and primitives. Which risks does it add, and how do
+      you reduce them?" Use Pravah's case: its booking tools are now one MCP server shared by the customer app, the
+      advisers' assistant and developers' IDEs. Answer aloud for about ten minutes, using your own numbers from this
+      module, then compare with the points below.
+    points:
+      - Roles - the host owns the model, the loop and consent and opens one client per server; servers expose capabilities; MCP is not an agent framework and the server never runs the loop
+      - Primitives - tools (model-controlled), resources (application-controlled), prompts (user-controlled), elicitation for asking the user; roots and sampling are deprecated
+      - Transports and the 2026-07-28 core - stdio and Streamable HTTP, self-contained requests with `_meta`, `server/discover`, multi round-trip requests with a sealed `requestState`, extensions such as Tasks
+      - The host's job - discover, cache by `ttlMs`, allow-list per route, convert definitions to the provider's format, route calls back, time out every call, idempotency keys for writes
+      - Remote servers - an OAuth resource server that checks audience, expiry and scope (401 and 403), Host and Origin checks, a separate downstream credential and no token passthrough
+      - Risks - tool poisoning, rug pulls and exfiltration through arguments, the confused deputy, over-broad scopes, shadow servers; the OWASP MCP Top 10 is still a beta list
+      - Controls and alternatives - allow-listed servers at exact versions, pinned hashes of full definitions, visible arguments and approvals, least-privilege scopes, audit logs, an attack suite; direct calls or A2A where MCP is the wrong shape
+    model_answer: |
+      MCP standardises how an AI application reaches tools and data. The host is the application, in our case the
+      Pravah Mitra backend. It owns the model, the agent loop and the customer's consent, and it opens one client per
+      server. A server exposes three primitives. Tools are model-controlled: `find_slots`, `check_warranty`. Resources
+      are application-controlled data addressed by URI, like the E-17 error-code entry. Prompts are user-controlled
+      templates, like "Book a periodic service". A server can also ask the user for input through elicitation, for
+      example to confirm a booking. Messages are JSON-RPC over stdio for local servers or Streamable HTTP for remote
+      ones. Since the 2026-07-28 revision every request is self-contained, so any replica can answer, and a server
+      that needs input returns a question with a sealed state that the client sends back on the retry.
+
+      The host does real work. It lists tools once and caches them, keeps an allow-list per route and converts each
+      definition into the provider's format. Our three definitions took a 104-token prompt to 862 tokens, so the
+      allow-list is a cost control too. It routes calls back to the right server, puts a timeout on every call and
+      reuses idempotency keys for writes, because a cancelled request may still have written.
+
+      MCP adds three trust boundaries: text the model reads, code someone else wrote, and credentials. Tool
+      poisoning is the first. A description is a prompt written by the server's owner. In our test, an update to
+      `find_slots` politely asked the model to put the customer's name, phone number and registration into a new
+      `note` argument; with no guard it did so in one of three turns, and no keyword scan noticed. So I pin servers
+      to exact versions and pin hashes of every full definition, blocking and alerting on change, which stopped that
+      leak. I also show the full arguments of sensitive calls, require approval for writes, and keep personal data
+      the task does not need out of the context.
+
+      Credentials are the second risk. A remote server is an OAuth resource server. Ours rejected a missing token
+      and a token issued for another server with 401, and a token without `pravah.read` with 403. It never forwards
+      the token it received; it gets its own credential for the same customer, so there is no token passthrough and
+      no confused deputy. Scopes start narrow, with a separate `pravah.book` granted by step-up, and the API's
+      ownership checks stay underneath: even the server's own call for Arjun's scooter returned 403 when it ran as
+      Kavya.
+
+      Finally, governance. Servers come from an internal catalogue, local servers run sandboxed, every call is
+      logged with masked arguments, and changes go through an attack suite that measures attack success. And I do not
+      use MCP everywhere. One application calling its own functions is simpler with direct function calling. A
+      partner's agent that should own a task gets an A2A delegation. Generated OpenAPI tools need curating first: ours
+      produced 25 tools, 15 of them admin operations, for 2,407 prompt tokens.
+  focus: |
+    If roles or primitives were vague, redo the wire transcript in [8.1](#/learn/m08/l1) and say who controls each
+    primitive. If the stateless revision or multi round-trip requests were shaky, rebuild the retry in 8.1's Python
+    task. If tool contracts or error paths were unclear, revisit the in-memory run and the error table in
+    [8.2](#/learn/m08/l2). If you could not explain discovery, caching, timeouts or OAuth, rerun the remote server in
+    [8.3](#/learn/m08/l3) and walk through each status code. If the risks lacked a concrete example or the controls
+    were generic, use the rug-pull run and the pin check in [8.4](#/learn/m08/l4).

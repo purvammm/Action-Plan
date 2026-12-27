@@ -1,0 +1,834 @@
+id: m08-l3
+num: "8.3"
+title: Clients, hosts and remote servers
+minutes: 60
+label: Core
+prereqs: [m08-l2, m07-l2]
+summary: Connecting your own agent to MCP servers, configuring desktop and IDE hosts, tool discovery and cached tool lists, progress, timeouts and cancellation, deploying over Streamable HTTP, and protecting a remote server with OAuth audiences and scopes.
+simple: |
+  A host is the program that connects a model to MCP servers. It asks each server for its tools, passes the ones a
+  conversation needs to the model in the provider's format, and sends the model's tool calls back to the right
+  server. A remote server is an ordinary web service: every message is an HTTP request, and every request carries
+  a token that says who is calling and what they may do.
+analogy:
+  text: |
+    Think of a Pravah service adviser at the Baner front desk with three phones: the workshop, the parts warehouse
+    and the PaySetu payments line. The adviser keeps one list of what each line can do, picks the line for each
+    question a customer asks, and repeats the answers back in plain words. The remote lines only pick up for
+    callers who give a valid staff badge number, and each badge opens only the lines that person's job needs.
+  limit: |
+    An adviser understands every answer before passing it on; a host forwards text that a model reads as
+    instructions, so a line that says something odd can steer the conversation, which is what lesson 8.4 is about.
+how: |
+  ### What a host does with a server
+
+  In Module 7 the agent loop sent definitions you wrote by hand. With MCP the host builds the same definitions from
+  what servers publish, and the loop from lesson [7.2](#/learn/m07/l2) is otherwise unchanged. The host:
+
+  1. **Connects** one client per server: it launches a stdio server with the user's credential in the environment,
+     or opens a Streamable HTTP connection with a token.
+  2. **Discovers** the tools with `tools/list`, then **filters** them. Each route of the assistant gets an
+     allow-list, because every definition is billed as input on every model call and every extra tool is one more
+     thing a confused model can call.
+  3. **Translates** each MCP tool into the provider's format (below).
+  4. **Routes** each proposed call to the client that owns the tool, after the checks of lesson
+     [7.3](#/learn/m07/l3): approval for writes, budgets, the customer's own credential.
+  5. **Returns** the result's `content` as the tool message, marked as an error when `isError` is true, and keeps
+     `structuredContent` for its own code, such as rendering slot buttons in the app.
+
+  The translation in step 3 is mechanical:
+
+  ```python
+  def to_ollama(t):    return {"type": "function", "function": {"name": t.name, "description": t.description, "parameters": t.input_schema}}
+  def to_openai(t):    return {"type": "function", "name": t.name, "description": t.description, "parameters": t.input_schema}
+  def to_anthropic(t): return {"name": t.name, "description": t.description, "input_schema": t.input_schema}
+  ```
+
+  {{diagram:host-turn}}
+
+  Names need care once a host combines servers. MCP tool names are {{fact:m08.spec.tool_names}}. Providers are
+  stricter.
+  OpenAI's {{fact:m08.openai.tool_name}}; at Anthropic, {{fact:m08.anthropic.tool_name}}. So the host maps a
+  manuals server's `error.lookup` to something like `manuals__error_lookup` and keeps a routing table back to the
+  server and the original name. The first try-it task builds that table. Errors need care too:
+  {{fact:m08.sdk.unknown_tool}}.
+
+  ### Desktop and IDE hosts
+
+  Off-the-shelf hosts do the same work from a configuration file. {{fact:m08.hosts.mcpservers}}. Editors follow the
+  same pattern: {{fact:m08.hosts.vscode}}. A Pravah developer's workspace file could hold the local server and the remote one:
+
+  ```json
+  {
+    "mcpServers": {
+      "pravahLocal": {
+        "type": "stdio",
+        "command": "/home/purvam/.local/bin/uv",
+        "args": ["run", "--directory", "/home/purvam/pravah/mcp", "python", "pravah_mcp.py"],
+        "env": {"PRAVAH_TOKEN": "${PRAVAH_TOKEN}"},
+        "tools": ["lookup_vehicle", "check_warranty", "find_slots"]
+      },
+      "pravahBooking": {"type": "http", "url": "https://mcp.pravah.example/mcp", "tools": ["*"]}
+    }
+  }
+  ```
+
+  Use absolute paths, because the host starts the process from its own working directory with a minimal
+  environment. Reference secrets as `${NAME}` instead of writing them into a file that someone will commit. Treat
+  `tools` as the host-side allow-list; it limits what the model sees but does not replace approvals.
+
+  ### Discovery and cached tool lists
+
+  Hosts list tools once and reuse the list, and revision 2026-07-28 makes that explicit: {{fact:m08.spec.caching}}.
+  The Python client obeys the hints: {{fact:m08.sdk.cache}}. Caching saves a round trip per conversation and keeps
+  the tool block of the prompt byte-identical, so prompt caching keeps working (lesson [2.5](#/learn/m02/l5)).
+
+  Two rules keep caches honest. First, {{fact:m08.spec.list_varies}}; a list that depends on the caller's scopes
+  must therefore be marked `private`. Second, a server that changes its list tells subscribers through
+  `subscriptions/listen` and `toolsListChanged`, which evicts cached copies. Editors cache as well:
+  {{fact:m08.hosts.vscode_cache}}. A cached list is also an approved list, and lesson 8.4 shows what happens when a
+  server changes a tool behind it.
+
+  ### Progress, timeouts and cancellation
+
+  Progress is opt-in per request: {{fact:m08.spec.progress}}. Over Streamable HTTP the notifications travel on the SSE response stream of the
+  request they belong to. In the Python SDK a tool calls `ctx.report_progress()`, and the caller passes
+  `progress_callback=` to `call_tool`.
+
+  Every call needs a deadline: {{fact:m08.spec.timeouts}}. The SDK sets none for you: {{fact:m08.sdk.timeout}}.
+  How the cancellation travels depends on the transport: {{fact:m08.spec.cancellation}}. Either way it is a request,
+  not a guarantee, so a write that timed out may still have happened. Retry it only with the same idempotency key
+  (lesson 7.3). Work that takes minutes, such as a fleet inspection report, belongs in the Tasks extension (lesson
+  [8.1](#/learn/m08/l1)), where the client polls a durable handle instead of holding a stream open.
+
+  ### Deploying over Streamable HTTP
+
+  A remote server is one endpoint, for example `https://mcp.pravah.example/mcp`, and every message is its own POST,
+  labelled for intermediaries: {{fact:m08.spec.headers}}. Because the core is stateless, the server runs as ordinary
+  replicas behind a load balancer with no sticky sessions. The SDK's deployment guide adds two details:
+  {{fact:m08.sdk.deploy}}. Terminate TLS at the proxy, keep idle SSE streams
+  alive through it, give each downstream call its own timeout and rate-limit per token. Keep the transport's own
+  defences on: {{fact:m08.spec.http_security}}. In the SDK that means passing
+  `transport_security=TransportSecuritySettings(allowed_hosts=[...], allowed_origins=[...])` with your real names,
+  never switching the checks off.
+
+  ### OAuth: the server is a resource server
+
+  In MCP's terms, {{fact:m08.auth.resource_server}}. A client with no token learns everything it needs from the
+  server's first answer:
+
+  {{diagram:oauth-discovery}}
+
+  Before the browser opens, the client needs an identity at the authorisation server: {{fact:m08.auth.registration}}.
+  Scopes then decide what a token allows. Pravah's server asks for `pravah.read` on its read tools, and a booking
+  tool should need a separate `pravah.book`, so that a token for looking things up cannot book. Step-up handles the
+  gap: {{fact:m08.auth.scopes}}. In the Python SDK, {{fact:m08.sdk.auth}}. On the client side,
+  {{fact:m08.sdk.oauth_client}}.
+
+  The token the server verifies is for the server only. To call the Pravah API for the customer, the server gets a
+  credential of its own for the same customer (in production, an OAuth token exchange). Forwarding the MCP token
+  instead is token passthrough, one of the failures in lesson [8.4](#/learn/m08/l4).
+diagrams:
+  - id: host-turn
+    title: One customer turn through a host and an MCP server
+    alt: >-
+      The host lists the server's tools once and caches the list. When Arjun asks about his battery warranty and
+      Whitefield's morning slots, the host sends the model the messages plus three of the four tool definitions.
+      The model proposes two tool calls. The host checks them and sends tools/call check_warranty and tools/call
+      find_slots to the server, which answers each with content and structuredContent. The host passes the content
+      to the model as two tool messages, and the model's answer is streamed back to Arjun.
+    type: sequence
+    actors:
+      - {id: user, label: Arjun, icon: user}
+      - {id: host, label: "Host: Pravah Mitra", icon: agent}
+      - {id: model, label: Model, icon: model}
+      - {id: srv, label: pravah-booking server, icon: tool}
+    steps:
+      - {from: host, to: srv, label: tools/list, note: "once; cached for ttlMs"}
+      - {from: srv, to: host, label: 4 tools, note: the host keeps 3 for this route}
+      - {from: user, to: host, label: "Battery warranty? Whitefield slots?"}
+      - {from: host, to: model, label: messages + 3 tool definitions}
+      - {from: model, to: host, label: "2 tool calls", note: checked in code}
+      - {from: host, to: srv, label: "tools/call check_warranty, tools/call find_slots"}
+      - {from: srv, to: host, label: content + structuredContent}
+      - {from: host, to: model, label: 2 tool messages}
+      - {from: model, to: user, label: answer, style: dashed}
+  - id: oauth-discovery
+    title: How a client gets a token for a remote MCP server
+    alt: >-
+      The client posts to the MCP endpoint without a token and gets 401 with a WWW-Authenticate header naming the
+      protected resource metadata. It fetches that document, which names the authorisation server and the scopes,
+      then fetches the authorisation server's metadata. The customer signs in and consents in the browser; the
+      request carries a PKCE challenge, the scope and the resource parameter naming the MCP server. The client checks
+      the issuer, exchanges the code and the PKCE verifier for an access token issued for that server, and retries
+      the POST with the bearer token. The server checks the token's audience, expiry and scope on every request.
+    type: sequence
+    actors:
+      - {id: client, label: MCP client, icon: code}
+      - {id: srv, label: MCP server, icon: tool}
+      - {id: as, label: Auth server, icon: lock}
+      - {id: user, label: Browser, icon: browser}
+    steps:
+      - {from: client, to: srv, label: POST /mcp without a token}
+      - {from: srv, to: client, label: "401 + resource_metadata URL", tone: warn}
+      - {from: client, to: srv, label: GET protected resource metadata}
+      - {from: srv, to: client, label: "authorization_servers, scopes_supported"}
+      - {from: client, to: as, label: GET authorisation server metadata}
+      - {from: client, to: user, label: "sign in: PKCE + scope + resource"}
+      - {from: user, to: as, label: consent}
+      - {from: as, to: client, label: "code + iss (redirect)"}
+      - {from: client, to: as, label: "token request: code_verifier + resource"}
+      - {from: as, to: client, label: access token for this server only}
+      - {from: client, to: srv, label: "POST /mcp, Authorization: Bearer", note: "audience, expiry and scope checked every time"}
+example:
+  intro: |
+    Two programs, both using the server from lesson 8.2 unchanged (`pravah_mcp.py`, under "Files used by this
+    example") and the fake Pravah API with its clock fixed at Monday 11 January 2027, 10:00 IST.
+
+    The first tab is lesson 7.2's agent loop with one change: its tools come from MCP. It launches the server over
+    stdio with Arjun Rao's token in the environment, as a desktop host would, keeps three of the four tools for this
+    route, converts them to Ollama's tool format and runs {{model:local.small}} until it answers. It also asks the
+    model once without any tools, so you can see what the definitions cost in prompt tokens. Expect a few minutes on
+    a laptop CPU.
+
+    The second tab serves the same `build_server()` over Streamable HTTP as an OAuth resource server
+    (`serve_http.py`), started inside the script on `127.0.0.1:8765`. The verifier knows three tokens that
+    Pravah's authorisation server could have issued: the app's token for Kavya, a token issued for a different
+    server, and a token without the `pravah.read` scope. The script sends hand-made POSTs first, then connects with
+    the SDK client as the app, logging every POST, and calls a deliberately slow `availability_report` tool with
+    a two-second timeout. No model is involved in the second tab.
+  tabs:
+    - id: agent-stdio
+      label: Your agent over stdio
+      lang: python
+      file: mcp_agent.py
+      run: python
+      services: [ollama]
+      deterministic: false
+      model: local.small
+      params: {temperature: 0, seed: 7, num_predict: 300, think: false, max_steps: 4}
+      timeout: 1500
+      files:
+        - &pravah_server
+          name: pravah_mcp.py
+          content: |
+            """Pravah booking tools as an MCP server (course example; Pravah Electric is fictional).
+
+            Local hosts start it over stdio:   PRAVAH_TOKEN=<the user's Pravah API token> python pravah_mcp.py
+            Lesson 8.3 serves the same build_server() over Streamable HTTP with OAuth.
+            """
+            import json
+            import os
+            import sys
+            from collections.abc import Callable
+            from pathlib import Path
+            from typing import Annotated, Literal
+
+            from pydantic import BaseModel, Field
+
+            sys.path.insert(0, str(Path("data").resolve().parents[1] / "shared" / "pravah_api" / "src"))  # labs/shared/pravah_api
+            from pravah_api import ApiError, PravahClient, Store
+
+            from mcp.server import MCPServer
+            from mcp.server.mcpserver import Context
+            from mcp.server.mcpserver.exceptions import ResourceNotFoundError, ToolError
+            from mcp.types import ToolAnnotations
+
+            VERSION = "1.0.0"
+            STORE = Store.memory()          # the fake API's seeded world; its clock reads Monday 11 January 2027, 10:00 IST
+            ERROR_CODES = {e["code"]: e for e in map(json.loads, Path("data/error-codes.jsonl").read_text().splitlines())}
+            Centre = Literal["PNQ-BNR", "PNQ-HDP", "BLR-HSR", "BLR-WFD", "HYD-GCB", "HYD-KDP"]
+            Component = Literal["vehicle", "battery", "charger", "accessories", "water_damage", "brake_pads", "tyres",
+                                "drive_belt", "roadside_assistance"]
+            READ_ONLY = ToolAnnotations(readOnlyHint=True, openWorldHint=False)   # hints for the host, not a security control
+            CENTRE_NAMES = ("PNQ-BNR Baner, PNQ-HDP Hadapsar (Pune); BLR-HSR HSR Layout, BLR-WFD Whitefield (Bengaluru); "
+                            "HYD-GCB Gachibowli, HYD-KDP Kondapur (Hyderabad).")
+
+
+            class Vehicle(BaseModel):
+                vehicle_id: str
+                registration: str
+                model: str
+                odometer_km: int
+                software_version: str
+                next_service: str = Field(description="Date and status of the next periodic service.")
+                error_history: list[str] = Field(description="Dashboard codes recorded for this scooter, with their status.")
+
+
+            class Warranty(BaseModel):
+                vehicle_id: str
+                component: str
+                status: Literal["covered", "expired", "not_covered", "needs_review", "conditional"]
+                summary: str
+                cover_ends: str | None = Field(description="YYYY-MM-DD, when the cover has an end date.")
+                citations: list[str] = Field(description="Policy sections, for example warranty-v2#battery-cover.")
+
+
+            class Slots(BaseModel):
+                centre: str
+                total_free: int
+                first_slots: list[str] = Field(description="Up to five slot IDs, earliest first.")
+                notes: list[str]
+
+
+            def build_server(api_for_caller: Callable[[], PravahClient], **options) -> MCPServer:
+                """Define the tools once; the transport decides where the caller's credential comes from."""
+                server = MCPServer("pravah-booking", version=VERSION, log_level="WARNING", instructions=(
+                    "Tools for Pravah Electric scooter owners: look up a scooter, check warranty cover and find service "
+                    "slots. Centre codes look like PNQ-BNR; dates are YYYY-MM-DD in IST."), **options)
+
+                def call(op: str, **args) -> dict:
+                    try:
+                        return api_for_caller().call(op, args)
+                    except ApiError as e:                              # an error the model can act on (lesson 7.3)
+                        err = e.to_dict()["error"]
+                        raise ToolError(json.dumps({k: err[k] for k in ("status", "code", "message", "hint") if err.get(k)}))
+
+                @server.tool(annotations=READ_ONLY)
+                def lookup_vehicle(vehicle_id: Annotated[str | None, Field(description="For example PRVSW25A0001234.")] = None,
+                                   registration: Annotated[str | None, Field(description="For example KA03ZZ0917.")] = None
+                                   ) -> Vehicle:
+                    """Find the caller's own scooter by vehicle ID or registration number (give one of them)."""
+                    v = call("lookup_vehicle", vehicle_id=vehicle_id, registration=registration)["vehicles"][0]
+                    due = v["next_service_due"]
+                    return Vehicle(vehicle_id=v["vehicle_id"], registration=v["registration"], model=v["model_name"],
+                                   odometer_km=v["odometer_km"], software_version=v["software_version"],
+                                   next_service=f"{due['date']} ({due['status']})",
+                                   error_history=[f"{e['code']} ({e['status']})" for e in v["diagnostic_events"]])
+
+                @server.tool(annotations=READ_ONLY)
+                def check_warranty(vehicle_id: Annotated[str, Field(description="For example PRVSW25A0001234.")],
+                                   component: Component) -> Warranty:
+                    """Check warranty cover for one component of the caller's scooter under warranty policy version 2."""
+                    w = call("check_warranty", vehicle_id=vehicle_id, component=component)
+                    return Warranty(vehicle_id=w["vehicle_id"], component=w["component"], status=w["status"],
+                                    summary=w["summary"], cover_ends=(w.get("cover") or {}).get("end_date"),
+                                    citations=w["citations"])
+
+                @server.tool(annotations=READ_ONLY)
+                def find_slots(centre: Annotated[Centre, Field(description=CENTRE_NAMES)],
+                               date_from: Annotated[str, Field(description="First day, YYYY-MM-DD, at most 14 days ahead.")],
+                               date_to: Annotated[str | None, Field(description="Last day, YYYY-MM-DD; default date_from.")] = None,
+                               time_window: Literal["any", "morning", "afternoon", "evening"] = "any") -> Slots:
+                    """Find free periodic-service drop-off slots at one service centre. It books nothing."""
+                    r = call("find_slots", centre=centre, date_from=date_from, date_to=date_to or date_from,
+                             time_window=time_window)
+                    return Slots(centre=f"{r['centre']} {r['centre_name']}", total_free=r["total_free_slots"],
+                                 first_slots=[s["slot_id"] for s in r["slots"][:5]], notes=r["notes"])
+
+                @server.tool(annotations=READ_ONLY)
+                async def earliest_slots(city: Literal["Pune", "Bengaluru", "Hyderabad"], ctx: Context) -> dict[str, str | None]:
+                    """The earliest free periodic-service slot at each centre in one city over the next seven days."""
+                    codes = [c["code"] for c in api_for_caller().list_centres()["centres"] if c["city"] == city]
+                    earliest = {}
+                    for done, code in enumerate(codes):
+                        await ctx.report_progress(done, len(codes), f"searching {code}")   # rides this request's stream
+                        slots = call("find_slots", centre=code, limit=1)["slots"]
+                        earliest[code] = slots[0]["slot_id"] if slots else None
+                    await ctx.report_progress(len(codes), len(codes), "done")
+                    return earliest
+
+                @server.resource("pravah://centres", mime_type="application/json")
+                def centres() -> list[dict]:
+                    """The six service centres: code, name, city and opening hours."""
+                    return [{k: c[k] for k in ("code", "name", "city", "opening_hours")}
+                            for c in api_for_caller().list_centres()["centres"]]
+
+                @server.resource("pravah://error-codes/{code}", mime_type="application/json")
+                def error_code(code: str) -> dict:
+                    """What one dashboard error code means and what the rider should do, for example E-17."""
+                    if code not in ERROR_CODES:
+                        raise ResourceNotFoundError(f"No error code {code}; Pravah codes run from E-01 to E-40.")
+                    return {k: ERROR_CODES[code][k] for k in ("code", "title", "rider_action", "safe_to_ride", "service_needed")}
+
+                @server.prompt(title="Book a periodic service")
+                def book_service(vehicle_id: str, centre: str) -> str:
+                    """Start a booking conversation for one scooter at one centre."""
+                    return (f"I want a periodic service for scooter {vehicle_id} at {centre}. Check the warranty status of "
+                            "the battery, find the first free morning slots this week and show me two options. "
+                            "Do not book anything yet.")
+
+                return server
+
+
+            def api_from_environment() -> PravahClient:
+                """stdio: the host starts one server process per user and passes that user's token in the environment."""
+                return PravahClient(STORE, token=os.environ["PRAVAH_TOKEN"])
+
+
+            mcp = build_server(api_from_environment)
+
+            if __name__ == "__main__":
+                mcp.run()                    # stdio: one JSON-RPC message per line on stdin and stdout
+      code: |
+        """Lesson 7.2's agent loop, with its tools discovered from the Pravah MCP server instead of written into it."""
+        import json
+        import sys
+        from pathlib import Path
+
+        import anyio
+        import httpx
+
+        from mcp import Client, StdioServerParameters
+
+        sys.path.insert(0, str(Path("data").resolve().parents[1] / "shared" / "pravah_api" / "src"))   # labs/shared/pravah_api
+        from pravah_api import demo_token
+
+        OLLAMA, MODEL, MAX_STEPS = "http://127.0.0.1:11434", "{{model:local.small}}", 4
+        ROUTE_TOOLS = {"lookup_vehicle", "check_warranty", "find_slots"}         # this route's allow-list, chosen by the host
+        SYSTEM = ("You are Pravah Mitra, the assistant of Pravah Electric. Today is Monday 11 January 2027. The signed-in "
+                  "customer is Arjun Rao, whose Swift is PRVSW25A0001234. Use the tools; never guess. Answer in two sentences.")
+        QUESTION = "Is my battery still under warranty? And which morning slots are free at Whitefield on Monday 18 January?"
+
+
+        def to_ollama(tool):
+            """An MCP tool definition becomes the function definition that lesson 7.1 wrote by hand."""
+            return {"type": "function", "function": {"name": tool.name, "description": tool.description,
+                                                     "parameters": tool.input_schema}}
+
+
+        def for_model(result):
+            """`content` is the part of an MCP result written for the model; `is_error` marks a failed call."""
+            text = " ".join(block.text for block in result.content if block.type == "text")
+            return f"ERROR {text}" if result.is_error else text
+
+
+        async def chat(messages, tools, num_predict=300):
+            async with httpx.AsyncClient(timeout=900) as http:
+                reply = await http.post(f"{OLLAMA}/api/chat", json={
+                    "model": MODEL, "messages": messages, "tools": tools, "stream": False, "think": False,
+                    "options": {"temperature": 0, "seed": 7, "num_predict": num_predict}})
+            return reply.json()
+
+
+        async def main():
+            server = StdioServerParameters(command=sys.executable, args=["pravah_mcp.py"],
+                                           env={"PRAVAH_TOKEN": demo_token("CUS-0002")})   # Arjun's credential, set by the host
+            async with Client(server) as mcp:                                   # launches the server as a child process
+                listed = (await mcp.list_tools()).tools
+                tools = [to_ollama(t) for t in listed if t.name in ROUTE_TOOLS]
+                print(f"{mcp.server_info.name} {mcp.server_info.version} over stdio lists {[t.name for t in listed]}")
+                print("the host passes " + ", ".join(
+                    f"{t['function']['name']}({', '.join(t['function']['parameters']['properties'])})" for t in tools))
+                messages = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": QUESTION}]
+                bare = (await chat(messages, [], num_predict=1))["prompt_eval_count"]   # the same prompt without definitions
+                for step in range(1, MAX_STEPS + 1):
+                    reply = await chat(messages, tools)
+                    msg, calls = reply["message"], reply["message"].get("tool_calls") or []
+                    note = f" ({bare} without the tool definitions)" if step == 1 else ""
+                    print(f"\nmodel call {step}: {reply['prompt_eval_count']} prompt tokens{note}, {len(calls)} tool call(s)")
+                    if not calls:
+                        print("answer:", " ".join(msg["content"].split()))
+                        break
+                    messages.append(msg)
+                    for call in calls:
+                        name, args = call["function"]["name"], call["function"]["arguments"]
+                        result = await mcp.call_tool(name, args)                  # JSON-RPC tools/call over the pipe
+                        print(f"  {name}({json.dumps(args)})\n    -> is_error={result.is_error}: {for_model(result)[:96]}")
+                        messages.append({"role": "tool", "tool_name": name, "content": for_model(result)})
+
+
+        anyio.run(main)
+    - id: remote-http
+      label: Remote server with OAuth
+      lang: python
+      file: remote_client.py
+      run: python
+      deterministic: false
+      timeout: 180
+      files:
+        - *pravah_server
+        - name: serve_http.py
+          content: |
+            """The same Pravah tools over Streamable HTTP, protected as an OAuth 2.1 resource server."""
+            import datetime as dt
+            import sys
+
+            import anyio
+            from pydantic import AnyHttpUrl
+
+            from mcp.server import CacheHint
+            from mcp.server.auth.middleware.auth_context import get_access_token
+            from mcp.server.auth.provider import AccessToken, TokenVerifier
+            from mcp.server.auth.settings import AuthSettings
+            from mcp.server.mcpserver import Context
+            from pravah_mcp import READ_ONLY, STORE, Centre, build_server       # importing it also puts pravah_api on the path
+            from pravah_api import PravahClient, demo_token
+
+            PORT = int(sys.argv[1])
+            RESOURCE = f"http://127.0.0.1:{PORT}/mcp"          # the canonical URI: the audience every token must name
+            TODAY = dt.date(2027, 1, 11)                        # the fake API's fixed clock
+
+            # Tokens as Pravah's authorisation server would issue them. A real verifier checks a JWT's signature, issuer,
+            # expiry and audience, or asks the authorisation server (token introspection, RFC 7662).
+            ISSUED = {t.token: t for t in [
+                AccessToken(token="at-kavya-app", client_id="pravah-mitra-app", subject="CUS-0001",
+                            scopes=["pravah.read"], resource=RESOURCE),
+                AccessToken(token="at-kavya-reports", client_id="pravah-reports", subject="CUS-0001",
+                            scopes=["pravah.read"], resource="https://reports.pravah.example/mcp"),     # issued for another server
+                AccessToken(token="at-arjun-profile", client_id="pravah-mitra-app", subject="CUS-0002",
+                            scopes=["profile"], resource=RESOURCE),                                     # right server, wrong scope
+            ]}
+
+
+            class PravahTokenVerifier(TokenVerifier):
+                async def verify_token(self, token: str) -> AccessToken | None:
+                    return ISSUED.get(token)
+
+
+            def api_for_token_subject() -> PravahClient:
+                """Never forward the MCP token to the Pravah API: get an API credential for the same customer instead."""
+                return PravahClient(STORE, token=demo_token(get_access_token().subject))   # stands in for a token exchange
+
+
+            mcp = build_server(
+                api_for_token_subject, token_verifier=PravahTokenVerifier(),
+                auth=AuthSettings(issuer_url=AnyHttpUrl("https://login.pravah.example"), resource_server_url=AnyHttpUrl(RESOURCE),
+                                  required_scopes=["pravah.read"], validate_token_resource=True),
+                cache_hints={"tools/list": CacheHint(ttl_ms=300_000, scope="public")})   # the same list for every caller
+
+
+            @mcp.tool(annotations=READ_ONLY)
+            async def availability_report(centre: Centre, ctx: Context) -> dict[str, int]:
+                """Free periodic-service slots per day at one centre for the next 14 days. Slow: about half a second a day."""
+                api, counts = api_for_token_subject(), {}
+                try:
+                    for n in range(14):
+                        day = (TODAY + dt.timedelta(days=n)).isoformat()
+                        await ctx.report_progress(n, 14, day)       # rides this request's SSE response stream
+                        await anyio.sleep(0.5)                       # stands in for a slow back-end query
+                        counts[day] = api.find_slots(centre, day, day)["total_free_slots"]
+                except anyio.get_cancelled_exc_class():              # the client closed the stream: stop and clean up
+                    print(f"server: availability_report cancelled after {len(counts)} of 14 days", file=sys.stderr, flush=True)
+                    raise
+                return counts
+
+
+            if __name__ == "__main__":
+                mcp.run(transport="streamable-http", host="127.0.0.1", port=PORT)   # deployed: also pass transport_security=...
+      code: |
+        """Start the HTTP server inside this script, then call it without a token, with the wrong tokens and as the app."""
+        import json
+        import re
+        import socket
+        import subprocess
+        import sys
+        import time
+
+        import anyio
+        import httpx2
+
+        from mcp import Client, RequestTimeoutError
+        from mcp.client.oauth import BearerAuth
+        from mcp.client.streamable_http import streamable_http_client
+
+        PORT = 8765
+        URL = f"http://127.0.0.1:{PORT}/mcp"
+        server = subprocess.Popen([sys.executable, "serve_http.py", str(PORT)], stderr=subprocess.PIPE, text=True)
+        for _ in range(100):                                                   # wait until uvicorn listens
+            try:
+                socket.create_connection(("127.0.0.1", PORT), timeout=0.2).close()
+                break
+            except OSError:
+                time.sleep(0.1)
+
+        # 1. Hand-made requests: one POST per message, the version in _meta and in the headers.
+        meta = {"io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientCapabilities": {}}
+        body = {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {"_meta": meta}}
+        headers = {"Accept": "application/json, text/event-stream", "MCP-Protocol-Version": "2026-07-28",
+                   "Mcp-Method": "tools/list"}
+
+
+        def post(label, short=True, **extra):
+            r = httpx2.post(URL, json=body, headers={**headers, **extra})
+            answer = r.headers.get("www-authenticate") or r.text
+            if short:                                                          # every challenge repeats the metadata URL
+                answer = re.sub(r', resource_metadata="[^"]*"', "", answer)
+            print(f"{label:<26}-> {r.status_code} {answer}")
+
+
+        post("no token", short=False)
+        print(f"{'GET that metadata URL':<26}->", httpx2.get(f"http://127.0.0.1:{PORT}/.well-known/oauth-protected-resource/mcp").json())
+        post("token for another server", Authorization="Bearer at-kavya-reports")
+        post("token without pravah.read", Authorization="Bearer at-arjun-profile")
+        post("Host: mcp.pravah.example", Authorization="Bearer at-kavya-app", Host="mcp.pravah.example")
+        post("Origin: evil.example", Authorization="Bearer at-kavya-app", Origin="https://evil.example")
+
+        # 2. The app's own token through the SDK client; a request hook records what crosses the wire.
+        wire = []
+
+
+        async def log_request(request):
+            wire.append(" ".join(v for v in (request.headers.get("mcp-method"), request.headers.get("mcp-name")) if v))
+
+
+        async def show_progress(progress, total, message):
+            print(f"  progress {progress:g}/{total:g} {message}")
+
+
+        async def main():
+            http = httpx2.AsyncClient(auth=BearerAuth("at-kavya-app"), event_hooks={"request": [log_request]})
+            async with http, Client(streamable_http_client(URL, http_client=http)) as client:
+                print(f"\nconnected to {client.server_info.name} {client.server_info.version}, protocol {client.protocol_version}")
+                first = await client.list_tools()
+                await client.list_tools()                                      # inside ttlMs: answered from the client's cache
+                print(f"tools {[t.name for t in first.tools]}\n  ttlMs={first.ttl_ms} cacheScope={first.cache_scope}")
+                r = await client.call_tool("check_warranty", {"vehicle_id": "PRVSP25A0000871", "component": "battery"})
+                print("check_warranty      ->", r.structured_content["status"], "|", r.structured_content["summary"])
+                r = await client.call_tool("lookup_vehicle", {"registration": "KA03ZZ0917"})       # Arjun's scooter
+                err = json.loads(r.content[0].text.split(": ", 1)[1])
+                print("lookup_vehicle      -> is_error", r.is_error, "|", err["status"], err["code"], "|", err["message"])
+                try:
+                    await client.call_tool("availability_report", {"centre": "PNQ-BNR"}, progress_callback=show_progress,
+                                           read_timeout_seconds=2)
+                except RequestTimeoutError as e:
+                    print("availability_report ->", type(e).__name__, e)
+            print("\nPOSTs on the wire:", wire)
+
+
+        anyio.run(main)
+        time.sleep(0.5)                                                        # give the server time to log the cancellation
+        server.terminate()
+        print("server log:", [line for line in server.communicate(timeout=10)[1].splitlines() if line.startswith("server:")])
+  after: |
+    **Your agent over stdio.** The host launched `pravah-booking 1.0.0` as a child process, got four tools and passed
+    three on, the route's allow-list, after a one-line conversion each. The parameter lists are the SDK's
+    `inputSchema` from lesson 8.2, unchanged. The first model call shows what definitions cost: 862 prompt tokens,
+    against 104 for the same messages without tools. The three definitions, with the chat template's fixed
+    instructions for tool use, added 758 tokens, about seven times the conversation itself.
+
+    The model then made two calls in one reply, both right: `check_warranty` for Arjun's battery, and `find_slots` at
+    `BLR-WFD` with `time_window` set to `morning`. Both came back over the pipe as ordinary results with
+    `is_error=False`, and the host passed the JSON text from `content` to the model. The second call read 1,180
+    tokens, because the results now sit in the conversation, and produced a grounded answer: cover until 19 December
+    2028 or 30,000 km, and four morning slots from 09:00. Nothing in the loop changed from lesson 7.2 except where the
+    definitions and results come from.
+
+    **Remote server with OAuth.** The six hand-made POSTs walk through the server's defences. With no token the
+    answer is 401, and the challenge names the metadata document but no scope; that document supplies the scope
+    (`scopes_supported: ['pravah.read']`) and the authorisation server. A valid token issued for the reports server
+    gets 401 `invalid_token`: the audience check that stops token passthrough. Arjun's token without `pravah.read`
+    gets 403 `insufficient_scope`, naming the scope to step up to. A request addressed to `mcp.pravah.example` gets
+    421, because the default Host allowlist accepts only localhost, which is what a first deployment behind a real
+    hostname runs into. A foreign `Origin` gets 403, the DNS-rebinding defence.
+
+    With the app's token, the SDK client connected on 2026-07-28 and listed five tools (the four from
+    `build_server()` plus this server's `availability_report`) with `ttlMs=300000` and `cacheScope=public`. The wire
+    log shows one `tools/list` POST for two `list_tools()` calls; the second came from the client's cache.
+    `check_warranty` returned Kavya's structured result. `lookup_vehicle` for Arjun's registration came back as
+    `is_error` with the API's 403, because the server called the API as the token's subject, Kavya, and the API's
+    ownership check applied. The slow report sent one progress message per day until the two-second timeout fired
+    (four messages in the recorded run; the count depends on machine load). The client raised `RequestTimeoutError`
+    and closed the stream, and the server's log shows the handler cancelled after three of fourteen days. Every POST
+    carried `Mcp-Method`, and tool calls also carried `Mcp-Name`, the headers a gateway can route and rate-limit on.
+tryit:
+  - id: model-tools
+    type: python
+    prompt: |
+      Write `model_tools(servers)`, the part of a host that merges several servers' tool lists. `servers` maps a
+      server ID (such as `"booking"`) to the tools from its `tools/list`, each a dict with `name` and optional
+      `description` and `inputSchema`. Return `(definitions, route)`:
+
+      - one OpenAI Responses function tool per MCP tool, in server order then tool order:
+        `{"type": "function", "name": ..., "description": ..., "parameters": ...}`, with `""` for a missing
+        description and `{"type": "object", "properties": {}}` for a missing schema;
+      - each name is `f"{server}__{tool}"` with every character outside `A-Z`, `a-z`, `0-9`, `_` and `-` replaced by
+        `_`;
+      - `route` maps each new name to `(server, original tool name)`.
+
+      Raise `ValueError` when two tools end up with the same name or a name is longer than 64 characters. Do not
+      change the input.
+    file: model_tools.py
+    starter: |
+      import re
+
+
+      def model_tools(servers):
+          """Turn several servers' tool lists into one list of model-facing tools and a routing table."""
+          ...
+    solution: |
+      import re
+
+
+      def model_tools(servers):
+          """Turn several servers' tool lists into one list of model-facing tools and a routing table."""
+          definitions, route = [], {}
+          for server, tools in servers.items():
+              for tool in tools:
+                  name = re.sub(r"[^A-Za-z0-9_-]", "_", f"{server}__{tool['name']}")
+                  if len(name) > 64:
+                      raise ValueError(f"{name} is longer than 64 characters")
+                  if name in route:
+                      raise ValueError(f"{name} would name two tools")
+                  route[name] = (server, tool["name"])
+                  definitions.append({"type": "function", "name": name, "description": tool.get("description") or "",
+                                      "parameters": tool.get("inputSchema") or {"type": "object", "properties": {}}})
+          return definitions, route
+    tests: |
+      slots = {"name": "find_slots", "description": "Free slots at one centre.",
+               "inputSchema": {"type": "object", "properties": {"centre": {"type": "string"}}, "required": ["centre"]}}
+      servers = {"booking": [slots, {"name": "check_warranty", "inputSchema": {"type": "object", "properties": {}}}],
+                 "manuals": [{"name": "error.lookup", "description": "One dashboard error code."}]}
+      defs, route = model_tools(servers)
+      assert [d["name"] for d in defs] == ["booking__find_slots", "booking__check_warranty", "manuals__error_lookup"]
+      assert defs[0] == {"type": "function", "name": "booking__find_slots", "description": "Free slots at one centre.",
+                         "parameters": slots["inputSchema"]}
+      assert defs[1]["description"] == "" and defs[2]["parameters"] == {"type": "object", "properties": {}}
+      assert route["manuals__error_lookup"] == ("manuals", "error.lookup")
+      assert route["booking__find_slots"] == ("booking", "find_slots")
+      assert servers["manuals"][0]["name"] == "error.lookup" and "type" not in slots
+      for bad in ({"a": [{"name": "x.y"}, {"name": "x_y"}]}, {"a.b": [{"name": "c"}], "a_b": [{"name": "c"}]},
+                  {"booking": [{"name": "n" * 60}]}):
+          try:
+              model_tools(bad)
+              raise AssertionError(f"expected ValueError for {bad}")
+          except ValueError:
+              pass
+      assert model_tools({}) == ([], {})
+    reveal: |
+      The routing table is what makes the merge safe: the model only ever sees `booking__find_slots`, and the host
+      turns that back into `find_slots` on the booking client. Raising on a collision matters more than it looks.
+      Silently keeping the last definition would let one server's tool replace another's, which is tool shadowing
+      (lesson 8.4). Keep the order stable too, because the tool block is part of the cached prompt prefix.
+  - id: oauth-order
+    type: order
+    prompt: |
+      Put the steps in order for a client that connects to Pravah's remote MCP server for the first time.
+    items:
+      - POST to /mcp without a token and receive 401 with a resource_metadata URL
+      - Fetch the protected resource metadata and choose an authorisation server
+      - Fetch the authorisation server's metadata (RFC 8414 or OpenID Connect discovery)
+      - Identify the client with a Client ID Metadata Document or a pre-registered client ID
+      - Open the browser with PKCE, the scope and the resource parameter, and let the customer consent
+      - Check the issuer, then exchange the code and the PKCE verifier for an access token
+      - Retry the POST with the bearer token, and send it on every later request
+    reveal: |
+      Discovery starts from the 401: the challenge names the metadata document, and the metadata names the
+      authorisation server. The `resource` parameter is what makes the token's audience the MCP server, which the
+      server checks on every request; in the worked example, a token issued for another server got 401 at that step.
+  - id: timeout-retry
+    type: choose
+    prompt: |
+      Lab 8 adds a `book_slot` tool behind the customer's approval. A call to it over Streamable HTTP times out on
+      the client after 30 seconds, and the agent wants to retry. What should the host do?
+    options:
+      - text: Retry with the same idempotency key as the first attempt
+        why: Correct. The timeout closed the stream, which cancels the request, but the booking may already have been written; the same key makes the API return that booking instead of writing a second one.
+      - text: Retry with a new idempotency key, because the cancellation stopped the first attempt
+        why: Cancellation is a request, not a guarantee. If the first attempt had committed, this writes a second booking, the double booking of lesson 7.3.
+      - text: Wait for the server's `notifications/cancelled` reply before retrying
+        why: On Streamable HTTP the closed stream is the cancellation; no notification comes back, and none is expected.
+      - text: Never set a timeout on writes, so that this cannot happen
+        why: Then a hung server holds the customer's turn open indefinitely; the specification asks for a timeout on every request.
+    answer: 0
+    reveal: |
+      Timeouts and cancellation protect the host's resources; they say nothing about what the server already did.
+      Writes stay safe across retries only through idempotency keys created once per approved action.
+mistakes:
+  - mistake: Passing every tool from every connected server to the model.
+    fix: Give each route an allow-list. Definitions are billed as input on every call; in the worked example three of them added 758 prompt tokens to a 104-token conversation.
+  - mistake: Using relative paths and inherited shell variables in a desktop host's configuration.
+    fix: Hosts start servers from their own directory with a minimal environment. Use absolute paths and pass what the server needs in `env`, with `${NAME}` references for secrets.
+  - mistake: Calling tools with no timeout because the SDK has none by default.
+    fix: Set `read_timeout_seconds` per call or per client. After a timeout, retry writes only with the same idempotency key, because the tool may have finished.
+  - mistake: Forwarding the MCP access token to the downstream API.
+    fix: The token's audience is the MCP server. Get a separate credential for the same user (token exchange or a per-user API token) and never accept tokens issued for other servers.
+  - mistake: Disabling Host and Origin checks when the deployed server answers `421 Invalid Host header`.
+    fix: List the real hostname and allowed origins in `transport_security`; the checks are the defence against DNS rebinding.
+  - mistake: Marking a tool list `public` when it depends on the caller's scopes.
+    fix: "Use `cacheScope: private` for anything that varies with authorisation; `cacheScope` is a label for caches, not access control."
+production: |
+  Treat the remote server as a public API with a model as its most unpredictable caller. Put it behind TLS, give
+  every token a short life and one audience, and rate-limit per token and per tool, because a looping agent repeats
+  calls (lesson 7.2 recorded six failing calls in one turn). Log the tool name, the request ID, the principal and the outcome of every call;
+  those are the fields you search when a customer says "it booked the wrong day". Keep arguments out of logs or
+  mask them, since they contain registration and phone numbers.
+
+  Latency adds up per hop. Over stdio a call costs a pipe write; over Streamable HTTP it is a POST to another
+  service, plus whatever the downstream API takes. The stateless core means discovery is one POST rather than a
+  handshake, and a cached tool list means most conversations skip it altogether. Run the server close to the API it
+  wraps, in the same region as the booking database, so the extra hop costs milliseconds rather than a round trip
+  across the world.
+
+  Cost comes from the model, not the protocol. Tool definitions are input tokens on every model call, so the
+  route's allow-list is a cost control as well as a safety one. Measure your own: in the worked example, three
+  definitions took a 104-token prompt to 862 tokens on {{model:local.small}}, and lesson 8.4 measures 2,407 tokens
+  for 25 tools generated from an OpenAPI document.
+
+  Separate scopes by risk. `pravah.read` for lookups, `pravah.book` for bookings, and step-up when the first booking
+  is attempted, so a stolen read token cannot book. If advisers use the same server, add per-centre permissions on
+  the server side; the API's own ownership checks stay the last line, as the 403 for Arjun's scooter showed. Plan
+  for revocation: when a phone is lost, the customer's tokens must be revocable without breaking anyone else's session.
+deeper: |
+  - **The client side of OAuth in the SDK.** `BrowserAuth` handles the 401, discovery, registration, the browser and
+    refresh; `FileOAuthStore` keeps tokens encrypted between runs with a key from the environment or the OS keychain.
+    Redirect URIs carry an `{issuer_hash}` so that a code goes back only to the authorisation server that issued it.
+  - **Mix-up and issuer checks.** A client that talks to several authorisation servers records the issuer before
+    redirecting and checks the `iss` parameter in the response (RFC 9207), so an attacker's server cannot redeem a
+    code issued by an honest one.
+  - **Enterprise set-ups.** The official extensions include OAuth client credentials for machine-to-machine calls
+    and enterprise-managed authorisation, in which {{fact:m08.ext.enterprise_auth}}.
+  - **Mounting in an existing service.** The SDK can mount the MCP endpoint inside a FastAPI or Starlette app, so
+    Pravah's booking service can serve `/mcp` next to its REST routes and share middleware, logging and deployment.
+  - **Older servers.** Servers before 2026-07-28 issue an `Mcp-Session-Id` on Streamable HTTP and need sticky
+    sessions; the SDK client handles both eras, and `SessionNotFoundError` tells you an old server lost your session.
+interview:
+  answer: |
+    The host owns the model and the loop; MCP gives it tools. I connect one client per server, list the tools once
+    and cache them by their TTL, keep an allow-list per route, and convert each definition into the provider's
+    format, prefixing names when I combine servers. The model's calls go back to the owning client after my usual
+    checks: approval for writes, budgets, timeouts. For a remote server, every request carries a bearer token, and
+    the server is an OAuth resource server: it checks that the token was issued for it, that it has not expired and
+    that it has the right scope, returning 401 or 403 otherwise. Downstream it uses its own credential for the same
+    user, never the token it received.
+  followups:
+    - q: Your remote MCP tool returns 401 right after deployment. What do you check?
+      a: The token's audience first. The server checks that the token's resource is its own canonical URL, so a token issued for the staging URL, or an http-versus-https or trailing-slash mismatch, fails. Then expiry, the issuer the server trusts, and whether the client sent the header on every request. A 403 instead would point at a missing scope.
+    - q: A tool call times out. Is it safe to retry?
+      a: Reads, yes. For writes, only with the same idempotency key. The timeout cancels the request by closing the stream or sending notifications/cancelled, but the server may already have finished, so a new key could write twice.
+recall:
+  line: The host lists tools once, caches them by TTL, filters and translates them for the model and routes calls back; remote servers check every token's audience, expiry and scope, and a timeout cancels but never proves nothing happened.
+  cards:
+    - front: What does a host do between `tools/list` and the model call?
+      back: Filters the tools to the route's allow-list, translates each into the provider's format (renaming and prefixing where needed) and keeps a routing table back to the server.
+    - front: What answers does a protected MCP server give for a missing token, a token for another server and a token without the needed scope?
+      back: 401 with a `resource_metadata` challenge, 401 `invalid_token`, and 403 `insufficient_scope` naming the scope to step up to.
+    - front: How is an in-flight MCP request cancelled on each transport?
+      back: Streamable HTTP closes the request's SSE stream; stdio sends `notifications/cancelled` with the request ID. Either way the work may already be done.
+quick:
+  - id: m08-l3-k1
+    type: single
+    q: Where do a tool's progress notifications travel on a 2026-07-28 Streamable HTTP server?
+    options:
+      - text: On the SSE response stream of the request they belong to
+        why: Correct. Progress and log notifications ride the request's own stream.
+      - text: On a separate GET stream opened when the client connects
+        why: That stream was removed; `subscriptions/listen` carries only change notifications the client opted in to.
+      - text: In the final result only, as a list of steps
+        why: Progress is sent while the request runs, so the host can show it before the result arrives.
+    answer: 0
+  - id: m08-l3-k2
+    type: multi
+    q: Which checks must a protected MCP server make on the bearer token of every request? (Choose all that apply.)
+    options:
+      - text: That it was issued for this server (its audience)
+        why: Correct. Tokens for other resources are rejected with 401.
+      - text: That it has not expired
+        why: Correct. Expired tokens get 401.
+      - text: That it carries the scopes the operation needs
+        why: Correct. Missing scopes get 403 with `insufficient_scope`.
+      - text: That it works against the downstream API, by forwarding it there
+        why: That is token passthrough, which the specification forbids.
+    answer: [0, 1, 2]
+  - id: m08-l3-k3
+    type: short
+    q: Which HTTP status code does an MCP server return for a valid token that lacks a required scope?
+    accept: ["403", "403 forbidden", forbidden]
+    why: 403 Forbidden, with `WWW-Authenticate` carrying `error="insufficient_scope"` and the scope to request.
+refs:
+  - title: MCP specification 2026-07-28, Authorization
+    url: https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization
+  - title: MCP specification 2026-07-28, Streamable HTTP transport
+    url: https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http
+  - title: MCP Python SDK, Build an MCP client
+    url: https://py.sdk.modelcontextprotocol.io/client/

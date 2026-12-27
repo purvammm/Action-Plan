@@ -1,0 +1,518 @@
+id: m08-l1
+num: "8.1"
+title: MCP architecture
+minutes: 60
+label: Core
+prereqs: [m07-l1, m07-l2]
+summary: What the Model Context Protocol standardises - hosts, clients and servers; tools, resources and prompts; elicitation and the deprecated roots and sampling; stdio and Streamable HTTP; the stateless 2026-07-28 revision with multi round-trip requests, extensions and Tasks; and who governs it, with the protocol spoken by hand over stdio.
+simple: |
+  In Module 7 the booking tools lived inside one agent's code. The Model Context Protocol (MCP) moves them into a
+  separate program, a server, that any AI application can connect to in the same way. The application asks the
+  server what it offers, shows those tools to its model and forwards the model's calls. Pravah writes its booking
+  tools once, and the customer app, the advisers' assistant and a developer's editor all use the same server.
+analogy:
+  text: |
+    UPI did this for payments in India. Before it, every app needed its own integration with every bank. With one
+    shared protocol, any UPI app can pay through any bank that joins, and each side is built once. MCP does the
+    same for AI applications and the systems they use: Pravah publishes one booking server, and every assistant
+    that speaks MCP can use it without new integration code.
+  limit: |
+    UPI moves money under a regulator, with mandatory authentication and liability rules for every participant;
+    MCP fixes only the messages and transports, so who may connect, what a tool may do and whether a server can be
+    trusted remain your decisions.
+how: |
+  ### Three roles: host, client and server
+
+  MCP has three participants. The **host** is the AI application the person uses: Pravah Mitra's backend, Claude
+  Desktop or an IDE. It owns the conversation, the model, the user's consent and the list of connected servers. For
+  each server it creates one **client**, a connector that holds that one connection. The **server** is a program that
+  exposes capabilities: Pravah's booking server, a manuals server, a file-system server. A server can run on the same
+  machine, launched by the host, or remotely behind a URL that many hosts share.
+
+  {{diagram:mcp-participants}}
+
+  MCP does not run the model or the agent loop. The host still calls the model with tool definitions, reads the
+  calls it proposes and decides whether to run them, exactly as in lesson [7.2](#/learn/m07/l2). MCP standardises
+  the other side: how the host discovers tools and calls them. That is why the same Pravah server works behind a
+  hand-written loop, LangGraph (M9) or a Spring Boot service (M14).
+
+  ### Two layers
+
+  The **data layer** is JSON-RPC 2.0: requests with an `id`, responses with a `result` or an `error`, and
+  notifications that need no reply. The **transport layer** carries those messages and handles connection set-up
+  and authorisation. The same JSON travels over both transports.
+
+  ### Server primitives: tools, resources and prompts
+
+  A server can offer three kinds of thing, and they differ in who decides to use them.
+
+  | Primitive | Who decides | Discover, then use | Pravah example |
+  |---|---|---|---|
+  | Tool | the model, with the host's permission | `tools/list`, `tools/call` | `find_slots`, `check_warranty` |
+  | Resource | the application | `resources/list`, `resources/templates/list`, `resources/read` | `pravah://error-codes/E-17` |
+  | Prompt | the user, from a menu or slash command | `prompts/list`, `prompts/get` | "Book a periodic service" |
+
+  A tool has a name, a description, an `inputSchema` and optionally an `outputSchema`. Its result holds `content`
+  for the model, optional `structuredContent` for the application, and `isError`. A resource is read-only data
+  addressed by URI, either fixed or a template such as `pravah://error-codes/{code}`; the host chooses when to put it
+  into context. A prompt is a parameterised message template that a person picks.
+
+  ### Client primitives: elicitation, and roots and sampling
+
+  A server sometimes needs something only the user can give. **Elicitation** lets it ask: form mode returns a small
+  flat schema for the host to render, such as "Book 09:30 on Monday?" with a yes or no; URL mode sends the user
+  somewhere else, such as a PaySetu payment page, so nothing sensitive passes through the model. Two older client
+  features are on the way out: **roots** (the client telling the server which folders it may use) and **sampling**
+  (the server borrowing the client's model). Revision 2026-07-28 deprecates {{fact:m08.spec.deprecated}}. Pass
+  paths as tool arguments instead of roots, and give a server that needs a model its own provider key.
+
+  ### Two transports
+
+  - **stdio.** The host starts the server as a child process and exchanges one JSON message per line on its stdin
+    and stdout; stderr is for logs. One user per process. Credentials come from the environment the host sets,
+    not from OAuth.
+  - **Streamable HTTP.** The server exposes one endpoint, such as `https://mcp.pravah.example/mcp`. Every message is
+    its own POST, and the reply is either one JSON object or a server-sent events stream for that request, which
+    can carry progress before the result. Remote servers use OAuth bearer tokens (lesson
+    [8.3](#/learn/m08/l3)). The older HTTP+SSE transport is deprecated.
+
+  ### The 2026-07-28 revision: a stateless core
+
+  Versions are dates, and the current revision is {{fact:ver.mcp.spec}}. Its largest change: {{fact:m08.spec.stateless}}.
+  There is no session to create or lose, so a load balancer can send any request to any replica, and a server that
+  needs state across calls returns an explicit handle, such as a draft-booking ID, that comes back as an ordinary
+  argument and is checked against the caller each time.
+
+  Because servers can no longer push requests to clients, a server that needs input uses **multi round-trip
+  requests** (MRTR): {{fact:m08.spec.mrtr}}. The `requestState` lets the server resume without remembering
+  anything, which is also why it must be sealed: {{fact:m08.spec.request_state}}.
+
+  {{diagram:mrtr-booking}}
+
+  Other changes in the same revision: {{fact:m08.spec.subscriptions}}; {{fact:m08.spec.caching}}; and every result
+  carries `resultType`. Features that are not needed everywhere become **extensions**:
+  {{fact:m08.spec.extensions}}. The best known is Tasks for long-running work, where {{fact:m08.spec.tasks}}.
+
+  > [!NOTE]
+  > Clients and servers from before this revision still use the `initialize` handshake. One server can serve both
+  > eras, and the Python SDK's server does: in lesson [8.2](#/learn/m08/l2), MCP Inspector connects to the Pravah
+  > server once with the handshake and once with 2026-07-28.
+
+  ### Who governs MCP
+
+  MCP was created at Anthropic and is now governed by {{fact:mcp.governance}}. Changes go through Specification
+  Enhancement Proposals (SEPs), new revisions ship {{fact:mcp.revision.cadence}}, and deprecated features stay
+  usable for at least twelve months. For an engineering team that means one change log to watch, dates to plan
+  upgrades around, and no single vendor deciding the format.
+diagrams:
+  - id: mcp-participants
+    title: Hosts, clients and servers
+    alt: >-
+      A customer talks to the host, the Pravah Mitra app. The host calls the model with tool definitions and holds
+      two MCP clients, one per server. Client 1 speaks JSON-RPC over Streamable HTTP to the remote pravah-booking
+      server, which calls the Pravah API with the customer's credential. Client 2 speaks JSON-RPC over stdio to a
+      local manuals server that it launched as a child process.
+    type: flow
+    direction: lr
+    groups:
+      - {label: Host process, nodes: [host, c1, c2]}
+    nodes:
+      - {id: user, label: Customer, icon: user}
+      - {id: host, label: "Host: Pravah Mitra app", icon: agent, sub: "owns model, loop, consent"}
+      - {id: model, label: Model, icon: model, sub: "tool definitions in, calls out"}
+      - {id: c1, label: MCP client 1, icon: code}
+      - {id: c2, label: MCP client 2, icon: code}
+      - {id: s1, label: pravah-booking server, icon: tool, sub: "remote, shared by several hosts"}
+      - {id: s2, label: manuals server, icon: doc, sub: local child process}
+      - {id: api, label: Pravah API, icon: api}
+    edges:
+      - {from: user, to: host}
+      - {from: host, to: model}
+      - {from: host, to: c1}
+      - {from: host, to: c2}
+      - {from: c1, to: s1, label: Streamable HTTP}
+      - {from: c2, to: s2, label: stdio}
+      - {from: s1, to: api, label: customer's credential}
+  - id: mrtr-booking
+    title: A multi round-trip request asks the customer before booking
+    alt: >-
+      The host sends tools/call book_slot with request ID 6. The server does not book; it returns an input_required
+      result with an elicitation request and a sealed requestState. The host shows the customer a confirmation card,
+      the customer confirms, and the host retries tools/call book_slot as request 7 with the answer in
+      inputResponses and the same requestState. The server checks the state and returns the booking ID.
+    type: sequence
+    actors:
+      - {id: cust, label: Customer, icon: user}
+      - {id: host, label: Host, icon: agent}
+      - {id: srv, label: pravah-mini server, icon: tool}
+    steps:
+      - {from: host, to: srv, label: "tools/call book_slot (id 6)"}
+      - {from: srv, to: host, label: "input_required: elicitation + requestState", note: "no booking yet, nothing stored"}
+      - {from: host, to: cust, label: "Book 09:30 on Monday?"}
+      - {from: cust, to: host, label: Confirm}
+      - {from: host, to: srv, label: "tools/call book_slot (id 7) + inputResponses + requestState"}
+      - {from: srv, to: host, label: "complete: PRV-PNQ-2027-004531"}
+example:
+  intro: |
+    No SDK client this time: the script speaks MCP 2026-07-28 by hand, so you see exactly what crosses the pipe. It
+    starts a 50-line server written with the official Python SDK (`pravah_mini.py`, under "Files used by this
+    example") as a child process, as a desktop host would, and writes one JSON-RPC message per line to its stdin.
+    The server wraps the fake Pravah API from `labs/shared/pravah_api` (clock fixed at Monday 11 January 2027, 10:00
+    IST) and acts for Kavya Joshi.
+
+    Every request carries the same `_meta` envelope: protocol version, client capabilities (this client says it can
+    show elicitation forms) and client identity. The script discovers the server, lists tools, reads a resource,
+    calls a tool twice (once with a date too far ahead), books a slot through a multi round-trip confirmation, then
+    tampers with the sealed state, asks for a future protocol version, and finally sends no envelope at all. It needs
+    only the course venv (`mcp` 2.4.1); nothing calls a model.
+  tabs:
+    - id: wire
+      label: JSON-RPC by hand over stdio
+      lang: python
+      file: wire.py
+      run: python
+      deterministic: true
+      timeout: 120
+      files:
+        - name: pravah_mini.py
+          content: |
+            """A minimal Pravah MCP server over stdio: two tools and one resource (course example; Pravah is fictional)."""
+            import sys
+            from pathlib import Path
+            from typing import Annotated
+
+            from pydantic import BaseModel
+
+            sys.path.insert(0, str(Path("data").resolve().parents[1] / "shared" / "pravah_api" / "src"))  # labs/shared/pravah_api
+            from pravah_api import ApiError, PravahClient, Store, demo_token
+
+            from mcp.server import MCPServer
+            from mcp.server.mcpserver import AcceptedElicitation, Elicit, ElicitationResult, Resolve
+            from mcp.server.mcpserver.exceptions import ToolError
+
+            mcp = MCPServer("pravah-mini", version="0.1.0", log_level="ERROR")
+            api = PravahClient(Store.memory(), token=demo_token("CUS-0001"))   # Kavya's session; lesson 8.2 reads it from the environment
+
+
+            @mcp.tool()
+            def find_slots(centre: str, date: str) -> list[str]:
+                """Free periodic-service slots at one centre (for example PNQ-BNR) on one day (YYYY-MM-DD)."""
+                try:
+                    return [s["slot_id"] for s in api.find_slots(centre, date, date, limit=3)["slots"]]
+                except ApiError as e:
+                    raise ToolError(f"{e.code}: {e.hint or e.message}") from None
+
+
+            class Confirm(BaseModel):
+                ok: bool
+
+
+            async def ask_customer(slot_id: str) -> Elicit[Confirm]:
+                return Elicit(f"Book {slot_id} for your Swift Pro PRVSP25A0000871?", Confirm)   # a question for the user
+
+
+            @mcp.tool()
+            async def book_slot(slot_id: str, confirm: Annotated[ElicitationResult[Confirm], Resolve(ask_customer)]) -> str:
+                """Book one slot after the customer confirms it in the app."""
+                if not (isinstance(confirm, AcceptedElicitation) and confirm.data.ok):
+                    return "Not booked: the customer did not confirm."
+                b = api.book_slot(slot_id, "PRVSP25A0000871", "periodic_service", idempotency_key=f"mini-{slot_id}")
+                return f"Booked {b['booking_id']} for {slot_id}"
+
+
+            @mcp.resource("pravah://centres")
+            def centres() -> str:
+                """The six service centre codes."""
+                return ", ".join(c["code"] for c in api.list_centres()["centres"])
+
+
+            if __name__ == "__main__":
+                mcp.run()          # stdio: one JSON-RPC message per line on stdin and stdout; logs go to stderr
+      code: |
+        """Speak MCP 2026-07-28 by hand: newline-delimited JSON-RPC over the server's stdin and stdout."""
+        import json
+        import subprocess
+        import sys
+
+        server = subprocess.Popen([sys.executable, "pravah_mini.py"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                  stderr=subprocess.DEVNULL, text=True)            # the host launches the server
+        META = {"io.modelcontextprotocol/protocolVersion": "2026-07-28",           # sent with every request:
+                "io.modelcontextprotocol/clientCapabilities": {"elicitation": {"form": {}}},   # no handshake, no session
+                "io.modelcontextprotocol/clientInfo": {"name": "wire-demo", "version": "0.1"}}
+        next_id = 0
+
+
+        def rpc(method, meta=META, **params):
+            global next_id
+            next_id += 1
+            message = {"jsonrpc": "2.0", "id": next_id, "method": method, "params": {**params, "_meta": meta}}
+            server.stdin.write(json.dumps(message) + "\n")
+            server.stdin.flush()
+            reply = json.loads(server.stdout.readline())
+            print(f"-> {next_id} {method} {json.dumps(params.get('arguments', params.get('uri', '')))}")
+            return reply
+
+
+        r = rpc("server/discover")["result"]
+        print(f"<- versions {r['supportedVersions']}, capabilities {sorted(r['capabilities'])}, "
+              f"server {r['_meta']['io.modelcontextprotocol/serverInfo']}")
+        r = rpc("tools/list")["result"]
+        for t in r["tools"]:
+            print(f"<- tool {t['name']}{sorted(t['inputSchema']['properties'])}: {t['description']}")
+        r = rpc("resources/read", uri="pravah://centres")["result"]
+        print(f"<- {r['contents'][0]['text']}")
+
+        r = rpc("tools/call", name="find_slots", arguments={"centre": "PNQ-BNR", "date": "2027-01-18"})["result"]
+        print(f"<- {r['resultType']}, isError {r['isError']}, structuredContent {r['structuredContent']}")
+        slot = r["structuredContent"]["result"][0]
+        r = rpc("tools/call", name="find_slots", arguments={"centre": "PNQ-BNR", "date": "2027-02-01"})["result"]
+        print(f"<- isError {r['isError']}: {r['content'][0]['text'][:96]}")
+
+        # Multi round-trip request: the server answers with a question instead of a result.
+        r = rpc("tools/call", name="book_slot", arguments={"slot_id": slot})["result"]
+        key, ask = next(iter(r["inputRequests"].items()))
+        print(f"<- {r['resultType']}: {ask['method']} {ask['params']['message']!r}, "
+              f"schema {ask['params']['requestedSchema']['properties']}, requestState: an opaque string sealed by the server")
+        answers = {key: {"action": "accept", "content": {"ok": True}}}             # what the customer tapped in the app
+        done = rpc("tools/call", name="book_slot", arguments={"slot_id": slot}, inputResponses=answers,
+                   requestState=r["requestState"])["result"]
+        print(f"<- {done['resultType']}: {done['content'][0]['text']}")
+        tampered = rpc("tools/call", name="book_slot", arguments={"slot_id": slot}, inputResponses=answers,
+                       requestState=r["requestState"][:-4] + "AAAA")
+        print(f"<- error {tampered['error']['code']}: {tampered['error']['message']}")
+
+        # Version negotiation and the required envelope.
+        old = rpc("tools/list", meta={**META, "io.modelcontextprotocol/protocolVersion": "2027-03-30"})["error"]
+        print(f"<- error {old['code']}: {old['message']}, supported {old['data']['supported']}")
+        bare = rpc("tools/list", meta=None)["error"]
+        print(f"<- error {bare['code']}: {bare['message'][:72]}...")
+        server.stdin.close()
+        server.wait(timeout=10)
+  after: |
+    Read the transcript as a host would. Request 1, `server/discover`, returns everything that used to come from a
+    handshake: the one supported version (2026-07-28), the capabilities (prompts, resources, tools) and the server's
+    name and version, `pravah-mini 0.1.0`. Nothing was stored, so the next request could have gone to a different
+    replica.
+
+    Request 2 lists two tools. `book_slot` shows only `slot_id`: the confirmation is not an argument the model can
+    fill in, because the server asks the person for it. Request 3 reads the centre codes as a resource. Request 4
+    returns three Baner slots for Monday 18 January as `structuredContent`; the SDK wrapped the Python list as
+    `{"result": [...]}` because structured content from older servers had to be an object. Request 5 asks for
+    1 February and comes back as a normal result with `isError: true` and the API's hint about the 14-day horizon,
+    text the model can act on.
+
+    Request 6 is the multi round-trip request. Instead of booking, the server returns `input_required` with an
+    `elicitation/create` question and its schema (one boolean, `ok`). Request 7 repeats the call with a new ID, the
+    customer's answer and the same `requestState`, and only then is `PRV-PNQ-2027-004531` written. Request 8 changes
+    four characters of the state and is refused with `-32602 Invalid or expired requestState`.
+
+    The last two requests show negotiation. A client asking for a version the server does not support gets `-32022`
+    with the supported list, so it can retry with 2026-07-28; a request without the `_meta` envelope is rejected
+    outright (`-32602`). Every SDK, IDE and desktop host does this bookkeeping for you, but when a connection fails
+    in production, these are the messages you will be reading.
+tryit:
+  - id: mrtr-retry
+    type: python
+    prompt: |
+      Write `retry_request(original, interim, answers, new_id)`, the client side of a multi round-trip request.
+      `original` is the JSON-RPC request that was sent, `interim` is the `result` that came back with
+      `resultType: "input_required"`, and `answers` maps each key of `interim["inputRequests"]` to the user's
+      answer. Return the retry: same method and params (including `_meta`), the new `id`, `inputResponses` with one
+      entry per requested key, and `requestState` copied exactly when the interim result had one (and absent when
+      it did not). Raise `ValueError` if an answer is missing.
+    file: mrtr_retry.py
+    starter: |
+      import copy
+
+
+      def retry_request(original, interim, answers, new_id):
+          """Build the retry of `original` that answers the input requests in `interim`."""
+          ...
+    solution: |
+      import copy
+
+
+      def retry_request(original, interim, answers, new_id):
+          """Build the retry of `original` that answers the input requests in `interim`."""
+          wanted = interim.get("inputRequests") or {}
+          missing = [key for key in wanted if key not in answers]
+          if missing:
+              raise ValueError(f"no answer for {missing}")
+          retry = copy.deepcopy(original)
+          retry["id"] = new_id                                   # a retry is a new request
+          params = retry.setdefault("params", {})
+          params.pop("inputResponses", None)
+          params.pop("requestState", None)
+          if wanted:
+              params["inputResponses"] = {key: answers[key] for key in wanted}
+          if "requestState" in interim:
+              params["requestState"] = interim["requestState"]   # echoed byte for byte, never parsed
+          return retry
+    tests: |
+      original = {"jsonrpc": "2.0", "id": 6, "method": "tools/call",
+                  "params": {"name": "book_slot", "arguments": {"slot_id": "PNQ-BNR-20270118-0930"},
+                             "_meta": {"io.modelcontextprotocol/protocolVersion": "2026-07-28"}}}
+      interim = {"resultType": "input_required", "requestState": "v1.sealed-blob",
+                 "inputRequests": {"confirm": {"method": "elicitation/create", "params": {"message": "Book?"}}}}
+      answers = {"confirm": {"action": "accept", "content": {"ok": True}}, "unused": {"action": "decline"}}
+      r = retry_request(original, interim, answers, 7)
+      assert r["id"] == 7 and r["method"] == "tools/call"
+      assert r["params"]["arguments"] == {"slot_id": "PNQ-BNR-20270118-0930"}
+      assert r["params"]["_meta"]["io.modelcontextprotocol/protocolVersion"] == "2026-07-28"
+      assert r["params"]["inputResponses"] == {"confirm": {"action": "accept", "content": {"ok": True}}}
+      assert r["params"]["requestState"] == "v1.sealed-blob"
+      assert original["id"] == 6 and "inputResponses" not in original["params"]
+      r2 = retry_request(original, {"resultType": "input_required", "requestState": "s2"}, {}, 8)
+      assert "inputResponses" not in r2["params"] and r2["params"]["requestState"] == "s2"
+      r3 = retry_request(original, {"resultType": "input_required", "inputRequests": {"confirm": {}}}, answers, 9)
+      assert "requestState" not in r3["params"]
+      try:
+          retry_request(original, interim, {}, 10)
+          raise AssertionError("a missing answer must raise ValueError")
+      except ValueError:
+          pass
+  - id: tamper
+    type: predict
+    prompt: |
+      In the worked example, request 8 repeats the confirmed `book_slot` call but changes the last four characters of
+      `requestState`. What does the server return?
+    options:
+      - text: A JSON-RPC error, `-32602 Invalid or expired requestState`, and no booking
+        why: Correct. The SDK seals the state with a key only the server holds, so any change fails verification and the tool never runs.
+      - text: "A second booking, because the answers say `ok: true`"
+        why: The answers alone are not enough; without a valid state the server refuses the whole round.
+      - text: A new `input_required` result asking the customer again
+        why: That is what a server may do when answers are missing. A state that fails verification is rejected as invalid.
+    answer: 0
+    reveal: |
+      The server keeps nothing between the two rounds, so everything it needs travels in `requestState`, and
+      the client is free to change it. That makes the state attacker-controlled input: seal it, bind it to the user,
+      the request and a short expiry, and still use an idempotency key for the write, because a sealed state can be
+      replayed unchanged.
+  - id: primitive
+    type: choose
+    prompt: |
+      Pravah's advisers want a "Summarise this ticket thread" entry in their desk assistant's menu, which fills in
+      a ticket ID and drops a ready-made instruction into the conversation. Which MCP primitive fits?
+    options:
+      - text: A prompt
+        why: Correct. Prompts are user-controlled templates with arguments, shown by hosts as menu entries or slash commands.
+      - text: A tool
+        why: Tools are model-controlled; the adviser wants to choose this, not wait for the model to decide.
+      - text: A resource
+        why: A resource is data the application reads; it does not put an instruction into the conversation.
+      - text: Elicitation
+        why: Elicitation is the server asking the user mid-call; here the user starts the action.
+    answer: 0
+    reveal: |
+      Ask who decides. The model decides on tools, the application on resources, the user on prompts. The thread
+      itself could be a resource (`pravah://tickets/{id}`) that the prompt's message embeds.
+mistakes:
+  - mistake: Thinking MCP is an agent framework, or that the server calls the model.
+    fix: The host owns the model, the loop and the decision to run a call; the server answers requests. A server that needs a model of its own calls a provider directly, since sampling is deprecated.
+  - mistake: Building new features on server-initiated requests (`ctx.elicit()`, sampling, roots) for 2026-07-28 clients.
+    fix: Return the question with a multi round-trip request (the SDK's resolvers do it for you), and pass folders or files as tool arguments.
+  - mistake: Keeping a user's state in the connection or a session ID.
+    fix: There are no sessions. Return an explicit, unguessable handle bound to the verified user, check it on every call and let it expire.
+  - mistake: Printing anything other than protocol messages to stdout in a stdio server.
+    fix: Stdout is the protocol; one stray `print` corrupts a message and the host drops the connection. Log to stderr.
+  - mistake: Reading tool annotations such as `readOnlyHint` as guarantees.
+    fix: They are hints from the server; {{fact:m08.spec.annotations}}. Enforce read-only access with credentials and scopes.
+  - mistake: Assuming every host and server already speaks 2026-07-28.
+    fix: Test both eras. The SDK's client probes `server/discover` and falls back to the handshake, and MCP Inspector connects in the legacy era unless told otherwise.
+production: |
+  The first gain is reuse. Pravah's booking tools, their validation and their audit log live in one server that the
+  customer app, the advisers' assistant and the M14 Java service desk all call, so a fix ships once. The price is
+  a network hop and a new component to run, secure and version. Over stdio the extra cost is a process start and a
+  pipe; over Streamable HTTP every message is a POST, so put the server near the API it wraps and reuse connections.
+
+  The stateless core makes the remote server an ordinary web service: no sticky sessions, any replica can answer,
+  and a gateway can route on headers. State you do need goes into handles your own database owns. Cache what the
+  server marks cacheable: a stable, deterministic tool list saves a round trip per conversation and keeps the
+  prompt prefix identical for prompt caching (lesson [2.5](#/learn/m02/l5)).
+
+  Tool definitions still cost input tokens on every model call, whoever serves them: in lesson 8.3 three MCP tool
+  definitions took a 104-token prompt to 862 tokens on {{model:local.small}}. A host that connects ten servers and
+  forwards every tool pays for all of them and confuses the model, so hosts choose which tools each route sees.
+
+  Plan for change. Revisions arrive twice a year, deprecated features disappear after their notice period, and
+  extensions move between stages, so pin SDK versions, test against the eras your clients use, and read the change
+  log before upgrading. MCP standardises access, not trust: consent, allow-lists and authorisation stay with the
+  host and the server, and lesson [8.4](#/learn/m08/l4) covers what goes wrong when they are left out.
+deeper: |
+  - **JSON-RPC details.** Request IDs must be unique per sender while in flight, and a retry is a new request with a
+    new ID. Notifications have no ID and get no reply. Since 2026-07-28 the error codes `-32020` to `-32099` are
+    reserved for MCP itself (for example `-32022` unsupported version); `-32000` to `-32019` stay
+    implementation-defined.
+  - **The handshake era.** Up to 2025-11-25, a connection began with `initialize` and `notifications/initialized`,
+    and Streamable HTTP servers issued an `Mcp-Session-Id` that load balancers had to keep sticky. SDKs bridge the two
+    eras; the Python client's `mode` setting pins a version or forces the legacy handshake.
+  - **Headers for intermediaries.** Streamable HTTP mirrors the method and the tool or resource name into
+    `Mcp-Method` and `Mcp-Name`, and a tool can mark simple arguments with `x-mcp-header` so a gateway can route on
+    them (never mark secrets or personal data).
+  - **Discovery before connecting.** Server Cards (a Beta extension) describe a server at a well-known HTTP location,
+    and the official MCP Registry lists public servers' metadata; lesson 8.4 discusses what that does and does not
+    prove.
+  - **Tasks.** A task moves through `working`, `input_required`, `completed`, `failed` or `cancelled`; the handle
+    survives a client restart, so a long job (a fleet inspection report for 40 scooters) can be polled later
+    instead of holding a connection open.
+interview:
+  answer: |
+    MCP standardises how an AI application reaches tools and data. The host is the application, say our Pravah
+    Mitra backend; it owns the model, the agent loop and the user's consent, and it opens one client per server.
+    A server exposes three primitives: tools the model can call, resources the application reads by URI, and
+    prompt templates the user picks. Servers can also ask the user for input through elicitation. Messages are
+    JSON-RPC over stdio for local servers or Streamable HTTP for remote ones. Since the 2026-07-28 revision the
+    protocol is stateless: every request carries its version and capabilities, discovery is one call, and a server
+    that needs input returns a question the client answers on a retry.
+  followups:
+    - q: How is MCP different from the provider's tool calling?
+      a: Tool calling is between the host and the model; MCP is between the host and the systems behind the tools. The host lists tools over MCP, passes them to the model in the provider's format, and forwards the model's calls to the server, so one server works with any model and any host.
+    - q: Why does the stateless revision matter when you deploy?
+      a: There is no session to pin to a replica, so any instance behind the load balancer can answer any request and restarts lose nothing. State that must survive between calls becomes an explicit handle or a sealed requestState, which I bind to the verified user.
+recall:
+  line: Host owns model and consent, one client per server; servers offer tools (model), resources (application) and prompts (user); since 2026-07-28 every request is self-contained and servers ask for input by returning a question.
+  cards:
+    - front: Who controls each MCP server primitive?
+      back: Tools are model-controlled (with the host's permission), resources are application-controlled, prompts are user-controlled.
+    - front: What replaced the initialize handshake in MCP 2026-07-28?
+      back: Every request carries `_meta` with the protocol version and client capabilities (and should carry client info); `server/discover` returns supported versions, capabilities and server identity.
+    - front: How does a 2026-07-28 server ask the user to confirm a booking?
+      back: It returns an InputRequiredResult with an `elicitation/create` input request and a sealed `requestState`; the client asks the user and retries the same call with `inputResponses` and the echoed state.
+quick:
+  - id: m08-l1-k1
+    type: single
+    q: Which MCP participant decides which servers are connected and whether a proposed tool call runs?
+    options:
+      - text: The host
+        why: Correct. The host owns the model, the conversation, consent and its clients.
+      - text: The server
+        why: The server only answers the requests it receives.
+      - text: The model
+        why: The model proposes calls; the host decides whether to run them.
+    answer: 0
+  - id: m08-l1-k2
+    type: multi
+    q: Which of these did revision 2026-07-28 introduce or change? (Choose all that apply.)
+    options:
+      - text: Every request carries its protocol version and client capabilities in `_meta`.
+        why: Correct. The initialize handshake is gone.
+      - text: Servers ask clients for input by returning an InputRequiredResult.
+        why: Correct. Multi round-trip requests replace server-initiated requests.
+      - text: Tasks became an official extension instead of part of the core.
+        why: Correct. The extension is `io.modelcontextprotocol/tasks`.
+      - text: Streamable HTTP gained sticky sessions with `Mcp-Session-Id`.
+        why: The opposite. Protocol-level sessions and that header were removed.
+    answer: [0, 1, 2]
+  - id: m08-l1-k3
+    type: short
+    q: Which request returns a server's supported protocol versions, capabilities and identity in one call?
+    accept: [server/discover, "server discover", discover]
+    why: "`server/discover`, which every 2026-07-28 server must implement."
+refs:
+  - title: MCP, Architecture overview (2026-07-28)
+    url: https://modelcontextprotocol.io/docs/2026-07-28/learn/architecture
+  - title: MCP specification 2026-07-28, Key changes
+    url: https://modelcontextprotocol.io/specification/2026-07-28/changelog
+  - title: MCP specification, Multi Round-Trip Requests
+    url: https://modelcontextprotocol.io/specification/2026-07-28/basic/patterns/mrtr

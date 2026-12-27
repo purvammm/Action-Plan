@@ -1,0 +1,606 @@
+id: m08-l2
+num: "8.2"
+title: Building an MCP server in Python
+minutes: 60
+label: Core
+prereqs: [m08-l1, m07-l3, m03-l3]
+summary: The Pravah booking tools as an MCP server with the official Python SDK - tools from typed functions, structured tool output, resources and prompt templates, errors the model can act on, one definition for two transports, tests with an in-memory client and MCP Inspector's CLI, and versioning the contract.
+simple: |
+  With the official Python SDK, an MCP tool is an ordinary Python function with type hints and a docstring. The
+  SDK turns the hints into the JSON Schema the model sees, checks every call's arguments against it, runs your
+  function and sends back both readable text and structured data. Resources and prompt templates are functions
+  too. You test the server in memory like any other code, then poke it from the command line with MCP Inspector.
+analogy:
+  text: |
+    Writing an MCP server with the SDK is like publishing a counter menu at a Pravah service centre. You write each
+    service once, with exactly what the customer must fill in, and the front desk turns your notes into the form
+    customers see, rejects forms with missing boxes before they reach the workshop, and hands back both a printed
+    receipt for the customer and a coded slip for the billing system.
+  limit: |
+    A front desk can judge whether a request makes sense; the SDK only checks that the form is well formed, so a
+    valid request for another customer's scooter still reaches your function, and refusing it is your job.
+how: |
+  ### The official SDK
+
+  The `mcp` package on PyPI is the official Python SDK, maintained by the MCP project; the course venv has
+  {{fact:ver.mcp.python}}. In version 2, {{fact:mcp.python.api}}. Tutorials that import `mcp.server.fastmcp` were
+  written for version 1, where the class was called FastMCP. In a lab project, run `uv add "mcp[cli]>=2,<3"`: the
+  `cli` extra adds the `mcp` command (`mcp dev`, `mcp run`, `mcp install`), and the upper bound keeps a future major
+  version from changing your server under you.
+
+  ### Tools from typed functions
+
+  This is `find_slots` from the worked example's server:
+
+  ```python
+  @server.tool(annotations=READ_ONLY)
+  def find_slots(centre: Annotated[Centre, Field(description=CENTRE_NAMES)],
+                 date_from: Annotated[str, Field(description="First day, YYYY-MM-DD, at most 14 days ahead.")],
+                 date_to: Annotated[str | None, Field(description="Last day, YYYY-MM-DD; default date_from.")] = None,
+                 time_window: Literal["any", "morning", "afternoon", "evening"] = "any") -> Slots:
+      """Find free periodic-service drop-off slots at one service centre. It books nothing."""
+  ```
+
+  The SDK reads it like this. The function name becomes the tool name and the docstring its description. Each
+  parameter becomes a property of the `inputSchema`: `Centre`, a `Literal` of six codes, becomes an `enum`; a default
+  makes a parameter optional; `Annotated[..., Field(description=...)]` adds the text the model reads. Arguments are
+  validated by Pydantic before your function runs, so a call with `centre: "Baner"` never reaches it. A parameter
+  typed `Context` is injected by the SDK and left out of the schema, as was the `Resolve` confirmation in lesson
+  [8.1](#/learn/m08/l1).
+
+  Everything from lesson [7.3](#/learn/m07/l3) still applies, because the definition is still a prompt: narrow
+  tools, descriptions that say when to use the tool and what it does not do, and names next to codes. Lesson
+  [7.5](#/learn/m07/l5) recorded a local model that, given only the bare codes, filed Kavya, a Baner customer,
+  under `BLR-HSR`. `ToolAnnotations(readOnlyHint=True)` tells the host the tool changes nothing, which a host may use to skip a
+  confirmation; it is a hint, never a control.
+
+  ### Structured output
+
+  The return annotation is the output contract: {{fact:m08.sdk.mcpserver}}. Each result therefore has two
+  channels: `content`, JSON text for the model, and `structuredContent`, the same value as data for the host's code,
+  for example to render slot buttons in the app. The `outputSchema` is published in `tools/list`, and what your
+  function returns is validated against it before it leaves the server. The specification adds:
+  {{fact:m08.spec.output_schema}}.
+
+  Return a compact model rather than the raw API body. `Slots` carries five slot IDs and a count; the API's full
+  answer lists every slot with weekday, start time and capacity, which costs tokens on every call and invites the
+  model to read the wrong field (lesson 7.3 measured 1,022 tokens raw against 100 summarised).
+
+  ### Resources and prompt templates
+
+  `@server.resource("pravah://centres")` registers a fixed resource; `@server.resource("pravah://error-codes/{code}")`
+  registers a template, whose URI variables must match the function's parameters. The host decides when to read
+  them, for instance attaching the E-17 entry when a customer mentions water ingress. A missing item raises
+  `ResourceNotFoundError`, which the client receives as JSON-RPC error `-32602` with the URI. `@server.prompt()`
+  turns a function returning a string into a user message; prompt arguments always arrive as strings.
+
+  ### Errors: three paths
+
+  | In the tool you | The client gets | Use it for |
+  |---|---|---|
+  | `raise ToolError(msg)` | a result with `isError: true` and your message, which the model reads | API failures, business rules, anything a better call could fix |
+  | `raise MCPError(code, msg)` | a JSON-RPC error and no result; the host handles it | requests no model could fix, such as a missing client capability |
+  | let another exception escape | `isError: true` with only "Error executing tool ..."; the traceback stays in the server log | bugs, which you then fix |
+
+  In short, {{fact:m08.sdk.errors}}. The server maps every Pravah `ApiError` to a `ToolError` whose message is
+  compact JSON with `status`, `code`, `message` and `hint`, the error contract from lesson 7.3. Never `return` an
+  error string: the result says `isError: false`, and both the model and the host believe the call worked.
+
+  {{diagram:tool-from-function}}
+
+  ### One definition, two transports
+
+  The tools are defined inside `build_server(api_for_caller)`, which takes a function that returns the Pravah API
+  client for the current caller. Over stdio, the host starts one server process per user and passes that user's
+  credential in the environment, which is what the specification asks of stdio servers; `api_from_environment`
+  reads `PRAVAH_TOKEN`. Lesson [8.3](#/learn/m08/l3) passes a different function that maps a verified OAuth token to
+  the customer. `mcp.run()` serves stdio; keep logs on stderr, because stdout carries the protocol.
+
+  ### Testing: in memory first, then Inspector
+
+  `Client(mcp)` connects to the server object in the same process: no subprocess, no port, no model. That makes
+  contract tests ordinary pytest tests: assert the tool names and schemas, call each tool, check
+  `structured_content` on success and `is_error` on failure. Lab 8 requires exactly this for every tool.
+
+  MCP Inspector is the protocol's own debugging tool. `uv run mcp dev pravah_mcp.py` (or `npx
+  @modelcontextprotocol/inspector`) opens a web UI for exploring a server by hand. Its CLI mode is for scripts and
+  CI: {{fact:m08.inspector.cli}}. The second tab runs it for real.
+
+  ### Versioning the contract
+
+  Three versions are in play. The protocol revision is negotiated per request. The SDK version is pinned in your
+  project. Your server's own `version` (here `1.0.0`) travels in `serverInfo`, and your tool contracts are what it
+  versions. Adding an optional argument or an output field is a compatible change. Renaming `date_from`, changing
+  its meaning or removing a tool breaks every host that cached the old definition and every prompt that relied on
+  it: ship the new form alongside the old (a new optional argument, or `find_slots_v2`), mark the old one deprecated
+  in its description, watch the logs until nothing calls it, then remove it in a major version. Keep the tool order
+  stable so cached lists and prompt prefixes stay valid, and send `notifications/tools/list_changed` to subscribed
+  clients when the list does change.
+diagrams:
+  - id: tool-from-function
+    title: From a typed function to a tool call
+    alt: >-
+      Two paths. Listing: the typed Python function goes to MCPServer, which reads its type hints, docstring and
+      return type and publishes the inputSchema and outputSchema in tools/list. Calling: a tools/call with arguments
+      from the model is validated first; invalid arguments return isError without calling the function. Valid
+      arguments run the function, and its return value becomes content for the model and structuredContent for the
+      application, checked against the outputSchema.
+    type: flow
+    direction: lr
+    nodes:
+      - {id: fn, label: Typed Python function, icon: code, sub: "hints, docstring, return type"}
+      - {id: sdk, label: MCPServer, icon: tool}
+      - {id: list, label: tools/list, icon: doc, sub: inputSchema and outputSchema}
+      - {id: call, label: tools/call, icon: api, sub: arguments from the model}
+      - {id: val, label: Validate arguments, icon: guard, sub: "invalid: isError, function not called"}
+      - {id: run, label: Run the function, icon: code, sub: ToolError for API failures}
+      - {id: out, label: content + structuredContent, icon: check, sub: checked against outputSchema}
+    edges:
+      - {from: fn, to: sdk}
+      - {from: sdk, to: list}
+      - {from: call, to: val}
+      - {from: val, to: run}
+      - {from: run, to: out}
+example:
+  intro: |
+    One server, two ways to test it. `pravah_mcp.py` (under "Files used by this example") exposes four tools
+    (`lookup_vehicle`, `check_warranty`, `find_slots` and `earliest_slots`), a fixed resource, a resource template
+    and a prompt, all over the fake Pravah API in `labs/shared/pravah_api` with its clock fixed at Monday 11 January
+    2027, 10:00 IST. The caller is Kavya Joshi, whose token arrives in the `PRAVAH_TOKEN` environment variable as a
+    desktop host would pass it.
+
+    The first tab is a test script in the style of a pytest suite: it connects with `Client(mcp)` in memory, prints
+    each tool's input and output schema in one line (`*` marks a required property), calls tools with good and bad
+    arguments, reads both resources and renders the prompt. The second tab runs MCP Inspector's CLI against the same
+    file over stdio, once per request. It needs Node.js 22.23.4 or later (24.22.1 or later on the 24 line); `npx`
+    downloads the pinned Inspector the first time. Nothing here calls a model.
+  tabs:
+    - id: in-memory
+      label: Test it in memory
+      lang: python
+      file: check_server.py
+      run: python
+      deterministic: true
+      timeout: 120
+      files: &pravah_server
+        - name: pravah_mcp.py
+          content: |
+            """Pravah booking tools as an MCP server (course example; Pravah Electric is fictional).
+
+            Local hosts start it over stdio:   PRAVAH_TOKEN=<the user's Pravah API token> python pravah_mcp.py
+            Lesson 8.3 serves the same build_server() over Streamable HTTP with OAuth.
+            """
+            import json
+            import os
+            import sys
+            from collections.abc import Callable
+            from pathlib import Path
+            from typing import Annotated, Literal
+
+            from pydantic import BaseModel, Field
+
+            sys.path.insert(0, str(Path("data").resolve().parents[1] / "shared" / "pravah_api" / "src"))  # labs/shared/pravah_api
+            from pravah_api import ApiError, PravahClient, Store
+
+            from mcp.server import MCPServer
+            from mcp.server.mcpserver import Context
+            from mcp.server.mcpserver.exceptions import ResourceNotFoundError, ToolError
+            from mcp.types import ToolAnnotations
+
+            VERSION = "1.0.0"
+            STORE = Store.memory()          # the fake API's seeded world; its clock reads Monday 11 January 2027, 10:00 IST
+            ERROR_CODES = {e["code"]: e for e in map(json.loads, Path("data/error-codes.jsonl").read_text().splitlines())}
+            Centre = Literal["PNQ-BNR", "PNQ-HDP", "BLR-HSR", "BLR-WFD", "HYD-GCB", "HYD-KDP"]
+            Component = Literal["vehicle", "battery", "charger", "accessories", "water_damage", "brake_pads", "tyres",
+                                "drive_belt", "roadside_assistance"]
+            READ_ONLY = ToolAnnotations(readOnlyHint=True, openWorldHint=False)   # hints for the host, not a security control
+            CENTRE_NAMES = ("PNQ-BNR Baner, PNQ-HDP Hadapsar (Pune); BLR-HSR HSR Layout, BLR-WFD Whitefield (Bengaluru); "
+                            "HYD-GCB Gachibowli, HYD-KDP Kondapur (Hyderabad).")
+
+
+            class Vehicle(BaseModel):
+                vehicle_id: str
+                registration: str
+                model: str
+                odometer_km: int
+                software_version: str
+                next_service: str = Field(description="Date and status of the next periodic service.")
+                error_history: list[str] = Field(description="Dashboard codes recorded for this scooter, with their status.")
+
+
+            class Warranty(BaseModel):
+                vehicle_id: str
+                component: str
+                status: Literal["covered", "expired", "not_covered", "needs_review", "conditional"]
+                summary: str
+                cover_ends: str | None = Field(description="YYYY-MM-DD, when the cover has an end date.")
+                citations: list[str] = Field(description="Policy sections, for example warranty-v2#battery-cover.")
+
+
+            class Slots(BaseModel):
+                centre: str
+                total_free: int
+                first_slots: list[str] = Field(description="Up to five slot IDs, earliest first.")
+                notes: list[str]
+
+
+            def build_server(api_for_caller: Callable[[], PravahClient], **options) -> MCPServer:
+                """Define the tools once; the transport decides where the caller's credential comes from."""
+                server = MCPServer("pravah-booking", version=VERSION, log_level="WARNING", instructions=(
+                    "Tools for Pravah Electric scooter owners: look up a scooter, check warranty cover and find service "
+                    "slots. Centre codes look like PNQ-BNR; dates are YYYY-MM-DD in IST."), **options)
+
+                def call(op: str, **args) -> dict:
+                    try:
+                        return api_for_caller().call(op, args)
+                    except ApiError as e:                              # an error the model can act on (lesson 7.3)
+                        err = e.to_dict()["error"]
+                        raise ToolError(json.dumps({k: err[k] for k in ("status", "code", "message", "hint") if err.get(k)}))
+
+                @server.tool(annotations=READ_ONLY)
+                def lookup_vehicle(vehicle_id: Annotated[str | None, Field(description="For example PRVSW25A0001234.")] = None,
+                                   registration: Annotated[str | None, Field(description="For example KA03ZZ0917.")] = None
+                                   ) -> Vehicle:
+                    """Find the caller's own scooter by vehicle ID or registration number (give one of them)."""
+                    v = call("lookup_vehicle", vehicle_id=vehicle_id, registration=registration)["vehicles"][0]
+                    due = v["next_service_due"]
+                    return Vehicle(vehicle_id=v["vehicle_id"], registration=v["registration"], model=v["model_name"],
+                                   odometer_km=v["odometer_km"], software_version=v["software_version"],
+                                   next_service=f"{due['date']} ({due['status']})",
+                                   error_history=[f"{e['code']} ({e['status']})" for e in v["diagnostic_events"]])
+
+                @server.tool(annotations=READ_ONLY)
+                def check_warranty(vehicle_id: Annotated[str, Field(description="For example PRVSW25A0001234.")],
+                                   component: Component) -> Warranty:
+                    """Check warranty cover for one component of the caller's scooter under warranty policy version 2."""
+                    w = call("check_warranty", vehicle_id=vehicle_id, component=component)
+                    return Warranty(vehicle_id=w["vehicle_id"], component=w["component"], status=w["status"],
+                                    summary=w["summary"], cover_ends=(w.get("cover") or {}).get("end_date"),
+                                    citations=w["citations"])
+
+                @server.tool(annotations=READ_ONLY)
+                def find_slots(centre: Annotated[Centre, Field(description=CENTRE_NAMES)],
+                               date_from: Annotated[str, Field(description="First day, YYYY-MM-DD, at most 14 days ahead.")],
+                               date_to: Annotated[str | None, Field(description="Last day, YYYY-MM-DD; default date_from.")] = None,
+                               time_window: Literal["any", "morning", "afternoon", "evening"] = "any") -> Slots:
+                    """Find free periodic-service drop-off slots at one service centre. It books nothing."""
+                    r = call("find_slots", centre=centre, date_from=date_from, date_to=date_to or date_from,
+                             time_window=time_window)
+                    return Slots(centre=f"{r['centre']} {r['centre_name']}", total_free=r["total_free_slots"],
+                                 first_slots=[s["slot_id"] for s in r["slots"][:5]], notes=r["notes"])
+
+                @server.tool(annotations=READ_ONLY)
+                async def earliest_slots(city: Literal["Pune", "Bengaluru", "Hyderabad"], ctx: Context) -> dict[str, str | None]:
+                    """The earliest free periodic-service slot at each centre in one city over the next seven days."""
+                    codes = [c["code"] for c in api_for_caller().list_centres()["centres"] if c["city"] == city]
+                    earliest = {}
+                    for done, code in enumerate(codes):
+                        await ctx.report_progress(done, len(codes), f"searching {code}")   # rides this request's stream
+                        slots = call("find_slots", centre=code, limit=1)["slots"]
+                        earliest[code] = slots[0]["slot_id"] if slots else None
+                    await ctx.report_progress(len(codes), len(codes), "done")
+                    return earliest
+
+                @server.resource("pravah://centres", mime_type="application/json")
+                def centres() -> list[dict]:
+                    """The six service centres: code, name, city and opening hours."""
+                    return [{k: c[k] for k in ("code", "name", "city", "opening_hours")}
+                            for c in api_for_caller().list_centres()["centres"]]
+
+                @server.resource("pravah://error-codes/{code}", mime_type="application/json")
+                def error_code(code: str) -> dict:
+                    """What one dashboard error code means and what the rider should do, for example E-17."""
+                    if code not in ERROR_CODES:
+                        raise ResourceNotFoundError(f"No error code {code}; Pravah codes run from E-01 to E-40.")
+                    return {k: ERROR_CODES[code][k] for k in ("code", "title", "rider_action", "safe_to_ride", "service_needed")}
+
+                @server.prompt(title="Book a periodic service")
+                def book_service(vehicle_id: str, centre: str) -> str:
+                    """Start a booking conversation for one scooter at one centre."""
+                    return (f"I want a periodic service for scooter {vehicle_id} at {centre}. Check the warranty status of "
+                            "the battery, find the first free morning slots this week and show me two options. "
+                            "Do not book anything yet.")
+
+                return server
+
+
+            def api_from_environment() -> PravahClient:
+                """stdio: the host starts one server process per user and passes that user's token in the environment."""
+                return PravahClient(STORE, token=os.environ["PRAVAH_TOKEN"])
+
+
+            mcp = build_server(api_from_environment)
+
+            if __name__ == "__main__":
+                mcp.run()                    # stdio: one JSON-RPC message per line on stdin and stdout
+      code: |
+        """Test the Pravah MCP server in memory, as a pytest suite would: no subprocess, no port, no model."""
+        import json
+        import os
+
+        import anyio
+
+        from mcp import Client, MCPError
+        from pravah_mcp import mcp
+        from pravah_api import demo_token
+
+        os.environ["PRAVAH_TOKEN"] = demo_token("CUS-0001")          # Kavya Joshi's session
+
+
+        def kind(p):
+            if "enum" in p:
+                return f"enum[{len(p['enum'])}]"
+            return p.get("type") or "|".join(a.get("type", "?") for a in p.get("anyOf", []))
+
+
+        def brief(schema):
+            """A schema on one line: each property (* = required) with its type or enum size."""
+            if "additionalProperties" in schema and not schema.get("properties"):
+                return f"map of {kind(schema['additionalProperties'])}"
+            return ", ".join(f"{name}{'*' if name in schema.get('required', []) else ''}:{kind(p)}"
+                             for name, p in schema.get("properties", {}).items())
+
+
+        async def main():
+            async with Client(mcp) as client:
+                print(f"server {client.server_info.name} {client.server_info.version}, protocol {client.protocol_version}")
+                for tool in (await client.list_tools()).tools:
+                    print(f"tool {tool.name}({brief(tool.input_schema)})")
+                    print(f"     -> {brief(tool.output_schema)}  readOnlyHint={tool.annotations.read_only_hint}")
+
+                calls = [("lookup_vehicle", {"registration": "mh 12 zz 0042"}),
+                         ("check_warranty", {"vehicle_id": "PRVSP25A0000871", "component": "battery"}),
+                         ("find_slots", {"centre": "PNQ-BNR", "date_from": "2027-01-18", "time_window": "morning"}),
+                         ("find_slots", {"centre": "Baner", "date_from": "2027-01-18"}),
+                         ("find_slots", {"centre": "PNQ-BNR", "date_from": "2027-02-01"}),
+                         ("check_warranty", {"vehicle_id": "PRVSW25A0001234", "component": "battery"})]
+                for name, args in calls:
+                    r = await client.call_tool(name, args)
+                    shown = r.structured_content if not r.is_error else r.content[0].text.split(": ", 1)[1].replace("\n", " ")[:210]
+                    print(f"\n{name}({json.dumps(args)}) is_error={r.is_error}\n  {shown}")
+
+                r = await client.read_resource("pravah://error-codes/E-17")
+                print("\nresource E-17:", json.loads(r.contents[0].text)["title"])
+                try:
+                    await client.read_resource("pravah://error-codes/E-99")
+                except MCPError as e:
+                    print(f"resource E-99: protocol error {e.error.code}: {e.error.message}")
+                p = await client.get_prompt("book_service", {"vehicle_id": "PRVSP25A0000871", "centre": "PNQ-BNR"})
+                print("prompt:", p.messages[0].role, "|", p.messages[0].content.text[:90], "...")
+
+
+        anyio.run(main)
+    - id: inspector
+      label: MCP Inspector CLI
+      lang: bash
+      file: inspect.sh
+      run: shell
+      deterministic: true
+      timeout: 600
+      files: *pravah_server
+      code: |
+        # MCP Inspector in CLI mode: one request per run, then it exits. Needs Node.js 22.23.4+ or 24.22.1+;
+        # npx downloads the pinned version the first time it runs.
+        INSPECT="npx -y @modelcontextprotocol/inspector@{{fact:m08.inspector.version}} --cli"
+        SRC="$(realpath data)/../../shared/pravah_api/src"                        # labs/shared/pravah_api
+        TOKEN=$(PYTHONPATH="$SRC" python -c 'from pravah_api import demo_token; print(demo_token("CUS-0001"))')
+        SERVER="-e PRAVAH_TOKEN=$TOKEN python pravah_mcp.py"                     # stdio: the CLI spawns the server
+        field() { python -c "import json, sys; r = json.load(sys.stdin)['result']; print($1)"; }
+
+        echo "== initialize: default (legacy) era, then --protocol-era modern"
+        $INSPECT $SERVER --method initialize --format json | field 'r["protocolVersion"]'
+        $INSPECT $SERVER --protocol-era modern --method initialize --format json | field 'r["protocolVersion"]'
+
+        echo "== tools/list --strict (exit 6 if a schema would not port to other clients)"
+        $INSPECT $SERVER --method tools/list --strict --format json | field '[t["name"] for t in r["tools"]]'
+
+        echo "== tools/call find_slots"
+        $INSPECT $SERVER --method tools/call --tool-name find_slots --tool-arg centre=PNQ-HDP \
+          --tool-arg date_from=2027-01-18 --tool-arg time_window=afternoon --format json | field 'r["structuredContent"]'
+
+        echo "== tools/call with a date past the 14-day horizon"
+        if $INSPECT $SERVER --method tools/call --tool-name find_slots --tool-arg centre=PNQ-BNR \
+             --tool-arg date_from=2027-02-01 --format json > out.json 2> err.json; then echo "exit 0"; else echo "exit $?"; fi
+        field 'r["isError"], r["content"][0]["text"][34:118]' < out.json
+        python -c 'import json; print("stderr envelope:", json.load(open("err.json"))["error"]["code"])'
+
+        echo "== resources/read and prompts/get"
+        $INSPECT $SERVER --method resources/read --uri pravah://error-codes/E-17 --format json | field 'r["contents"][0]["text"][:100]'
+        $INSPECT $SERVER --method prompts/get --prompt-name book_service \
+          --prompt-args vehicle_id=PRVSP25A0000871 centre=PNQ-BNR --format json | field 'r["messages"][0]["content"]["text"][:100]'
+  after: |
+    **In memory.** The server reports `pravah-booking 1.0.0` on protocol 2026-07-28 and four tools. Compare each
+    schema line with the code: `centre` is an enum of 6, `component` an enum of 9, optional parameters have no `*`,
+    and the `Context` parameter of `earliest_slots` is absent. The output schemas come from the return types:
+    `Warranty` with a five-value `status` enum, and `earliest_slots` returning a map of slot ID or null per centre.
+
+    The successful calls return structured data your app can use directly. `lookup_vehicle` normalised
+    `mh 12 zz 0042` to `MH12ZZ0042` and found Kavya's Swift Pro with its approved E-17 claim; `check_warranty` says
+    the battery is covered until 17 March 2030 and cites `warranty-v2#battery-cover`; `find_slots` returns three
+    Baner morning slots on 18 January. The three failures are all `is_error=True` results, each for a different
+    reason: `centre: "Baner"` failed validation and never reached the function; 1 February came back from the API as
+    `422 beyond_booking_horizon` with the hint naming 25 January; Arjun's scooter came back as `403 forbidden`,
+    because the server calls the API with Kavya's own token. The E-17 resource read worked, E-99 raised a protocol
+    error `-32602`, and the prompt rendered as one user message.
+
+    **Inspector.** By default the CLI connected with the old handshake and got `2025-11-25`; with `--protocol-era
+    modern` the same server answered `2026-07-28`, so one file serves both eras. `tools/list --strict` passed, which
+    means no schema used constructs that other clients reject. The Hadapsar afternoon search returned six free slots
+    from 12:00. The past-the-horizon call printed its error result and exited with code 5 (`tool_is_error` in the
+    stderr envelope), so a CI step that runs it fails, which is what you want from a smoke test.
+tryit:
+  - id: return-error
+    type: fixbug
+    prompt: |
+      This tool tells a customer until when a booking can be cancelled free of charge. When the booking ID belongs
+      to someone else, the host shows the apology as if the tool had worked, and the model tells the customer the
+      booking is fine. Which change fixes it?
+    code: |
+      @server.tool()
+      def cancellation_deadline(booking_id: str) -> str:
+          """Until when one of the caller's bookings can be cancelled free of charge."""
+          try:
+              booking = api_for_caller().get_booking(booking_id)
+          except ApiError as e:
+              return f"Sorry, {e.message}"
+          return f"Free cancellation until {booking['free_cancellation_until']}"
+    options:
+      - text: "Replace the `return` in the `except` block with `raise ToolError(f\"{e.code}: {e.hint or e.message}\")`"
+        why: "Correct. A raised `ToolError` produces `isError: true` with the message, so the host and the model both know the call failed and why."
+      - text: "Raise `MCPError(code=INVALID_PARAMS, message=e.message)` instead"
+        why: That fails the whole request as a protocol error; the model sees nothing it can explain to the customer.
+      - text: Delete the try/except and let `ApiError` escape
+        why: The call is marked as failed, but the model sees only "Error executing tool", without the code or hint.
+      - text: Return an empty string so the model asks again
+        why: An empty successful result is still a success; the model may invent a deadline.
+    answer: 0
+    solution: |
+      @server.tool()
+      def cancellation_deadline(booking_id: str) -> str:
+          """Until when one of the caller's bookings can be cancelled free of charge."""
+          try:
+              booking = api_for_caller().get_booking(booking_id)
+          except ApiError as e:
+              raise ToolError(f"{e.code}: {e.hint or e.message}") from None
+          return f"Free cancellation until {booking['free_cancellation_until']}"
+    reveal: |
+      The `isError` flag is the signal; a returned string cannot carry it. Ask "could a smarter call have avoided
+      this?": yes means `ToolError` with a hint the model can act on, no means `MCPError`, and a bug should crash
+      loudly in your log rather than hide inside a cheerful sentence.
+  - id: bad-centre
+    type: predict
+    prompt: |
+      A model calls `find_slots` with `{"centre": "Baner", "date_from": "2027-01-18"}`. The function body would pass
+      `centre` straight to the Pravah API. What does the client receive?
+    options:
+      - text: "A result with `isError: true` naming the six allowed codes; the function body never ran"
+        why: Correct. The SDK validated the arguments against the `Literal` enum first, as the in-memory run printed.
+      - text: The API's `422 unknown_centre` error with the hint "Did you mean PNQ-BNR?"
+        why: That would need the function to run; the SDK rejected the call before it did.
+      - text: A JSON-RPC protocol error, so the model sees nothing
+        why: Input-validation failures are tool errors in MCP, so the model can correct itself.
+    answer: 0
+    reveal: |
+      Schema validation in the SDK is your first layer, not your only one: it checks types and enums, while your
+      function and the API still check dates, ownership and business rules. The model gets the validation message
+      and usually retries with `PNQ-BNR`.
+  - id: inspector-call
+    type: command
+    prompt: |
+      Write the MCP Inspector CLI command (pinned to the course's version) that calls `check_warranty` on the stdio
+      server `python pravah_mcp.py` for scooter `PRVSP25A0000871` and component `water_damage`, printing JSON. Assume
+      `PRAVAH_TOKEN` is already exported in your shell.
+    accept:
+      - "npx -y @modelcontextprotocol/inspector@2.21.0 --cli python pravah_mcp.py --method tools/call --tool-name check_warranty --tool-arg vehicle_id=PRVSP25A0000871 --tool-arg component=water_damage --format json"
+      - "re:^(?=.*--method\\s+tools/call)(?=.*--tool-name\\s+check_warranty)(?=.*vehicle_id=PRVSP25A0000871)(?=.*component=water_damage)\\s*npx\\s+(-y\\s+)?@modelcontextprotocol/inspector(@[\\w.]+)?\\s+--cli\\s.*python3?\\s+pravah_mcp\\.py.*$"
+    reveal: |
+      `npx -y @modelcontextprotocol/inspector@{{fact:m08.inspector.version}} --cli python pravah_mcp.py --method
+      tools/call --tool-name check_warranty --tool-arg vehicle_id=PRVSP25A0000871 --tool-arg component=water_damage
+      --format json`. Everything after `--cli` that the Inspector does not recognise is the server command, and each
+      `--tool-arg` is typed by the tool's input schema, so `vehicle_id` stays a string. The CLI passes your shell's
+      environment on; `-e NAME=value` sets a variable for the server explicitly.
+mistakes:
+  - mistake: Returning an error message as a normal string from a tool.
+    fix: "Raise `ToolError`; only a raised error sets `isError: true`, which hosts and models use to tell failure from success."
+  - mistake: Returning a class whose attributes are set only in `__init__`, and wondering why the output schema is missing.
+    fix: The SDK reads class annotations; use a Pydantic model, TypedDict or dataclass, or pass `structured_output=True` to make the gap an error at import time.
+  - mistake: Exposing codes without names, such as a bare enum of centre codes.
+    fix: Describe each code in the parameter's description (`BLR-WFD Whitefield`), or the model guesses; lesson 7.5 recorded it filing a Baner customer under `BLR-HSR`.
+  - mistake: Forwarding the raw API response as the tool result.
+    fix: Return a small model with the fields the model needs; keep the full body in your logs, not in the context window.
+  - mistake: Testing only through a desktop host.
+    fix: Test with `Client(mcp)` in pytest for every tool and error path, and run Inspector's CLI with `--strict` in CI; use a host last, for the experience.
+  - mistake: Renaming an argument in place because "it is only a schema".
+    fix: Hosts cache definitions and prompts depend on them; add the new form, deprecate the old, remove it in a major version.
+production: |
+  An MCP server is a small web service and needs the same care. Give every downstream call a timeout and handle
+  rate limits from the API you wrap; a hung tool holds the model's turn open, because by default the SDK client
+  waits for ever. Keep results small: every tool result is billed as input on the next model call and prefilled
+  before the first token, so summarising one result from about 1,000 tokens to 100 pays back on every
+  conversation.
+
+  Put the contract in CI. The in-memory tests run in about a second with no network, so they can run on every
+  commit; add Inspector's CLI with `--strict` as a smoke test against the built package, so a schema construct that
+  other clients reject fails the build instead of a customer's session. Pin `mcp>=2,<3`, read the SDK's migration
+  notes before major upgrades, and record the server version in your logs.
+
+  Observability comes almost free: the SDK emits an OpenTelemetry span per message it handles, and the JSON-RPC
+  method, tool name and request ID are the fields you will search by when a customer reports "it booked the wrong
+  day". Log arguments with care, since they can contain registration numbers and phone numbers (M11 covers PII).
+
+  Security starts in the server. Validate inputs beyond the schema, call the API with the caller's own credential
+  so that the API's ownership checks apply (the 403 for Arjun's scooter), never print secrets, and remember that a
+  stdio server runs with the user's privileges on their machine. Read tools and write tools belong in separate
+  tools with separate scopes; lesson 8.4 covers the scopes and approvals a write path needs, and Lab 8 adds it.
+deeper: |
+  - **The low-level `Server`.** `MCPServer` is built on `mcp.server.Server`, where you write schemas and `on_*`
+    handlers yourself. Use it for dynamic tool lists or custom methods; most servers never need it.
+  - **Dependencies with `Resolve`.** A parameter annotated with `Resolve(fn)` is filled by your function instead of
+    the model, for example the customer ID from the verified token, and it may ask the user through elicitation.
+    It never appears in the input schema, so the model cannot set it.
+  - **Completions, icons and pagination.** Servers can suggest values for prompt and template arguments as the user
+    types, attach icons to tools and resources, and page long lists with cursors.
+  - **Middleware.** The SDK lets you wrap every incoming message, for timing, concurrency limits or showing
+    different tools to different callers; the API is marked provisional in 2.x.
+  - **MCP Apps and Skills.** The two extensions shipped with the SDK: an interactive HTML view for a tool result,
+    and task instructions served as resources.
+interview:
+  answer: |
+    I would wrap the API in a server built with the official SDK, one narrow tool per business action. Each tool is
+    a typed function: the hints become the input schema, enums carry their names in descriptions, and the return
+    type is a small Pydantic model, so the result has text for the model and structured data for the app. API
+    errors become tool errors with a code and a hint the model can act on. The tools call the API with the
+    caller's own credential, from the environment over stdio or from the verified token over HTTP. I test every
+    tool in memory with the SDK's client in pytest, gate CI with Inspector's CLI, and version the contract like a
+    public API.
+  followups:
+    - q: When do you raise a protocol error instead of a tool error?
+      a: When no better call from the model could fix it, for example the client lacks a capability the tool needs or the server is misconfigured. Anything the model can correct, such as a bad date or a refused ownership check, is a tool error with a message it can read.
+    - q: How do you change a tool's arguments without breaking hosts?
+      a: Additively. I add the new optional argument or a v2 tool next to the old one, mark the old one deprecated in its description, watch the logs until nothing calls it, and remove it only in a major version, keeping the tool order stable so cached lists stay valid.
+recall:
+  line: Type hints are the input schema, the return type is the output schema, `ToolError` is the error the model reads, and `Client(mcp)` tests it all in memory.
+  cards:
+    - front: What does the Python SDK send for a tool returning a Pydantic model?
+      back: The model's JSON as text in `content` (for the model) and the same object as `structuredContent` (for the app), validated against the `outputSchema` published in `tools/list`.
+    - front: "`ToolError`, `MCPError` or another exception: what does the client get?"
+      back: "`ToolError`: `isError: true` with your message. `MCPError`: a JSON-RPC error, no result. Anything else: `isError: true` with a generic message, traceback in the server log."
+    - front: Where does a stdio MCP server get the user's credential?
+      back: From the environment the host sets when it launches the process (the specification says stdio servers should not use the OAuth flow).
+quick:
+  - id: m08-l2-k1
+    type: single
+    q: A tool parameter is typed `Literal["morning", "afternoon", "evening"] = "morning"`. What does the input schema say?
+    options:
+      - text: An optional string property with an enum of three values and a default
+        why: Correct. The Literal becomes an enum, and the default makes it optional.
+      - text: A required string property with no enum
+        why: The default makes it optional, and the Literal is kept as an enum.
+      - text: Nothing, because Literal types are not supported
+        why: The SDK supports them; they are the simplest way to close a set of values.
+    answer: 0
+  - id: m08-l2-k2
+    type: multi
+    q: Which belong in an MCP server's contract tests? (Choose all that apply.)
+    options:
+      - text: The tool names and the enums in their input schemas
+        why: Correct. Hosts and prompts depend on them.
+      - text: A successful call checked through `structured_content`
+        why: Correct. It proves the output schema and the mapping from the API.
+      - text: Error paths checked through `is_error` and the message
+        why: Correct. The model's recovery depends on them.
+      - text: The exact wording of the model's final answer
+        why: That belongs to the agent's evaluations (M10), not to the server's contract.
+    answer: [0, 1, 2]
+  - id: m08-l2-k3
+    type: short
+    q: Which exception should a Python SDK tool raise so that the model sees an `isError` result with your message?
+    accept: [ToolError, "mcp.server.mcpserver.exceptions.ToolError", "raise ToolError"]
+    why: "`ToolError` from `mcp.server.mcpserver.exceptions`."
+refs:
+  - title: MCP Python SDK, Tools
+    url: https://py.sdk.modelcontextprotocol.io/servers/tools/
+  - title: MCP Python SDK, Structured Output
+    url: https://py.sdk.modelcontextprotocol.io/servers/structured-output/
+  - title: MCP Inspector, CLI client
+    url: https://modelcontextprotocol.io/docs/2026-07-28/tools/inspector/cli
