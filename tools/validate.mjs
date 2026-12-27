@@ -157,6 +157,18 @@ function checkDiagram(d, where) {
   }
 }
 
+// Tokens and internal links (checkMd) in every text field of one item, at any depth: question and answer,
+// follow-ups, hints, checklists, rubric levels, list items, titles. Ids, URLs, code and run specs are not
+// text; keys listed in skip hold blocks that checkBlocks already checks (or options that checkOptions does).
+// Placeholders and spelling are checked for every string of the course by checkPlaceholders and checkSpelling.
+const NOT_TEXT = new Set(['id', 'url', 'src', 'code', 'cmd', 'run', 'setup', 'normalize', 'accept', 'lang']);
+function checkText(item, where, skip = []) {
+  walkStrings(item, (v, trail) => {
+    if (skip.includes(trail[0]) || trail.some((t) => NOT_TEXT.has(t))) return;
+    checkMd(v, `${where}.${trail.join('.')}`);
+  });
+}
+
 function checkWidgetRef(b, where) {
   const w = CATALOG[b.widget];
   if (!w) { err(where, `unknown widget "${b.widget}"`); return; }
@@ -474,7 +486,8 @@ function checkInterview() {
     if (!['very common', 'common', 'occasional'].includes(q.freq)) err(w, 'freq must be very common|common|occasional');
     if (!Array.isArray(q.followups) || q.followups.length < 1) err(w, 'needs at least 1 follow-up {q, a}');
     else q.followups.forEach((f, j) => { if (!isStr(f.q) || !isStr(f.a)) err(`${w}.followups[${j}]`, 'follow-up needs q and a'); });
-    checkMd(q.answer, w); checkMd(q.why, w);
+    if (isStr(q.module) && C.modules.length && !C.modules.some((m) => m.id === q.module)) (FINAL ? err : warn)(w, `module "${q.module}" does not exist`);
+    checkText(q, w);
     counts[q.cat] = (counts[q.cat] || 0) + 1;
     if (q.must) { if (must.has(q.must)) err(w, `must-include #${q.must} appears twice`); must.set(q.must, q.id); }
   });
@@ -483,10 +496,10 @@ function checkInterview() {
     if (C.interview.length < 175) (FINAL ? err : warn)(where, `needs at least 175 questions, found ${C.interview.length}`);
     for (let k = 1; k <= 36; k += 1) if (!must.has(k)) (FINAL ? err : warn)(where, `must-include question #${k} is missing`);
   }
-  C.drills.forEach((d, i) => { const w = `drills[${i}]`; claimId(d.id, w); ['title', 'scenario', 'walkthrough'].forEach((k) => needStr(d, k, w)); if (!(d.minutes >= 10 && d.minutes <= 15)) err(w, 'drill minutes must be 10–15'); needArr(d, 'checklist', w); });
-  C.designs.forEach((d, i) => { const w = `designs[${i}]`; claimId(d.id, w); ['title', 'brief'].forEach((k) => needStr(d, k, w)); if (d.minutes !== 45) err(w, 'design exercise minutes must be 45'); needArr(d, 'requirements', w); if (!d.model) err(w, 'needs model'); else checkBlocks(d.model, `${w}.model`); if (!d.cost) err(w, 'needs cost estimate'); else checkBlocks(d.cost, `${w}.cost`); });
-  C.mocks.forEach((d, i) => { const w = `mocks[${i}]`; claimId(d.id, w); needStr(d, 'title', w); if (!(d.minutes > 0)) err(w, 'needs minutes'); needArr(d, 'sections', w); needArr(d, 'rubric', w); });
-  C.behavioural.forEach((d, i) => { const w = `behavioural[${i}]`; claimId(d.id, w); ['prompt', 'project', 'guide'].forEach((k) => needStr(d, k, w)); });
+  C.drills.forEach((d, i) => { const w = `drills[${i}]`; claimId(d.id, w); ['title', 'scenario', 'walkthrough'].forEach((k) => needStr(d, k, w)); if (!(d.minutes >= 10 && d.minutes <= 15)) err(w, 'drill minutes must be 10–15'); needArr(d, 'checklist', w); checkText(d, w); });
+  C.designs.forEach((d, i) => { const w = `designs[${i}]`; claimId(d.id, w); ['title', 'brief'].forEach((k) => needStr(d, k, w)); if (d.minutes !== 45) err(w, 'design exercise minutes must be 45'); needArr(d, 'requirements', w); if (!d.model) err(w, 'needs model'); else checkBlocks(d.model, `${w}.model`); if (!d.cost) err(w, 'needs cost estimate'); else checkBlocks(d.cost, `${w}.cost`); checkText(d, w, ['model', 'cost']); });
+  C.mocks.forEach((d, i) => { const w = `mocks[${i}]`; claimId(d.id, w); needStr(d, 'title', w); if (!(d.minutes > 0)) err(w, 'needs minutes'); needArr(d, 'sections', w); needArr(d, 'rubric', w); checkText(d, w); });
+  C.behavioural.forEach((d, i) => { const w = `behavioural[${i}]`; claimId(d.id, w); ['prompt', 'project', 'guide'].forEach((k) => needStr(d, k, w)); checkText(d, w); });
   if (FINAL || C.drills.length) {
     if (C.drills.length < 10) (FINAL ? err : warn)(where, `needs 10 scenario drills, found ${C.drills.length}`);
     if (C.designs.length < 5) (FINAL ? err : warn)(where, `needs 5 design exercises, found ${C.designs.length}`);
@@ -515,6 +528,9 @@ function checkSaa() {
     } else err(w, 'type must be single or multi');
     if (!Array.isArray(q.keywords) || q.keywords.length < 1) err(w, 'needs requirement keywords');
     else q.keywords.forEach((k) => { if (!(q.stem || '').toLowerCase().includes(String(k).toLowerCase())) err(w, `keyword "${k}" does not appear in the stem`); });
+    if (q.lessons !== undefined && !Array.isArray(q.lessons)) err(w, 'lessons must be an array of lesson ids');
+    else (q.lessons || []).forEach((id) => { if (lessonIdsAll.size && !lessonIdsAll.has(id)) (FINAL ? err : warn)(w, `unknown lesson "${id}" in lessons`); });
+    checkText(q, w, ['options']);
   });
   const weights = { 1: 0.30, 2: 0.26, 3: 0.24, 4: 0.20 };
   for (const s of ['exam1', 'exam2']) {
@@ -536,7 +552,7 @@ function checkSaa() {
   if (C.saaTasks.length || FINAL) {
     const t = new Set(C.saaTasks.map((x) => x.id));
     SAA_TASKS.forEach((id) => { if (!t.has(id)) (FINAL ? err : warn)(where, `saaTasks is missing task statement ${id}`); });
-    C.saaTasks.forEach((x, i) => { needStr(x, 'title', `saaTasks[${i}]`); });
+    C.saaTasks.forEach((x, i) => { needStr(x, 'title', `saaTasks[${i}]`); checkText(x, `saaTasks[${i}]`); });
   }
   const stems = new Map();
   C.saa.forEach((q) => { const k = (q.stem || '').slice(0, 120).toLowerCase(); if (stems.has(k)) warn(where, `possible duplicate SAA stems: ${q.id} and ${stems.get(k)}`); stems.set(k, q.id); });
@@ -550,19 +566,20 @@ function checkReference() {
     const k = (g.term || '').toLowerCase();
     if (terms.has(k)) err(w, `duplicate glossary term ${g.term}`);
     terms.add(k);
-    checkMd(g.def, w);
+    checkText(g, w);
   });
   if ((FINAL || C.glossary.length) && C.glossary.length < 120) (FINAL ? err : warn)('glossary', `needs at least 120 terms, found ${C.glossary.length}`);
   C.serviceMap.forEach((r, i) => {
     const w = `serviceMap[${i}]`;
     ['cat', 'aws', 'azure', 'gcp', 'notes', 'checked'].forEach((k) => needStr(r, k, w));
     if (!Array.isArray(r.src) || !r.src.every(isUrl)) err(w, 'src must be a list of https URLs to official comparison pages');
+    checkText(r, w);
   });
   if ((FINAL || C.serviceMap.length) && C.serviceMap.length < 60) (FINAL ? err : warn)('serviceMap', `needs at least 60 rows, found ${C.serviceMap.length}`);
   const cs = new Set(C.cheatsheets.map((c) => c.id));
-  C.cheatsheets.forEach((c, i) => { const w = `cheatsheets[${i}] (${c.id})`; claimId(`cheatsheet-${c.id}`, w); needStr(c, 'title', w); if (!c.blocks) err(w, 'needs blocks'); else checkBlocks(c.blocks, w); });
+  C.cheatsheets.forEach((c, i) => { const w = `cheatsheets[${i}] (${c.id})`; claimId(`cheatsheet-${c.id}`, w); needStr(c, 'title', w); if (!c.blocks) err(w, 'needs blocks'); else checkBlocks(c.blocks, w); checkText(c, w, ['blocks']); });
   if (FINAL || C.cheatsheets.length) CHEATSHEETS.forEach((id) => { if (!cs.has(id)) (FINAL ? err : warn)('cheatsheets', `missing cheat sheet "${id}"`); });
-  C.commands.forEach((c, i) => { const w = `commands[${i}]`; ['cmd', 'what', 'group'].forEach((k) => needStr(c, k, w)); });
+  C.commands.forEach((c, i) => { const w = `commands[${i}]`; ['cmd', 'what', 'group'].forEach((k) => needStr(c, k, w)); checkText(c, w); });
   if ((FINAL || C.commands.length) && C.commands.length < 40) (FINAL ? err : warn)('commands', `needs at least 40 CLI quick-reference entries, found ${C.commands.length}`);
 }
 
@@ -573,13 +590,14 @@ function checkProjects() {
     claimId(`project-${p.id}`, w);
     ['title', 'problem', 'readme'].forEach((k) => needStr(p, k, w));
     ['features', 'stack', 'milestones', 'acceptance', 'stretch', 'publish', 'bullets', 'rubric'].forEach((k) => needArr(p, k, w));
+    checkText(p, w);
   });
-  C.adrs.forEach((a, i) => { const w = `adrs[${i}]`; claimId(a.id, w); ['title', 'status', 'context', 'decision', 'consequences'].forEach((k) => needStr(a, k, w)); });
+  C.adrs.forEach((a, i) => { const w = `adrs[${i}]`; claimId(a.id, w); ['title', 'status', 'context', 'decision', 'consequences'].forEach((k) => needStr(a, k, w)); checkText(a, w); });
   if ((FINAL || C.adrs.length) && C.adrs.length < 5) (FINAL ? err : warn)('adrs', `needs at least 5 KiranaLoop ADRs, found ${C.adrs.length}`);
 }
 
 function checkPages() {
-  C.pages.forEach((p, i) => { const w = `pages[${i}] (${p.id})`; claimId(`page-${p.id}`, w); needStr(p, 'title', w); if (!p.blocks) err(w, 'needs blocks'); else checkBlocks(p.blocks, w); });
+  C.pages.forEach((p, i) => { const w = `pages[${i}] (${p.id})`; claimId(`page-${p.id}`, w); needStr(p, 'title', w); if (!p.blocks) err(w, 'needs blocks'); else checkBlocks(p.blocks, w); checkText(p, w, ['blocks']); });
   if (FINAL || C.pages.length) REQUIRED_PAGES.forEach((id) => { if (!C.pages.find((p) => p.id === id)) (FINAL ? err : warn)('pages', `missing page "${id}"`); });
 }
 

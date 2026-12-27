@@ -6,15 +6,20 @@
 #   REGIONS="ap-south-1" ./sweep.sh    checks only the Regions you list
 #
 # What it checks, in every Region: resources tagged project=kiranaloop (except those tagged
-# keep=true, such as the Module 1 trail bucket), NAT gateways, Elastic IPs, other public IPv4
-# addresses, EC2 instances, unattached EBS volumes, your EBS snapshots, load balancers, interface
-# and Gateway Load Balancer endpoints, RDS instances and clusters, ElastiCache clusters and
+# keep=true, such as the Module 1 trail bucket, and those already deleted or on their way out),
+# NAT gateways, Elastic IPs, other public IPv4 addresses, EC2 instances, unattached EBS volumes,
+# your EBS snapshots, load balancers, interface and Gateway Load Balancer endpoints, Route 53 VPC
+# Resolver endpoints, RDS instances, clusters and manual snapshots, ElastiCache clusters and
 # serverless caches, EKS clusters, transit gateway attachments, Site-to-Site VPN connections,
-# Kinesis data streams, enabled customer managed KMS keys, Secrets Manager secrets, regional WAF
-# web ACLs, GuardDuty, Inspector, Macie, Security Hub, AWS Config recorders, ECS tasks, DynamoDB
-# tables in provisioned mode, and CloudWatch log groups without a retention period (WARN only).
-# Once (global): Route 53 hosted zones, CloudFront distributions, CloudFront WAF web ACLs and
-# S3 buckets whose names start with kl- (except those tagged keep=true).
+# Kinesis data streams, EventBridge archives, enabled customer managed KMS keys, Secrets Manager
+# secrets, regional WAF web ACLs, GuardDuty, Inspector, Macie, Security Hub CSPM, the unified
+# Security Hub, AWS Config recorders, rules and conformance packs, ECS clusters, services and
+# running tasks, ECR repositories named kl-*, Lambda provisioned concurrency, CloudWatch alarms
+# named kl-*, DynamoDB tables in provisioned mode, and CloudWatch log groups without a retention
+# period (WARN only).
+# Once (global): Route 53 hosted zones, CloudFront distributions, CloudFront WAF web ACLs,
+# CloudWatch dashboards named kl-*, Global Accelerator accelerators (their API lives in
+# us-west-2) and S3 buckets whose names start with kl- (except those tagged keep=true).
 #
 # Output: one line per finding (FAIL), per clean check (ok) and per check that could not run
 # (WARN, for example AccessDenied, "not available in this Region" or HTTP 501 from AWS Emulator).
@@ -33,7 +38,7 @@ ok()   { checked=$((checked + 1)); if [ "$VERBOSE" = "1" ]; then line "ok" "$1" 
 fail() { found=$((found + 1)); line "FAIL" "$1" "$2" "$3"; }
 warn() { warned=$((warned + 1)); line "WARN" "$1" "$2" "could not check: $3"; }
 
-# Turn an AWS CLI error into a short reason.
+# Turn an AWS CLI error into a short reason (the CLI starts its error text with an empty line).
 reason() {
   local text=$1
   case "$text" in
@@ -41,15 +46,19 @@ reason() {
     *AccessDenied*|*UnauthorizedOperation*|*AuthFailure*|*"not authorized"*) echo "access denied" ;;
     *"Could not connect"*|*"not available"*|*"not supported"*|*UnknownEndpoint*) echo "not available in this Region" ;;
     *OptInRequired*|*SubscriptionRequired*) echo "service not enabled for this account" ;;
-    *) printf '%s' "$text" | head -n 1 | cut -c1-80 ;;
+    *) printf '%s\n' "$text" | sed -e '/^[[:space:]]*$/d' -e 's/^aws: \[ERROR\]: //' | head -n 1 | cut -c1-80 ;;
   esac
 }
 
 # check REGION LABEL aws-arguments...   (the --query must return one row per resource)
+# REGION "global" calls the API in us-east-1; "global:us-west-2" calls it in us-west-2 and still prints "global".
 check() {
   local region=$1 label=$2 api_region=$1 out rc=0
   shift 2
-  if [ "$region" = "global" ]; then api_region=us-east-1; fi
+  case "$region" in
+    global) api_region=us-east-1 ;;
+    global:*) api_region=${region#global:}; region=global ;;
+  esac
   out=$(aws --region "$api_region" "$@" --output text 2>&1) || rc=$?
   if [ "$rc" -ne 0 ]; then warn "$region" "$label" "$(reason "$out")"; return 0; fi
   out=$(printf '%s\n' "$out" | sed -e '/^None$/d' -e '/^[[:space:]]*$/d' | tr '\t' ' ')
@@ -64,10 +73,13 @@ region_enabled() {
   [ "$status" != "not-opted-in" ]
 }
 
-# Tagged resources, except those tagged keep=true and those already on their way out
-# (terminated instances, KMS keys pending deletion, secrets scheduled for deletion).
+# Tagged resources, except those tagged keep=true and those already deleted or on their way out:
+# terminated instances, KMS keys pending deletion, secrets scheduled for deletion, NAT gateways and
+# VPC endpoints that are deleting or deleted (a deleted NAT gateway stays visible, tags and all, for
+# about an hour), and ECS clusters, services and task definitions that were deleted (they can stay
+# visible as INACTIVE). The service checks below cover the live ones.
 tagged() {
-  local region=$1 out rc=0 arn n=0
+  local region=$1 out rc=0 arn n=0 rest cluster
   out=$(aws --region "$region" resourcegroupstaggingapi get-resources --tag-filters Key=project,Values=kiranaloop \
     --query 'ResourceTagMappingList[?length(Tags[?Key==`"keep"` && Value==`"true"`])==`0`].[ResourceARN]' --output text 2>&1) || rc=$?
   if [ "$rc" -ne 0 ]; then warn "$region" "Tagged project=kiranaloop" "$(reason "$out")"; return 0; fi
@@ -80,6 +92,25 @@ tagged() {
         case "$(aws --region "$region" ec2 describe-instances --instance-ids "${arn##*/}" --query 'Reservations[0].Instances[0].State.Name' --output text 2>/dev/null)" in
           terminated|shutting-down|None|"") continue ;;   # gone, or no longer found (the EC2 check covers live ones)
         esac ;;
+      arn:aws:ec2:*:natgateway/*)
+        case "$(aws --region "$region" ec2 describe-nat-gateways --nat-gateway-ids "${arn##*/}" --query 'NatGateways[0].State' --output text 2>/dev/null)" in
+          deleting|deleted|failed|None|"") continue ;;    # the NAT gateway check covers pending and available ones
+        esac ;;
+      arn:aws:ec2:*:vpc-endpoint/*)
+        case "$(aws --region "$region" ec2 describe-vpc-endpoints --vpc-endpoint-ids "${arn##*/}" --query 'VpcEndpoints[0].State' --output text 2>/dev/null | tr '[:upper:]' '[:lower:]')" in
+          deleting|deleted|none|"") continue ;;
+        esac ;;
+      arn:aws:ecs:*:cluster/*)
+        case "$(aws --region "$region" ecs describe-clusters --clusters "$arn" --query 'clusters[0].status' --output text 2>/dev/null)" in
+          INACTIVE|None|"") continue ;;
+        esac ;;
+      arn:aws:ecs:*:service/*/*)
+        rest=${arn#*:service/}; cluster=${rest%%/*}
+        case "$(aws --region "$region" ecs describe-services --cluster "$cluster" --services "$arn" --query 'services[0].status' --output text 2>/dev/null)" in
+          DRAINING|INACTIVE|None|"") continue ;;
+        esac ;;
+      arn:aws:ecs:*:task-definition/*)
+        [ "$(aws --region "$region" ecs describe-task-definition --task-definition "$arn" --query taskDefinition.status --output text 2>/dev/null)" = "DELETE_IN_PROGRESS" ] && continue ;;
       arn:aws:secretsmanager:*)
         [ "$(aws --region "$region" secretsmanager describe-secret --secret-id "$arn" --query DeletedDate --output text 2>/dev/null)" != "None" ] && continue ;;
     esac
@@ -102,17 +133,62 @@ kms_keys() {
   if [ "$n" -eq 0 ]; then ok "$region" "KMS customer managed keys"; fi
 }
 
-ecs_tasks() {
-  local region=$1 clusters rc=0 c tasks n=0
+# ECS clusters and services, tagged or not: a service keeps starting tasks to reach its desired count,
+# and a cluster is easily forgotten. Deleted ones can stay visible as INACTIVE, so only live ones count.
+ecs_resources() {
+  local region=$1 clusters rc=0 label c status services s row name desired tasks nc=0 ns=0 nt=0 svc_problem=""
   clusters=$(aws --region "$region" ecs list-clusters --query 'clusterArns[].[@]' --output text 2>&1) || rc=$?
-  if [ "$rc" -ne 0 ]; then warn "$region" "ECS running tasks" "$(reason "$clusters")"; return 0; fi
+  if [ "$rc" -ne 0 ]; then
+    for label in "ECS clusters" "ECS services" "ECS running tasks"; do warn "$region" "$label" "$(reason "$clusters")"; done
+    return 0
+  fi
   for c in $clusters; do
     [ "$c" = "None" ] && continue
+    status=$(aws --region "$region" ecs describe-clusters --clusters "$c" --query 'clusters[0].status' --output text 2>/dev/null || echo "?")
+    if [ "$status" = "INACTIVE" ]; then continue; fi
+    fail "$region" "ECS clusters" "${c##*/}"; nc=$((nc + 1))
+    rc=0
+    services=$(aws --region "$region" ecs list-services --cluster "$c" --query 'serviceArns[].[@]' --output text 2>&1) || rc=$?
+    if [ "$rc" -ne 0 ]; then svc_problem=$(reason "$services"); services=""; fi
+    for s in $services; do
+      [ "$s" = "None" ] && continue
+      row=$(aws --region "$region" ecs describe-services --cluster "$c" --services "$s" \
+        --query 'services[?status==`"ACTIVE"`].[serviceName,desiredCount]' --output text 2>/dev/null || true)
+      if [ -n "$row" ] && [ "$row" != "None" ]; then
+        name=${row%%[[:space:]]*}; desired=${row##*[[:space:]]}
+        fail "$region" "ECS services" "${c##*/}/$name desired $desired"; ns=$((ns + 1))
+      fi
+    done
     tasks=$(aws --region "$region" ecs list-tasks --cluster "$c" --desired-status RUNNING \
       --query 'length(taskArns)' --output text 2>/dev/null || echo 0)
-    if [ "${tasks:-0}" != "0" ]; then fail "$region" "ECS running tasks" "${c##*/}: $tasks task(s)"; n=$((n + 1)); fi
+    if [ "${tasks:-0}" != "0" ]; then fail "$region" "ECS running tasks" "${c##*/}: $tasks task(s)"; nt=$((nt + 1)); fi
   done
-  if [ "$n" -eq 0 ]; then ok "$region" "ECS running tasks"; fi
+  if [ "$nc" -eq 0 ]; then ok "$region" "ECS clusters"; fi
+  if [ -n "$svc_problem" ]; then warn "$region" "ECS services" "$svc_problem"; elif [ "$ns" -eq 0 ]; then ok "$region" "ECS services"; fi
+  if [ "$nt" -eq 0 ]; then ok "$region" "ECS running tasks"; fi
+}
+
+# Provisioned concurrency bills for every hour it is configured, used or not. AWS lists it per
+# function, so this asks once for each function in the Region.
+lambda_provisioned() {
+  local region=$1 fns rc=0 fn out arn count n=0 problem=""
+  fns=$(aws --region "$region" lambda list-functions --query 'Functions[].[FunctionName]' --output text 2>&1) || rc=$?
+  if [ "$rc" -ne 0 ]; then warn "$region" "Lambda provisioned concurrency" "$(reason "$fns")"; return 0; fi
+  for fn in $fns; do
+    [ "$fn" = "None" ] && continue
+    rc=0
+    out=$(aws --region "$region" lambda list-provisioned-concurrency-configs --function-name "$fn" \
+      --query 'ProvisionedConcurrencyConfigs[].[FunctionArn,RequestedProvisionedConcurrentExecutions]' --output text 2>&1) || rc=$?
+    if [ "$rc" -ne 0 ]; then
+      case "$out" in *ResourceNotFound*) continue ;; esac   # deleted since the list was read
+      problem=$(reason "$out"); continue
+    fi
+    while read -r arn count; do
+      if [ -z "$arn" ] || [ "$arn" = "None" ]; then continue; fi
+      fail "$region" "Lambda provisioned concurrency" "${arn##*:function:} $count"; n=$((n + 1))
+    done <<<"$out"
+  done
+  if [ -n "$problem" ]; then warn "$region" "Lambda provisioned concurrency" "$problem"; elif [ "$n" -eq 0 ]; then ok "$region" "Lambda provisioned concurrency"; fi
 }
 
 dynamodb_provisioned() {
@@ -171,6 +247,9 @@ sweep_region() {
   check "$r" "Interface and GWLB endpoints" ec2 describe-vpc-endpoints \
     --filters Name=vpc-endpoint-type,Values=Interface,GatewayLoadBalancer \
     --query 'VpcEndpoints[?State!=`deleted` && State!=`deleting`].[VpcEndpointId,ServiceName]'
+  # Each inbound or outbound endpoint bills per IP address (network interface) per hour.
+  check "$r" "Route 53 VPC Resolver endpoints" route53resolver list-resolver-endpoints \
+    --query 'ResolverEndpoints[?Status!=`"DELETING"`].[Id,Direction,Status]'
   check "$r" "RDS DB instances" rds describe-db-instances --query 'DBInstances[].[DBInstanceIdentifier,DBInstanceStatus]'
   check "$r" "RDS and Aurora clusters" rds describe-db-clusters --query 'DBClusters[].[DBClusterIdentifier,Status]'
   # Manual snapshots outlive their database and bill per GB-month until you delete them.
@@ -193,10 +272,22 @@ sweep_region() {
   check "$r" "GuardDuty detectors" guardduty list-detectors --query 'DetectorIds[].[@]'
   enabled_service "$r" "Inspector" "not enabled|ResourceNotFound" inspector2 batch-get-account-status --query 'accounts[0].state.status'
   enabled_service "$r" "Macie" "not enabled|Macie is not enabled|AccessDenied.*Macie" macie2 get-macie-session --query 'status'
-  enabled_service "$r" "Security Hub" "not subscribed|InvalidAccessException" securityhub describe-hub --query 'HubArn'
+  enabled_service "$r" "Security Hub CSPM" "not subscribed|InvalidAccessException" securityhub describe-hub --query 'HubArn'
+  # The unified Security Hub is a separate service with its own API (DescribeSecurityHubV2).
+  enabled_service "$r" "Security Hub" "not subscribed|ResourceNotFound" securityhub describe-security-hub-v2 --query 'HubV2Arn'
   check "$r" "AWS Config recorders" configservice describe-configuration-recorder-status \
     --query 'ConfigurationRecordersStatus[?recording].[name]'
-  ecs_tasks "$r"
+  # Config bills each rule evaluation and each conformance pack evaluation, recorder or not.
+  check "$r" "AWS Config rules" configservice describe-config-rules \
+    --query 'ConfigRules[?ConfigRuleState!=`"DELETING"` && ConfigRuleState!=`"DELETING_RESULTS"`].[ConfigRuleName,ConfigRuleState]'
+  check "$r" "AWS Config conformance packs" configservice describe-conformance-packs --query 'ConformancePackDetails[].[ConformancePackName]'
+  ecs_resources "$r"
+  # Repositories bill for the images they store; the tag search does not always find them.
+  check "$r" "ECR repositories named kl-*" ecr describe-repositories --query 'repositories[?starts_with(repositoryName, `"kl-"`)].[repositoryName]'
+  lambda_provisioned "$r"
+  # Alarms bill for every hour they exist (metric and composite alarms).
+  check "$r" "CloudWatch alarms named kl-*" cloudwatch describe-alarms --alarm-name-prefix kl- --alarm-types MetricAlarm CompositeAlarm \
+    --query '[MetricAlarms, CompositeAlarms][].[AlarmName]'
   dynamodb_provisioned "$r"
   log_groups_without_retention "$r"
 }
@@ -219,6 +310,10 @@ sweep_global() {
   check "global" "Route 53 hosted zones" route53 list-hosted-zones --query 'HostedZones[].[Name,Config.PrivateZone]'
   check "global" "CloudFront distributions" cloudfront list-distributions --query 'DistributionList.Items[].[Id,DomainName]'
   check "global" "WAF web ACLs (CloudFront)" wafv2 list-web-acls --scope CLOUDFRONT --query 'WebACLs[].[Name]'
+  # Dashboards are global (one list in every Region); each beyond the free three bills by the hour.
+  check "global" "CloudWatch dashboards named kl-*" cloudwatch list-dashboards --dashboard-name-prefix kl- --query 'DashboardEntries[].[DashboardName]'
+  # An accelerator bills by the hour until it is deleted, even when disabled.
+  check "global:us-west-2" "Global Accelerator accelerators" globalaccelerator list-accelerators --query 'Accelerators[].[Name,Status]'
   kl_buckets
 }
 
