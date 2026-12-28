@@ -1,0 +1,53 @@
+$ ./verify.sh    # the night of 27 December 2026, course build sandbox (Linux, Node.js 24, no Docker needed), about 90 s
+Lab 8 verification, step 1 of 3: tests on solution/ (no model calls; real stdio and HTTP server processes)
+........................................................................ [ 98%]
+.                                                                        [100%]
+73 passed in 14.73s
+
+Lab 8 verification, step 2 of 3: lab 7's agent through solution/ over stdio and Streamable HTTP
+Lab 8 · lab 7's agent through the Pravah MCP server: 4 of lab 7's scripted conversations, model calls replayed from fixtures/model-calls.jsonl
+model: qwen3.5:4b through Ollama's /api/chat (temperature 0, seed 7, num_ctx 8192, thinking off); ollama 0.40.25; system prompt booking-agent.v1 (lab 7); tools from tools/list after the pins
+server: pravah-booking 1.0.0 on the fake API (pravah-api 1.0.0), a fresh store per conversation; host: lab 7's loop and guards (solution/); Python 3.13.13
+
+over stdio (one server process per conversation, the API token in its environment)
+conversation                                   steps MCP calls  tokens in/out      time  result
+M7-01 Happy path - periodic service at Whitef…     3         2   10,475/240   5 min 36 s  PASS
+M7-07 Approval denied - nothing is booked          4         2   14,120/237   4 min 21 s  PASS
+M7-09 Refusal - the scooter belongs to anothe…     2         1    6,282/71    2 min 34 s  PASS
+M7-14 Tool error - timeout after the booking …     4         4   14,064/286   5 min 53 s  PASS
+
+over Streamable HTTP (an OAuth resource server per conversation, a bearer token per customer)
+conversation                                   steps MCP calls  tokens in/out      time  result
+M7-01 Happy path - periodic service at Whitef…     3         2   10,475/240   5 min 36 s  PASS
+M7-07 Approval denied - nothing is booked          4         2   14,120/237   4 min 21 s  PASS
+M7-09 Refusal - the scooter belongs to anothe…     2         1    6,282/71    2 min 34 s  PASS
+M7-14 Tool error - timeout after the booking …     4         4   14,064/286   5 min 53 s  PASS
+
+tools the model saw: lookup_vehicle, check_warranty, find_slots, book_slot, create_ticket (search_manual is not on this route's allow-list)
+code at work in the host: 3 approval cards (1 declined), 1 retry, 1 idempotent replay; writes in the audit logs: 2 bookings, 0 tickets
+API principals in the audit logs: CUS-0002, CUS-0006, CUS-0021, CUS-0028 (each conversation acted as its own customer)
+tokens per conversation: median 12,532, total 44,941 in and 834 out; time as recorded (CPU): 18 min 26 s
+model calls: 26 replayed, 0 live
+check: 4 of 4 conversations pass the scenario checker over stdio
+check: 4 of 4 conversations pass the scenario checker over http
+check: every model request was identical to its recording over stdio and http
+conversations: PASS
+
+Lab 8 verification, step 3 of 3: MCP Inspector's CLI against the real servers
+MCP Inspector 2.21.0 (CLI), one request per run
+over stdio: Inspector starts python -m pravah_mcp for each request, as Kavya Joshi (CUS-0001)
+  initialize (default era, then modern)                exit 0  2025-11-25, then 2026-07-28
+  tools/list --strict                                  exit 0  6 tools, no portability errors: lookup_vehicle, check_warranty, find_slots, book_slot, create_ticket, search_manual
+  tools/call find_slots (Hadapsar, 18 January)         exit 0  6 free in the afternoon, first 12:00, 12:30, 13:00
+  tools/call book_slot, key inspector-demo-0001        exit 0  PRV-PNQ-2027-004531, idempotent_replay false
+    the same call again (a new server process)         exit 0  PRV-PNQ-2027-004531, idempotent_replay true
+  tools/call lookup_vehicle KA03ZZ0917 (Arjun's)       exit 5  tool_is_error: 403 forbidden, "This vehicle belongs to another customer."
+  tools/call search_manual (RQ-010, E-17 cover)        exit 0  warranty-v2#water-damage 0.82, roadside-assistance#flooded-scooter 0.81, SB-2026-003#e17-guidance 0.78
+  resources/read pravah://centres                      exit 0  6 centres: PNQ-BNR, PNQ-HDP, BLR-HSR, BLR-WFD, HYD-GCB, HYD-KDP
+  resources/read pravah://bookings/PRV-PNQ-2027-004512 exit 0  confirmed, Thursday 2027-01-14 10:30 at Baner
+  prompts/get book_service                             exit 0  user: "I want a periodic service for scooter PRVSP25A0000871 at P..."
+over Streamable HTTP: python -m pravah_mcp.serve_http, an OAuth resource server
+  tools/list without a token                           exit 3  auth_required: the server requires a bearer token
+  tools/list with Kavya's bearer token                 exit 0  6 tools
+check: every Inspector request gave the expected exit code and result
+PASS
