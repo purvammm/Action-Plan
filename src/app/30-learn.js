@@ -253,7 +253,10 @@
     const list = h('ul', { class: 'file-list' });
     for (const f of files) list.appendChild(h('li', null, h('button', { type: 'button', class: 'linkish', on: { click: () => GA.ui.downloadText(f.path.split('/').pop(), f.text || '') } }, f.path), h('span', { class: 'muted small' }, ` ${(((f.text || '').length) / 1024).toFixed(1)} KB`)));
     box.appendChild(GA.ui.accordion({ title: `Individual files (${files.length})`, render: (b) => b.appendChild(list) }));
-    box.appendChild(h('p', { class: 'muted small' }, 'The same files are committed under labs/ in the repository, together with the solution.'));
+    const om = (D.labfiles_omitted || {})[id] || [];
+    if (om.length) box.appendChild(h('p', { class: 'small' }, h('strong', null, 'Not in this download (too large): '),
+      om.map((f) => `${f.path} (${f.kb >= 1024 ? (f.kb / 1024).toFixed(1) + ' MB' : f.kb + ' KB'})`).join(', '), '. Clone the repository to get them.'));
+    box.appendChild(h('p', { class: 'muted small' }, 'The same files are committed under labs/ in the repository, together with the solution and the shared course data in labs/data and labs/shared, which most labs need: clone the repository to run a lab.'));
     return box;
   }
 

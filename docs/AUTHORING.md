@@ -350,7 +350,7 @@ system-design 10, behavioural 10 (total ≥ 200).
 
 ### 4.7 Other interview files
 
-- `interview/drills.yaml` → `drills: [{id, title, minutes, modules, scenario, evidence, questions, root_cause, fix, prevention, model_answer}]` (timed scenario and troubleshooting drills, A10).
+- `interview/drills.yaml` → `drills: [{id, title, minutes, modules, scenario, evidence, questions: [{q: ...}], root_cause, fix, prevention, model_answer}]` (timed scenario and troubleshooting drills, A10).
 - `interview/designs.yaml` → `designs: [{id, title, minutes: 45, prompt, clarify: [...], estimates, architecture, diagram (AUTHORING §7 spec, optional), deep_dive, safety_cost_ops, followups: [{q,a}], rubric_notes}]` and `coding: [{id, title, minutes: 30, prompt, starter, tests, solution, explain}]` (Python; `solution` + `tests` must pass when run together).
 - `interview/mocks.yaml` → `formats: [{id, title, minutes, structure: [{label, minutes}], instructions, pool: [...]}]`, `rubric: {pass_rule, dimensions: [{id, label, anchors: {"1": ..., "2": ..., "3": ..., "4": ...}}]}`, `star: [{id, project, theme, prompt, hints: [...]}]`.
 - `interview/certification.yaml` → `aipc01: {title, status, overview, domains: [{name, weight, lessons: [...], aws_services: [...]}], booking, practice: [30 questions in §4.4 format, ids aip-q01..aip-q30]}`. Practice questions are labelled "Practice, not official" by the app.

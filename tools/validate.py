@@ -375,7 +375,8 @@ def walk_text(rep, where, obj, data, models, allow_retired=False):
         # Titles of external references are proper names (e.g. "Direct Preference Optimization"):
         # keep the model-ID/price/placeholder checks but skip the British-spelling advice.
         is_ref_title = last == "title" and ("refs" in parts or "references" in parts)
-        check_prose(rep, loc, s, models, is_code=is_code, spelling=not is_ref_title)
+        # Glossary aliases carry US spellings on purpose (they make search find "tokenizer").
+        check_prose(rep, loc, s, models, is_code=is_code, spelling=not is_ref_title and last != "aliases")
 
 
 def check_lesson(rep, path, L, mid, all_lessons, data, models, strict, qids):

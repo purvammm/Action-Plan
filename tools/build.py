@@ -34,6 +34,7 @@ Data shape embedded as <script type="application/json" id="ga-data"> (read into 
   outputs:    {"<lesson>--<tab>": {ran, env{}, stdout, stderr?, rc, seconds, deterministic, model_id?, params?, kind}}
   recordings: {<widget>: data | {<part>: data}}
   labfiles:   {<lab-id>: [{path, text} | {path, b64}]}, plus "dataset": [...]
+  labfiles_omitted: {<lab-id>: [{path, kb}]}  (too large for the download; in the repository)
   search:     [{k: kind, t: title, s: text, r: route}]
   sources:    [{group, title, url, checked, status, note}]
 """
@@ -47,6 +48,7 @@ import json
 import os
 import re
 import subprocess
+import urllib.parse
 import sys
 from pathlib import Path
 
@@ -566,7 +568,7 @@ def rich_any(ctx, obj, scope=""):
             out[k + "_html"] = render_md(ctx, v, inline=len(v) < 200 and "\n" not in v.strip(), scope=scope)
         elif isinstance(v, (dict, list)):
             if k in ("items", "points", "tasks", "success", "clarify", "features", "acceptance", "stretch",
-                     "publish", "stack", "resume_bullets", "checklist", "hints", "objectives") and \
+                     "publish", "stack", "resume_bullets", "checklist", "hints", "objectives", "questions") and \
                     all(isinstance(x, str) for x in v):
                 out[k] = [render_md(ctx, x, inline=True) for x in v]
             else:
@@ -624,7 +626,7 @@ def build_search(modules, interview, reference):
                     "r": f"#/interview/q/{q.get('id')}"})
     for t in (reference.get("glossary") or []):
         idx.append({"k": "term", "t": t.get("term", ""), "s": " ".join(t.get("aliases") or []) + " " + strip_tags(t.get("def_html", ""))[:200],
-                    "r": f"#/reference/glossary?term={t.get('term', '')}"})
+                    "r": "#/reference/glossary?term=" + urllib.parse.quote(str(t.get("term", "")), safe="")})
     for g in reference.get("commands") or []:
         for it in g.get("items") or []:
             idx.append({"k": "command", "t": it.get("cmd", "")[:120], "s": strip_tags(it.get("what_html", ""))[:160],
@@ -725,52 +727,75 @@ def is_text(p: Path):
     return p.suffix.lower() in TEXT_EXT or p.name in TEXT_NAMES
 
 
-def collect_dir(d: Path, base: Path, max_file=200_000, max_total=600_000):
-    files, total = [], 0
+ESSENTIAL_NAMES = {"README.md", "pyproject.toml", "uv.lock", "verify.sh", "verify.ps1", ".env.example", "compose.yaml",
+                   "Makefile", "expected-output.txt", "BRIEF.md", "pom.xml", "package.json", "package-lock.json"}
+
+
+def _priority(rel_in_lab: Path) -> int:
+    """Download order: top-level project files first, then code and tests, then fixtures and data."""
+    parts = rel_in_lab.parts
+    if len(parts) == 1:
+        return 0 if parts[0] in ESSENTIAL_NAMES else 1
+    if parts[0] in ("starter", "tests", "prompts", "tools", "checkpoint", "src", ".github"):
+        return 1
+    return 2
+
+
+def collect_dir(d: Path, base: Path, max_file=200_000, max_total=800_000):
+    """Text files of a lab for the in-app download, essentials first. Returns (files, total, omitted)."""
+    cands = []
     for p in sorted(d.rglob("*")):
         if not p.is_file():
             continue
         rel = p.relative_to(base)
         if any(part in SKIP_DIRS for part in rel.parts):
             continue
-        size = p.stat().st_size
         if not is_text(p):
             continue
-        limit = 300_000 if p.name.endswith(".lock") else max_file
-        if size > limit:
-            continue
-        if total + size > max_total:
+        cands.append((_priority(p.relative_to(d)), str(rel), p))
+    files, total, omitted = [], 0, []
+    for _, rel, p in sorted(cands):
+        size = p.stat().st_size
+        limit = 400_000 if p.name.endswith(".lock") else max_file
+        if size > limit or total + size > max_total:
+            omitted.append({"path": rel.replace(os.sep, "/"), "kb": round(size / 1024)})
             continue
         try:
             text = p.read_text(encoding="utf-8")
         except UnicodeDecodeError:
             continue
-        files.append({"path": str(rel).replace(os.sep, "/"), "text": text})
+        files.append({"path": rel.replace(os.sep, "/"), "text": text})
         total += size
-    return files, total
+    files.sort(key=lambda f: f["path"])
+    return files, total, omitted
 
 
 def load_labfiles(modules):
-    out, total = {}, 0
+    out, total, omitted = {}, 0, {}
     for m in modules:
         for lab in m["labs"]:
             d = ROOT / str(lab.get("dir", ""))
             if lab.get("dir") and d.is_dir():
-                files, size = collect_dir(d, d.parent)
+                files, size, om = collect_dir(d, d.parent)
                 out[lab["id"]] = files
+                if om:
+                    omitted[lab["id"]] = om
                 total += size
         cp = m.get("checkpoint") or {}
         lab_dir = ((cp.get("practical") or {}).get("lab_dir"))
         if lab_dir and (ROOT / lab_dir).is_dir():
-            files, size = collect_dir(ROOT / lab_dir, (ROOT / lab_dir).parent)
-            out[cp.get("id", m["id"] + "-checkpoint")] = files
+            cid = cp.get("id", m["id"] + "-checkpoint")
+            files, size, om = collect_dir(ROOT / lab_dir, (ROOT / lab_dir).parent)
+            out[cid] = files
+            if om:
+                omitted[cid] = om
             total += size
     data_dir = LABS / "data" / "pravah"
     if data_dir.is_dir():
-        files, size = collect_dir(data_dir, data_dir.parent, max_file=150_000, max_total=900_000)
+        files, size, om = collect_dir(data_dir, data_dir.parent, max_file=150_000, max_total=900_000)
         out["dataset"] = files
         total += size
-    return out, total
+    return out, total, omitted
 
 
 def git_commit():
@@ -851,13 +876,13 @@ def main():
             prompts.extend(rich_any(ctx, doc.get("prompts") or [], scope="prompt"))
 
     plan = build_plan(course, modules)
-    labfiles, lab_bytes = load_labfiles(modules)
+    labfiles, lab_bytes, labfiles_omitted = load_labfiles(modules)
     payload = {
         "build": {"date": dt.date.today().isoformat(), "commit": git_commit(), "version": course.get("version", "1.0.0"),
                   "validation": {"errors": len(rep.errors), "warnings": len(rep.warnings)}},
         "course": course, "matrix": matrix, "facts": facts, "changed": changed_out, "modules": modules, "plan": plan,
         "interview": iv, "reference": ref, "projects": projects, "prompts": prompts,
-        "outputs": load_outputs(), "recordings": load_recordings(), "labfiles": labfiles,
+        "outputs": load_outputs(), "recordings": load_recordings(), "labfiles": labfiles, "labfiles_omitted": labfiles_omitted,
         "search": build_search(modules, iv, ref), "sources": build_sources(data, modules),
     }
     if ctx.missing:

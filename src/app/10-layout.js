@@ -197,6 +197,7 @@
       if (e.key === 'ArrowDown') { e.preventDefault(); move(1); }
       else if (e.key === 'ArrowUp') { e.preventDefault(); move(-1); }
       else if (e.key === 'Enter') { e.preventDefault(); if (items[sel]) { location.hash = items[sel].r; close(); } }
+      else if (e.key === 'Escape') { e.preventDefault(); close(); }   // a search input would only clear its text
     });
     const prev = document.activeElement;
     function close() { dlg.close(); dlg.remove(); if (prev && prev.focus) prev.focus(); }

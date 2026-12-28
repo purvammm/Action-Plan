@@ -86,7 +86,7 @@
       p.appendChild(sec);
     }
     main.appendChild(p);
-    if (query && query.g) { const el = document.getElementById(`cmd-${query.g}`); if (el) el.scrollIntoView(); }
+    if (query && query.g) { const el = document.getElementById(`cmd-${query.g}`); if (el) requestAnimationFrame(() => el.scrollIntoView()); }   // after the router's scroll to the top
   }
 
   function priceCell(v) { return v == null ? '—' : Number(v) === 0 ? 'free' : `$${Number(v).toFixed(v < 0.1 ? 3 : 2)}`; }
@@ -112,7 +112,7 @@
     if (M.notes) p.appendChild(h('p', { class: 'muted small' }, strip(M.notes)));
     p.appendChild(h('p', { class: 'muted small' }, 'Status: verified = official pricing or model page; secondary = secondary source, check before relying on it; sandbox = run in the build environment.'));
     main.appendChild(p);
-    if (query && query.key) { const el = document.getElementById(`model-${query.key}`); if (el) el.scrollIntoView({ block: 'center' }); }
+    if (query && query.key) { const el = document.getElementById(`model-${query.key}`); if (el) requestAnimationFrame(() => el.scrollIntoView({ block: 'center' })); }
   }
 
   function renderChanged(params, main, query) {
@@ -126,7 +126,7 @@
       h('div', { class: 'prose', html: e.summary_html || '' }), e.replacement ? h('p', { class: 'small' }, h('strong', null, 'Use instead: '), e.replacement) : null,
       e.source ? h('p', { class: 'small muted' }, h('a', { href: e.source, target: '_blank', rel: 'noopener noreferrer' }, 'Source'), ` · checked ${e.checked || ''}`) : null));
     main.appendChild(p);
-    if (query && query.id) { const el = document.getElementById(`chg-${query.id}`); if (el) el.scrollIntoView({ block: 'center' }); }
+    if (query && query.id) { const el = document.getElementById(`chg-${query.id}`); if (el) requestAnimationFrame(() => el.scrollIntoView({ block: 'center' })); }
   }
 
   function renderPrompts(params, main) {
