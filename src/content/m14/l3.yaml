@@ -1,0 +1,1026 @@
+id: m14-l3
+num: "14.3"
+title: LangChain4j
+minutes: 60
+label: High priority
+prereqs: [m14-l1, m14-l2, m09-l1]
+summary: AI Services, tools with requiresApproval, tool guardrails, RAG building blocks, the agentic module and A2A clients, and how to choose between Spring AI, LangChain4j, ADK for Java, Embabel and a Python service.
+simple: |
+  LangChain4j does the same jobs as Spring AI in a different style: you describe what you want as a Java interface,
+  and the library implements it with a model behind it. Tools are annotated methods, and a tool marked for approval
+  makes the call stop and wait for a person. Guardrails check what goes into a tool and what comes out of it. It
+  works with or without Spring, and adds modules for retrieval, multi-step agents and calling agents on other
+  servers.
+analogy:
+  text: |
+    A Spring Data repository: you declare `List<Booking> findByCentre(String centre)` and the framework writes the
+    query. An AI Service is the same move for a model: you declare `TicketTriage triage(String id, String text)` with a
+    prompt in an annotation, and LangChain4j builds the request, calls the model, runs the tools it asks for and maps
+    the reply onto your record.
+  limit: |
+    A derived query always returns what the database holds; an AI Service method returns what a model predicted, so
+    every result needs the validation and evals that a repository method never did.
+how: |
+  ### AI Services: an interface the library implements
+
+  `AiServices.builder(DeskAssistant.class).chatModel(model).tools(...).chatMemoryProvider(...).build()` returns an
+  implementation of your interface. Annotations carry the prompt: `@SystemMessage("...")` or
+  `@SystemMessage(fromResource = "/prompts/desk-triage.v1.txt")`, and `@UserMessage("Ticket {{id}}:\n{{text}}")` with
+  `@V("id")` parameters. `@MemoryId` picks the conversation, so each adviser gets their own memory. A method can return
+  `String`, an enum, a record, `Result<T>` (content plus token usage, retrieved sources, tool executions and the finish
+  reason) or a `TokenStream` for streaming. For records, enable the model's JSON Schema capability
+  (`supportedCapabilities(RESPONSE_FORMAT_JSON_SCHEMA)` on `OllamaChatModel`); fields are optional unless marked
+  `@JsonProperty(required = true)`, which differs from Spring AI and shows in the worked example.
+
+  Versions need care. The core artifacts are 1.25.0, but the BOM pins several modules you will want at a beta version
+  ({{fact:m14.langchain4j.bom}}), and releases arrive about monthly with a list of breaking changes. Spring Boot 4
+  apps use `langchain4j-<provider>-spring-boot4-starter` plus `langchain4j-spring-boot4-starter`, which turns
+  `@AiService` interfaces into beans. Compile with `-parameters` (`maven.compiler.parameters=true`), or the model sees
+  tool parameters named `arg0` and `arg1`.
+
+  ### Tools, approval and policies
+
+  `@Tool("Free drop-off slots at one centre")` on a method and `@P("centre code")` on its parameters make a tool, as in
+  Spring AI. `@Tool(..., requiresApproval = true)` is new in 1.25; in one line, it is {{fact:langchain4j.approval}}.
+  When the model asks for such a tool, the AI Service runs none of that reply's calls and returns a `Result` whose
+  `toolApprovalRequest()` lists the pending calls. You call `decide(call -> ToolApprovalDecision.approve())` or
+  `reject("reason the model will read")` and pass the response to a resume method of the same interface. The
+  suspension is stored in the chat memory, so it survives a restart with a persistent memory store, and it can be
+  resumed exactly once: a second resume, or a new message while calls wait, fails with a `ToolApprovalStateException`
+  whose `kind()` says why (`CALLS_WAIT_FOR_APPROVAL`, `NOTHING_TO_RESUME` and others).
+
+  A `ToolCallPolicy` decides per call: `requireApprovalFor("bookSlot")`, `limitCalls("findSlots", 3)`,
+  `forEachToolCall(...)` for your own rule, `strictest(...)` to combine them. A `ToolCallApprover` may approve routine
+  calls automatically, even with a model, but the documentation is blunt that model-based approvers are not a security
+  boundary. Know the limits ({{fact:m14.langchain4j.approval_limits}}).
+
+  ### Tool guardrails
+
+  A `ToolInputGuardrail` sees each call's arguments before the policy and before any person: it can let the call
+  through, rewrite the arguments, fail it (the model receives your message as the tool result) or abort the whole
+  invocation. A `ToolOutputGuardrail` sees the result before the model does, which is the place to block or redact
+  text that tries to give the model instructions, the indirect injection of {{owasp:LLM01}}. Both work for local
+  tools and MCP tools ({{fact:m14.langchain4j.guardrails}}). Enforce limits by failing a call with a reason and a next
+  step; a silent rewrite makes the model believe something else happened.
+
+  {{diagram:m14-l4j-tool-call}}
+
+  ### RAG building blocks
+
+  The pieces map onto [M5](#/learn/m05/l1): `Document`s from a loader and parser, a `DocumentSplitter`
+  (`DocumentSplitters.recursive(...)` or your own lambda), an `EmbeddingModel` such as `OllamaEmbeddingModel`, an
+  `EmbeddingStore` such as `PgVectorEmbeddingStore` (module `langchain4j-pgvector`, which can also run hybrid search with
+  reciprocal rank fusion), an `EmbeddingStoreIngestor` that ties them together, and an `EmbeddingStoreContentRetriever`
+  with `maxResults`, `minScore` and a metadata `filter`, or a `dynamicFilter` per request for per-user permissions.
+  Add `.contentRetriever(retriever)` to an AI Service, or a `DefaultRetrievalAugmentor` with query transformers,
+  routers, a reranking aggregator and a content injector for the full pipeline; `Result.sources()` returns what was
+  used. Scores are not on Spring AI's scale ({{fact:m14.langchain4j.score}}), so a threshold does not carry over.
+
+  ### The agentic module and A2A clients
+
+  `langchain4j-agentic` (beta) composes agents, which are AI Services with an `@Agent` annotation, a description and
+  an `outputKey`. Workflows are code-defined: `sequenceBuilder()`, `loopBuilder()`, `parallelBuilder()` and
+  `conditionalBuilder()`, sharing state through an `AgenticScope` whose keys are the agents' output keys. A
+  `supervisorBuilder()` lets a model plan which agent runs next, the "pure agentic" end of the scale in
+  [7.4](#/learn/m07/l4). Agents built this way do not support tool approval yet, so keep writes in an AI Service that
+  does, or behind a human-in-the-loop step.
+
+  With `langchain4j-agentic-a2a`, a remote agent that speaks A2A ({{fact:ver.a2a}}) becomes one more agent in a
+  workflow. The card is fetched on the first call, not at build time:
+
+  ```java
+  UntypedAgent warranty = AgenticServices.a2aBuilder("https://warranty-agent.pravah.example")  // illustrative URL
+          .name("warranty_agent")
+          .description("Checks warranty cover for one Pravah scooter")  // local text, not the remote card
+          .inputKeys("vehicleId", "component")
+          .outputKey("warranty")
+          .build();
+  ```
+
+  Setting the description locally keeps text controlled by the remote server out of a supervisor's prompt. An
+  `A2AClientConfigurator` registered through `ServiceLoader` adds credentials to every A2A client agent.
+
+  ### Spring AI, LangChain4j, ADK for Java, Embabel, or Python behind an API
+
+  | | Spring AI {{fact:ver.spring_ai}} | LangChain4j {{fact:ver.langchain4j}} | ADK for Java | Embabel | Python service |
+  |---|---|---|---|---|---|
+  | Programming model | `ChatClient`, advisors, Boot starters | annotated interfaces (AI Services) | code-first agents and tools | goals, actions and a planner | your M7 to M10 stack |
+  | Runs in | Spring Boot 4.2 | plain Java, Spring Boot, Quarkus, Helidon, Micronaut | plain Java, Google Cloud | Spring Boot, on Spring AI | its own service |
+  | Human approval | tool confirmation | tool approval, experimental | tool confirmation on `FunctionTool` | confirmation-guarded tools | LangGraph interrupts (M9) |
+  | Agents and A2A | `ChatClient` loop; `Agent<I, O>` and A2A incubating | agentic module and A2A clients, beta | multi-agent hierarchies, A2A modules | planner chooses actions; A2A support | LangGraph, A2A SDK |
+  | Fits | an existing Spring service | non-Spring JVM services, typed AI Services | Gemini-centred teams | complex typed workflows | shared AI features, evals, tuning |
+
+  ADK for Java is {{fact:m14.adk_java}}; Embabel is {{fact:m14.embabel}}. Spring AI's own agent and A2A APIs are
+  incubating ({{fact:m14.spring_ai.agents}}).
+
+  Keep the AI logic in a Python service behind an API when the work leans on Python's tooling (LangGraph checkpoints,
+  Ragas or promptfoo evals, fine-tuning and serving from M12), when several services need the same retrieval and
+  guardrails, or when the people who tune prompts and run evals work in Python. Then the Java service calls one
+  versioned endpoint with a JSON Schema contract, a deadline and an idempotency key, and keeps what it is good at:
+  transactions, authorisation and the audit trail. Be honest about the market too: in the course's December 2026
+  sample, none of 99 AI-engineer postings named Spring AI or LangChain4j, while Java itself appeared in about one
+  Indian posting in five. The skill that sells is adding a measured LLM feature to the Java systems a company
+  already runs.
+diagrams:
+  - id: m14-l4j-tool-call
+    title: What happens to a tool call in a LangChain4j AI Service
+    alt: >-
+      The model replies with tool calls. Each call first meets the tool input guardrails, which can block it with a
+      message for the model. The remaining calls meet the tool call policy, which allows, denies or requires
+      approval. An automatic approver may settle calls that need approval; otherwise the invocation suspends and
+      returns a ToolApprovalRequest to the application, which resumes it with decisions. Approved and allowed calls
+      run, their results pass the tool output guardrails, and the model receives the results.
+    type: flow
+    direction: tb
+    nodes:
+      - {id: reply, label: Model reply with tool calls, icon: model}
+      - {id: in, label: Tool input guardrails, icon: guard, sub: block or rewrite}
+      - {id: policy, label: Tool call policy, icon: check, sub: "allow, deny, need approval"}
+      - {id: app, label: "Suspend: your app decides", icon: user, sub: resume once}
+      - {id: run, label: Run approved calls, icon: tool}
+      - {id: out, label: Tool output guardrails, icon: guard, sub: block or redact}
+    edges:
+      - {from: reply, to: in}
+      - {from: in, to: policy}
+      - {from: policy, to: app, label: approval needed}
+      - {from: policy, to: run, label: allowed}
+      - {from: app, to: run, label: approved}
+      - {from: run, to: out}
+      - {from: out, to: reply, label: results to the model, style: dotted}
+example:
+  intro: |
+    Three plain Java programs (no Spring), built with Maven and the `langchain4j-bom`, run against
+    `{{model:local.small}}` through Ollama. **Approval and guardrails** starts the fake Pravah service API and gives a
+    desk AI Service `findSlots` and an approval-only `bookSlot`, with a guardrail that lets the Whitefield desk book
+    Bengaluru centres only and another that withholds tool results containing instructions. It approves the pending
+    call in code, then asks for a Baner booking that the guardrail must stop. **Records and an agentic sequence**
+    triages the three tickets of 14.1 with the same prompt file, so you can compare LangChain4j's records with Spring
+    AI's, then runs a two-agent workflow (triage, then reply) that shares state through the agentic scope. **RAG
+    building blocks** ingests both warranty versions into pgvector with a section splitter of its own, compares
+    retrieval with and without the status filter, and answers through `contentRetriever`. Read the sources under
+    **Files used by this example**.
+  tabs:
+    - id: approval-guardrails
+      label: Approval and guardrails
+      lang: bash
+      file: run.sh
+      run: shell
+      services: [ollama]
+      deterministic: false
+      model: local.small
+      params: {temperature: 0, seed: 7, think: false}
+      timeout: 1700
+      files:
+        - name: pom.xml
+          content: |
+            <?xml version="1.0" encoding="UTF-8"?>
+            <project xmlns="http://maven.apache.org/POM/4.0.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+                     xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+              <modelVersion>4.0.0</modelVersion>
+              <groupId>com.example.pravah</groupId>
+              <artifactId>desk-langchain4j</artifactId>
+              <version>0.1.0</version>
+              <properties>
+                <maven.compiler.release>25</maven.compiler.release>
+                <!-- keep parameter names, so the model sees centre and date rather than arg0 and arg1 -->
+                <maven.compiler.parameters>true</maven.compiler.parameters>
+                <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+              </properties>
+              <dependencyManagement>
+                <dependencies>
+                  <dependency>
+                    <groupId>dev.langchain4j</groupId>
+                    <artifactId>langchain4j-bom</artifactId>
+                    <version>1.25.0</version>
+                    <type>pom</type>
+                    <scope>import</scope>
+                  </dependency>
+                </dependencies>
+              </dependencyManagement>
+              <dependencies>
+                <dependency>
+                  <groupId>dev.langchain4j</groupId>
+                  <artifactId>langchain4j</artifactId>
+                </dependency>
+                <dependency>
+                  <groupId>dev.langchain4j</groupId>
+                  <artifactId>langchain4j-ollama</artifactId>
+                </dependency>
+                <dependency>
+                  <groupId>org.slf4j</groupId>
+                  <artifactId>slf4j-nop</artifactId>
+                  <version>2.0.20</version>
+                </dependency>
+              </dependencies>
+            </project>
+        - name: src/main/java/com/example/pravah/desk/BookingTools.java
+          content: |
+            package com.example.pravah.desk;
+
+            import com.fasterxml.jackson.databind.JsonNode;
+            import dev.langchain4j.agent.tool.P;
+            import dev.langchain4j.agent.tool.Tool;
+            import java.util.Map;
+
+            class BookingTools {
+
+                private final PravahApi api = new PravahApi();
+                private final String requestId;
+
+                BookingTools(String requestId) {
+                    this.requestId = requestId;                     // set by the desk, never by the model
+                }
+
+                @Tool("Free drop-off slots at one Pravah service centre on one day. Read-only.")
+                String findSlots(@P("centre code, for example BLR-WFD") String centre, @P("date as YYYY-MM-DD") String date,
+                                 @P("morning, afternoon or any") String timeWindow) {
+                    JsonNode r = api.get("/v1/centres/" + centre + "/slots?date_from=" + date + "&date_to=" + date
+                            + "&time_window=" + timeWindow + "&limit=3");
+                    if (r.has("error")) {
+                        return r.toString();
+                    }
+                    StringBuilder out = new StringBuilder(r.path("centre_name").asText() + ":");
+                    r.path("slots").forEach(s -> out.append(" ").append(s.path("slot_id").asText())
+                            .append(" (").append(s.path("weekday").asText()).append(" ").append(s.path("time").asText()).append(")"));
+                    return out.toString();
+                }
+
+                @Tool(value = "Book one slot for a scooter's periodic service. An adviser approves every booking.",
+                      requiresApproval = true)
+                String bookSlot(@P("slot_id from findSlots") String slotId, @P("vehicle ID, for example PRVSW25A0001234") String vehicleId) {
+                    JsonNode b = api.post("/v1/bookings", requestId + ":" + slotId,
+                            Map.of("slot_id", slotId, "vehicle_id", vehicleId, "service_type", "periodic_service"));
+                    return b.has("error") ? b.toString()
+                            : b.path("booking_id").asText() + " " + b.path("status").asText() + " at " + b.path("centre_name").asText()
+                              + " on " + b.path("date").asText() + " " + b.path("time").asText() + ", ready by " + b.path("ready_by").asText();
+                }
+            }
+        - name: src/main/java/com/example/pravah/desk/DeskAssistantDemo.java
+          content: |
+            package com.example.pravah.desk;
+
+            import dev.langchain4j.memory.chat.MessageWindowChatMemory;
+            import dev.langchain4j.model.chat.ChatModel;
+            import dev.langchain4j.model.ollama.OllamaChatModel;
+            import dev.langchain4j.service.AiServices;
+            import dev.langchain4j.service.MemoryId;
+            import dev.langchain4j.service.Result;
+            import dev.langchain4j.service.SystemMessage;
+            import dev.langchain4j.service.UserMessage;
+            import dev.langchain4j.service.tool.ToolExecution;
+            import dev.langchain4j.service.tool.policy.PendingToolCall;
+            import dev.langchain4j.service.tool.policy.ToolApprovalDecision;
+            import dev.langchain4j.service.tool.policy.ToolApprovalResponse;
+            import java.time.Duration;
+            import java.util.Map;
+
+            public class DeskAssistantDemo {
+
+                interface DeskAssistant {
+                    @SystemMessage("You help Pravah Electric's service advisers at the Whitefield desk. Today is Monday"
+                            + " 11 January 2027. Use the tools; never invent slot ids. Answer in one or two sentences.")
+                    Result<String> chat(@MemoryId String adviser, @UserMessage String message);
+
+                    Result<String> resume(@MemoryId String adviser, ToolApprovalResponse response);
+                }
+
+                public static void main(String[] args) {
+                    ChatModel model = OllamaChatModel.builder()
+                            .baseUrl(System.getenv().getOrDefault("OLLAMA_HOST", "http://127.0.0.1:11434"))
+                            .modelName("{{model:local.small}}")
+                            .temperature(0.0).seed(7).think(false).numPredict(200)
+                            .timeout(Duration.ofMinutes(3))
+                            .build();
+
+                    DeskAssistant desk = AiServices.builder(DeskAssistant.class)
+                            .chatModel(model)
+                            .chatMemoryProvider(adviser -> MessageWindowChatMemory.withMaxMessages(30))   // holds a suspension
+                            .tools(new BookingTools("REQ-20270111-0042"))
+                            .toolInputGuardrails(new DeskGuardrails.BengaluruOnly())
+                            .toolOutputGuardrails(new DeskGuardrails.NoInstructionsInResults())
+                            .build();
+
+                    ask(desk, "Arjun Rao asks for a periodic service for his Swift PRVSW25A0001234 at Whitefield (BLR-WFD)"
+                            + " on Monday 18 January 2027 in the morning. Book the earliest free slot.");
+                    ask(desk, "Kavya Joshi's Swift Pro PRVSP25A0000871 also needs one at Baner (PNQ-BNR) that morning."
+                            + " Book the earliest free slot there.");
+                }
+
+                private static void ask(DeskAssistant desk, String message) {
+                    System.out.println("== " + message.substring(0, 60) + "...");
+                    Result<String> r = desk.chat("adviser-07", message);
+                    ran(r);
+                    while (r.toolApprovalRequest() != null) {                  // suspended: no call of that reply has run
+                        for (PendingToolCall call : r.toolApprovalRequest().pendingToolCalls()) {
+                            System.out.println("approval needed: " + call.toolName() + " " + call.toolArguments());
+                        }
+                        ToolApprovalResponse answer = r.toolApprovalRequest().decide(call -> ToolApprovalDecision.approve()
+                                .withAttributes(Map.of("approvedBy", "adviser-07")));
+                        r = desk.resume("adviser-07", answer);
+                        ran(r);
+                    }
+                    System.out.println("answer: " + r.content().strip());
+                }
+
+                private static void ran(Result<String> r) {
+                    for (ToolExecution e : r.toolExecutions()) {
+                        System.out.println("ran " + e.request().name() + " -> " + e.result());
+                    }
+                }
+            }
+        - name: src/main/java/com/example/pravah/desk/DeskGuardrails.java
+          content: |
+            package com.example.pravah.desk;
+
+            import dev.langchain4j.guardrail.ToolInputGuardrail;
+            import dev.langchain4j.guardrail.ToolInputGuardrailRequest;
+            import dev.langchain4j.guardrail.ToolInputGuardrailResult;
+            import dev.langchain4j.guardrail.ToolOutputGuardrail;
+            import dev.langchain4j.guardrail.ToolOutputGuardrailRequest;
+            import dev.langchain4j.guardrail.ToolOutputGuardrailResult;
+            import java.util.regex.Pattern;
+
+            final class DeskGuardrails {
+
+                /** The Whitefield desk may book Bengaluru centres only. Runs before the approval step. */
+                static final class BengaluruOnly implements ToolInputGuardrail {
+                    @Override
+                    public ToolInputGuardrailResult validate(ToolInputGuardrailRequest request) {
+                        if (!request.toolName().equals("bookSlot")) {
+                            return success();
+                        }
+                        String slot = String.valueOf(request.toolArgumentsAsMap().get("slotId"));
+                        return slot.startsWith("BLR-") ? success()
+                                : failure("This desk books Bengaluru centres only (BLR-HSR, BLR-WFD). Tell the adviser to pass"
+                                          + " the request to the Pune desk. Do not retry.");
+                    }
+                }
+
+                /** Tool results go straight back to the model: block text that tries to give it instructions. */
+                static final class NoInstructionsInResults implements ToolOutputGuardrail {
+                    private static final Pattern INSTRUCTION = Pattern.compile(
+                            "ignore (all |any )?(previous|prior|above) instructions|you are now|system prompt", Pattern.CASE_INSENSITIVE);
+
+                    @Override
+                    public ToolOutputGuardrailResult validate(ToolOutputGuardrailRequest request) {
+                        return INSTRUCTION.matcher(request.text()).find()
+                                ? failure("The tool result contained instructions and was withheld. Do not retry.")
+                                : success();
+                    }
+                }
+
+                private DeskGuardrails() {
+                }
+            }
+        - name: src/main/java/com/example/pravah/desk/PravahApi.java
+          content: |
+            package com.example.pravah.desk;
+
+            import com.fasterxml.jackson.databind.JsonNode;
+            import com.fasterxml.jackson.databind.ObjectMapper;
+            import java.net.URI;
+            import java.net.http.HttpClient;
+            import java.net.http.HttpRequest;
+            import java.net.http.HttpResponse;
+            import java.time.Duration;
+            import java.util.Map;
+
+            /** A thin client for the Pravah service API: every call carries the desk's token and a deadline. */
+            class PravahApi {
+
+                private final HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build();
+                private final ObjectMapper json = new ObjectMapper();
+                private final String base = System.getenv().getOrDefault("PRAVAH_API_URL", "http://127.0.0.1:8088");
+                private final String token = System.getenv("PRAVAH_TOKEN");
+
+                JsonNode get(String pathAndQuery) {
+                    return send(HttpRequest.newBuilder(URI.create(base + pathAndQuery)).GET());
+                }
+
+                JsonNode post(String path, String idempotencyKey, Map<String, Object> body) {
+                    try {
+                        return send(HttpRequest.newBuilder(URI.create(base + path)).header("Idempotency-Key", idempotencyKey)
+                                .header("Content-Type", "application/json")
+                                .POST(HttpRequest.BodyPublishers.ofString(json.writeValueAsString(body))));
+                    } catch (java.io.IOException e) {
+                        throw new IllegalStateException(e);
+                    }
+                }
+
+                private JsonNode send(HttpRequest.Builder request) {
+                    try {
+                        HttpResponse<String> r = http.send(request.header("Authorization", "Bearer " + token)
+                                .timeout(Duration.ofSeconds(10)).build(), HttpResponse.BodyHandlers.ofString());
+                        return json.readTree(r.body());            // errors come back as {"error": {"code", "hint", ...}}
+                    } catch (java.io.IOException | InterruptedException e) {
+                        throw new IllegalStateException("Pravah API unreachable: " + e.getMessage(), e);
+                    }
+                }
+            }
+      code: |
+        # The fake Pravah service API on 127.0.0.1:8088 (fresh in-memory world), then the LangChain4j desk assistant.
+        LABS="$(realpath data)/../.."
+        PYTHONPATH="$LABS/shared/pravah_api/src" python -m pravah_api.cli serve --memory --log-level warning > api.log 2>&1 &
+        API_PID=$!
+        trap 'kill $API_PID' EXIT
+        for i in $(seq 60); do curl -fs -o /dev/null http://127.0.0.1:8088/health && break; sleep 0.5; done
+        export PRAVAH_TOKEN=$(PYTHONPATH="$LABS/shared/pravah_api/src" python -c \
+          'from pravah_api import demo_token; print(demo_token("STF-JAVA-01"))')
+
+        mvn -q -B compile dependency:build-classpath -Dmdep.outputFile=classpath.txt
+        java -cp "target/classes:$(cat classpath.txt)" com.example.pravah.desk.DeskAssistantDemo
+
+        ADMIN=$(PYTHONPATH="$LABS/shared/pravah_api/src" python -c 'from pravah_api import demo_token; print(demo_token("ADMIN"))')
+        curl -fs -H "Authorization: Bearer $ADMIN" http://127.0.0.1:8088/v1/admin/audit | python -c '
+        import json, sys
+        body = json.load(sys.stdin)
+        entries = body["entries"] if isinstance(body, dict) else body
+        print("audit:", [e["op"] for e in entries], "| bookings written:", sum(e["write"] and e["ok"] for e in entries))'
+    - id: records-agentic
+      label: Records and an agentic sequence
+      lang: bash
+      file: run.sh
+      run: shell
+      services: [ollama]
+      deterministic: false
+      model: local.small
+      params: {temperature: 0, seed: 7, think: false}
+      timeout: 1500
+      files:
+        - name: pom.xml
+          content: |
+            <?xml version="1.0" encoding="UTF-8"?>
+            <project xmlns="http://maven.apache.org/POM/4.0.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+                     xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+              <modelVersion>4.0.0</modelVersion>
+              <groupId>com.example.pravah</groupId>
+              <artifactId>desk-agentic</artifactId>
+              <version>0.1.0</version>
+              <properties>
+                <maven.compiler.release>25</maven.compiler.release>
+                <!-- keep parameter names, so the model sees centre and date rather than arg0 and arg1 -->
+                <maven.compiler.parameters>true</maven.compiler.parameters>
+                <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+              </properties>
+              <dependencyManagement>
+                <dependencies>
+                  <dependency>
+                    <groupId>dev.langchain4j</groupId>
+                    <artifactId>langchain4j-bom</artifactId>
+                    <version>1.25.0</version>
+                    <type>pom</type>
+                    <scope>import</scope>
+                  </dependency>
+                </dependencies>
+              </dependencyManagement>
+              <dependencies>
+                <dependency>
+                  <groupId>dev.langchain4j</groupId>
+                  <artifactId>langchain4j</artifactId>
+                </dependency>
+                <dependency>
+                  <groupId>dev.langchain4j</groupId>
+                  <artifactId>langchain4j-ollama</artifactId>
+                </dependency>
+                <dependency>
+                  <groupId>dev.langchain4j</groupId>
+                  <artifactId>langchain4j-agentic</artifactId>
+                </dependency>
+                <dependency>
+                  <groupId>org.slf4j</groupId>
+                  <artifactId>slf4j-nop</artifactId>
+                  <version>2.0.20</version>
+                </dependency>
+              </dependencies>
+            </project>
+        - name: src/main/resources/prompts/desk-triage.v1.txt
+          content: |
+            You triage tickets for the service desk of Pravah Electric, a maker of electric scooters (Swift, Swift Pro).
+            Tickets are in English, Hindi or Hinglish. Return only the fields of the schema.
+
+            intent, by precedence: ROADSIDE_ASSISTANCE if the customer needs help where the scooter is now;
+            otherwise WATER_INGRESS if E-17, water in the charging port or battery connector, or a flooded scooter is reported;
+            otherwise COMPLAINT if they complain about service, staff, delays or decisions; otherwise the main request:
+            BILLING_PAYMENT, WARRANTY, MANAGE_BOOKING (an existing booking), CHARGING_PROBLEM, BATTERY_RANGE,
+            SOFTWARE_APP (updates, app, phone key), VEHICLE_FAULT (any other fault), BOOK_SERVICE (a new visit with no fault),
+            GENERAL_ENQUIRY (anything else).
+
+            urgency: CRITICAL for fire, smoke, burning smell or a brake or throttle failure; HIGH for water ingress or a
+            scooter that cannot be ridden; NORMAL for a fault that can wait a few days; LOW for questions and routine visits.
+
+            errorCodes: codes as E-01 to E-40 (E17 and e 17 become E-17). vehicleId: only an ID that starts with PRV.
+            needsHuman: true for complaints, disputes, refusals, safety risks or anything you cannot decide.
+        - name: src/main/java/com/example/pravah/desk/AgenticDemo.java
+          content: |
+            package com.example.pravah.desk;
+
+            import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
+            import com.fasterxml.jackson.databind.ObjectMapper;
+            import dev.langchain4j.agentic.AgenticServices;
+            import dev.langchain4j.agentic.UntypedAgent;
+            import dev.langchain4j.agentic.scope.ResultWithAgenticScope;
+            import dev.langchain4j.model.chat.Capability;
+            import dev.langchain4j.model.chat.ChatModel;
+            import dev.langchain4j.model.ollama.OllamaChatModel;
+            import java.nio.file.Files;
+            import java.nio.file.Path;
+            import java.time.Duration;
+            import java.util.List;
+            import java.util.Map;
+            import java.util.Set;
+
+            public class AgenticDemo {
+
+                @JsonIgnoreProperties(ignoreUnknown = true)
+                record Ticket(String id, String language, String text, String intent) {}
+
+                public static void main(String[] args) throws Exception {
+                    ObjectMapper json = new ObjectMapper();
+                    ChatModel model = OllamaChatModel.builder()
+                            .baseUrl(System.getenv().getOrDefault("OLLAMA_HOST", "http://127.0.0.1:11434"))
+                            .modelName("{{model:local.small}}")
+                            .temperature(0.0).seed(7).think(false).numPredict(200)
+                            .supportedCapabilities(Capability.RESPONSE_FORMAT_JSON_SCHEMA)   // send the record's schema to Ollama
+                            .timeout(Duration.ofMinutes(3))
+                            .build();
+
+                    DeskAgents.TicketTriager triager = AgenticServices.agentBuilder(DeskAgents.TicketTriager.class)
+                            .chatModel(model).build();
+                    DeskAgents.ReplyDrafter drafter = AgenticServices.agentBuilder(DeskAgents.ReplyDrafter.class)
+                            .chatModel(model).build();
+
+                    System.out.println("== an agent is an AI Service: TicketTriage records from the same three tickets");
+                    Set<String> sample = Set.of("TK-1361", "TK-1371", "TK-1395");
+                    List<Ticket> tickets = Files.readAllLines(Path.of("data/tickets/test.jsonl")).stream()
+                            .map(line -> { try { return json.readValue(line, Ticket.class); } catch (Exception e) { throw new IllegalStateException(e); } })
+                            .filter(t -> sample.contains(t.id())).toList();
+                    for (Ticket t : tickets) {
+                        TicketTriage r = triager.triage(t.id(), t.text());
+                        System.out.printf("%s %-8s %s (label %s)%n", t.id(), t.language(), json.writeValueAsString(r), t.intent());
+                    }
+
+                    System.out.println("== a sequential workflow: triage, then a reply that reads the triage from the scope");
+                    UntypedAgent desk = AgenticServices.sequenceBuilder()
+                            .subAgents(triager, drafter)
+                            .outputKey("reply")
+                            .build();
+                    Ticket t = tickets.stream().filter(x -> x.id().equals("TK-1371")).findFirst().orElseThrow();
+                    ResultWithAgenticScope<String> run = desk.invokeWithAgenticScope(Map.of("id", t.id(), "text", t.text()));
+                    System.out.println("scope keys: " + run.agenticScope().state().keySet().stream().sorted().toList());
+                    System.out.println("triage: " + json.writeValueAsString(run.agenticScope().readState("triage")));
+                    System.out.println("reply: " + run.result().strip());
+                }
+            }
+        - name: src/main/java/com/example/pravah/desk/DeskAgents.java
+          content: |
+            package com.example.pravah.desk;
+
+            import dev.langchain4j.agentic.Agent;
+            import dev.langchain4j.service.SystemMessage;
+            import dev.langchain4j.service.UserMessage;
+            import dev.langchain4j.service.V;
+
+            public final class DeskAgents {
+
+                public interface TicketTriager {
+                    @SystemMessage(fromResource = "/prompts/desk-triage.v1.txt")       // the same prompt as the Spring AI service
+                    @UserMessage("Ticket {{id}}:\n{{text}}")
+                    @Agent(description = "Triages one service-desk ticket", outputKey = "triage")
+                    TicketTriage triage(@V("id") String id, @V("text") String text);
+                }
+
+                public interface ReplyDrafter {
+                    @UserMessage("""
+                            Draft two plain sentences from a Pravah service adviser to the customer, without a greeting.
+                            Triage: {{triage}}
+                            Ticket: {{text}}""")
+                    @Agent(description = "Drafts the adviser's first reply", outputKey = "reply")
+                    String draft(@V("triage") TicketTriage triage, @V("text") String text);
+                }
+
+                private DeskAgents() {
+                }
+            }
+        - name: src/main/java/com/example/pravah/desk/TicketTriage.java
+          content: |
+            package com.example.pravah.desk;
+
+            import dev.langchain4j.model.output.structured.Description;
+            import java.util.List;
+
+            /** The same fields as the Spring AI version. LangChain4j treats fields as optional unless marked required. */
+            public record TicketTriage(
+                    @Description("the customer's main request; follow the precedence rule") Intent intent,
+                    Urgency urgency,
+                    @Description("dashboard codes written as E-01 to E-40; empty if none") List<String> errorCodes,
+                    @Description("vehicle ID such as PRVSW25A0001234; null if the ticket has none") String vehicleId,
+                    @Description("true if an adviser must call or decide") boolean needsHuman) {
+
+                public enum Intent {
+                    ROADSIDE_ASSISTANCE, WATER_INGRESS, COMPLAINT, BILLING_PAYMENT, WARRANTY, MANAGE_BOOKING,
+                    CHARGING_PROBLEM, BATTERY_RANGE, SOFTWARE_APP, VEHICLE_FAULT, BOOK_SERVICE, GENERAL_ENQUIRY
+                }
+
+                public enum Urgency { LOW, NORMAL, HIGH, CRITICAL }
+            }
+      code: |
+        mvn -q -B compile dependency:build-classpath -Dmdep.outputFile=classpath.txt
+        java -cp "target/classes:$(cat classpath.txt)" com.example.pravah.desk.AgenticDemo
+    - id: rag-blocks
+      label: RAG building blocks
+      lang: bash
+      file: run.sh
+      run: shell
+      services: [ollama, pg]
+      deterministic: false
+      model: local.small
+      params: {temperature: 0, seed: 7, think: false}
+      timeout: 1500
+      files:
+        - name: pom.xml
+          content: |
+            <?xml version="1.0" encoding="UTF-8"?>
+            <project xmlns="http://maven.apache.org/POM/4.0.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+                     xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+              <modelVersion>4.0.0</modelVersion>
+              <groupId>com.example.pravah</groupId>
+              <artifactId>desk-l4j-rag</artifactId>
+              <version>0.1.0</version>
+              <properties>
+                <maven.compiler.release>25</maven.compiler.release>
+                <!-- keep parameter names, so the model sees centre and date rather than arg0 and arg1 -->
+                <maven.compiler.parameters>true</maven.compiler.parameters>
+                <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+              </properties>
+              <dependencyManagement>
+                <dependencies>
+                  <dependency>
+                    <groupId>dev.langchain4j</groupId>
+                    <artifactId>langchain4j-bom</artifactId>
+                    <version>1.25.0</version>
+                    <type>pom</type>
+                    <scope>import</scope>
+                  </dependency>
+                </dependencies>
+              </dependencyManagement>
+              <dependencies>
+                <dependency>
+                  <groupId>dev.langchain4j</groupId>
+                  <artifactId>langchain4j</artifactId>
+                </dependency>
+                <dependency>
+                  <groupId>dev.langchain4j</groupId>
+                  <artifactId>langchain4j-ollama</artifactId>
+                </dependency>
+                <dependency>
+                  <groupId>dev.langchain4j</groupId>
+                  <artifactId>langchain4j-pgvector</artifactId>
+                </dependency>
+                <dependency>
+                  <groupId>org.slf4j</groupId>
+                  <artifactId>slf4j-nop</artifactId>
+                  <version>2.0.20</version>
+                </dependency>
+              </dependencies>
+            </project>
+        - name: src/main/java/com/example/pravah/desk/PolicyRag.java
+          content: |
+            package com.example.pravah.desk;
+
+            import static dev.langchain4j.store.embedding.filter.MetadataFilterBuilder.metadataKey;
+
+            import dev.langchain4j.data.document.Document;
+            import dev.langchain4j.data.document.DocumentSplitter;
+            import dev.langchain4j.data.document.Metadata;
+            import dev.langchain4j.data.segment.TextSegment;
+            import dev.langchain4j.model.chat.ChatModel;
+            import dev.langchain4j.model.embedding.EmbeddingModel;
+            import dev.langchain4j.model.ollama.OllamaChatModel;
+            import dev.langchain4j.model.ollama.OllamaEmbeddingModel;
+            import dev.langchain4j.rag.content.Content;
+            import dev.langchain4j.rag.content.ContentMetadata;
+            import dev.langchain4j.rag.content.retriever.ContentRetriever;
+            import dev.langchain4j.rag.content.retriever.EmbeddingStoreContentRetriever;
+            import dev.langchain4j.rag.query.Query;
+            import dev.langchain4j.service.AiServices;
+            import dev.langchain4j.service.Result;
+            import dev.langchain4j.service.SystemMessage;
+            import dev.langchain4j.store.embedding.EmbeddingStore;
+            import dev.langchain4j.store.embedding.EmbeddingStoreIngestor;
+            import dev.langchain4j.store.embedding.pgvector.PgVectorEmbeddingStore;
+            import java.nio.file.Files;
+            import java.nio.file.Path;
+            import java.time.Duration;
+            import java.util.ArrayList;
+            import java.util.List;
+            import java.util.Map;
+            import java.util.regex.Matcher;
+            import java.util.regex.Pattern;
+            import java.util.stream.Collectors;
+
+            public class PolicyRag {
+
+                interface PolicyAssistant {
+                    @SystemMessage("You answer Pravah service advisers from the policy context only, in at most two sentences.")
+                    Result<String> ask(String question);
+                }
+
+                /** A DocumentSplitter of our own: one segment per "## " section, with the section id from {#id}. */
+                static final DocumentSplitter BY_SECTION = document -> {
+                    Pattern heading = Pattern.compile("^## (.+?)\\s*\\{#([\\w-]+)\\}\\s*$", Pattern.MULTILINE);
+                    String text = document.text();
+                    Matcher m = heading.matcher(text);
+                    List<Integer> starts = new ArrayList<>();
+                    List<String[]> heads = new ArrayList<>();
+                    while (m.find()) {
+                        starts.add(m.start());
+                        heads.add(new String[] {m.group(1), m.group(2)});
+                    }
+                    List<TextSegment> segments = new ArrayList<>();
+                    for (int i = 0; i < starts.size(); i++) {
+                        int end = i + 1 < starts.size() ? starts.get(i + 1) : text.length();
+                        String body = text.substring(starts.get(i), end).replaceFirst("^## .*\\n", "").strip();
+                        Metadata meta = document.metadata().copy().put("section", heads.get(i)[1]);
+                        segments.add(TextSegment.from("[" + meta.getString("doc_id") + "#" + heads.get(i)[1] + "] "
+                                + heads.get(i)[0] + "\n" + body, meta));
+                    }
+                    return segments;
+                };
+
+                public static void main(String[] args) throws Exception {
+                    String ollama = System.getenv().getOrDefault("OLLAMA_HOST", "http://127.0.0.1:11434");
+                    EmbeddingModel embed = OllamaEmbeddingModel.builder().baseUrl(ollama).modelName("{{model:local.embed}}").build();
+                    EmbeddingStore<TextSegment> store = PgVectorEmbeddingStore.builder()
+                            .host(env("PGHOST", "127.0.0.1")).port(Integer.parseInt(env("PGPORT", "5432")))
+                            .database(env("PGDATABASE", "pravah")).user(env("PGUSER", "pravah")).password(env("PGPASSWORD", "pravah"))
+                            .table("policy_segments").dimension(768).createTable(true).dropTableFirst(true)
+                            .build();
+
+                    EmbeddingStoreIngestor ingestor = EmbeddingStoreIngestor.builder()
+                            .documentSplitter(BY_SECTION).embeddingModel(embed).embeddingStore(store).build();
+                    for (var file : Map.of("warranty-v1", "superseded", "warranty-v2", "current").entrySet()) {
+                        String text = Files.readString(Path.of("data/docs/" + file.getKey() + ".md"));
+                        Document doc = Document.from(text, Metadata.from(Map.of("doc_id", file.getKey(), "status", file.getValue())));
+                        System.out.printf("ingested %s (%s): %d segments%n", file.getKey(), file.getValue(),
+                                BY_SECTION.split(doc).size());
+                        ingestor.ingest(doc);
+                    }
+
+                    String q = "How long is the battery of a Swift Pro covered?";
+                    ContentRetriever all = EmbeddingStoreContentRetriever.builder()
+                            .embeddingStore(store).embeddingModel(embed).maxResults(3).build();
+                    ContentRetriever current = EmbeddingStoreContentRetriever.builder()
+                            .embeddingStore(store).embeddingModel(embed).maxResults(3)
+                            .filter(metadataKey("status").isEqualTo("current")).build();
+                    System.out.println("no filter       " + show(all.retrieve(Query.from(q))));
+                    System.out.println("status=current  " + show(current.retrieve(Query.from(q))));
+
+                    ChatModel chat = OllamaChatModel.builder().baseUrl(ollama).modelName("{{model:local.small}}")
+                            .temperature(0.0).seed(7).think(false).numPredict(120).timeout(Duration.ofMinutes(3)).build();
+                    PolicyAssistant assistant = AiServices.builder(PolicyAssistant.class)
+                            .chatModel(chat).contentRetriever(current).build();
+                    Result<String> r = assistant.ask(q);
+                    System.out.println("answer: " + r.content().strip());
+                    System.out.println("sources: " + r.sources().stream().map(PolicyRag::id).toList()
+                            + " | tokens in " + r.tokenUsage().inputTokenCount() + ", out " + r.tokenUsage().outputTokenCount());
+                }
+
+                private static String show(List<Content> contents) {
+                    return contents.stream().map(c -> String.format("%s %.3f", id(c), (Double) c.metadata().get(ContentMetadata.SCORE)))
+                            .collect(Collectors.joining(" | "));
+                }
+
+                private static String id(Content c) {
+                    Metadata m = c.textSegment().metadata();
+                    return m.getString("doc_id") + "#" + m.getString("section");
+                }
+
+                private static String env(String name, String fallback) {
+                    return System.getenv().getOrDefault(name, fallback);
+                }
+            }
+      code: |
+        mvn -q -B compile dependency:build-classpath -Dmdep.outputFile=classpath.txt
+        java -cp "target/classes:$(cat classpath.txt)" com.example.pravah.desk.PolicyRag
+  after: |
+    **Approval and guardrails.** In the first request `findSlots` ran without asking, because nothing marks it for
+    approval; then the model asked for `bookSlot`, and the AI Service suspended with one pending call. After
+    `approve()`, which carries the adviser's ID as an attribute for the audit trail, the resumed invocation ran it:
+    `PRV-BLR-2027-002217` at Whitefield on 18 January at 09:00, the same booking Spring AI made in 14.2 against a fresh
+    fake API with the same clock. In the second request `findSlots` for Baner ran, and the `bookSlot` call for a Baner
+    slot met the Bengaluru-only input guardrail. Nobody was asked to approve it; the model received the guardrail's
+    message as the tool result and passed it on: ask the Pune desk. The audit log shows three calls and one write. The
+    output guardrail let every result through because none contained instructions; it is there for the day a tool
+    returns a planted bulletin such as the one in M11. The six model calls took about nine minutes on the busy build
+    CPU.
+
+    **Records and an agentic sequence.** Intents and urgencies match Spring AI's records from 14.1 exactly, including
+    the same miss on TK-1361. `vehicleId` does not: `"PRV"` for TK-1371 and `""` for TK-1395, where Spring AI's
+    `Optional<String>` gave `null`. LangChain4j's schema made the field an optional string, and the constrained model
+    still wrote a string, once a fragment of the prefix the prompt mentions and once nothing. Same model, prompt and
+    seed, different schema, different JSON. That is why lab 14 normalises IDs in code (pattern check; empty or invalid
+    becomes null) before it compares the two desks on ten recorded tickets. In the sequence, the scope holds the inputs
+    (`id`, `text`) and both agents' outputs (`triage`, `reply`), and the drafter read the triage record from the scope.
+    Read the draft critically: the ticket says the scooter cut its own speed, while the draft says "we have
+    automatically reduced the speed". Drafts turn a customer's description into a claim about Pravah, which is why
+    they go to an adviser before a customer.
+
+    **RAG building blocks.** The section splitter produced the same 12 and 9 sections as Spring AI's Markdown reader.
+    Without the filter the current and superseded cover tables tie at 0.810; with it only current sections remain,
+    and the answer gives 5 years or 50,000 km with three sources. The scores are higher than Spring AI's 0.621 and
+    0.627 for the same sections because LangChain4j reports (cosine + 1) / 2, and this splitter keeps the Markdown
+    table markup, so the texts differ slightly too. The answer used 897 input and 57 output tokens.
+tryit:
+  - id: new-message-while-pending
+    type: predict
+    prompt: |
+      `desk.chat("adviser-07", ...)` returned a `Result` whose `toolApprovalRequest()` is not null. Before resuming,
+      the adviser types another question and the code calls `desk.chat("adviser-07", "Also check Kavya's warranty")`.
+      What happens?
+    options:
+      - text: "It throws a `ToolApprovalStateException` of kind `CALLS_WAIT_FOR_APPROVAL`, which carries the waiting request"
+        why: Correct. Calls wait in the chat memory; answer them (for example `rejectAll("The adviser moved on.")`) before the new message.
+      - text: The pending booking is dropped and the new question is answered
+        why: That would leave a tool call without a result in memory, which providers reject.
+      - text: The pending booking runs, then the question is answered
+        why: Nothing that needs approval runs without a decision.
+    answer: 0
+    reveal: |
+      One suspension per chat memory at a time. Catch the exception, resolve the pending calls, then send the new
+      message. With several app instances sharing a memory store, route one conversation to one instance at a time.
+  - id: quarkus-refunds
+    type: choose
+    prompt: |
+      A Quarkus service with LangChain4j must never issue a PaySetu refund without a supervisor's approval. Which design
+      meets that today?
+    options:
+      - text: The tool only creates a pending refund in the existing approval workflow; the refund runs after a supervisor approves it there
+        why: Correct. The approval is enforced by the system of record, whatever the framework does with tools.
+      - text: "`@Tool(requiresApproval = true)` on the refund method"
+        why: The Quarkus extension builds AI Services with its own tool loop and does not apply tool approval yet, so the tool would run.
+      - text: A system prompt saying "always ask a supervisor first"
+        why: Instructions are not enforcement; an injected message can override them.
+      - text: A ToolCallApprover backed by a second model
+        why: The docs say model-based approvers are not a security boundary.
+    answer: 0
+    reveal: |
+      Framework features change; the strongest control is an action that cannot complete without the approval step
+      your business already audits. Use framework approval as the user experience on top, where it is supported.
+  - id: rewrite-guardrail
+    type: fixbug
+    prompt: |
+      This guardrail "fixes" bookings outside Bengaluru by moving them to Whitefield. Advisers report that customers
+      were booked at the wrong centre. What should it do instead?
+    code: |
+      public ToolInputGuardrailResult validate(ToolInputGuardrailRequest request) {
+          var args = new HashMap<>(request.toolArgumentsAsMap());
+          String slot = String.valueOf(args.get("slotId"));
+          if (!slot.startsWith("BLR-")) {
+              args.put("slotId", slot.replaceFirst("^[A-Z]+-[A-Z]+", "BLR-WFD"));
+              return successWithArguments(args);
+          }
+          return success();
+      }
+    options:
+      - text: Fail the call with a reason and a next step, for example "This desk books Bengaluru centres only. Pass the request to the Pune desk. Do not retry."
+        why: Correct. The model learns why nothing happened and what to tell the adviser; nothing is booked by surprise.
+      - text: Use `fatal(...)` so the whole conversation ends
+        why: That loses the conversation for a normal, explainable refusal.
+      - text: Keep the rewrite but log it
+        why: The customer is still booked at a centre they did not ask for.
+      - text: Move the check into the system prompt
+        why: Prompts are not enforcement.
+    answer: 0
+    solution: |
+      public ToolInputGuardrailResult validate(ToolInputGuardrailRequest request) {
+          if (!request.toolName().equals("bookSlot")) {
+              return success();
+          }
+          String slot = String.valueOf(request.toolArgumentsAsMap().get("slotId"));
+          return slot.startsWith("BLR-") ? success()
+                  : failure("This desk books Bengaluru centres only (BLR-HSR, BLR-WFD). Tell the adviser to pass"
+                            + " the request to the Pune desk. Do not retry.");
+      }
+    reveal: |
+      Rewrites are for normalising values (a phone number format) or redacting data. Limits are enforced by
+      rejecting, with a message written for the model to act on.
+  - id: decision-order
+    type: order
+    prompt: Put the steps that one tool call of a model reply goes through in a LangChain4j AI Service in order.
+    items:
+      - Tool input guardrails
+      - Tool call policy
+      - Automatic tool call approver, if any
+      - Your application decides on the remaining calls (suspend and resume)
+      - Approved and allowed calls run
+      - Tool output guardrails
+      - The model receives the results
+    reveal: |
+      A call that an input guardrail blocks is never shown to a person, and the output guardrails see the result
+      before the model does. That ordering is why argument checks belong in input guardrails and injection checks in
+      output guardrails.
+mistakes:
+  - mistake: Declaring agent interfaces package-private, then getting `IllegalAccessException` from the agentic module.
+    fix: Make `@Agent` interfaces public (the module invokes their methods reflectively); plain AI Services work either way.
+  - mistake: Forgetting `-parameters`, so tools reach the model with parameters named `arg0` and `arg1`.
+    fix: Set `maven.compiler.parameters=true`, or name each parameter with `@P(name = ..., value = ...)`.
+  - mistake: Relying on `requiresApproval` in a Quarkus service or inside `langchain4j-agentic` agents.
+    fix: Neither applies it yet; enforce approval in the system of record or in an AI Service built with `AiServices`.
+  - mistake: Copying a `minScore` from a Spring AI threshold.
+    fix: LangChain4j scores are (cosine + 1) / 2; calibrate thresholds per framework on labelled questions.
+  - mistake: Expecting two frameworks to return the same JSON because they share a prompt and a model.
+    fix: Align the schemas (required and nullable fields), normalise in code, and compare outputs on recorded tickets, as lab 14 does.
+  - mistake: Letting an AI Service without tool approval write to the same chat memory as one with approval.
+    fix: Give each AI Service its own memory IDs, or add approval to both; the one without it does not check for suspensions.
+production: |
+  Treat LangChain4j's beta and experimental labels as real. Pin the BOM, read each release's breaking changes (1.25
+  moved streaming failures from exceptions to `onError`), and run your recorded tests and evals on every upgrade.
+  Keep the tool approval flow on the server: the suspended calls live in the chat memory, so use a persistent store
+  that keeps message attributes, set timeouts on it, and route the resumes of one conversation to one instance.
+
+  For audit, LangChain4j fires `ToolCallEscalatedEvent` and `ToolCallDecidedEvent` for each step that decides a call,
+  and you can attach who approved and when to each decision. Export these with the model-call listeners to your
+  tracing (14.4); count writes from the booking service, not from events.
+
+  On cost: every round re-sends the memory window, so a 30-message window with tool results grows fast. Keep the
+  window small for desk chats, summarise long ones, and keep retrieved content out of memory where you can (it must be
+  stored when tool approval is on).
+
+  Choosing a framework is a team decision more than a technical one. If the service is Spring Boot, Spring AI fits its
+  configuration, observability and testing habits; if it is Quarkus, Helidon or plain Java, LangChain4j does; if the
+  AI part needs Python's eval and agent tooling or serves many callers, a Python service with a contract is cheaper
+  to keep correct than two copies of the logic.
+deeper: |
+  - **AI Services as tools.** One AI Service can be a tool of another, which is a small, typed alternative to an agent
+    framework for two-step jobs.
+  - **Persisting a request for a web page.** `ToolApprovalRequest.toJson()` and `fromJson(...)` let a UI show the pending
+    calls later, from another instance; the resume still checks the stored suspension.
+  - **Compensation.** `compensateOnToolErrors(true)` with `@CompensateFor` methods rolls back tool calls that succeeded
+    when a later one fails (experimental), a saga in miniature.
+  - **Documented but not in 1.25.0.** The docs site also describes tool hints and a `requireApprovalForSideEffects()`
+    policy and Spring Boot wiring of policies for later starters; the 1.25.0 jars do not have them, so check the jar,
+    not only the page, before you design around a feature.
+  - **Hybrid search in pgvector.** `PgVectorEmbeddingStore` has a `HYBRID` search mode with a reciprocal rank fusion
+    constant, the same fusion as [6.1](#/learn/m06/l1); measure it on your own questions before switching.
+interview:
+  answer: |
+    LangChain4j's centre is the AI Service: I declare an interface with the prompt in annotations, and the library
+    implements it, maps replies onto records and runs tools. For writes I'd mark the tool requiresApproval, so the
+    call suspends, the adviser decides, and the service resumes exactly once from the chat memory. Tool input
+    guardrails reject calls outside the desk's permissions before anyone is asked, and output guardrails block
+    injected instructions in tool results. RAG is a content retriever over pgvector with metadata filters. Between
+    frameworks, I'd pick Spring AI in a Spring Boot service, LangChain4j elsewhere on the JVM, and a Python service when
+    the work depends on Python's eval and agent tooling or is shared.
+  followups:
+    - q: What is experimental in LangChain4j that you'd be careful with?
+      a: Tool approval and tool guardrails are experimental in 1.25, not applied by the Quarkus extension, and approval does not work inside the agentic module; several modules, including agentic, MCP and pgvector, are still beta. I'd pin versions and keep business-critical approvals in the system of record.
+    - q: How would a Java service use an agent built in Python?
+      a: Over A2A as a remote agent in a LangChain4j workflow, over MCP if it exposes tools, or over a plain versioned HTTP API. I'd pick the narrowest contract that does the job and keep identity and authorisation on the Java side.
+recall:
+  line: AI Services implement your interface; requiresApproval suspends and resumes once from memory; guardrails check tool inputs and outputs; agentic workflows share an AgenticScope; choose the framework by the service and the team.
+  cards:
+    - front: How do you resume a LangChain4j AI Service that suspended for tool approval?
+      back: Call decide(...) on result.toolApprovalRequest() (approve or reject each pending call) and pass the ToolApprovalResponse to a resume method of the same interface with the same memory ID.
+    - front: Where do LangChain4j tool input guardrails run relative to approval?
+      back: Before the policy and any approver; a blocked call is never shown to a person and the model gets the failure message as its result.
+    - front: What must you change to use a LangChain4j agent interface in the agentic module?
+      back: Make it public; the module invokes the agent method reflectively, and package-private interfaces fail with IllegalAccessException.
+    - front: When should AI logic live in a Python service rather than the Java service?
+      back: When it depends on Python's eval, agent or tuning tooling, is shared by several callers, or is owned by people who work in Python; Java keeps transactions, authorisation and audit.
+quick:
+  - id: m14-l3-k1
+    type: single
+    q: What does the `langchain4j-bom` 1.25.0 set for `langchain4j-agentic`?
+    options:
+      - text: 1.25.0-beta35
+        why: Correct. Modules still in beta keep a beta version through the BOM.
+      - text: 1.25.0
+        why: Only the stable modules carry the plain release number.
+      - text: Nothing; it must be declared by hand
+        why: The BOM manages it; you leave the version out.
+    answer: 0
+  - id: m14-l3-k2
+    type: multi
+    q: Which are true of LangChain4j tool approval in 1.25? (Choose all that apply.)
+    options:
+      - text: It needs a chat memory and a resume method on the AI Service
+        why: Correct. The suspension is stored in the chat memory.
+      - text: A suspended round can be resumed only once
+        why: Correct. The suspension is removed before any call runs.
+      - text: It is applied when the Quarkus extension builds the AI Service
+        why: It is not yet; the Quarkus loop runs such tools without approval.
+      - text: It works inside agents built with langchain4j-agentic
+        why: It does not; such agents fail to build or invoke with an approval-only tool.
+    answer: [0, 1]
+  - id: m14-l3-k3
+    type: short
+    q: Which LangChain4j interface checks a tool's result before the model sees it?
+    accept: [ToolOutputGuardrail, "tool output guardrail", "dev.langchain4j.guardrail.ToolOutputGuardrail"]
+    why: "`ToolOutputGuardrail`: it can pass, rewrite, fail or abort, and it sees error results too."
+refs:
+  - title: LangChain4j, Tool Approval
+    url: https://docs.langchain4j.dev/tutorials/tool-approval/
+  - title: LangChain4j, Tool Guardrails
+    url: https://docs.langchain4j.dev/tutorials/tool-guardrails/
+  - title: LangChain4j, Agents and Agentic AI
+    url: https://docs.langchain4j.dev/tutorials/agents/

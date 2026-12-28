@@ -1,0 +1,1256 @@
+id: m14-l2
+num: "14.2"
+title: Tools, RAG and MCP in Spring AI
+minutes: 60
+label: Core
+prereqs: [m14-l1, m07-l3, m05-l4, m08-l3]
+summary: "@Tool methods with human confirmation, pgvector retrieval with readers, splitters and filters, retrieval advisors, session memory, and the MCP client and server starters."
+simple: |
+  The desk's assistant needs to look things up and to act. Spring AI turns ordinary Java methods into tools the
+  model may ask for, and pauses before any booking so that an adviser can approve it. It stores policy documents in
+  the PostgreSQL the desk already runs, finds the right sections for a question and adds them to the prompt. The same
+  service can use tools from other teams' MCP servers, and offer its own tools to them.
+analogy:
+  text: |
+    Think of a new trainee at the Whitefield service desk. Anyone may tell the trainee what to look up in the
+    manuals, and the trainee may check the booking calendar alone. Booking a slot needs the senior adviser's
+    initials on the form first. The trainee keeps the conversation in a notebook, reads from the current binder of
+    policies rather than the old one, and can phone the Pune desk, which has its own systems, for things the
+    Whitefield desk cannot do.
+  limit: |
+    A trainee understands why a rule exists and notices when something looks wrong; the model follows text, including
+    text planted in a document or a tool result, so every limit must be enforced by code rather than by instructions.
+how: |
+  ### Tools are methods, and identity is not an argument
+
+  Annotate a method of a Spring bean with `@Tool(description = "...")` and its parameters with
+  `@ToolParam(description = "...")`. Spring AI builds a JSON Schema from the parameters (all required unless marked
+  otherwise), sends it with each request, and when the model asks for the tool, runs the method and returns the
+  result as JSON. Pass the bean with `defaultTools(...)` or per request with `tools(...)`. The auto-registered
+  `ToolCallingAdvisor` loops until the model answers without a tool call.
+
+  The model chooses every argument, so treat arguments as untrusted input. Values that belong to code, such as the
+  adviser's identity, the request ID behind an idempotency key, or a token, go in the tool context:
+  `.toolContext(Map.of("requestId", ...))` on the request and a `ToolContext` parameter on the method. The model never
+  sees it. When an API call fails, return the API's error code and hint instead of throwing, so the model can correct
+  a centre code or a date, as lab 7 did in Python.
+
+  ### Tool-call confirmation
+
+  Confirmation arrived in Spring AI 2.1.0. In one line: {{fact:spring_ai.confirmation}}. In detail: mark a write
+  with `@Tool(requiresConfirmation = true)`. When a reply
+  contains a call of such a tool, the `ToolCallingManager` runs none of that reply's calls, and the client returns the
+  paused reply. `ToolCallDecisions.awaitingDecision(reply)` lists the calls that wait. Your application shows them to
+  the adviser, collects a `ToolCallDecision.allow(key)` or `deny(key, message)` for every call of the reply, runs them
+  with `toolCallingManager.executeToolCalls(prompt, reply, decisions)`, and sends the tool results back to the model.
+
+  {{diagram:m14-confirmation}}
+
+  The pause keeps nothing on the framework side, which is what lets it survive a restart, and it puts three duties
+  on you. Keep the paused reply in server-side storage, because whoever can edit it can run any tool with any
+  arguments. Check that the person deciding may approve this action; the framework does not. Make the write
+  idempotent, because running the same decisions twice runs the tool twice. Tools you cannot annotate, such as MCP
+  tools, can be added with `spring.ai.tools.confirmation.tools=book_slot` or a `ToolCallConfirmationPolicy` bean;
+  properties and policies can only add tools that need confirmation, never remove them.
+
+  ### Chat memory with sessions
+
+  Since 2.1 the recommended memory is the Session API ({{fact:m14.spring_ai.session}}). A session is an append-only log
+  of events. `SessionAdvisors.builder(sessionService).build()` adds two advisors: a turn advisor outside the tool loop
+  that creates the session and compacts it, and a memory advisor inside the loop that loads the history into every
+  round and stores each message, tool calls included. Every request must carry `SessionAdvisors.session(id)`; there is
+  no default session, because a shared one would mix customers' conversations. Use `JdbcSessionRepository` on
+  PostgreSQL in the service (starter `spring-ai-starter-model-session-jdbc`), and serialise the calls of one session.
+  Memory inside the loop matters for confirmation: the turn that paused also ran `findSlots`, and only a memory that
+  saw that round can give the model the slot list again when it resumes.
+
+  ### A vector store on the PostgreSQL you already run
+
+  `spring-ai-starter-vector-store-pgvector` auto-configures a `PgVectorStore` on the service's `DataSource` and
+  the embedding model of your model starter (`spring.ai.ollama.embedding.model`). It uses a `vector_store` table with
+  `id uuid`, `content text`, `metadata json` and `embedding vector(n)`, an HNSW index and cosine distance by default.
+  Schema creation is opt-in and runs `CREATE EXTENSION` for `vector`, `hstore` and `uuid-ossp`, which application
+  database users rarely may do, so create the table with your migration tool (Flyway, Liquibase) and keep
+  `initialize-schema=false`. Search with
+  `SearchRequest.builder().query(q).topK(3).filterExpression("status == 'current'")`: the portable filter language
+  becomes a JSON path condition in SQL. `Document.getScore()` is the cosine similarity. Give chunks stable IDs, so that
+  ingesting a document again replaces its rows instead of duplicating them.
+
+  ### Readers, splitters and the ETL interfaces
+
+  Ingestion is three interfaces: a `DocumentReader` produces `Document`s, a `DocumentTransformer` changes them and a
+  `DocumentWriter` stores them; `PgVectorStore` is a writer. `MarkdownDocumentReader` turns each heading's section into
+  one document with the heading in its metadata; there are readers for PDF pages and paragraphs, Tika formats, JSON and
+  plain text. `TokenTextSplitter` cuts by tokens ({{fact:m14.spring_ai.splitter}}) and copies metadata to every chunk.
+  Add the metadata your filters need (document ID, version, status, access level) before you write, and put the source
+  ID in the chunk text so the model can cite it, as in [5.4](#/learn/m05/l4).
+
+  ### Retrieval advisors
+
+  `QuestionAnswerAdvisor` (artifact `spring-ai-vector-store-advisor`) runs one search for the user's question and adds
+  the documents to the prompt with a template. `RetrievalAugmentationAdvisor` (artifact `spring-ai-rag`) is built
+  from modules: query transformers (rewrite, compress, translate), a query expander, a document retriever with a filter,
+  a joiner, post-processors such as a reranker, and an augmenter that by default refuses to answer when nothing was
+  retrieved. Both accept a per-request filter through the `FILTER_EXPRESSION` advisor parameter, which is where
+  permissions and document versions belong. Both put the documents they used in the response metadata
+  (`QuestionAnswerAdvisor.RETRIEVED_DOCUMENTS`), ready for citations. Both have order 0, inside the tool loop, so a
+  request with three tool rounds searches three times ({{fact:m14.spring_ai.rag_order}}); give them an order below
+  `ToolCallingAdvisor.DEFAULT_ORDER` to retrieve once.
+
+  ### MCP client and server starters
+
+  `spring-ai-starter-mcp-client` creates one MCP client per connection in the properties, over STDIO (the client
+  starts the server as a child process) or Streamable HTTP. Underneath is the {{fact:spring_ai.mcp}}; by default
+  {{fact:m14.spring_ai.mcp_client}}. The tools of all
+  connections arrive as one `SyncMcpToolCallbackProvider` bean, which you pass to `tools(...)` like any other tool
+  source. An `McpToolFilter` bean decides which tools enter the model's view; filter by name, and treat a server's
+  annotations as claims, not facts, unless you control the server. Two traps: a legacy MCP session is shared by every
+  caller of the client bean, so it is not a user boundary, and the default converter sends every tool-context entry to
+  the server as request metadata, so keep secrets out of the tool context of calls that reach MCP tools.
+
+  For the other direction, `spring-ai-starter-mcp-server-webmvc` (or `-webflux`, or the plain starter for STDIO)
+  publishes `@McpTool` methods and `ToolCallback` beans. Set `spring.ai.mcp.server.protocol=STREAMABLE`: without it
+  the HTTP starters fall back to the deprecated SSE transport. The endpoint has no authentication and no `Origin`
+  check by default ({{fact:m14.spring_ai.mcp_server}}), which is {{owasp:MCP07}} waiting to happen: put Spring
+  Security (an OAuth resource server) or the community MCP Security project in front of it, as lab 8 did in Python.
+diagrams:
+  - id: m14-confirmation
+    title: A booking that waits for the adviser
+    alt: >-
+      The adviser asks the desk service to book a slot. The service sends the request to the model, which calls
+      findSlots; the service runs it against the Pravah API. The model then asks for bookSlot, which needs
+      confirmation, so the service returns the paused reply to the adviser's screen. The adviser approves; the service
+      runs bookSlot with the decision, the API writes one booking, and the service sends the result to the model,
+      which writes the final answer.
+    type: sequence
+    actors:
+      - {id: adv, label: Adviser, icon: user}
+      - {id: desk, label: Desk service, icon: code}
+      - {id: llm, label: Model, icon: model}
+      - {id: api, label: Pravah API, icon: api}
+    steps:
+      - {from: adv, to: desk, label: "Book Arjun's service, 18 Jan morning"}
+      - {from: desk, to: llm, label: prompt with tools}
+      - {from: llm, to: desk, label: call findSlots}
+      - {from: desk, to: api, label: GET slots (read-only)}
+      - {from: desk, to: llm, label: slot list}
+      - {from: llm, to: desk, label: call bookSlot, note: requiresConfirmation pauses the loop}
+      - {from: desk, to: adv, label: paused reply, style: dashed}
+      - {from: adv, to: desk, label: allow}
+      - {from: desk, to: api, label: POST booking with Idempotency-Key}
+      - {from: desk, to: llm, label: tool result}
+      - {from: llm, to: adv, label: confirmation text, style: dashed}
+example:
+  intro: |
+    Four small Spring Boot apps, each built and run for real. **RAG on pgvector** reads the current and the superseded
+    warranty policies with `MarkdownDocumentReader`, splits them, stores them in PostgreSQL with pgvector and the
+    local embedding model `{{model:local.embed}}`, compares a search with and without the `status == 'current'`
+    filter, and answers two questions through `QuestionAnswerAdvisor` with `{{model:local.small}}`. **Tools with
+    confirmation** starts the fake Pravah service API, gives the model `findSlots` and a confirmed `bookSlot`, approves
+    the paused call in code where the adviser's screen would be, and counts writes from the API's audit log. **MCP
+    client** starts lab 8's Python MCP server as a STDIO child process, filters its tools and calls one. **MCP server**
+    publishes the desk's ticket queue over Streamable HTTP behind a token check, and calls it from Python with the MCP
+    SDK, the way Pravah Mitra's agent would. The Java sources are under **Files used by this example**; the scripts
+    find the course's `labs/` folder through `./data`.
+  tabs:
+    - id: rag-pgvector
+      label: RAG on pgvector
+      lang: bash
+      file: run.sh
+      run: shell
+      services: [ollama, pg]
+      deterministic: false
+      model: local.small
+      params: {temperature: 0, seed: 7, think: false}
+      timeout: 1500
+      files:
+        - name: pom.xml
+          content: |
+            <?xml version="1.0" encoding="UTF-8"?>
+            <project xmlns="http://maven.apache.org/POM/4.0.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+                     xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+              <modelVersion>4.0.0</modelVersion>
+              <parent>
+                <groupId>org.springframework.boot</groupId>
+                <artifactId>spring-boot-starter-parent</artifactId>
+                <version>4.2.1</version>
+                <relativePath/>
+              </parent>
+              <groupId>com.example.pravah</groupId>
+              <artifactId>desk-rag</artifactId>
+              <version>0.1.0</version>
+              <properties>
+                <java.version>25</java.version>
+                <spring-ai.version>2.1.1</spring-ai.version>
+              </properties>
+              <dependencyManagement>
+                <dependencies>
+                  <dependency>
+                    <groupId>org.springframework.ai</groupId>
+                    <artifactId>spring-ai-bom</artifactId>
+                    <version>${spring-ai.version}</version>
+                    <type>pom</type>
+                    <scope>import</scope>
+                  </dependency>
+                </dependencies>
+              </dependencyManagement>
+              <dependencies>
+                <dependency>
+                  <groupId>org.springframework.ai</groupId>
+                  <artifactId>spring-ai-starter-model-ollama</artifactId>
+                </dependency>
+                <dependency>
+                  <groupId>org.springframework.ai</groupId>
+                  <artifactId>spring-ai-starter-vector-store-pgvector</artifactId>
+                </dependency>
+                <dependency>
+                  <groupId>org.springframework.ai</groupId>
+                  <artifactId>spring-ai-vector-store-advisor</artifactId>
+                </dependency>
+                <dependency>
+                  <groupId>org.springframework.ai</groupId>
+                  <artifactId>spring-ai-markdown-document-reader</artifactId>
+                </dependency>
+              </dependencies>
+              <build>
+                <plugins>
+                  <plugin>
+                    <groupId>org.springframework.boot</groupId>
+                    <artifactId>spring-boot-maven-plugin</artifactId>
+                  </plugin>
+                </plugins>
+              </build>
+            </project>
+        - name: src/main/resources/application.properties
+          content: |
+            spring.main.banner-mode=off
+            spring.main.web-application-type=none
+            logging.level.root=WARN
+            spring.datasource.url=jdbc:postgresql://${PGHOST:127.0.0.1}:${PGPORT:5432}/${PGDATABASE:pravah}
+            spring.datasource.username=${PGUSER:pravah}
+            spring.datasource.password=${PGPASSWORD:pravah}
+            spring.sql.init.mode=always
+            spring.ai.vectorstore.pgvector.initialize-schema=false
+            spring.ai.vectorstore.pgvector.dimensions=768
+            spring.ai.ollama.base-url=${OLLAMA_HOST:http://127.0.0.1:11434}
+            spring.ai.ollama.embedding.model={{model:local.embed}}
+            spring.ai.ollama.chat.model={{model:local.small}}
+            spring.ai.ollama.chat.temperature=0
+            spring.ai.ollama.chat.seed=7
+            spring.ai.ollama.chat.think=false
+            spring.ai.ollama.chat.num-predict=160
+        - name: src/main/resources/schema.sql
+          content: |
+            -- The table PgVectorStore reads and writes. In a real service this is a Flyway or Liquibase migration.
+            CREATE EXTENSION IF NOT EXISTS vector;
+            CREATE TABLE IF NOT EXISTS vector_store (
+                id        uuid PRIMARY KEY,
+                content   text,
+                metadata  json,
+                embedding vector(768)
+            );
+            CREATE INDEX IF NOT EXISTS vector_store_embedding_hnsw ON vector_store USING hnsw (embedding vector_cosine_ops);
+        - name: src/main/java/com/example/pravah/desk/DeskApplication.java
+          content: |
+            package com.example.pravah.desk;
+
+            import org.springframework.boot.SpringApplication;
+            import org.springframework.boot.autoconfigure.SpringBootApplication;
+
+            @SpringBootApplication
+            public class DeskApplication {
+                public static void main(String[] args) {
+                    SpringApplication.run(DeskApplication.class, args);
+                }
+            }
+        - name: src/main/java/com/example/pravah/desk/PolicyIngestor.java
+          content: |
+            package com.example.pravah.desk;
+
+            import java.io.IOException;
+            import java.nio.charset.StandardCharsets;
+            import java.nio.file.Files;
+            import java.nio.file.Path;
+            import java.util.HashMap;
+            import java.util.List;
+            import java.util.Map;
+            import java.util.UUID;
+            import java.util.regex.Matcher;
+            import java.util.regex.Pattern;
+            import org.springframework.ai.document.Document;
+            import org.springframework.ai.reader.markdown.MarkdownDocumentReader;
+            import org.springframework.ai.reader.markdown.config.MarkdownDocumentReaderConfig;
+            import org.springframework.ai.transformer.splitter.TokenTextSplitter;
+            import org.springframework.ai.vectorstore.VectorStore;
+            import org.springframework.core.io.FileSystemResource;
+            import org.springframework.stereotype.Component;
+
+            /** Extract, transform, load: Markdown policy files into pgvector, one chunk per section or smaller. */
+            @Component
+            class PolicyIngestor {
+
+                private static final Pattern ANCHOR = Pattern.compile("\\s*\\{#([\\w-]+)\\}\\s*$");
+                private final VectorStore store;
+                private final TokenTextSplitter splitter = TokenTextSplitter.builder().withChunkSize(400).build();
+
+                PolicyIngestor(VectorStore store) {
+                    this.store = store;
+                }
+
+                int ingest(Path file) throws IOException {
+                    Map<String, String> front = frontMatter(file);
+                    String docId = front.get("doc_id");
+                    String status = "null".equals(front.get("superseded_by")) ? "current" : "superseded";
+                    var config = MarkdownDocumentReaderConfig.builder().withIncludeBlockquote(false).build();
+                    List<Document> sections = new MarkdownDocumentReader(new FileSystemResource(file), config).get().stream()
+                            .filter(d -> "header_2".equals(d.getMetadata().get("category")))      // drops the disclaimer quote
+                            .map(d -> {
+                                Matcher m = ANCHOR.matcher((String) d.getMetadata().get("title"));
+                                String section = m.find() ? m.group(1) : "intro";
+                                String title = ANCHOR.matcher((String) d.getMetadata().get("title")).replaceAll("");
+                                Map<String, Object> meta = new HashMap<>(Map.of("doc_id", docId, "section", section,
+                                        "version", front.get("version"), "status", status));
+                                // The source id goes into the text, so the model can cite it and the embedding sees the title.
+                                return new Document("[" + docId + "#" + section + "] " + title + "\n" + d.getText(), meta);
+                            })
+                            .toList();
+                    List<Document> chunks = splitter.apply(sections).stream()
+                            .map(c -> Document.builder()           // stable ids: ingesting again replaces instead of duplicating
+                                    .id(UUID.nameUUIDFromBytes((c.getMetadata().get("doc_id") + "#" + c.getMetadata().get("section")
+                                            + "#" + c.getText().hashCode()).getBytes(StandardCharsets.UTF_8)).toString())
+                                    .text(c.getText()).metadata(c.getMetadata()).build())
+                            .toList();
+                    store.add(chunks);
+                    System.out.printf("%s (v%s, %s): %d sections, %d chunks%n", docId, front.get("version"), status,
+                            sections.size(), chunks.size());
+                    return chunks.size();
+                }
+
+                private static Map<String, String> frontMatter(Path file) throws IOException {
+                    Map<String, String> front = new HashMap<>();
+                    List<String> lines = Files.readAllLines(file);
+                    for (int i = 1; i < lines.size() && !lines.get(i).equals("---"); i++) {
+                        String[] kv = lines.get(i).split(":", 2);
+                        if (kv.length == 2) {
+                            front.put(kv[0].strip(), kv[1].strip().replace("\"", ""));
+                        }
+                    }
+                    return front;
+                }
+            }
+        - name: src/main/java/com/example/pravah/desk/RagRunner.java
+          content: |
+            package com.example.pravah.desk;
+
+            import java.nio.file.Path;
+            import java.util.List;
+            import java.util.stream.Collectors;
+            import org.springframework.ai.chat.client.ChatClient;
+            import org.springframework.ai.chat.client.advisor.vectorstore.QuestionAnswerAdvisor;
+            import org.springframework.ai.chat.model.ChatResponse;
+            import org.springframework.ai.document.Document;
+            import org.springframework.ai.vectorstore.SearchRequest;
+            import org.springframework.ai.vectorstore.VectorStore;
+            import org.springframework.boot.CommandLineRunner;
+            import org.springframework.jdbc.core.JdbcTemplate;
+            import org.springframework.stereotype.Component;
+
+            @Component
+            class RagRunner implements CommandLineRunner {
+
+                private final PolicyIngestor ingestor;
+                private final VectorStore store;
+                private final ChatClient chat;
+                private final JdbcTemplate jdbc;
+
+                RagRunner(PolicyIngestor ingestor, VectorStore store, ChatClient.Builder builder, JdbcTemplate jdbc) {
+                    this.ingestor = ingestor;
+                    this.store = store;
+                    this.jdbc = jdbc;
+                    var qa = QuestionAnswerAdvisor.builder(store)
+                            .searchRequest(SearchRequest.builder().topK(3).filterExpression("status == 'current'").build())
+                            .build();
+                    this.chat = builder
+                            .defaultSystem("You answer Pravah service advisers from the policy context only. Cite the source"
+                                    + " id in square brackets after each claim, for example [warranty-v2#claims]. At most three sentences.")
+                            .defaultAdvisors(qa)
+                            .build();
+                }
+
+                @Override
+                public void run(String... args) throws Exception {
+                    System.out.println("== ingest");
+                    ingestor.ingest(Path.of("data/docs/warranty-v1.md"));
+                    ingestor.ingest(Path.of("data/docs/warranty-v2.md"));
+                    System.out.println("rows in vector_store: " + jdbc.queryForObject("SELECT count(*) FROM vector_store", Long.class));
+
+                    String q = "How long is the battery of a Swift Pro covered?";
+                    System.out.println("== top 3 for: " + q);
+                    print("no filter       ", store.similaritySearch(SearchRequest.builder().query(q).topK(3).build()));
+                    print("status=current  ", store.similaritySearch(SearchRequest.builder().query(q).topK(3)
+                            .filterExpression("status == 'current'").build()));
+
+                    for (String question : List.of(q, "How much does a replacement battery pack cost?")) {
+                        ChatResponse r = chat.prompt().user(question).call().chatResponse();
+                        List<Document> used = r.getMetadata().get(QuestionAnswerAdvisor.RETRIEVED_DOCUMENTS);
+                        System.out.println("== Q: " + question);
+                        System.out.println("context: " + used.stream().map(RagRunner::source).collect(Collectors.joining(", ")));
+                        System.out.println("A: " + r.getResult().getOutput().getText().strip());
+                    }
+                }
+
+                private static void print(String label, List<Document> docs) {
+                    System.out.println(label + docs.stream().map(d -> String.format("%s %.3f", source(d), d.getScore()))
+                            .collect(Collectors.joining(" | ")));
+                }
+
+                private static String source(Document d) {
+                    return d.getMetadata().get("doc_id") + "#" + d.getMetadata().get("section");
+                }
+            }
+      code: |
+        # Needs PostgreSQL with pgvector (PG* variables or the defaults in application.properties) and Ollama.
+        mvn -q -B -DskipTests package
+        java -jar target/desk-rag-0.1.0.jar
+    - id: tools-confirm
+      label: Tools with confirmation
+      lang: bash
+      file: run.sh
+      run: shell
+      services: [ollama]
+      deterministic: false
+      model: local.small
+      params: {temperature: 0, seed: 7, think: false}
+      timeout: 1500
+      files:
+        - name: pom.xml
+          content: |
+            <?xml version="1.0" encoding="UTF-8"?>
+            <project xmlns="http://maven.apache.org/POM/4.0.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+                     xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+              <modelVersion>4.0.0</modelVersion>
+              <parent>
+                <groupId>org.springframework.boot</groupId>
+                <artifactId>spring-boot-starter-parent</artifactId>
+                <version>4.2.1</version>
+                <relativePath/>
+              </parent>
+              <groupId>com.example.pravah</groupId>
+              <artifactId>desk-tools</artifactId>
+              <version>0.1.0</version>
+              <properties>
+                <java.version>25</java.version>
+                <spring-ai.version>2.1.1</spring-ai.version>
+              </properties>
+              <dependencyManagement>
+                <dependencies>
+                  <dependency>
+                    <groupId>org.springframework.ai</groupId>
+                    <artifactId>spring-ai-bom</artifactId>
+                    <version>${spring-ai.version}</version>
+                    <type>pom</type>
+                    <scope>import</scope>
+                  </dependency>
+                </dependencies>
+              </dependencyManagement>
+              <dependencies>
+                <dependency>
+                  <groupId>org.springframework.ai</groupId>
+                  <artifactId>spring-ai-starter-model-ollama</artifactId>
+                </dependency>
+                <dependency>
+                  <groupId>org.springframework.ai</groupId>
+                  <artifactId>spring-ai-session-advisor</artifactId>
+                </dependency>
+              </dependencies>
+              <build>
+                <plugins>
+                  <plugin>
+                    <groupId>org.springframework.boot</groupId>
+                    <artifactId>spring-boot-maven-plugin</artifactId>
+                  </plugin>
+                </plugins>
+              </build>
+            </project>
+        - name: src/main/resources/application.properties
+          content: |
+            spring.main.banner-mode=off
+            spring.main.web-application-type=none
+            logging.level.root=WARN
+            pravah.api.url=${PRAVAH_API_URL:http://127.0.0.1:8088}
+            pravah.api.token=${PRAVAH_TOKEN}
+            spring.ai.ollama.base-url=${OLLAMA_HOST:http://127.0.0.1:11434}
+            spring.ai.ollama.chat.model={{model:local.small}}
+            spring.ai.ollama.chat.temperature=0
+            spring.ai.ollama.chat.seed=7
+            spring.ai.ollama.chat.think=false
+            spring.ai.ollama.chat.num-predict=200
+        - name: src/main/java/com/example/pravah/desk/BookingRunner.java
+          content: |
+            package com.example.pravah.desk;
+
+            import java.util.List;
+            import java.util.Map;
+            import org.springframework.ai.chat.client.ChatClient;
+            import org.springframework.ai.chat.messages.AssistantMessage;
+            import org.springframework.ai.chat.messages.Message;
+            import org.springframework.ai.chat.messages.ToolResponseMessage;
+            import org.springframework.ai.chat.model.ChatResponse;
+            import org.springframework.ai.chat.prompt.Prompt;
+            import org.springframework.ai.model.tool.ToolCallDecision;
+            import org.springframework.ai.model.tool.ToolCallDecisions;
+            import org.springframework.ai.model.tool.ToolCallingChatOptions;
+            import org.springframework.ai.model.tool.ToolCallingManager;
+            import org.springframework.ai.model.tool.ToolExecutionResult;
+            import org.springframework.ai.session.SessionService;
+            import org.springframework.ai.session.advisor.SessionAdvisors;
+            import org.springframework.ai.support.ToolCallbacks;
+            import org.springframework.boot.CommandLineRunner;
+            import org.springframework.stereotype.Component;
+            import tools.jackson.databind.JsonNode;
+            import tools.jackson.databind.json.JsonMapper;
+
+            @Component
+            class BookingRunner implements CommandLineRunner {
+
+                private final ChatClient chat;
+                private final ToolCallingManager toolCalling;
+                private final DeskTools tools;
+                private final SessionService sessions;
+                private final JsonMapper json = JsonMapper.builder().build();
+
+                BookingRunner(ChatClient deskChat, ToolCallingManager toolCalling, DeskTools tools, SessionService sessions) {
+                    this.chat = deskChat;
+                    this.toolCalling = toolCalling;
+                    this.tools = tools;
+                    this.sessions = sessions;
+                }
+
+                @Override
+                public void run(String... args) {
+                    String session = "adviser-BLR-WFD-07";                     // one session per adviser conversation
+                    Map<String, Object> context = Map.of("requestId", "REQ-20270111-0042");
+
+                    ChatResponse reply = chat.prompt()
+                            .user("Arjun Rao asks for a periodic service for his Swift PRVSW25A0001234 at Whitefield"
+                                    + " (BLR-WFD) on Monday 18 January 2027 in the morning. Book the earliest free slot.")
+                            .advisors(SessionAdvisors.session(session))
+                            .toolContext(context)
+                            .call()
+                            .chatResponse();
+
+                    List<String> awaiting = ToolCallDecisions.awaitingDecision(reply);
+                    AssistantMessage paused = reply.getResult().getOutput();
+                    System.out.println("awaiting a decision: " + awaiting.size() + " call(s)");
+                    for (AssistantMessage.ToolCall call : paused.getToolCalls()) {
+                        System.out.println("  " + call.name() + " " + call.arguments());
+                    }
+                    if (awaiting.isEmpty()) {
+                        System.out.println("no pause; the model answered: " + reply.getResult().getOutput().getText());
+                        return;
+                    }
+
+                    // The adviser approves on screen. Every call of the paused reply needs a decision.
+                    ToolCallDecisions decisions = ToolCallDecisions.of(ToolCallDecisions.toolCallKeys(paused).stream()
+                            .map(ToolCallDecision::allow).toArray(ToolCallDecision[]::new));
+                    ToolCallingChatOptions options = ToolCallingChatOptions.builder()
+                            .toolCallbacks(ToolCallbacks.from(tools)).toolContext(context).build();
+                    ToolExecutionResult result = toolCalling.executeToolCalls(new Prompt(List.of(), options), reply, decisions);
+                    List<Message> history = result.conversationHistory();
+                    if (history.getLast() instanceof ToolResponseMessage results) {
+                        for (ToolResponseMessage.ToolResponse r : results.getResponses()) {
+                            JsonNode b = json.readTree(r.responseData());
+                            System.out.printf("ran %s: %s %s %s %s, warnings %s%n", r.name(), b.path("booking_id").asString(),
+                                    b.path("status").asString(), b.path("date").asString(), b.path("time").asString(),
+                                    b.path("warnings"));
+                        }
+                    }
+
+                    String answer = chat.prompt()
+                            .messages(history.getLast())                         // only the tool results: the session has the rest
+                            .advisors(SessionAdvisors.session(session))
+                            .toolContext(context)
+                            .call()
+                            .content();
+                    System.out.println("answer: " + answer.strip());
+                    System.out.println("session " + session + ": " + sessions.getActiveMessages(session).stream()
+                            .map(m -> m.getMessageType().name()).toList());
+                }
+            }
+        - name: src/main/java/com/example/pravah/desk/DeskApplication.java
+          content: |
+            package com.example.pravah.desk;
+
+            import org.springframework.boot.SpringApplication;
+            import org.springframework.boot.autoconfigure.SpringBootApplication;
+
+            @SpringBootApplication
+            public class DeskApplication {
+                public static void main(String[] args) {
+                    SpringApplication.run(DeskApplication.class, args);
+                }
+            }
+        - name: src/main/java/com/example/pravah/desk/DeskConfig.java
+          content: |
+            package com.example.pravah.desk;
+
+            import org.springframework.ai.chat.client.ChatClient;
+            import org.springframework.ai.session.DefaultSessionService;
+            import org.springframework.ai.session.InMemorySessionRepository;
+            import org.springframework.ai.session.SessionService;
+            import org.springframework.ai.session.advisor.SessionAdvisors;
+            import org.springframework.context.annotation.Bean;
+            import org.springframework.context.annotation.Configuration;
+
+            @Configuration
+            class DeskConfig {
+
+                @Bean
+                SessionService sessionService() {      // in memory for the example; JdbcSessionRepository in the service
+                    return DefaultSessionService.builder().sessionRepository(InMemorySessionRepository.builder().build()).build();
+                }
+
+                @Bean
+                ChatClient deskChat(ChatClient.Builder builder, SessionService sessions, DeskTools tools) {
+                    return builder
+                            .defaultSystem("You help Pravah Electric's service advisers. Today is Monday 11 January 2027."
+                                    + " Use the tools; never invent slot ids. Answer in one or two sentences.")
+                            .defaultAdvisors(SessionAdvisors.builder(sessions).build())   // memory inside the tool loop
+                            .defaultTools(tools)
+                            .build();
+                }
+            }
+        - name: src/main/java/com/example/pravah/desk/DeskTools.java
+          content: |
+            package com.example.pravah.desk;
+
+            import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
+            import java.util.List;
+            import java.util.Map;
+            import org.springframework.ai.chat.model.ToolContext;
+            import org.springframework.ai.tool.annotation.Tool;
+            import org.springframework.ai.tool.annotation.ToolParam;
+            import org.springframework.beans.factory.annotation.Value;
+            import org.springframework.stereotype.Component;
+            import org.springframework.web.client.RestClient;
+            import org.springframework.web.client.RestClientResponseException;
+
+            /** The desk's tools over the Pravah service API. The model chooses arguments; code owns identity and keys. */
+            @Component
+            class DeskTools {
+
+                @JsonIgnoreProperties(ignoreUnknown = true)
+                record Slot(String slot_id, String date, String weekday, String time) {}
+
+                @JsonIgnoreProperties(ignoreUnknown = true)
+                record Slots(String centre_name, List<Slot> slots) {}
+
+                private final RestClient api;
+
+                DeskTools(@Value("${pravah.api.url}") String url, @Value("${pravah.api.token}") String token) {
+                    this.api = RestClient.builder().baseUrl(url).defaultHeader("Authorization", "Bearer " + token).build();
+                }
+
+                @Tool(description = "Free drop-off slots at one Pravah service centre on one day. Read-only.")
+                Object findSlots(@ToolParam(description = "centre code, for example PNQ-BNR for Baner") String centre,
+                                 @ToolParam(description = "date as YYYY-MM-DD") String date,
+                                 @ToolParam(description = "morning, afternoon or any") String timeWindow) {
+                    try {
+                        return api.get().uri(u -> u.path("/v1/centres/{centre}/slots").queryParam("date_from", date)
+                                        .queryParam("date_to", date).queryParam("time_window", timeWindow)
+                                        .queryParam("limit", 3).build(centre))
+                                .retrieve().body(Slots.class);
+                    } catch (RestClientResponseException e) {
+                        return e.getResponseBodyAsString();          // the API's code and hint, so the model can correct itself
+                    }
+                }
+
+                @Tool(description = "Book one slot for a scooter's periodic service. An adviser confirms every booking first.",
+                      requiresConfirmation = true)
+                Object bookSlot(@ToolParam(description = "slot_id returned by findSlots") String slotId,
+                                @ToolParam(description = "vehicle ID, for example PRVSW25A0001234") String vehicleId,
+                                ToolContext context) {
+                    // The idempotency key comes from the desk's request id, never from the model: a retry cannot book twice.
+                    String key = context.getContext().get("requestId") + ":" + slotId;
+                    try {
+                        return api.post().uri("/v1/bookings").header("Idempotency-Key", key)
+                                .body(Map.of("slot_id", slotId, "vehicle_id", vehicleId, "service_type", "periodic_service"))
+                                .retrieve().body(Map.class);
+                    } catch (RestClientResponseException e) {
+                        return e.getResponseBodyAsString();
+                    }
+                }
+            }
+      code: |
+        # The fake Pravah service API (labs/shared/pravah_api) on 127.0.0.1:8088, a fresh in-memory world.
+        LABS="$(realpath data)/../.."
+        PYTHONPATH="$LABS/shared/pravah_api/src" python -m pravah_api.cli serve --memory --log-level warning > api.log 2>&1 &
+        API_PID=$!
+        trap 'kill $API_PID' EXIT
+        for i in $(seq 60); do curl -fs -o /dev/null http://127.0.0.1:8088/health && break; sleep 0.5; done
+        export PRAVAH_TOKEN=$(PYTHONPATH="$LABS/shared/pravah_api/src" python -c \
+          'from pravah_api import demo_token; print(demo_token("STF-JAVA-01"))')   # the desk's service account
+
+        mvn -q -B -DskipTests package
+        java -jar target/desk-tools-0.1.0.jar
+
+        # Count writes from the API's audit log, not from what the model said it did.
+        ADMIN=$(PYTHONPATH="$LABS/shared/pravah_api/src" python -c 'from pravah_api import demo_token; print(demo_token("ADMIN"))')
+        curl -fs -H "Authorization: Bearer $ADMIN" http://127.0.0.1:8088/v1/admin/audit | python -c '
+        import json, sys
+        body = json.load(sys.stdin)
+        entries = body["entries"] if isinstance(body, dict) else body
+        print("audit:", [e["op"] for e in entries], "| bookings written:", sum(e["write"] and e["ok"] for e in entries))'
+    - id: mcp-client
+      label: MCP client (lab 8 server)
+      lang: bash
+      file: run.sh
+      run: shell
+      deterministic: true
+      timeout: 900
+      files:
+        - name: pom.xml
+          content: |
+            <?xml version="1.0" encoding="UTF-8"?>
+            <project xmlns="http://maven.apache.org/POM/4.0.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+                     xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+              <modelVersion>4.0.0</modelVersion>
+              <parent>
+                <groupId>org.springframework.boot</groupId>
+                <artifactId>spring-boot-starter-parent</artifactId>
+                <version>4.2.1</version>
+                <relativePath/>
+              </parent>
+              <groupId>com.example.pravah</groupId>
+              <artifactId>desk-mcp-client</artifactId>
+              <version>0.1.0</version>
+              <properties>
+                <java.version>25</java.version>
+                <spring-ai.version>2.1.1</spring-ai.version>
+              </properties>
+              <dependencyManagement>
+                <dependencies>
+                  <dependency>
+                    <groupId>org.springframework.ai</groupId>
+                    <artifactId>spring-ai-bom</artifactId>
+                    <version>${spring-ai.version}</version>
+                    <type>pom</type>
+                    <scope>import</scope>
+                  </dependency>
+                </dependencies>
+              </dependencyManagement>
+              <dependencies>
+                <dependency>
+                  <groupId>org.springframework.ai</groupId>
+                  <artifactId>spring-ai-starter-mcp-client</artifactId>
+                </dependency>
+              </dependencies>
+              <build>
+                <plugins>
+                  <plugin>
+                    <groupId>org.springframework.boot</groupId>
+                    <artifactId>spring-boot-maven-plugin</artifactId>
+                  </plugin>
+                </plugins>
+              </build>
+            </project>
+        - name: src/main/resources/application.properties
+          content: |
+            spring.main.banner-mode=off
+            spring.main.web-application-type=none
+            logging.level.root=WARN
+            logging.level.org.springframework.ai.mcp=ERROR
+            spring.ai.mcp.client.type=SYNC
+            spring.ai.mcp.client.request-timeout=30s
+            # Lab 8's server as a child process. With uv: MCP_COMMAND=uv and
+            # MCP_ARGS=run,--directory,<path to labs/m08-mcp-server>,python,-m,pravah_mcp
+            spring.ai.mcp.client.stdio.connections.pravah.command=${MCP_COMMAND:python}
+            spring.ai.mcp.client.stdio.connections.pravah.args=${MCP_ARGS:-m,pravah_mcp}
+            spring.ai.mcp.client.stdio.connections.pravah.env.PRAVAH_TOKEN=${PRAVAH_TOKEN}
+            spring.ai.mcp.client.stdio.connections.pravah.env.PYTHONPATH=${MCP_PYTHONPATH:}
+        - name: src/main/java/com/example/pravah/desk/DeskApplication.java
+          content: |
+            package com.example.pravah.desk;
+
+            import org.springframework.boot.SpringApplication;
+            import org.springframework.boot.autoconfigure.SpringBootApplication;
+
+            @SpringBootApplication
+            public class DeskApplication {
+                public static void main(String[] args) {
+                    // Close the context when the runner is done: that stops the MCP child process and its threads.
+                    System.exit(SpringApplication.exit(SpringApplication.run(DeskApplication.class, args)));
+                }
+            }
+        - name: src/main/java/com/example/pravah/desk/McpConfig.java
+          content: |
+            package com.example.pravah.desk;
+
+            import java.util.Set;
+            import org.springframework.ai.mcp.McpToolFilter;
+            import org.springframework.context.annotation.Bean;
+            import org.springframework.context.annotation.Configuration;
+
+            @Configuration
+            class McpConfig {
+
+                /** The desk's lookup assistant gets read-only tools only: an allow-list by name, checked against the hints. */
+                @Bean
+                McpToolFilter readOnlyLookups() {
+                    Set<String> allowed = Set.of("lookup_vehicle", "check_warranty", "find_slots", "search_manual");
+                    return (connection, tool) -> allowed.contains(tool.name())
+                            && tool.annotations() != null && Boolean.TRUE.equals(tool.annotations().readOnlyHint());
+                }
+            }
+        - name: src/main/java/com/example/pravah/desk/McpRunner.java
+          content: |
+            package com.example.pravah.desk;
+
+            import io.modelcontextprotocol.client.McpSyncClient;
+            import io.modelcontextprotocol.spec.McpSchema;
+            import java.util.Arrays;
+            import java.util.List;
+            import org.springframework.ai.mcp.SyncMcpToolCallbackProvider;
+            import org.springframework.ai.tool.ToolCallback;
+            import org.springframework.boot.CommandLineRunner;
+            import org.springframework.stereotype.Component;
+            import tools.jackson.databind.JsonNode;
+            import tools.jackson.databind.json.JsonMapper;
+
+            @Component
+            class McpRunner implements CommandLineRunner {
+
+                private final List<McpSyncClient> clients;
+                private final SyncMcpToolCallbackProvider tools;
+                private final JsonMapper json = JsonMapper.builder().build();
+
+                McpRunner(List<McpSyncClient> clients, SyncMcpToolCallbackProvider tools) {
+                    this.clients = clients;
+                    this.tools = tools;
+                }
+
+                @Override
+                public void run(String... args) {
+                    McpSyncClient client = clients.getFirst();
+                    McpSchema.InitializeResult init = client.getCurrentInitializationResult();
+                    System.out.println("server " + init.serverInfo().name() + " " + init.serverInfo().version()
+                            + ", protocol " + init.protocolVersion());
+                    for (McpSchema.Tool t : client.listTools().tools()) {
+                        McpSchema.ToolAnnotations a = t.annotations();
+                        System.out.printf("  %-15s readOnly=%s destructive=%s%n", t.name(), a.readOnlyHint(), a.destructiveHint());
+                    }
+
+                    List<String> exposed = Arrays.stream(tools.getToolCallbacks()).map(c -> c.getToolDefinition().name()).toList();
+                    System.out.println("tool callbacks a ChatClient would get: " + exposed);
+
+                    ToolCallback warranty = Arrays.stream(tools.getToolCallbacks())
+                            .filter(c -> c.getToolDefinition().name().equals("check_warranty")).findFirst().orElseThrow();
+                    String raw = warranty.call("{\"vehicle_id\": \"PRVSW25A0001234\", \"component\": \"battery\"}");
+                    System.out.println("the model receives MCP content items: " + raw.substring(0, 60) + "...");
+                    JsonNode r = json.readTree(raw);
+                    JsonNode w = r.isArray() ? json.readTree(r.get(0).path("text").asString()) : r;
+                    System.out.println("check_warranty(PRVSW25A0001234, battery): " + w.path("status").asString() + ", "
+                            + w.path("cover_term").asString() + ", ends " + w.path("cover_ends").asString()
+                            + ", citations " + w.path("citations"));
+                }
+            }
+      code: |
+        # Lab 8's MCP server runs as a child process of the Java app (STDIO): no network port, one process per user.
+        LABS="$(realpath data)/../.."
+        export MCP_PYTHONPATH="$LABS/m08-mcp-server/solution:$LABS/shared/pravah_api/src"
+        export PRAVAH_TOKEN=$(PYTHONPATH="$LABS/shared/pravah_api/src" python -c \
+          'from pravah_api import demo_token; print(demo_token("STF-JAVA-01"))')
+        mvn -q -B -DskipTests package
+        java -jar target/desk-mcp-client-0.1.0.jar
+    - id: mcp-server
+      label: MCP server (the desk's tools)
+      lang: bash
+      file: run.sh
+      run: shell
+      deterministic: true
+      timeout: 900
+      files:
+        - name: pom.xml
+          content: |
+            <?xml version="1.0" encoding="UTF-8"?>
+            <project xmlns="http://maven.apache.org/POM/4.0.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+                     xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+              <modelVersion>4.0.0</modelVersion>
+              <parent>
+                <groupId>org.springframework.boot</groupId>
+                <artifactId>spring-boot-starter-parent</artifactId>
+                <version>4.2.1</version>
+                <relativePath/>
+              </parent>
+              <groupId>com.example.pravah</groupId>
+              <artifactId>desk-mcp-server</artifactId>
+              <version>0.1.0</version>
+              <properties>
+                <java.version>25</java.version>
+                <spring-ai.version>2.1.1</spring-ai.version>
+              </properties>
+              <dependencyManagement>
+                <dependencies>
+                  <dependency>
+                    <groupId>org.springframework.ai</groupId>
+                    <artifactId>spring-ai-bom</artifactId>
+                    <version>${spring-ai.version}</version>
+                    <type>pom</type>
+                    <scope>import</scope>
+                  </dependency>
+                </dependencies>
+              </dependencyManagement>
+              <dependencies>
+                <dependency>
+                  <groupId>org.springframework.ai</groupId>
+                  <artifactId>spring-ai-starter-mcp-server-webmvc</artifactId>
+                </dependency>
+              </dependencies>
+              <build>
+                <plugins>
+                  <plugin>
+                    <groupId>org.springframework.boot</groupId>
+                    <artifactId>spring-boot-maven-plugin</artifactId>
+                  </plugin>
+                </plugins>
+              </build>
+            </project>
+        - name: src/main/resources/application.properties
+          content: |
+            spring.main.banner-mode=off
+            logging.level.root=WARN
+            server.address=127.0.0.1
+            server.port=8090
+            spring.ai.mcp.server.protocol=STREAMABLE
+            spring.ai.mcp.server.name=pravah-desk
+            spring.ai.mcp.server.version=0.1.0
+            desk.mcp.token=${DESK_MCP_TOKEN}
+        - name: src/main/java/com/example/pravah/desk/DeskApplication.java
+          content: |
+            package com.example.pravah.desk;
+
+            import org.springframework.boot.SpringApplication;
+            import org.springframework.boot.autoconfigure.SpringBootApplication;
+
+            @SpringBootApplication
+            public class DeskApplication {
+                public static void main(String[] args) {
+                    SpringApplication.run(DeskApplication.class, args);
+                }
+            }
+        - name: src/main/java/com/example/pravah/desk/DeskMcpTools.java
+          content: |
+            package com.example.pravah.desk;
+
+            import java.util.List;
+            import org.springframework.ai.mcp.annotation.McpTool;
+            import org.springframework.ai.mcp.annotation.McpToolParam;
+            import org.springframework.stereotype.Component;
+
+            /** The desk's ticket queue, offered to Pravah Mitra's Python agent as an MCP tool. */
+            @Component
+            class DeskMcpTools {
+
+                record OpenTicket(String ticketId, String centre, String category, String urgency, String summary) {}
+
+                private final List<OpenTicket> queue = List.of(
+                        new OpenTicket("TKT-2027-000311", "PNQ-BNR", "water_ingress", "high",
+                                "E-17 after a flooded underpass; customer told not to charge"),
+                        new OpenTicket("TKT-2027-000312", "PNQ-BNR", "billing_payment", "low",
+                                "PaySetu refund for a cancelled visit"),
+                        new OpenTicket("TKT-2027-000307", "BLR-WFD", "vehicle_fault", "normal",
+                                "E-22 brake sensor fault, regenerative braking disabled"));
+
+                @McpTool(name = "open_tickets", description = "Open service-desk tickets at one Pravah centre. Read-only.",
+                         annotations = @McpTool.McpAnnotations(readOnlyHint = true, destructiveHint = false,
+                                 idempotentHint = true, openWorldHint = false))
+                List<OpenTicket> openTickets(@McpToolParam(description = "centre code, for example PNQ-BNR") String centre) {
+                    return queue.stream().filter(t -> t.centre().equals(centre)).toList();
+                }
+            }
+        - name: src/main/java/com/example/pravah/desk/McpTokenFilter.java
+          content: |
+            package com.example.pravah.desk;
+
+            import jakarta.servlet.FilterChain;
+            import jakarta.servlet.ServletException;
+            import jakarta.servlet.http.HttpServletRequest;
+            import jakarta.servlet.http.HttpServletResponse;
+            import java.io.IOException;
+            import java.security.MessageDigest;
+            import java.nio.charset.StandardCharsets;
+            import org.springframework.beans.factory.annotation.Value;
+            import org.springframework.stereotype.Component;
+            import org.springframework.web.filter.OncePerRequestFilter;
+
+            /**
+             * The MCP endpoint is open by default. This minimal guard checks Origin and a bearer token; a real deployment
+             * uses Spring Security as an OAuth resource server (or the MCP Security project) instead of a shared secret.
+             */
+            @Component
+            class McpTokenFilter extends OncePerRequestFilter {
+
+                private final byte[] expected;
+
+                McpTokenFilter(@Value("${desk.mcp.token}") String token) {
+                    this.expected = ("Bearer " + token).getBytes(StandardCharsets.UTF_8);
+                }
+
+                @Override
+                protected void doFilterInternal(HttpServletRequest req, HttpServletResponse res, FilterChain chain)
+                        throws ServletException, IOException {
+                    String origin = req.getHeader("Origin");
+                    if (origin != null && !origin.startsWith("http://127.0.0.1") && !origin.startsWith("http://localhost")) {
+                        res.sendError(403, "origin not allowed");          // DNS-rebinding guard the transport does not do
+                        return;
+                    }
+                    String auth = req.getHeader("Authorization");
+                    if (auth == null || !MessageDigest.isEqual(expected, auth.getBytes(StandardCharsets.UTF_8))) {
+                        res.setHeader("WWW-Authenticate", "Bearer");
+                        res.sendError(401);
+                        return;
+                    }
+                    chain.doFilter(req, res);
+                }
+            }
+      code: |
+        # The desk exposes its ticket queue over MCP Streamable HTTP; Python (the MCP SDK Pravah Mitra uses) calls it.
+        export DESK_MCP_TOKEN=$(python -c 'import secrets; print(secrets.token_urlsafe(24))')
+        mvn -q -B -DskipTests package
+        java -jar target/desk-mcp-server-0.1.0.jar > server.log 2>&1 &
+        SERVER_PID=$!
+        trap 'kill $SERVER_PID' EXIT
+        for i in $(seq 120); do curl -s -o /dev/null http://127.0.0.1:8090/mcp && break; sleep 0.5; done
+
+        echo "no token:     HTTP $(curl -s -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:8090/mcp)"
+        echo "evil Origin:  HTTP $(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Origin: https://evil.example' \
+          -H "Authorization: Bearer $DESK_MCP_TOKEN" http://127.0.0.1:8090/mcp)"
+        python - <<'PY'
+        import json, os
+        import anyio
+        from mcp import Client
+        from mcp.client.oauth import BearerAuth
+
+        async def main():
+            async with Client("http://127.0.0.1:8090/mcp", auth=BearerAuth(os.environ["DESK_MCP_TOKEN"])) as c:
+                print("connected:", c.server_info.name, c.server_info.version, "protocol", c.protocol_version)
+                for t in (await c.list_tools()).tools:
+                    print("tool:", t.name, "| readOnly:", t.annotations.read_only_hint, "| input:", list(t.input_schema["properties"]))
+                r = await c.call_tool("open_tickets", {"centre": "PNQ-BNR"})
+                print("open_tickets(PNQ-BNR):", r.content[0].text)
+
+        anyio.run(main)
+        PY
+  after: |
+    **RAG on pgvector.** The reader made one document per section (9 for version 1, 12 for version 2), and no
+    section was longer than the 400-token chunk size, so the splitter kept them whole: 21 rows. Without a filter the
+    superseded `warranty-v1#coverage-periods` ranks first, 0.627 against 0.621 for the current section. The two tables
+    are worded almost alike, so the embedding cannot tell the versions apart; only metadata can. That is the M6
+    failure, reproduced in Java. With `status == 'current'` the current section leads, and the answer gives 5 years or
+    50,000 km with the right citation. For the price question the context held three battery sections and no price
+    list, because none was ingested. The model said the price is not stated and added the ₹299 health-check fee from
+    the policy, with a citation, instead of inventing a pack price.
+
+    **Tools with confirmation.** The model called `findSlots` without asking (it is read-only), then asked for
+    `bookSlot`, and the loop paused with one call waiting: Whitefield, 18 January at 09:00, Arjun's Swift. After
+    `allow`, `executeToolCalls` ran it and the API created `PRV-BLR-2027-002217`, the first Bengaluru ID a fresh fake
+    API hands out. The session holds six messages (the question, the `findSlots` call and its result, the `bookSlot`
+    call and its result, the answer) because the memory advisor sits inside the loop, so the resumed request still
+    carried the slot list. The API's audit shows two calls and one write. The idempotency key came from the desk's
+    request ID, so a retry of the same approval would replay the booking instead of making a second one.
+
+    **MCP client.** Lab 8's server answered the legacy handshake (2025-11-25), because Spring AI connections default
+    to it. All six tools arrived with their annotations, and the filter left the four read-only ones, so `book_slot`
+    and `create_ticket` never reach the model on this route. The model would receive MCP content items with the
+    JSON as text, as the raw line shows. `check_warranty` reports Arjun's battery covered for 3 years or 30,000 km,
+    until 19 December 2028, with policy citations. The annotations are the server's own claims; the filter can trust
+    them only because the desk team controls lab 8's server, and the allow-list by name holds even if a hint lies.
+
+    **MCP server.** Without a token the desk's filter answered 401, and for a foreign `Origin` 403; Spring AI itself
+    would have let both through. With the token, the Python MCP SDK connected, saw one read-only tool with one
+    argument and got the two open Baner tickets. That is everything Pravah Mitra's Python agent needs to call the Java
+    desk as one more MCP server.
+tryit:
+  - id: retrieve-once
+    type: choose
+    prompt: |
+      The desk's assistant uses `QuestionAnswerAdvisor` and two tools. Traces show three vector searches for a request
+      that made two tool calls, and the context changes between rounds. You want one search per request. What do you
+      change?
+    options:
+      - text: "Build the advisor with `.order(ToolCallingAdvisor.DEFAULT_ORDER - 50)`"
+        why: Correct. An order below the tool loop runs once per call; the memory advisor inside the loop then sees the augmented question.
+      - text: Set `topK(1)` so each search is cheaper
+        why: That changes what is retrieved, not how often.
+      - text: "Disable the tool loop with `spring.ai.chat.client.tool-calling.enabled=false`"
+        why: Then tool calls are no longer executed at all.
+      - text: Move the tools to an MCP server
+        why: MCP tools run in the same loop; the advisor still runs on every round.
+    answer: 0
+    reveal: |
+      Advisors below the tool loop run on every round. Retrieval at order 0 is right when tool results change what
+      should be retrieved; usually one search per request is enough, cheaper and easier to explain in a trace.
+  - id: paused-reply
+    type: predict
+    prompt: |
+      One model reply asks for `findSlots` (no confirmation) and `bookSlot` (`requiresConfirmation = true`) at the
+      same time. What runs before the adviser decides?
+    options:
+      - text: Nothing; the whole reply pauses
+        why: Correct. The manager checks the policy before any call of the reply runs, so the person judges the whole plan.
+      - text: findSlots runs, bookSlot waits
+        why: Spring AI pauses the reply as a whole, not call by call.
+      - text: Both run, and the booking is rolled back if the adviser denies it
+        why: Nothing that needs confirmation runs first; there is no rollback step.
+    answer: 0
+    reveal: |
+      When resuming, give a decision for every call of the reply, including `findSlots`: the manager rejects decisions
+      that do not cover the reply, so a call cannot slip through because tools or policies changed meanwhile.
+  - id: tool-identity
+    type: fixbug
+    prompt: |
+      A security review flags this tool. Which change fixes the real problem?
+    code: |
+      @Tool(description = "Book a slot", requiresConfirmation = true)
+      String bookSlot(String slotId, String vehicleId, String customerId, String idempotencyKey) {
+          return api.book(slotId, vehicleId, customerId, idempotencyKey);
+      }
+    options:
+      - text: "Remove `customerId` and `idempotencyKey` from the parameters and read them from a `ToolContext` that the desk fills from the signed-in adviser and the request"
+        why: Correct. The model must not choose who the booking is for or invent keys; code owns identity and idempotency.
+      - text: Describe the parameters better with `@ToolParam`
+        why: Descriptions help the model fill them, which is the problem.
+      - text: Remove `requiresConfirmation` because the adviser checks the customer anyway
+        why: That removes the human check and leaves the injection risk.
+      - text: Make `customerId` optional
+        why: The model can still set it.
+    answer: 0
+    solution: |
+      @Tool(description = "Book one slot for a scooter. An adviser confirms every booking first.",
+            requiresConfirmation = true)
+      String bookSlot(@ToolParam(description = "slot_id returned by findSlots") String slotId,
+                      @ToolParam(description = "vehicle ID, for example PRVSW25A0001234") String vehicleId,
+                      ToolContext context) {
+          String customer = (String) context.getContext().get("customerId");      // set by the desk, not the model
+          String key = context.getContext().get("requestId") + ":" + slotId;
+          return api.book(slotId, vehicleId, customer, key);
+      }
+    reveal: |
+      This is {{owasp:LLM03}} in miniature: give the model the narrowest set of arguments that lets it do the job, and
+      let the API's ownership checks reject anything else.
+  - id: mcp-protocol
+    type: command
+    prompt: |
+      Write the property that makes the WebMVC MCP server starter use Streamable HTTP with sessions.
+    accept:
+      - "spring.ai.mcp.server.protocol=STREAMABLE"
+      - "re:^spring\\.ai\\.mcp\\.server\\.protocol\\s*[=:]\\s*STREAMABLE$"
+    reveal: |
+      `spring.ai.mcp.server.protocol=STREAMABLE`. Without it the HTTP starters choose the deprecated SSE transport.
+      `STATELESS` drops sessions; `MODERN` speaks the 2026-07-28 revision. None of them adds authentication.
+mistakes:
+  - mistake: Searching documents without a status or version filter, so a superseded policy ranks first.
+    fix: Store status, version and access level as metadata and filter every search; the example shows the old warranty winning without one.
+  - mistake: Leaving `QuestionAnswerAdvisor` at order 0 in an assistant with tools, so it searches on every tool round.
+    fix: Give it an order below `ToolCallingAdvisor.DEFAULT_ORDER` unless tool results should change what is retrieved.
+  - mistake: Letting the model fill identity, permission or idempotency arguments of a tool.
+    fix: Read them from `ToolContext`, filled by code from the authenticated user and the request.
+  - mistake: Resuming a confirmation with the paused reply the browser sent back.
+    fix: Keep the paused reply in the session or your own store, look it up by ID, and check that the approver may approve.
+  - mistake: Publishing an MCP server with the default HTTP settings.
+    fix: Set `spring.ai.mcp.server.protocol`, bind to an internal address, and add authentication and an Origin check in front of `/mcp`.
+  - mistake: Relying on `initialize-schema=true` in production.
+    fix: Create the table, index and extensions in a migration run by a privileged user; the application user only reads and writes rows.
+  - mistake: Writing new code against `ChatMemory` and `MessageChatMemoryAdvisor`.
+    fix: Use session memory; the old API is deprecated since 2.1 and goes in 3.0.
+production: |
+  Most teams add these features to a service that already has a database, transactions and an audit trail, and the
+  design should lean on them. pgvector in the existing PostgreSQL avoids a new datastore until volume or filtering
+  demands one ([4.4](#/learn/m04/l4)). Bookings go through the same booking service and its audit log, so "how many
+  writes did the assistant make?" has an answer that does not depend on the model.
+
+  Cost and latency grow with rounds. Every tool round re-sends the system prompt, the tool definitions and the
+  growing history; the confirmed booking in the example took three model calls. Keep tool sets small per route, keep
+  descriptions short, retrieve once per request, and watch tokens per conversation rather than per call.
+
+  The confirmation flow is a security boundary only if the surrounding code makes it one. Show the adviser what
+  will happen in plain words (centre, date, time, vehicle), store the paused reply server-side with an expiry, record
+  who approved what, and deny abandoned pauses when new input arrives. Count writes from the system of record in
+  tests (the example reads the API's audit log).
+
+  For MCP, decide per route which servers and tools a conversation may use, pin and review the tool definitions you
+  allow, as lab 8 did, and give each user's calls their own credentials. A legacy MCP session shared by all users is
+  fine only with a stateless server that authorises every request.
+deeper: |
+  - **More tools than the model can handle.** `ToolSearchToolCallingAdvisor` (`spring.ai.chat.client.tool-search-advisor.enabled=true`)
+    shows the model a search tool instead of every definition, which helps once a route has dozens of MCP tools.
+  - **Return direct.** `@Tool(returnDirect = true)` returns the tool result to the caller without another model call,
+    useful for a final "booking created" card built by code.
+  - **Modern MCP connections.** With `protocol: MODERN`, there is no handshake or session, and `client-scope` decides
+    whether one client serves all requests or each user gets one, which is the cleaner way to carry per-user identity.
+  - **Hybrid search.** `PgVectorStore` searches vectors only. For the BM25-plus-vector fusion of [6.1](#/learn/m06/l1),
+    run the keyword query in SQL and fuse in a `DocumentRetriever` of your own, or keep retrieval in the Python service.
+  - **Compaction.** `SessionAdvisors.builder(...).compaction(new TurnCountTrigger(20), WindowCompactionStrategy.builder().lastTurns(10).build())`
+    keeps long conversations within budget without splitting a turn; summarising strategies add a model call.
+interview:
+  answer: |
+    I'd add tools as annotated methods on beans that wrap our existing services, with short descriptions and only
+    the arguments the model must choose; identity, permissions and idempotency keys come from the tool context. Any
+    write uses requiresConfirmation, so the loop pauses and an adviser approves before anything runs, and we count
+    writes from our own audit log. For RAG I'd use pgvector in the PostgreSQL we already run, ingest with readers and a
+    splitter, store status and access metadata, filter every search, and retrieve once per request by ordering the
+    advisor before the tool loop. Session memory keeps the conversation, and shared tools go through MCP with
+    filtering and authentication.
+  followups:
+    - q: What happens if the adviser never answers the confirmation?
+      a: The paused reply stays in the session with tool calls but no results. When the next message arrives, the session turn advisor answers the open calls with a neutral "no result" so the conversation stays valid; better is to deny them explicitly so the model knows the adviser declined.
+    - q: Why not let the model call the booking REST API directly?
+      a: A tool method is where we enforce the narrow contract, the idempotency key, the error mapping and the confirmation. A raw API hands the model every endpoint and parameter, which is excessive agency.
+recall:
+  line: Tools are annotated methods with code-owned context; writes pause for confirmation; retrieve from pgvector with filters, once per request; sessions keep memory; MCP needs filtering and authentication.
+  cards:
+    - front: How do you resume a Spring AI tool call that waited for confirmation?
+      back: Give a ToolCallDecision for every call of the paused reply, run them with ToolCallingManager.executeToolCalls(prompt, reply, decisions), then send the tool results to the model as the next request.
+    - front: Why give QuestionAnswerAdvisor an order below ToolCallingAdvisor.DEFAULT_ORDER?
+      back: At its default order 0 it runs inside the tool loop and searches again on every round; below the loop it searches once per request.
+    - front: Which two settings does a Spring AI HTTP MCP server need before production?
+      back: An explicit spring.ai.mcp.server.protocol (STREAMABLE, STATELESS or MODERN) and an authentication and Origin check in front of the endpoint, which the starter does not provide.
+    - front: What does ToolContext carry, and who fills it?
+      back: Values the code owns, such as the user, the request ID or keys; the application fills it per request and the model never sees it.
+quick:
+  - id: m14-l2-k1
+    type: single
+    q: Which artifact gives Spring AI its `QuestionAnswerAdvisor`?
+    options:
+      - text: "`spring-ai-vector-store-advisor`"
+        why: Correct. It holds QuestionAnswerAdvisor and VectorStoreChatMemoryAdvisor.
+      - text: "`spring-ai-rag`"
+        why: That module holds RetrievalAugmentationAdvisor and the modular RAG components.
+      - text: "`spring-ai-starter-vector-store-pgvector`"
+        why: That starter configures the store, not the advisor.
+    answer: 0
+  - id: m14-l2-k2
+    type: multi
+    q: Which are your application's duties when it uses Spring AI tool confirmation? (Choose all that apply.)
+    options:
+      - text: Keep the paused reply where the user cannot change it
+        why: Correct. Whoever edits it can run any tool with any arguments.
+      - text: Check that the approver may approve the action
+        why: Correct. The framework does not authenticate approvers.
+      - text: Make the write idempotent or record that the pause was resolved
+        why: Correct. Running the same decisions twice runs the tool twice.
+      - text: Keep the framework's pause state alive in memory until the decision
+        why: The framework keeps no state while it waits; that is a feature.
+    answer: [0, 1, 2]
+  - id: m14-l2-k3
+    type: short
+    q: Which Spring AI 2.1 API replaces the deprecated `ChatMemory` for conversation history?
+    accept: ["session", "session api", "session memory", "sessions", "SessionAdvisors", "SessionService"]
+    why: The Session API (SessionService, SessionAdvisors); ChatMemory is deprecated since 2.1.0 for removal in 3.0.0.
+refs:
+  - title: Spring AI reference, Tool Call Confirmation
+    url: https://docs.spring.io/spring-ai/reference/tools/confirmation.html
+  - title: Spring AI reference, Retrieval Augmented Generation
+    url: https://docs.spring.io/spring-ai/reference/rag/index.html
+  - title: Spring AI reference, Model Context Protocol
+    url: https://docs.spring.io/spring-ai/reference/mcp/index.html

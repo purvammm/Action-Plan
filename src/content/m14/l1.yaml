@@ -1,0 +1,742 @@
+id: m14-l1
+num: "14.1"
+title: Spring AI essentials
+minutes: 60
+label: Core
+prereqs: [m02-l3, m03-l3, m02-l4]
+summary: ChatClient, prompt templates, advisors, structured output into Java records, streaming with Flux, provider portability and observations, on the Spring Boot 4.2 baseline.
+simple: |
+  Spring AI lets a Spring Boot service call a language model the way it already calls a database: inject a client,
+  write the request in a few lines and get a Java object back. Whether OpenAI, Anthropic, Gemini or a local Ollama
+  model answers is a dependency and a few properties. Work that every call needs, such as logging, memory or
+  retrieval, runs in advisors that wrap the call, much like servlet filters wrap a request.
+analogy:
+  text: |
+    Spring AI is to model providers what JDBC and `JdbcClient` are to databases. Your repository code calls
+    `JdbcClient` the same way whether Oracle or PostgreSQL sits underneath, because the driver translates. In Spring
+    AI, `ChatClient` is the fluent API you write against, `ChatModel` is the provider's driver, and advisors are the
+    interceptors around each call.
+  limit: |
+    SQL means the same thing on every database, but a prompt does not mean the same thing to every model, so the same
+    Java code can give different answers after a switch, and you must re-run your evals.
+how: |
+  ### The Spring Boot 4.2 baseline
+
+  Pravah's service desk is a Spring Boot service that the advisers in all six centres use for the ticket queue and
+  the booking calendar. Its team wants LLM features without moving the service to Python. Spring AI
+  {{fact:ver.spring_ai}} is built on Spring Boot 4.2 ({{fact:m14.spring_ai.baseline}}); the 2.0 line is for Spring
+  Boot 4.1. The course uses JDK {{fact:ver.jdk}}. You import the `spring-ai-bom` and add one starter per provider,
+  such as `spring-ai-starter-model-ollama` or `spring-ai-starter-model-openai`. The starter auto-configures one
+  `ChatModel` (the provider's driver) and a prototype-scoped `ChatClient.Builder` (the API your code uses).
+  Configuration follows Spring Boot conventions: `spring.ai.ollama.chat.model`, `spring.ai.openai.chat.temperature`
+  and so on. Since 2.0 there is no `.options` segment in these names, and `spring.ai.model.chat=<provider>`
+  chooses the provider when several starters are on the classpath.
+
+  {{diagram:m14-chatclient-call}}
+
+  ### A request: prompt, defaults and options
+
+  A call reads like a builder: `chat.prompt().system(...).user(...).call().content()`. `call()` sends nothing; the
+  request goes out when you ask for a result with `content()`, `chatResponse()`, `entity(...)` or
+  `responseEntity(...)`. Defaults set on the builder (`defaultSystem`, `defaultAdvisors`, `defaultTools`,
+  `defaultOptions`) apply to every request of that client. The per-request methods combine with them in different
+  ways, and one of them catches teams out:
+
+  | Per request | Combines with the default by |
+  |---|---|
+  | `tools(...)`, `advisors(...)` | adding to the defaults |
+  | `toolContext(...)` | merging; the request wins on a shared key |
+  | `system(...)`, `user(...)` | replacing the text, adding the parameters |
+  | `options(...)` | **replacing** the client's default options, then being applied over the model's own defaults |
+
+  So a request that only sets a temperature also drops the model you set with `defaultOptions(...)` and falls back
+  to the model in the properties. Set every option you need in the request, or keep options in properties.
+
+  ### Prompt templates
+
+  `user(u -> u.text("Ticket {id}:\n{text}").param("id", ...).param("text", ...))` renders a template with the
+  StringTemplate engine, which marks variables with `{` and `}`. Literal braces, such as a JSON example, break it;
+  switch the delimiters with `StTemplateRenderer.builder().startDelimiterToken('<').endDelimiterToken('>')`, or
+  better, leave JSON examples out when `entity(...)` already sends the schema. Keep system prompts as versioned
+  files on the classpath (`classpath:/prompts/desk-triage.v1.st`) and pass the `Resource` to `defaultSystem(...)`,
+  so a prompt change is a reviewed diff with a version in its name, as in [3.6](#/learn/m03/l6).
+
+  ### Advisors: a sorted chain around every call
+
+  Every `ChatClient` call runs through a chain of advisors sorted by `getOrder()`. The lowest order runs first on
+  the way to the model and last on the way back, like a stack. `ChatClient` always adds a `ToolCallingAdvisor`,
+  which runs the rest of the chain again for each round of tool calls, and ends the chain with
+  `ChatModelCallAdvisor`, which adds structured-output instructions and calls the `ChatModel`. Where your advisor
+  sits relative to the tool loop decides whether it runs once per request or once per model call.
+
+  {{diagram:m14-advisor-orders}}
+
+  | Advisor | Default order | Runs |
+  |---|---|---|
+  | `SessionTurnAdvisor` (session memory, 14.2) | `HIGHEST_PRECEDENCE + 200` | once per request |
+  | `ToolCallingAdvisor` | `HIGHEST_PRECEDENCE + 300` | the tool loop itself |
+  | `SessionMemoryAdvisor` | `HIGHEST_PRECEDENCE + 1000` | every round |
+  | `QuestionAnswerAdvisor`, `RetrievalAugmentationAdvisor`, `SafeGuardAdvisor`, `SimpleLoggerAdvisor` | `0` | every round |
+  | `StructuredOutputValidationAdvisor` | `LOWEST_PRECEDENCE - 2000` | next to the model, so a retry repeats only the call |
+  | `ChatModelCallAdvisor` | `LOWEST_PRECEDENCE` | last: calls the model |
+
+  To write one, implement `BaseAdvisor` with `before(request, chain)` and `after(response, chain)`. One instance
+  serves every concurrent call, so keep per-call state in the request's context map, never in fields. An advisor
+  may run more than once for one user request (each tool round, each retry), so it must be repeatable: work that
+  must not happen twice, such as charging an account, needs a durable record that it already happened.
+
+  ### Structured output into Java records
+
+  `entity(TicketTriage.class)` turns a record into a JSON Schema (draft 2020-12): every component is required and
+  `additionalProperties` is false. By default Spring AI appends that schema to the prompt as format instructions and
+  parses the reply with Jackson. Two switches make it stricter:
+
+  - `useProviderStructuredOutput()` sends the schema to the provider as an API-level constraint (Ollama's `format`,
+    OpenAI's JSON Schema response format, Anthropic's and Gemini's equivalents). If the options class does not
+    support it, the switch is ignored without an error and the prompt-based path is used.
+  - `validateSchema()` validates the reply and, on failure, re-asks with the validation error, up to 3 more times by
+    default ({{fact:m14.spring_ai.validate_schema}}). Usage is summed over all attempts.
+
+  The schema is a contract, so design it like one. Enums limit the model to valid values. A plain `String` component
+  is required and cannot be null, so a constrained model must write *something* even when the ticket has no vehicle
+  ID; `Optional<String>` becomes `["string", "null"]` and lets it say "none". `entity(...)` works only with `call()`,
+  because parsing needs the whole reply. Turn thinking off for reasoning models served by Ollama
+  (`spring.ai.ollama.chat.think=false`): {{fact:m14.spring_ai.ollama_thinking}}.
+
+  ### Streaming with Flux
+
+  `stream().content()` returns a Reactor `Flux<String>`: the first words reach the user while the model is still
+  writing, which is what perceived latency is about ([13.3](#/learn/m13/l3)). Return the `Flux` from a controller
+  method with `produces = MediaType.TEXT_EVENT_STREAM_VALUE` and Spring writes it as server-sent events; when the
+  browser disconnects, the subscription is cancelled and so is the model request. Stream prose only: a booking
+  confirmation or a triage record is built by code from a complete reply and shown whole.
+
+  ### Portability across OpenAI, Anthropic, Gemini and Ollama
+
+  | Provider | Starter | Key and model properties |
+  |---|---|---|
+  | OpenAI | `spring-ai-starter-model-openai` | `spring.ai.openai.api-key`, `spring.ai.openai.chat.model` |
+  | Anthropic | `spring-ai-starter-model-anthropic` | `spring.ai.anthropic.api-key`, `spring.ai.anthropic.chat.model` |
+  | Gemini | `spring-ai-starter-model-google-genai` | `spring.ai.google.genai.api-key`, `spring.ai.google.genai.chat.model` |
+  | Ollama | `spring-ai-starter-model-ollama` | `spring.ai.ollama.base-url`, `spring.ai.ollama.chat.model` |
+
+  The code that builds requests and reads records does not change. Several things still differ, and you only find
+  them by running both: provider option classes (`OpenAiChatOptions`, `AnthropicChatOptions` and so on) for features
+  that have no portable name; retries (the OpenAI and Anthropic starters retry inside their SDKs, Ollama and Gemini
+  through `spring.ai.retry`); how streams report token usage; and which JSON Schema constructs a provider's native
+  structured output accepts. `FinishReasonCategory` maps each provider's finish reasons onto `COMPLETED`,
+  `TRUNCATED`, `TOOL_CALL`, `FILTERED` and so on. To use two providers in one service, build one `ChatClient` per
+  `ChatModel` with the injected `ChatClientBuilderConfigurer`, so that observability and customisers still apply;
+  `ChatClient.create(model)` skips them.
+
+  ### Observations
+
+  With Micrometer on the classpath, each call records observations: `spring.ai.chat.client` for the call,
+  `spring.ai.advisor` for each advisor, `gen_ai.client.operation` for the model call and `spring.ai.tool` for tool
+  calls, plus a `gen_ai.client.token.usage` counter. Prompts and completions are not recorded unless you opt in.
+  Lesson [14.4](#/learn/m14/l4) turns these into metrics and traces.
+diagrams:
+  - id: m14-chatclient-call
+    title: One ChatClient call in a Spring Boot service
+    alt: >-
+      The service code calls ChatClient, which passes the request down a chain of advisors: the auto-registered
+      tool-calling advisor, the service's own advisors, then the model-call advisor. That advisor calls the ChatModel,
+      the provider driver chosen by the starter, which sends HTTP to Ollama, OpenAI, Anthropic or Gemini. The reply
+      comes back up the chain and is converted into a Java record or streamed as a Flux of text.
+    type: flow
+    direction: lr
+    nodes:
+      - {id: svc, label: Desk service code, icon: code, sub: "TriageService"}
+      - {id: cc, label: ChatClient, icon: api, sub: "prompt, defaults"}
+      - {id: adv, label: Advisor chain, icon: guard, sub: "tools, memory, RAG, yours"}
+      - {id: cm, label: ChatModel, icon: model, sub: provider driver}
+      - {id: prov, label: Provider API, icon: browser, sub: "Ollama, OpenAI, Anthropic, Gemini"}
+    edges:
+      - {from: svc, to: cc}
+      - {from: cc, to: adv, label: ChatClientRequest}
+      - {from: adv, to: cm, label: Prompt}
+      - {from: cm, to: prov, label: HTTP}
+      - {from: prov, to: svc, label: record or Flux of text, style: dashed}
+  - id: m14-advisor-orders
+    title: Where advisors sit relative to the tool loop
+    alt: >-
+      A stack from top to bottom: advisors with an order below the tool-calling advisor run once per request; the
+      tool-calling advisor runs the loop; advisors below it, such as memory, retrieval and logging, run on every
+      round; the schema-validation advisor sits next to the model; the model-call advisor is last and calls the model.
+    type: stack
+    layers:
+      - {label: "Once per request · order below HIGHEST_PRECEDENCE + 300", sub: "SessionTurnAdvisor, timing, request audit", tone: muted}
+      - {label: "ToolCallingAdvisor · HIGHEST_PRECEDENCE + 300", sub: runs everything below again for each tool round, tone: accent}
+      - {label: "Every round · memory, retrieval, logging", sub: "SessionMemoryAdvisor, QuestionAnswerAdvisor, SimpleLoggerAdvisor"}
+      - {label: "Next to the model · StructuredOutputValidationAdvisor", sub: a retry repeats only the model call}
+      - {label: "ChatModelCallAdvisor · LOWEST_PRECEDENCE", sub: "adds format instructions, calls ChatModel", tone: ok}
+example:
+  intro: |
+    The desk's first feature: triage three real test tickets (English, Hindi and Hinglish, from
+    `labs/data/pravah/tickets/test.jsonl`) into a `TicketTriage` record, compare the record with the labels a person
+    wrote, then stream a two-sentence reply draft. `UsageAdvisor` is a small advisor that records time and tokens of
+    every model call. Both tabs run for real against `{{model:local.small}}` through Ollama. The second tab keeps
+    every Java file and swaps only the starter and the properties: it uses the OpenAI starter, pointed at Ollama's
+    OpenAI-compatible endpoint, which is exactly what you would point at a hosted OpenAI key. Open **Files used by
+    this example** to read the Java sources; the shell script only builds and runs them. You need JDK 25, Maven 3.9,
+    Ollama with the model pulled, and the course data as `./data`.
+  tabs:
+    - id: ollama-starter
+      label: Ollama starter
+      lang: bash
+      file: run.sh
+      run: shell
+      services: [ollama]
+      deterministic: false
+      model: local.small
+      params: {temperature: 0, seed: 7, think: false}
+      timeout: 1500
+      files:
+        - name: pom.xml
+          content: |
+            <?xml version="1.0" encoding="UTF-8"?>
+            <project xmlns="http://maven.apache.org/POM/4.0.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+                     xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+              <modelVersion>4.0.0</modelVersion>
+              <parent>
+                <groupId>org.springframework.boot</groupId>
+                <artifactId>spring-boot-starter-parent</artifactId>
+                <version>4.2.1</version>
+                <relativePath/>
+              </parent>
+              <groupId>com.example.pravah</groupId>
+              <artifactId>desk-triage</artifactId>
+              <version>0.1.0</version>
+              <properties>
+                <java.version>25</java.version>
+                <spring-ai.version>2.1.1</spring-ai.version>
+              </properties>
+              <dependencyManagement>
+                <dependencies>
+                  <dependency>
+                    <groupId>org.springframework.ai</groupId>
+                    <artifactId>spring-ai-bom</artifactId>
+                    <version>${spring-ai.version}</version>
+                    <type>pom</type>
+                    <scope>import</scope>
+                  </dependency>
+                </dependencies>
+              </dependencyManagement>
+              <dependencies>
+                <dependency>
+                  <groupId>org.springframework.ai</groupId>
+                  <artifactId>spring-ai-starter-model-ollama</artifactId>
+                </dependency>
+              </dependencies>
+              <build>
+                <plugins>
+                  <plugin>
+                    <groupId>org.springframework.boot</groupId>
+                    <artifactId>spring-boot-maven-plugin</artifactId>
+                  </plugin>
+                </plugins>
+              </build>
+            </project>
+        - name: src/main/resources/application.properties
+          content: |
+            spring.main.banner-mode=off
+            spring.main.web-application-type=none
+            logging.level.root=WARN
+            spring.ai.ollama.base-url=${OLLAMA_HOST:http://127.0.0.1:11434}
+            spring.ai.ollama.chat.model={{model:local.small}}
+            spring.ai.ollama.chat.temperature=0
+            spring.ai.ollama.chat.seed=7
+            spring.ai.ollama.chat.think=false
+            spring.ai.ollama.chat.num-predict=200
+        - &l1_prompt
+          name: src/main/resources/prompts/desk-triage.v1.st
+          content: |
+            You triage tickets for the service desk of Pravah Electric, a maker of electric scooters (Swift, Swift Pro).
+            Tickets are in English, Hindi or Hinglish. Return only the fields of the schema.
+
+            intent, by precedence: ROADSIDE_ASSISTANCE if the customer needs help where the scooter is now;
+            otherwise WATER_INGRESS if E-17, water in the charging port or battery connector, or a flooded scooter is reported;
+            otherwise COMPLAINT if they complain about service, staff, delays or decisions; otherwise the main request:
+            BILLING_PAYMENT, WARRANTY, MANAGE_BOOKING (an existing booking), CHARGING_PROBLEM, BATTERY_RANGE,
+            SOFTWARE_APP (updates, app, phone key), VEHICLE_FAULT (any other fault), BOOK_SERVICE (a new visit with no fault),
+            GENERAL_ENQUIRY (anything else).
+
+            urgency: CRITICAL for fire, smoke, burning smell or a brake or throttle failure; HIGH for water ingress or a
+            scooter that cannot be ridden; NORMAL for a fault that can wait a few days; LOW for questions and routine visits.
+
+            errorCodes: codes as E-01 to E-40 (E17 and e 17 become E-17). vehicleId: only an ID that starts with PRV.
+            needsHuman: true for complaints, disputes, refusals, safety risks or anything you cannot decide.
+        - &l1_app
+          name: src/main/java/com/example/pravah/desk/DeskApplication.java
+          content: |
+            package com.example.pravah.desk;
+
+            import org.springframework.boot.SpringApplication;
+            import org.springframework.boot.autoconfigure.SpringBootApplication;
+
+            @SpringBootApplication
+            public class DeskApplication {
+                public static void main(String[] args) {
+                    SpringApplication.run(DeskApplication.class, args);
+                }
+            }
+        - &l1_triage
+          name: src/main/java/com/example/pravah/desk/TicketTriage.java
+          content: |
+            package com.example.pravah.desk;
+
+            import com.fasterxml.jackson.annotation.JsonPropertyDescription;
+            import java.util.List;
+            import java.util.Optional;
+
+            /** What the service desk needs from a ticket. Spring AI turns this record into a JSON Schema. */
+            public record TicketTriage(
+                    @JsonPropertyDescription("the customer's main request; follow the precedence rule") Intent intent,
+                    Urgency urgency,
+                    @JsonPropertyDescription("dashboard codes written as E-01 to E-40; empty if none") List<String> errorCodes,
+                    @JsonPropertyDescription("vehicle ID such as PRVSW25A0001234; null if the ticket has none") Optional<String> vehicleId,
+                    @JsonPropertyDescription("true if an adviser must call or decide") boolean needsHuman) {
+
+                public enum Intent {
+                    ROADSIDE_ASSISTANCE, WATER_INGRESS, COMPLAINT, BILLING_PAYMENT, WARRANTY, MANAGE_BOOKING,
+                    CHARGING_PROBLEM, BATTERY_RANGE, SOFTWARE_APP, VEHICLE_FAULT, BOOK_SERVICE, GENERAL_ENQUIRY
+                }
+
+                public enum Urgency { LOW, NORMAL, HIGH, CRITICAL }
+            }
+        - &l1_ticket
+          name: src/main/java/com/example/pravah/desk/Ticket.java
+          content: |
+            package com.example.pravah.desk;
+
+            import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
+            import java.util.List;
+
+            /** One line of data/tickets/test.jsonl: the text and the labels a person wrote. */
+            @JsonIgnoreProperties(ignoreUnknown = true)
+            public record Ticket(String id, String language, String text, String intent, Label label) {
+
+                @JsonIgnoreProperties(ignoreUnknown = true)
+                public record Label(String urgency, List<String> error_codes, String vehicle_id, boolean needs_human) {}
+            }
+        - &l1_usage
+          name: src/main/java/com/example/pravah/desk/UsageAdvisor.java
+          content: |
+            package com.example.pravah.desk;
+
+            import java.util.List;
+            import java.util.concurrent.CopyOnWriteArrayList;
+            import org.springframework.ai.chat.client.ChatClientRequest;
+            import org.springframework.ai.chat.client.ChatClientResponse;
+            import org.springframework.ai.chat.client.advisor.api.AdvisorChain;
+            import org.springframework.ai.chat.client.advisor.api.BaseAdvisor;
+            import org.springframework.ai.chat.metadata.Usage;
+            import org.springframework.core.Ordered;
+
+            /** Records time and tokens of every model call: it sits inside the tool loop, next to the model. */
+            public class UsageAdvisor implements BaseAdvisor {
+
+                public record Call(long millis, int inputTokens, int outputTokens) {}
+
+                private static final String START = UsageAdvisor.class.getName() + ".start";
+                private final List<Call> calls = new CopyOnWriteArrayList<>();
+
+                @Override
+                public ChatClientRequest before(ChatClientRequest request, AdvisorChain chain) {
+                    return request.mutate().context(START, System.nanoTime()).build();   // state lives in the context
+                }
+
+                @Override
+                public ChatClientResponse after(ChatClientResponse response, AdvisorChain chain) {
+                    long start = (Long) response.context().get(START);
+                    Usage usage = response.chatResponse().getMetadata().getUsage();
+                    calls.add(new Call((System.nanoTime() - start) / 1_000_000,
+                            usage.getPromptTokens(), usage.getCompletionTokens()));
+                    return response;
+                }
+
+                @Override
+                public int getOrder() {
+                    return Ordered.LOWEST_PRECEDENCE - 1000;
+                }
+
+                public List<Call> calls() {
+                    return calls;
+                }
+            }
+        - &l1_runner
+          name: src/main/java/com/example/pravah/desk/TriageRunner.java
+          content: |
+            package com.example.pravah.desk;
+
+            import java.nio.file.Files;
+            import java.nio.file.Path;
+            import java.time.Duration;
+            import java.util.List;
+            import java.util.Set;
+            import java.util.concurrent.atomic.AtomicLong;
+            import org.springframework.ai.chat.client.ChatClient;
+            import org.springframework.beans.factory.annotation.Value;
+            import org.springframework.boot.CommandLineRunner;
+            import org.springframework.core.io.Resource;
+            import org.springframework.stereotype.Component;
+            import tools.jackson.databind.json.JsonMapper;
+
+            @Component
+            class TriageRunner implements CommandLineRunner {
+
+                private static final Set<String> SAMPLE = Set.of("TK-1361", "TK-1371", "TK-1395");
+                private final ChatClient triage;
+                private final ChatClient writer;
+                private final UsageAdvisor usage = new UsageAdvisor();
+                private final JsonMapper json = JsonMapper.builder().build();
+
+                TriageRunner(ChatClient.Builder builder,
+                             @Value("classpath:/prompts/desk-triage.v1.st") Resource triagePrompt) {
+                    this.triage = builder.clone().defaultSystem(triagePrompt).defaultAdvisors(usage).build();
+                    this.writer = builder.clone().defaultAdvisors(usage).build();
+                }
+
+                @Override
+                public void run(String... args) throws Exception {
+                    List<Ticket> tickets = Files.readAllLines(Path.of("data/tickets/test.jsonl")).stream()
+                            .map(line -> json.readValue(line, Ticket.class))
+                            .filter(t -> SAMPLE.contains(t.id()))
+                            .toList();
+
+                    System.out.println("== entity(TicketTriage.class): schema sent to Ollama as the response format");
+                    int intents = 0, urgencies = 0;
+                    for (Ticket t : tickets) {
+                        TicketTriage r = triage.prompt()
+                                .user(u -> u.text("Ticket {id}:\n{text}").param("id", t.id()).param("text", t.text()))
+                                .call()
+                                .entity(TicketTriage.class, spec -> spec.useProviderStructuredOutput());
+                        boolean intentOk = r.intent().name().equalsIgnoreCase(t.intent());
+                        boolean urgencyOk = r.urgency().name().equalsIgnoreCase(t.label().urgency());
+                        intents += intentOk ? 1 : 0;
+                        urgencies += urgencyOk ? 1 : 0;
+                        UsageAdvisor.Call c = usage.calls().getLast();
+                        System.out.printf("%s %-8s %s%n", t.id(), t.language(), json.writeValueAsString(r));
+                        System.out.printf("   label intent=%s urgency=%s codes=%s vehicle=%s | %s %s | %d in, %d out, %.1f s%n",
+                                t.intent(), t.label().urgency(), t.label().error_codes(), t.label().vehicle_id(),
+                                intentOk ? "intent ok" : "intent WRONG", urgencyOk ? "urgency ok" : "urgency WRONG",
+                                c.inputTokens(), c.outputTokens(), c.millis() / 1000.0);
+                    }
+                    System.out.printf("intent %d/3, urgency %d/3%n", intents, urgencies);
+
+                    System.out.println("== stream().content(): a reply draft for TK-1371 as a Flux<String>");
+                    long t0 = System.nanoTime();
+                    AtomicLong first = new AtomicLong();
+                    List<String> chunks = writer.prompt()
+                            .system("You draft short replies for Pravah Electric's service advisers. Plain text, no greeting.")
+                            .user("Two sentences to a customer whose Swift showed E-17 after riding through a flooded"
+                                    + " underpass: do not charge it, and we can inspect it the day after tomorrow.")
+                            .stream()
+                            .content()
+                            .doOnNext(chunk -> first.compareAndSet(0, System.nanoTime()))
+                            .collectList()
+                            .block(Duration.ofMinutes(3));
+                    System.out.printf("first chunk after %.1f s, %d chunks, done after %.1f s%n",
+                            (first.get() - t0) / 1e9, chunks.size(), (System.nanoTime() - t0) / 1e9);
+                    System.out.println("reply: " + String.join("", chunks).strip());
+                    System.out.printf("model calls: %d, tokens in %d, out %d%n", usage.calls().size(),
+                            usage.calls().stream().mapToInt(UsageAdvisor.Call::inputTokens).sum(),
+                            usage.calls().stream().mapToInt(UsageAdvisor.Call::outputTokens).sum());
+                }
+            }
+      code: |
+        # Build the service and run it once against the local model (JDK 25, Maven 3.9, Ollama with the model pulled).
+        # The first build downloads Spring Boot and Spring AI into ~/.m2, about 80 MB.
+        mvn -q -B -DskipTests package
+        java -jar target/desk-triage-0.1.0.jar
+    - id: openai-starter
+      label: OpenAI starter, same code
+      lang: bash
+      file: run.sh
+      run: shell
+      services: [ollama]
+      deterministic: false
+      model: local.small
+      params: {temperature: 0, seed: 7, reasoning_effort: none}
+      timeout: 1500
+      files:
+        - name: pom.xml
+          content: |
+            <?xml version="1.0" encoding="UTF-8"?>
+            <project xmlns="http://maven.apache.org/POM/4.0.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+                     xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+              <modelVersion>4.0.0</modelVersion>
+              <parent>
+                <groupId>org.springframework.boot</groupId>
+                <artifactId>spring-boot-starter-parent</artifactId>
+                <version>4.2.1</version>
+                <relativePath/>
+              </parent>
+              <groupId>com.example.pravah</groupId>
+              <artifactId>desk-triage-openai</artifactId>
+              <version>0.1.0</version>
+              <properties>
+                <java.version>25</java.version>
+                <spring-ai.version>2.1.1</spring-ai.version>
+              </properties>
+              <dependencyManagement>
+                <dependencies>
+                  <dependency>
+                    <groupId>org.springframework.ai</groupId>
+                    <artifactId>spring-ai-bom</artifactId>
+                    <version>${spring-ai.version}</version>
+                    <type>pom</type>
+                    <scope>import</scope>
+                  </dependency>
+                </dependencies>
+              </dependencyManagement>
+              <dependencies>
+                <!-- the only change in the build: another starter -->
+                <dependency>
+                  <groupId>org.springframework.ai</groupId>
+                  <artifactId>spring-ai-starter-model-openai</artifactId>
+                </dependency>
+              </dependencies>
+              <build>
+                <plugins>
+                  <plugin>
+                    <groupId>org.springframework.boot</groupId>
+                    <artifactId>spring-boot-maven-plugin</artifactId>
+                  </plugin>
+                </plugins>
+              </build>
+            </project>
+        - name: src/main/resources/application.properties
+          content: |
+            spring.main.banner-mode=off
+            spring.main.web-application-type=none
+            logging.level.root=WARN
+            # Ollama's OpenAI-compatible endpoint; for OpenAI itself, drop base-url and use ${OPENAI_API_KEY}.
+            spring.ai.openai.base-url=http://127.0.0.1:11434/v1
+            spring.ai.openai.api-key=ollama
+            spring.ai.openai.chat.model={{model:local.small}}
+            spring.ai.openai.chat.temperature=0
+            spring.ai.openai.chat.seed=7
+            spring.ai.openai.chat.reasoning-effort=none
+            spring.ai.openai.chat.max-tokens=200
+            spring.ai.openai.chat.stream-options.include-usage=true
+        - *l1_prompt
+        - *l1_app
+        - *l1_triage
+        - *l1_ticket
+        - *l1_usage
+        - *l1_runner
+      code: |
+        # The same Java sources with spring-ai-starter-model-openai, aimed at Ollama's /v1 endpoint.
+        mvn -q -B -DskipTests package
+        java -jar target/desk-triage-openai-0.1.0.jar
+  after: |
+    **Ollama starter.** Each ticket came back as a `TicketTriage` record, printed here as JSON. Two of three intents
+    and all three urgencies match the labels. The miss is instructive: TK-1361 asks in Hinglish for a new yearly
+    health check ("Monday book kar do?"), and the model filed it as `MANAGE_BOOKING` instead of `BOOK_SERVICE`. Three
+    tickets cannot tell you whether the prompt is good; lesson 14.4 turns this into an eval with an interval, and the
+    lab runs ten recorded tickets.
+
+    Look at `vehicleId`: the real ID for TK-1361 and `null` for the two tickets without one, because the record
+    declares `Optional<String>` and the schema allows null. An earlier build of the same code with a plain `String`
+    field produced `"PRV"` for both: under a schema that demands a string, a constrained model writes one. Each triage
+    call used about 380 to 400 input tokens (mostly the system prompt) and 39 to 47 output tokens, and took 30 to 80
+    seconds on the shared build CPU; the first call includes loading the model. The streamed reply showed its first
+    chunk after 12.5 seconds and finished after 32.9.
+
+    **OpenAI starter.** The three records and the reply text are identical: same model, prompt, temperature and seed,
+    another wire protocol. Two things differ, and neither is a framework speed-up or slow-down. The timings are
+    shorter because this tab ran right after the first on the same server, which had the model loaded and could
+    reuse cached prompt prefixes, so do not compare latency across runs like this. And the totals count 4 calls but
+    only 1,153 input and 125 output tokens, which is exactly the three triage calls (396 + 379 + 378 and 47 + 39 +
+    39). With the OpenAI starter the stream's usage arrives in a separate last chunk after the chunk with the finish
+    reason, and `BaseAdvisor.after()` sees only the finish-reason chunk, so the advisor counted zero for the stream.
+    In the Ollama tab the same stream added 70 input and 33 output tokens. The code was portable; the cost
+    accounting was not. Lesson 14.4 counts tokens from Spring AI's own metric instead.
+tryit:
+  - id: options-replace
+    type: predict
+    prompt: |
+      `application.properties` sets `spring.ai.ollama.chat.model` to model **B**. The desk builds its client with
+      `builder.defaultOptions(OllamaChatOptions.builder().model("A").temperature(0.0))`. One request adds
+      `.options(ChatOptions.builder().temperature(0.7))`. Which model and temperature does that request send?
+    options:
+      - text: Model B at temperature 0.7
+        why: Correct. Request options replace the client's default options as a whole; the result is applied over the model's own defaults, which name B.
+      - text: Model A at temperature 0.7
+        why: That would be a merge of the two option builders. Spring AI replaces the client default instead.
+      - text: Model A at temperature 0.0
+        why: The request's temperature is not ignored; it is the only option the request sets.
+      - text: Model B at temperature 0.0
+        why: The client default with temperature 0.0 was replaced, not merged.
+    answer: 0
+    reveal: |
+      `options(...)` replaces `defaultOptions(...)`; then the chat model's defaults (from properties) fill the gaps.
+      Either set every option you rely on in the request, or keep model choice in properties and use per-request
+      options sparingly.
+  - id: chain-order
+    type: order
+    prompt: |
+      A desk request uses session memory, a `QuestionAnswerAdvisor`, `entity(..., spec -> spec.validateSchema())`
+      and the auto-registered tool loop. Put the advisors in the order they run on the way to the model.
+    items:
+      - SessionTurnAdvisor
+      - ToolCallingAdvisor
+      - SessionMemoryAdvisor
+      - QuestionAnswerAdvisor
+      - StructuredOutputValidationAdvisor
+      - ChatModelCallAdvisor
+    reveal: |
+      The orders are `HIGHEST_PRECEDENCE + 200`, `+ 300` and `+ 1000`, then `0`, then `LOWEST_PRECEDENCE - 2000` and
+      `LOWEST_PRECEDENCE`. Everything below the tool-calling advisor runs again on each tool round, which is why the
+      turn advisor (once per request) sits above it and the memory advisor (every round) below it.
+  - id: braces
+    type: fixbug
+    prompt: |
+      This request fails while rendering the prompt, before any model call. Which fix is right?
+    code: |
+      TicketTriage r = chat.prompt()
+          .user(u -> u.text("Answer like {\"intent\": \"WARRANTY\"} for this ticket: {ticket}")
+                      .param("ticket", ticket.text()))
+          .call()
+          .entity(TicketTriage.class);
+    options:
+      - text: "Drop the hand-written JSON example, since `entity(...)` already sends the schema; if literal braces are needed, switch the renderer to `<` and `>` delimiters and write `<ticket>`"
+        why: Correct. StringTemplate reads every `{...}` as an expression, so the JSON example breaks rendering. The schema makes the example redundant anyway.
+      - text: Escape the quotes inside the JSON example with more backslashes
+        why: The quotes are not the problem; the braces are template syntax.
+      - text: Use `NoOpTemplateRenderer`
+        why: Then `{ticket}` is never replaced either, and the model sees the placeholder.
+      - text: Call `.content()` and parse the JSON yourself
+        why: Rendering fails before the call, whatever you do with the reply.
+    answer: 0
+    solution: |
+      TicketTriage r = chat.prompt()
+          .user(u -> u.text("Triage this ticket: {ticket}").param("ticket", ticket.text()))
+          .call()
+          .entity(TicketTriage.class, spec -> spec.useProviderStructuredOutput());
+    reveal: |
+      Templates are code: test that they render. When you need literal braces, configure
+      `StTemplateRenderer.builder().startDelimiterToken('<').endDelimiterToken('>').build()` with `.templateRenderer(...)`.
+  - id: to-anthropic
+    type: fill
+    prompt: |
+      Move the triage service to Anthropic. Fill the starter's artifact suffix and the property prefix.
+    code: |
+      <artifactId>spring-ai-starter-model-____</artifactId>
+
+      spring.ai.____.api-key=${ANTHROPIC_API_KEY}
+      spring.ai.anthropic.chat.model={{model:anthropic.balanced}}
+    blanks:
+      - [anthropic]
+      - [anthropic]
+    reveal: |
+      The Java code stays the same. Run the triage eval again before you switch traffic: the schema path, the token
+      counts and the answers all change with the provider, and the first two change silently.
+mistakes:
+  - mistake: Building clients with `ChatClient.create(chatModel)` in a service that has several providers, and then wondering why traces and customisers are missing.
+    fix: Build each client from `ChatClient.builder(model, ...)` passed through the injected `ChatClientBuilderConfigurer`, or use the auto-configured builder when there is one model.
+  - mistake: Setting only a temperature in `.options(...)` and silently losing the model chosen in `defaultOptions(...)`.
+    fix: Request options replace the client's defaults. Set every option the request relies on, or keep model choice in properties.
+  - mistake: Using a plain `String` for a field that may be absent, then finding invented values such as a truncated ID in the database.
+    fix: Make absence representable (`Optional<String>` gives `["string", "null"]`), and validate IDs against their pattern in code before you store them.
+  - mistake: Expecting `entity(...)` on a stream, or parsing half a record from a `Flux`.
+    fix: Use `call().entity(...)` for structured results; stream only prose, or aggregate the stream and convert it with a `BeanOutputConverter`.
+  - mistake: Counting tokens for cost in a hand-written advisor and trusting the number for every provider.
+    fix: Read the `gen_ai.client.token.usage` metric (14.4), and check that streamed calls report usage on each provider you deploy.
+  - mistake: Leaving thinking on for a reasoning model on Ollama, so reasoning text arrives where JSON was expected.
+    fix: Set `spring.ai.ollama.chat.think=false` (or `disableThinking()` on the options) for structured calls, and add `validateSchema()` where a failure is costly.
+production: |
+  Put the model behind an interface the desk already understands, such as `TriageService.triage(Ticket)`, and
+  keep Spring AI types out of controllers and domain code. Then a provider switch, a recorded test double or a
+  Python service behind HTTP (14.3) is one bean away. Treat model IDs, temperatures and token limits as
+  configuration with a review, not as constants in code.
+
+  Every model call is a slow, metered, fallible remote call. Set HTTP timeouts and cap retries before launch: the
+  Spring AI retry defaults suit a batch job, not a request a person is waiting for (14.4). Keep `max-tokens` or
+  `num-predict` low for structured calls; a triage record needs fewer than 60 output tokens. With
+  `validateSchema()`, budget for up to four calls in the worst case.
+
+  The schema is part of your API. Version it with the prompt (`desk-triage.v1`), validate IDs and codes in Java
+  after parsing, and record the prompt version on each call so that an eval regression can be traced to a change.
+  Ticket text holds phone numbers and names: send it only to providers your data agreement allows, redact what the
+  model does not need ([11.5](#/learn/m11/l5)), and keep `log-prompt` and `log-completion` off in production.
+
+  Portability is real for code and partial for behaviour. Before moving traffic, run the same golden tickets on the
+  new provider and compare intents, nulls, token counts and latency. The worked example shows how two starters with
+  the same model can still differ in what your metrics see.
+deeper: |
+  - **How `entity(...)` works.** `BeanOutputConverter` generates the schema with the victools generator and its
+    Jackson module, so `@JsonPropertyDescription` becomes a description and `@JsonProperty` names apply. With native
+    structured output, the schema goes into the chat options (`StructuredOutputChatOptions.getOutputSchema()`) and
+    the format instructions are left out of the prompt, which saves input tokens.
+  - **Generic types.** `entity(new ParameterizedTypeReference<List<TicketTriage>>() {})` returns lists. OpenAI's
+    native structured output rejects a top-level array, so wrap lists in a record when you enable it.
+  - **`responseEntity(...)`** returns the entity and the `ChatResponse` together, for token usage and finish
+    reasons. A filtered reply makes `entity(...)` throw `ContentFilteredException` instead of a parse error.
+  - **Decision models.** 2.1 also added a `DecisionModel` API for choosing among known outcomes with
+    probabilities. It is new; for triage, a schema with an enum and a measured accuracy is the well-trodden path.
+  - **OpenAI Responses API.** `spring.ai.openai.chat.api=responses` creates `OpenAiResponsesChatModel` instead of
+    the Chat Completions model, if you need Responses-only features.
+interview:
+  answer: |
+    In a Spring Boot service I'd add the Spring AI starter for the provider and inject the auto-configured
+    ChatClient builder, so the model becomes one more bean. The service calls it through an interface such as
+    TriageService, with the system prompt in a versioned classpath file. For machine-readable results I map the
+    reply straight into a Java record with entity(), turn on provider-native structured output, and keep enums and
+    Optional fields honest in the schema. Cross-cutting concerns go into advisors, and I place them relative to the
+    tool loop on purpose. Switching providers is a starter and properties, but I re-run the golden set first,
+    because the behaviour and even the token accounting change.
+  followups:
+    - q: Why not call the provider's SDK directly?
+      a: You can, and for one call it is fine. Spring AI gives a portable request and record mapping, advisors for memory, retrieval and tools, and Micrometer observations for free; the cost is one more abstraction to learn and occasional lag behind a provider's newest feature.
+    - q: How do you stop malformed JSON from reaching the database?
+      a: Provider-native structured output constrains the reply, validateSchema() retries with the error, and code validates IDs and codes after parsing. Anything that still fails goes to a person instead of the database.
+recall:
+  line: ChatClient is the fluent API, ChatModel the provider driver, advisors the sorted chain around each call; entity() maps replies to records, stream() gives a Flux.
+  cards:
+    - front: What does `useProviderStructuredOutput()` change in a Spring AI call?
+      back: It sends the record's JSON Schema to the provider as an API-level constraint instead of prompt instructions. If the options class lacks support, it is ignored without an error.
+    - front: How do request `options(...)` combine with `defaultOptions(...)` in Spring AI?
+      back: They replace the client's default options as a whole; the result is applied over the chat model's own defaults.
+    - front: Where does the auto-registered ToolCallingAdvisor sit, and why does it matter?
+      back: "At HIGHEST_PRECEDENCE + 300. Advisors with a higher order run again on every tool round; those with a lower order run once per request."
+    - front: Why give a record field the type `Optional<String>` for structured output?
+      back: It generates a required field of type string or null, so a constrained model can say "absent" instead of inventing a value.
+quick:
+  - id: m14-l1-k1
+    type: single
+    q: Which Spring Boot version does Spring AI 2.1 require?
+    options:
+      - text: Spring Boot 4.2
+        why: Correct. Spring AI 2.1 is built on Boot 4.2; the 2.0 line is for Boot 4.1.
+      - text: Spring Boot 3.5
+        why: That was the baseline of the Spring AI 1.x line.
+      - text: Any Spring Boot 4.x
+        why: The minor versions are paired; upgrade Boot and Spring AI together.
+    answer: 0
+  - id: m14-l1-k2
+    type: multi
+    q: Which statements about `ChatClient` are true? (Choose all that apply.)
+    options:
+      - text: "`call()` sends nothing until you ask for `content()`, `entity()` or `chatResponse()`"
+        why: Correct. `call()` only chooses the synchronous path.
+      - text: "`entity(...)` is available on `stream()`"
+        why: It is not; parsing needs the complete reply.
+      - text: Per-request `tools(...)` add to the client's default tools
+        why: Correct. Tools and advisors add; options replace.
+      - text: An advisor with order 0 runs once per request even when tools are called
+        why: Order 0 is below the tool loop, so it runs on every round.
+    answer: [0, 2]
+  - id: m14-l1-k3
+    type: short
+    q: Which Spring AI property turns off Ollama's thinking mode for every chat call?
+    accept: ["spring.ai.ollama.chat.think=false", "spring.ai.ollama.chat.think", "spring.ai.ollama.chat.think false"]
+    why: "`spring.ai.ollama.chat.think=false` (renamed from `think-option` in 2.0); per request use `OllamaChatOptions.builder().disableThinking()`."
+refs:
+  - title: Spring AI reference, Chat Client API
+    url: https://docs.spring.io/spring-ai/reference/chatclient/index.html
+  - title: Spring AI reference, Structured Output
+    url: https://docs.spring.io/spring-ai/reference/structured-output/index.html
+  - title: Spring AI reference, Advisors
+    url: https://docs.spring.io/spring-ai/reference/advisors/index.html
