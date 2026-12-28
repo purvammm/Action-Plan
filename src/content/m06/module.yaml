@@ -38,7 +38,7 @@ objectives:
 summary: |
   | Decision | What Pravah Mitra v1 does | Evidence from this module |
   |---|---|---|
-  | Fusion | 0.7 × vectors + 0.3 × BM25 after min-max, identifier router in front | recall@5 0.907 against 0.879 for vectors and 0.850 for equal-weight RRF; the weight held on held-out halves (0.914, 0.900) |
+  | Fusion | lesson 6.1: 0.7 × vectors + 0.3 × BM25 after min-max; lab 6 ships 0.8 × vectors + 0.2 × BM25, chosen on its dev split, and no identifier router (the router lost RQ-036) | lesson: recall@5 0.907 against 0.879 for vectors and 0.850 for equal-weight RRF; lab 6 dev split: 0.879 to 0.929 with fusion, condensed follow-ups and translation |
   | Reranking | behind a flag, re-tested in the lab | headroom only 5 points (0.957 within the top 20); the cross-encoder lowered recall@5 to 0.864 at 3.2 s p50 on CPU; an LLM reranker took 30 to 49 s per question |
   | Follow-ups | condense when history exists | must-cite found for 4 of 5 follow-ups instead of 2, at 3 to 4 s per rewrite on CPU |
   | Hindi and Hinglish | detect in code; English to BM25, both queries to vectors | detection 80 of 80; a prompt that listed model names added "Swift Pro" to 3 of 12 translations |
@@ -311,8 +311,8 @@ checkpoint:
       Monday morning at Pravah's support operations desk. Over the weekend a colleague "simplified" the Pravah Mitra
       ingestion job: chunking switched to fixed-size windows to speed up re-indexing, and an archive folder was
       merged back into the source list. Since then the Hadapsar and Kondapur advisers have flagged two kinds of wrong
-      answers: price questions that quote the wrong column or say an item is "not listed", and warranty answers that
-      follow the 2025 policy. The checkpoint starter in `labs/m06-checkpoint/` reproduces that index.
+      answers: price questions that quote the wrong column or say an item is "not listed", and warranty retrieval that
+      mixes in the 2025 policy. The checkpoint starter in `labs/m06-checkpoint/` reproduces that index.
 
       What you have:
 
@@ -329,7 +329,7 @@ checkpoint:
       - Run the labelled set against the planted index and record recall@5 overall and for the `price-table` and `superseded-trap` slices, plus faithfulness, correctness and the stale-source rate for those twelve questions.
       - Diagnose from evidence, not guesses. For each failing question, list the retrieved chunk IDs and read the chunks, then show where the price table loses its header and which warranty-v1 chunks are treated as current.
       - Fix the chunker so that sections stay whole and long tables are split by rows with the header repeated in every piece, and re-embed.
-      - Fix the index so that validity comes from the manifest and front-matter, superseded documents never enter the customer index, and the build fails if a superseded document would be current or an expected document is missing.
+      - Fix the index so that validity is read from each document's own front matter, superseded documents never enter the customer index, and the build fails if a superseded document would be current or a document the manifest expects is missing.
       - Re-run the same questions with the same k and models, and report before and after per slice with sample sizes and a paired bootstrap interval for the overall recall@5 difference; check that no other slice got worse.
       - Add the stale-source monitor and the twelve trap questions as canaries, and write a five-sentence incident note with the root causes, the evidence, the fix and the prevention.
     success:
@@ -340,18 +340,19 @@ checkpoint:
       - Overall recall@5 does not fall outside its interval, and the stale-source rate is 0 on the final run.
       - The incident note names both root causes with chunk IDs as evidence and one prevention for each.
     model_answer: |
-      **1. Measure first.** Run the labelled set and keep the output. Expect the trap slices to fail far more than the
-      average shows. In this module's replay of the same failure, canary recall on the six superseded traps was 0.08
-      against 0.83 on a healthy index, the stale-source rate was 17.5% of all questions, and faithfulness stayed at
-      1.00 throughout (6.3, 6.5). In M5's bake-off, fixed windows kept the header with a price row for 0 of 6 table
-      questions. Your planted index will give its own numbers; what matters is that both slices are clearly worse than
-      the overall figure.
+      **1. Measure first.** Run the labelled set and keep the output. Do not expect recall@5 on the trap slices to show
+      the failure: in the reference run on the planted index it stayed at 1.00 (price-table) and 0.83
+      (superseded-trap), because the right sections are still retrieved. The failure shows elsewhere. Overall recall@5
+      fell to 0.729 (healthy index 0.929), 0 of 6 price questions got their row together with the table header, 10 of
+      81 runs (12.3%) retrieved a superseded chunk, and correctness on the twelve trap questions was 0.38. This is the
+      lesson of the checkpoint: a slice metric that measures the wrong thing stays green while answers go wrong.
 
       **2. Diagnose.** For each price question, list the retrieved chunks and read them: a fixed window that starts
       mid-table has rows like `| TYR-02 | ... | 1,650 | 2,050 | 250 |` with no column names, so the model cannot tell
-      the Swift column from the Swift Pro column or from labour. For RQ-013, the retrieved IDs include
-      `warranty-v1#claims`, and the index's validity table shows v1 as current because v2's chunks are missing or v1's
-      `valid_to` was never set. Write down both causes with the chunk IDs.
+      the Swift column from the Swift Pro column or from labour. RQ-017 (a seat assembly fitted to a Swift, ₹2,400 in
+      total) retrieved `price-list-2026#w08`, a window of rows with no header. For RQ-013, the retrieved IDs include
+      `warranty-v1#w05` and `warranty-v1#w06`, and the index's validity table shows v1 as current because the archive
+      copy was loaded with its own front matter ignored. Write down both causes with the chunk IDs.
 
       **3. Fix the chunker** (5.3): one chunk per section; a section with a long table is split into groups of rows
       with the header and separator repeated:
@@ -381,14 +382,16 @@ checkpoint:
 
       **5. Re-measure** on the same 80 questions with the same k and models. Report recall@5 overall and per slice with
       N (6 per trap slice: one question is 17 points), the paired bootstrap interval for the overall difference, and
-      correctness and faithfulness for the twelve trap questions. Expect the trap slices to return to healthy levels
-      while the other slices stay within noise; if any slice drops, read its questions before accepting the fix.
+      correctness and faithfulness for the twelve trap questions. In the reference run overall recall@5 rose from 0.729
+      to 0.929 (+0.200, interval +0.114 to +0.300), all 6 price questions got their row with its header, the
+      stale-source rate fell to 0 and trap correctness rose from 0.38 to 0.58. One slice moved the wrong way (numeric
+      questions, 1.000 to 0.929, one question): read its questions before accepting the fix.
 
       **6. Prevent and record.** Add the stale-source monitor (any answer that retrieved a chunk from a document with
       `superseded_by` set), the twelve trap questions as hourly canaries, and the build validation as a test. A good
       note: "On Saturday the ingestion job switched to fixed-size windows and re-added the archive. Price rows lost
-      their table header (RQ-015 retrieved a window without column names) and warranty v1 became current (RQ-013 cited
-      warranty-v1#claims). We restored structure-aware chunking with repeated headers and made the build fail when a
-      superseded document is current or an expected document is missing. Trap-slice correctness returned to its
-      previous level and the stale-source rate is 0. The trap questions now run hourly as canaries, and the job's
+      their table header (RQ-017 retrieved price-list-2026#w08, rows without column names) and warranty v1 became
+      current (RQ-013 retrieved warranty-v1#w05 and #w06). We restored structure-aware chunking with repeated headers and made the build fail when a
+      superseded document is current or an expected document is missing. Trap-slice correctness rose from 0.38 to
+      0.58 and the stale-source rate is 0. The trap questions now run hourly as canaries, and the job's
       chunker and source list are versioned with the index."
