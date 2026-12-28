@@ -560,7 +560,7 @@ def rich_any(ctx, obj, scope=""):
                 out[k] = token_plain(ctx, v)
         elif isinstance(v, str) and k == "tests" and scope == "prompt":
             out["tests_html"] = render_md(ctx, v, scope=scope)     # prompt tests are prose, not code
-        elif isinstance(v, str) and k in ("code", "starter", "solution", "tests", "template"):
+        elif isinstance(v, str) and k in ("code", "starter", "solution", "tests", "template", "cmd"):
             out[k] = substitute_code_tokens(v, ctx.data["matrix"] or {"models": []}, ctx.facts)
         elif isinstance(v, str) and k not in PLAIN_KEYS:
             out[k + "_html"] = render_md(ctx, v, inline=len(v) < 200 and "\n" not in v.strip(), scope=scope)

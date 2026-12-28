@@ -362,7 +362,7 @@ def walk_text(rep, where, obj, data, models, allow_retired=False):
     for path, s in iter_strings(obj):
         last = re.sub(r"\[\d+\]", "", path.split(".")[-1]) if path else ""
         parts = {re.sub(r"\[\d+\]", "", p) for p in path.split(".")}
-        is_code = last in ("code", "starter", "solution", "tests", "content", "svg") or "files" in parts
+        is_code = last in ("code", "starter", "solution", "tests", "content", "svg", "cmd") or "files" in parts
         if last in ("url", "id", "lang", "dir", "lab_dir", "file", "name", "icon", "style", "tone", "type",
                     "run") or "accept" in parts or "blanks" in parts or "params" in parts:
             continue
