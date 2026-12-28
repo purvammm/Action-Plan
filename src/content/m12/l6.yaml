@@ -1,0 +1,479 @@
+id: m12-l6
+num: "12.6"
+title: Quantisation and speed techniques
+minutes: 60
+label: High priority
+prereqs: [m12-l5]
+summary: INT8 and INT4 weights (GPTQ, AWQ, GGUF k-quants), FP8, MXFP4 and NVFP4, KV-cache quantisation and how to measure quality loss; then speculative decoding, prefix caching, shorter outputs and the cost of structured outputs, all measured before they are trusted.
+simple: |
+  Quantisation stores a model's numbers with fewer bits, so the model takes less memory and, because decoding is
+  limited by how fast memory can be read, it usually answers faster. The price is a little accuracy, which you
+  must measure on your own task rather than assume. Other speed tricks change how tokens are produced: guessing
+  several tokens ahead and checking them in one step, reusing work for repeated prompt starts, and simply asking
+  for shorter answers. Each one helps only in some conditions.
+analogy:
+  text: |
+    Quantisation is like the parts catalogue at the Kondapur centre printed in a pocket edition: the same pages in
+    smaller type, quicker to carry and to flip through, and almost always readable, though a few fine-print
+    numbers can blur. Speculative decoding is a trainee who fills in the next few lines of a job card and a senior
+    technician who checks them in one glance; it saves time only when the trainee is usually right and the check
+    is quick.
+  limit: |
+    Blurred print is visible to the reader; a quantised model's errors are not, and they cluster in particular
+    inputs (rare languages, long contexts, exact numbers), so you find them only by evaluating those slices.
+how: |
+  ### What is being quantised
+
+  A model has three kinds of numbers worth shrinking: **weights** (fixed, the bulk of memory), **activations**
+  (the values flowing through layers, recomputed every token) and the **KV cache** (grows with context and
+  users). Weight-only schemes such as W4A16 store weights in 4 bits and compute in 16-bit, which saves memory and
+  bandwidth; schemes that also quantise activations (W8A8) can use faster low-precision arithmetic, but only on
+  hardware that has it.
+
+  Most formats are **block-wise**: a block of 16 to 256 weights shares a scale (and sometimes an offset), so
+  `value ≈ scale × integer code`. Smaller blocks track outliers better and cost more bits for scales. That is why
+  "4-bit" formats really use 4.25 to 4.9 bits per weight.
+
+  ### INT8 and INT4 families
+
+  | Format | How it chooses values | Runs in | Typical use |
+  |---|---|---|---|
+  | INT8 (LLM.int8(), W8A8) | per-row or per-block scales; outliers kept in 16-bit (LLM.int8()) | bitsandbytes, vLLM | near-lossless, 2× smaller than FP16 |
+  | GPTQ (INT4/INT3) | quantises one column at a time and updates the rest to cancel the error, using second-order information from calibration data | vLLM, Transformers | 4-bit GPU serving |
+  | AWQ (INT4) | finds the ~1% of weight channels that matter most from activation statistics and scales them before rounding | vLLM, Transformers | 4-bit GPU serving; needs little calibration data |
+  | GGUF k-quants (Q8_0, Q6_K, Q5_K, Q4_K_M, Q3_K) | super-blocks of 256 with quantised sub-block scales; `_M` and `_S` mixes keep sensitive tensors at more bits | llama.cpp, Ollama | CPU, Apple Silicon, laptops |
+
+  GPTQ and AWQ need a calibration set: use a few hundred samples that look like your traffic, including Hindi and
+  Hinglish, or the 4-bit model degrades most on exactly those inputs. GGUF k-quants can use an importance matrix
+  computed on similar text for the same reason. The GGUF block types cost {{fact:m02.gguf.bpw}}; lesson 2.6
+  measured {{model:local.small}}'s `Q4_K_M` file at 5.02 bits per weight overall.
+
+  ### FP8 and the 4-bit floats
+
+  **FP8** stores numbers as tiny floating-point values (E4M3: 4 exponent bits, 3 mantissa bits), with a scale per
+  tensor or per block. It keeps more dynamic range than INT8 and has become the default precision for serving on
+  Ada, Hopper and Blackwell GPUs, often within a fraction of a point of BF16. **MXFP4** and **NVFP4** go to 4-bit
+  floats: {{fact:m12.fp4.formats}}. They need Blackwell-class hardware for full speed.
+
+  What runs where matters more than any table of formats: {{fact:m12.vllm.quant_turing}}. On a T4 an FP8 checkpoint
+  still runs as a weight-only scheme through the Marlin kernels, saving memory but not compute. For Lab 12b's T4 the
+  practical choices are FP16, AWQ or GPTQ INT4, bitsandbytes and GGUF.
+
+  {{diagram:bits-per-weight}}
+
+  ### KV-cache quantisation
+
+  The KV cache can be stored in FP8 in vLLM ({{fact:m12.vllm.kv_fp8}}) and in `q8_0` or `q4_0` in llama.cpp and
+  Ollama ({{fact:m02.ollama.kvcache}}). Halving the cache doubles the conversations that fit (lesson 12.5's table
+  went from 42 to 84 on a T4). Keys are more sensitive than values, and long contexts expose errors that short tests
+  miss, so evaluate at the context lengths you serve.
+
+  ### Measuring quality loss
+
+  Measure two ways. **Distribution metrics** compare the quantised model's next-token probabilities with the
+  16-bit model on text like yours: {{fact:m12.llamacpp.kld}}. Small KL divergence and a high top-token agreement mean
+  the quantisation adds noise rather than changing behaviour. **Task metrics** rerun your evaluation: macro-F1 on
+  the test split, schema failures, the golden set by slice. Distribution metrics are fast and need no labels; task
+  metrics decide. Quantisation errors are not uniform: check Hindi and Hinglish, exact numbers (prices, kilometres),
+  long contexts and tool-call JSON separately.
+
+  ### Speed techniques beyond quantisation
+
+  - **Speculative decoding.** A small draft (a separate model, extra MTP heads trained with the model, or n-gram
+    lookup) proposes several tokens; the large model verifies them in one forward pass and keeps the longest
+    correct run, so the output is the same as without drafting. It pays when decoding is memory-bound and drafts are
+    often accepted: low traffic on a GPU, repetitive or copy-heavy output. vLLM offers {{fact:m12.vllm.spec}}; in
+    Ollama, {{fact:m12.ollama.draft}}. Drafting costs extra compute per step, and on recurrent hybrids every
+    rejected draft forces a state restore. The worked example measured it slowing a busy CPU down.
+  - **Prefix caching.** Free when prompts share a stable start (lesson 12.5 measured TTFT falling more than
+    twentyfold); worthless if the first line changes on every call.
+  - **Shorter outputs.** Total latency is TTFT plus output tokens times the inter-token latency, and output tokens
+    cost about five times input tokens at hosted providers. Ask for concise answers, cap `max_tokens`, and stop
+    reasoning models from thinking where it does not help (lesson 1.5).
+  - **Structured outputs.** Grammar-constrained decoding masks invalid tokens at every step, which costs some time
+    per token and a compile step for new schemas, but a schema also bounds the answer, so total latency can fall.
+    Measure both effects.
+diagrams:
+  - id: bits-per-weight
+    title: Weight memory of the 4B model by format
+    alt: >-
+      Horizontal bars of weight memory for the 4.2 billion parameter Qwen3.5 text model. FP16 or BF16 needs 8.41 GB,
+      INT8 or Q8_0 about 4.47 GB, the measured Q4_K_M build 2.64 GB, INT4 with group-128 scales 2.23 GB, NF4 2.17 GB,
+      and MXFP4 2.23 GB. Values are computed from bits per weight; Q4_K_M is the measured file.
+    type: bars
+    unit: GB of weights
+    bars:
+      - {label: FP16 / BF16, value: 8.41, note: 16 bits}
+      - {label: INT8 / Q8_0, value: 4.47, note: 8.5 bits}
+      - {label: GGUF Q4_K_M, value: 2.64, note: "5.02 bits, measured in lesson 2.6"}
+      - {label: INT4 GPTQ / AWQ, value: 2.23, note: "4.25 bits, group 128"}
+      - {label: NF4 (QLoRA), value: 2.17, note: 4.13 bits}
+      - {label: MXFP4, value: 2.23, note: 4.25 bits}
+example:
+  intro: |
+    Two tabs run for real through Ollama on the shared CPU (the load average is printed with every speed number).
+    The first compares one model at two precisions, {{model:local.tiny}} in `Q8_0` and its `-bf16` tag (the script
+    pulls the 1.8 GB tag if it is missing): weight bytes from the GGUF tensors, memory once loaded, prefill and
+    decode speed, intent accuracy and agreement on 24 validation tickets, and how many tokens of four free-text
+    answers stay identical, with the average log-probability difference before they diverge. Ollama publishes no
+    4-bit build of this model ({{fact:m12.ollama.qwen_tags}}), so 4-bit is covered by the formulas and the T4 tab.
+    The second tab measures speed techniques on the `Q8_0` model: speculative decoding with its built-in MTP draft
+    head at 0, 2 and 4 draft tokens, the same request with and without a JSON schema, and two output caps. The two
+    tabs that are not run show the same measurements with vLLM on a T4 and with llama.cpp's KL-divergence tool.
+  tabs:
+    - id: quant-compare
+      label: Q8_0 versus BF16 (Ollama)
+      lang: python
+      file: quant_compare.py
+      run: python
+      services: [ollama]
+      deterministic: false
+      model: local.tiny
+      params: {temperature: 0, seed: 7, think: false, draft_num_predict: 0, variants: "Q8_0 and -bf16"}
+      timeout: 1500
+      code: |
+        import json
+        import math
+        import os
+        import statistics
+        import time
+
+        import httpx
+
+        OLLAMA = os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434")
+        OLLAMA = OLLAMA if OLLAMA.startswith("http") else "http://" + OLLAMA
+        http = httpx.Client(base_url=OLLAMA, timeout=900)
+        Q8, BF16 = "{{model:local.tiny}}", "{{model:local.tiny}}-bf16"        # one model, two precisions
+        BYTES = {"F32": 4, "F16": 2, "BF16": 2, "Q8_0": 34 / 32, "Q6_K": 210 / 256, "Q4_K": 144 / 256}
+        if BF16 not in {m["name"] for m in http.get("/api/tags").json()["models"]}:
+            print(f"pulling {BF16} (about 1.8 GB) ...")
+            http.post("/api/pull", json={"model": BF16, "stream": False}, timeout=3600)
+
+
+        def chat(model, system, user, **extra):
+            body = {"model": model, "stream": False, "think": False, **extra,
+                    "options": {"temperature": 0, "seed": 7, "draft_num_predict": 0, **extra.pop("options", {})},
+                    "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}]}
+            return http.post("/api/chat", json=body).json()
+
+
+        spec = json.load(open("data/schemas/intents.json", encoding="utf-8"))
+        IDS = [i["id"] for i in spec["intents"]]
+        SYSTEM = "Classify the Pravah support ticket into exactly one intent: " + ", ".join(IDS) + ". Reply with the intent id."
+        val = [json.loads(line) for line in open("data/tickets/validation.jsonl", encoding="utf-8")]
+        tickets = [r for k in IDS for r in [x for x in val if x["intent"] == k][:2]]        # 24, two per intent
+        QUESTIONS = ["What should I do if my Swift shows E-17 after heavy rain?",
+                     "How long is the battery warranty on a Swift Pro?",
+                     "Can I charge my scooter in the rain?",
+                     "What does a periodic service include?"]
+        ASSIST = "You are Pravah Mitra, the support assistant of Pravah Electric. Answer in two sentences."
+
+        stats = {}
+        for model in (BF16, Q8):
+            show = http.post("/api/show", json={"model": model, "verbose": True}).json()
+            weights = sum(math.prod(t["shape"]) * BYTES.get(t["type"], 2) for t in show["tensors"])
+            n = sum(math.prod(t["shape"]) for t in show["tensors"])
+            chat(model, ASSIST, "Say OK.", options={"num_predict": 2})                     # load it
+            ram = next(m["size"] for m in http.get("/api/ps").json()["models"] if m["name"] == model)
+            pre, dec = [], []
+            for i in range(3):                                # a unique first line defeats the prefix cache
+                r = chat(model, f"Run {i} {time.time()}\n" + ASSIST + " " + SYSTEM * 4, QUESTIONS[0],
+                         options={"num_predict": 96})
+                pre.append(r["prompt_eval_count"] / (r["prompt_eval_duration"] / 1e9))
+                dec.append(r["eval_count"] / (r["eval_duration"] / 1e9))
+            labels = [chat(model, SYSTEM, t["text"], format={"type": "string", "enum": IDS},
+                           options={"num_predict": 12})["message"]["content"].strip('"') for t in tickets]
+            answers = [chat(model, ASSIST, q, logprobs=True, top_logprobs=3, options={"num_predict": 48})
+                       for q in QUESTIONS]
+            stats[model] = dict(labels=labels, answers=answers)
+            print(f"{model:<20} weights {weights / 1e9:.2f} GB ({weights * 8 / n:.2f} bits/weight), loaded "
+                  f"{ram / 1e9:.2f} GB, prefill {statistics.median(pre):.0f} tok/s, decode {statistics.median(dec):.1f} "
+                  f"tok/s (load {os.getloadavg()[0]:.1f})")
+
+        ref, q8 = stats[BF16], stats[Q8]
+        acc = lambda labels: sum(a == t["intent"] for a, t in zip(labels, tickets)) / len(tickets)
+        agree = sum(a == b for a, b in zip(ref["labels"], q8["labels"]))
+        print(f"\nintent accuracy on 24 validation tickets: BF16 {acc(ref['labels']):.3f}, Q8_0 {acc(q8['labels']):.3f}; "
+              f"same label on {agree} of 24")
+        for q, a, b in zip(QUESTIONS, ref["answers"], q8["answers"]):
+            ta, tb = a["logprobs"], b["logprobs"]
+            same = next((i for i, (x, y) in enumerate(zip(ta, tb)) if x["token"] != y["token"]), min(len(ta), len(tb)))
+            drift = statistics.mean(abs(x["logprob"] - y["logprob"]) for x, y in zip(ta[:same], tb[:same])) if same else 0.0
+            print(f"'{q[:38]}...': identical for {same} of {len(ta)} tokens, mean |Δ logprob| before that {drift:.3f}")
+    - id: speed-tricks
+      label: Speed techniques (Ollama)
+      lang: python
+      file: speed_tricks.py
+      run: python
+      services: [ollama]
+      deterministic: false
+      model: local.tiny
+      params: {temperature: 0, seed: 7, think: false, draft_num_predict: "0, 2 and 4"}
+      timeout: 1500
+      code: |
+        import json
+        import os
+        import statistics
+        import time
+
+        import httpx
+
+        OLLAMA = os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434")
+        OLLAMA = OLLAMA if OLLAMA.startswith("http") else "http://" + OLLAMA
+        http = httpx.Client(base_url=OLLAMA, timeout=900)
+        MODEL = "{{model:local.tiny}}"
+        med = statistics.median
+        SYSTEM = "You are Pravah Mitra, the support assistant of Pravah Electric."
+        FREE = "Kavya's Swift Pro shows E-17 after rain. Explain what she should do, step by step."
+        COPY = ("Repeat this booking record exactly, as JSON: booking PRV-PNQ-2027-004512, customer CUS-0001, "
+                "centre PNQ-BNR, vehicle PRVSP25A0000871, service periodic_service, price 899, status confirmed.")
+
+
+        def run(user, n=3, **opts):
+            fmt = opts.pop("format", None)
+            out = []
+            for _ in range(n):
+                body = {"model": MODEL, "stream": False, "think": False, "messages": [
+                    {"role": "system", "content": SYSTEM}, {"role": "user", "content": user}],
+                    "options": {"temperature": 0, "seed": 7, **opts}}
+                if fmt:
+                    body["format"] = fmt
+                t = time.perf_counter()
+                r = http.post("/api/chat", json=body).json()
+                out.append({"wall": time.perf_counter() - t, "tokens": r["eval_count"],
+                            "tps": r["eval_count"] / (r["eval_duration"] / 1e9), "text": r["message"]["content"]})
+            return {"wall": med(o["wall"] for o in out), "tokens": med(o["tokens"] for o in out),
+                    "tps": med(o["tps"] for o in out), "text": out[0]["text"], "load": os.getloadavg()[0]}
+
+
+        # 1. Speculative decoding with the model's MTP draft head (0 = off). A new setting reloads the runner,
+        #    so each one gets a warm-up call first. Median of 3 runs of 96 tokens.
+        print(f"{'speculative drafting':<24}{'copy-heavy tok/s':>17}{'free answer tok/s':>18}{'load':>6}")
+        for draft in (0, 2, 4):
+            run("Say OK.", n=1, num_predict=2, draft_num_predict=draft)
+            c, f = run(COPY, num_predict=96, draft_num_predict=draft), run(FREE, num_predict=96, draft_num_predict=draft)
+            print(f"{'draft_num_predict ' + str(draft):<24}{c['tps']:>17.1f}{f['tps']:>18.1f}{f['load']:>6.1f}")
+
+        # 2. Structured-output overhead: the same request with and without a JSON schema.
+        schema = {"type": "object", "properties": {"error_code": {"type": "string"}, "safe_to_charge": {"type": "boolean"},
+                  "steps": {"type": "array", "items": {"type": "string"}, "maxItems": 3}},
+                  "required": ["error_code", "safe_to_charge", "steps"], "additionalProperties": False}
+        run("Say OK.", n=1, num_predict=2, draft_num_predict=0)
+        plain = run(FREE + " Use at most three steps.", num_predict=160, draft_num_predict=0)
+        shaped = run(FREE + " Use at most three steps.", num_predict=160, draft_num_predict=0, format=schema)
+        print(f"\nfree text:   {plain['tokens']:>4} tokens, {plain['tps']:.1f} tok/s, {plain['wall']:.1f} s")
+        print(f"JSON schema: {shaped['tokens']:>4} tokens, {shaped['tps']:.1f} tok/s, {shaped['wall']:.1f} s; "
+              f"valid JSON: {isinstance(json.loads(shaped['text']), dict)}")
+
+        # 3. Output length is latency: cap it.
+        for cap in (32, 128):
+            r = run(FREE, num_predict=cap, draft_num_predict=0)
+            print(f"num_predict {cap:>3}: {r['tokens']:>3} tokens in {r['wall']:.1f} s (load {r['load']:.1f})")
+    - id: vllm-quant
+      label: INT4 and FP8 KV on a T4 (vLLM)
+      lang: bash
+      file: quant_vllm.sh
+      run: none
+      reason: Needs an NVIDIA GPU; run it on a Kaggle or Colab T4 in vLLM's own environment.
+      code: |
+        # AWQ or GPTQ checkpoints are detected from their config; FP8 W8A8 is not available on Turing.
+        # Serve the INT4 build of the merged Lab 12a model (quantised with llm-compressor or AutoAWQ, calibrated on
+        # a few hundred Pravah tickets in English, Hindi and Hinglish), with an FP8 KV cache.
+        vllm serve ./pravah-intent-awq --dtype half --max-model-len 4096 --kv-cache-dtype fp8 \
+          --gpu-memory-utilization 0.90 --api-key "$VLLM_API_KEY" --host 127.0.0.1 --port 8000 &
+
+        # Same test split, same parser, through each server: FP16 merged, INT4 AWQ, INT4 AWQ + FP8 KV.
+        python eval_report.py --base-url http://127.0.0.1:8000/v1 --model ./pravah-intent-awq --split test
+        # Report: macro-F1 with paired intervals vs FP16, JSON failures, by language; TTFT/ITL from `vllm bench serve`.
+    - id: llama-kld
+      label: KL divergence with llama.cpp
+      lang: bash
+      file: kld.sh
+      run: none
+      reason: llama.cpp's llama-perplexity tool is not installed in the course sandbox; run it where you built llama.cpp (lesson 12.4's export tab).
+      code: |
+        # Text like your traffic, in all three languages (tickets and manual sections, never the test split).
+        cat data/docs/manual-swift.md data/docs/warranty-v2.hi.md > pravah-calib.txt
+
+        # 1. Record the 16-bit model's logits once.
+        llama.cpp/build/bin/llama-perplexity -m pravah-intent-bf16.gguf -f pravah-calib.txt \
+          --kl-divergence-base pravah-bf16.kld
+        # 2. Score each quantisation against them: mean KLD, PPL ratio, "Same top p" (top-token agreement).
+        for q in Q8_0 Q5_K_M Q4_K_M; do
+          llama.cpp/build/bin/llama-perplexity -m pravah-intent-$q.gguf -f pravah-calib.txt \
+            --kl-divergence-base pravah-bf16.kld --kl-divergence | tail -25
+        done
+  after: |
+    **Two precisions, one model.** The GGUF tensors give the weights exactly: the BF16 tag holds 1.55 GB at 16 bits
+    per weight and the `Q8_0` build 0.80 GB at 8.52, close to half. Loaded with their runtime buffers they take 1.79
+    and 1.08 GB. Decoding is where precision shows up in speed: 15.4 tokens per second for BF16 and 23.0 for `Q8_0`,
+    in line with lesson 12.5's rule that decode speed follows the bytes read per token. Prefill moved the other way
+    in this run (109 against 73 tokens per second), a reminder that prefill is compute-bound, that BF16 and `Q8_0`
+    use different CPU kernels, and that the numbers come from a CPU shared with other agents (load average 8 to 9).
+
+    **Quality.** On the 24 validation tickets the two precisions gave the same label 22 times; accuracy was 0.208 in
+    BF16 and 0.250 in `Q8_0`, a difference of one ticket and well inside the noise of so small a sample (the tiny
+    model is weak at this task with a bare prompt, which is Lab 12a's motivation). The free-text answers show what
+    "near-lossless" means at the token level: before the two precisions first choose a different token, their
+    log-probabilities differ by only 0.014 to 0.025 on average. Yet one answer diverged at its third token and only
+    one stayed identical for all 48. Quantisation changes wording long before it changes meaning, which is why you
+    judge it by task metrics and distribution metrics rather than by diffing outputs.
+
+    **Speculative decoding can lose.** With drafting off, the model decoded about 18 tokens per second on both
+    prompts. With its MTP head proposing 2 or 4 tokens per step, decoding fell to between 3.0 and 6.1 tokens per
+    second, even on the copy-heavy prompt, where drafts should be accepted most often. On a busy CPU (load average
+    about 11), verifying drafts costs real compute, and this hybrid model must restore its recurrent state after
+    each rejected draft. On a GPU with spare compute and a memory-bound decode, the same technique usually helps.
+    Measure it on your hardware and traffic before you turn it on, and note that the sandbox's copy of the model
+    turns drafting on by default.
+
+    **Schemas and caps.** The JSON schema slowed each token (15.9 against 18.0 tokens per second, the cost of
+    masking) but stopped the answer at 100 tokens where the free-text answer ran into its 160-token cap, so the
+    structured request finished sooner (6.5 s against 9.3 s) and parsed as valid JSON. Output caps are the simplest
+    lever of all: 32 tokens took 1.9 s and 128 took 7.0 s.
+tryit:
+  - id: int4-size
+    type: numeric
+    prompt: |
+      A 7.6-billion-parameter model is quantised to INT4 with group-128 scales (4.25 bits per weight). How many GB do
+      its weights take? (1 GB = 10⁹ bytes.)
+    answer: 4.0375
+    tolerance: 0.02
+    unit: GB
+    reveal: |
+      7.6 × 10⁹ × 4.25 ÷ 8 = 4.04 × 10⁹ bytes, **about 4.0 GB**, against 15.2 GB in FP16. On a T4 that leaves roughly
+      10 GB for the KV cache and activations instead of none.
+  - id: format-choice
+    type: choose
+    prompt: |
+      Lab 12b serves the merged 4B intent model on a Kaggle T4 for 16 concurrent users and needs memory headroom for
+      the KV cache. Which weight format do you try first?
+    options:
+      - text: INT4 AWQ (or GPTQ) calibrated on Pravah tickets, with FP16 compute
+        why: Correct. Turing runs these with Marlin kernels; they cut weights to about a quarter and free memory for the KV pool.
+      - text: FP8 W8A8
+        why: FP8 activation kernels need Ada or Hopper; on a T4 vLLM falls back to weight-only, so you lose FP8's compute benefit.
+      - text: NVFP4
+        why: NVFP4 is accelerated on Blackwell GPUs, not on a T4.
+      - text: GGUF Q4_K_M in vLLM
+        why: vLLM lists GGUF as supported on Turing, but GGUF is built for llama.cpp and Ollama; on a vLLM GPU server, AWQ or GPTQ checkpoints are the usual choice and what Lab 12b measures.
+    answer: 0
+    reveal: |
+      Choose by hardware first, then measure quality loss on your test split. If INT4 loses too much on Hindi, try
+      a better calibration set before giving up on 4 bits.
+  - id: spec-when
+    type: choose
+    prompt: |
+      Where is speculative decoding most likely to cut latency for Pravah Mitra?
+    options:
+      - text: A GPU server at low traffic, answering with long, predictable text such as restated booking details
+        why: Correct. Decode is memory-bound with spare compute, and drafts are often accepted.
+      - text: A GPU server at peak traffic with large batches
+        why: Large batches already use the compute that verification would need; gains shrink or turn negative.
+      - text: The shared CPU in this course's sandbox
+        why: The worked example measured drafting making decoding slower there.
+    answer: 0
+    reveal: |
+      Speculative decoding keeps the output identical and trades compute for fewer sequential steps. It helps when
+      steps are memory-bound and drafts are good, so the acceptance rate and the hardware decide.
+mistakes:
+  - mistake: Calibrating GPTQ or AWQ on English web text for a model that serves Hindi and Hinglish.
+    fix: Calibrate on a few hundred samples of your own traffic in every language you serve, then check those slices on the test split.
+  - mistake: Judging a quantised model by eyeballing a few answers.
+    fix: Measure KL divergence or top-token agreement against the 16-bit model, then the task metrics by slice.
+  - mistake: Choosing FP8 for a T4 because it is "the modern default".
+    fix: Check what the hardware accelerates; the T4 has no FP8 tensor cores, so use INT4 AWQ or GPTQ, or FP16.
+  - mistake: Turning on speculative decoding everywhere because it is "free quality-wise".
+    fix: The output is unchanged but speed is not guaranteed; measure tokens per second and acceptance at your batch sizes.
+  - mistake: Quantising the KV cache and testing only short prompts.
+    fix: Evaluate at the context lengths you serve; KV errors grow with context.
+production: |
+  The usual production path for a narrow open model is: FP16 or BF16 baseline, then INT8 or FP8 (near-lossless),
+  then INT4 with calibration if memory or cost still demands it, measuring at each step. Keep the evaluation report
+  per variant in the registry, because "the Q4 model" is a different model from "the BF16 model" for audit
+  purposes.
+
+  For Pravah: on laptops and CPU servers, `Q4_K_M` or `Q5_K_M` GGUF through Ollama or llama-server; on a T4, INT4 AWQ
+  or GPTQ with FP16 compute and an FP8 KV cache in vLLM; on newer GPUs, FP8 weights or NVFP4 where the stack supports
+  it. Re-run the golden set's Hindi and Hinglish slices for every new quantisation, and the JSON schema failure rate
+  for the tool-calling paths, which degrade before plain answers do.
+
+  Speed techniques belong behind measurements and flags. Enable prefix caching and stable prompt layouts first;
+  they are free. Cap output tokens per endpoint. Turn on speculative decoding only after a load test shows lower
+  ITL at your real traffic, and watch the acceptance rate in production: when traffic shifts, acceptance can fall
+  and drafting becomes a cost. Structured outputs are worth their per-token overhead when they prevent retries; a
+  failed parse costs a whole extra call.
+deeper: |
+  - **Outliers.** A few activation channels in large models carry values far larger than the rest; naive per-tensor
+    INT8 clips them. LLM.int8() keeps them in 16-bit, SmoothQuant moves the difficulty from activations to weights,
+    and AWQ protects the weights those channels multiply.
+  - **Why Q4_K_M is not 4 bits.** k-quants store 256-weight super-blocks with 6-bit sub-block scales, and the `_M`
+    mix keeps half of the attention value and feed-forward down projections in `Q6_K`. The measured 4B file came to
+    5.02 bits per weight.
+  - **Quantisation-aware training.** Training with quantisation simulated in the forward pass (as some model
+    families now ship) recovers most of the 4-bit loss; QLoRA's adapter learns against NF4 weights for a similar
+    reason.
+  - **Acceptance-rate maths.** With a per-token acceptance probability α and k drafted tokens, the expected tokens
+    per verification step is (1 − α^(k+1)) / (1 − α). At α = 0.56 and k = 2, the sandbox's MTP head would give about
+    1.9 tokens per step; it helps only if a step costs less than 1.9 times a plain decode step.
+  - **Lookahead and n-gram drafting.** For outputs that copy the input (RAG answers quoting chunks, JSON restating
+    fields), drafting from n-grams of the prompt needs no draft model and can have a high acceptance rate.
+interview:
+  answer: |
+    Quantisation stores weights, and sometimes activations and the KV cache, in fewer bits. Memory falls in
+    proportion, and because decoding is memory-bound, decode speed rises too; the cost is some quality, which I
+    measure. INT8 and FP8 are close to lossless; FP8 needs Ada, Hopper or Blackwell hardware to be fast. INT4 through
+    GPTQ or AWQ, calibrated on my own traffic, quarters the weights and is what I use on GPUs like the T4. GGUF is
+    llama.cpp's file format with k-quant mixes such as Q4_K_M at about 5 bits, for CPUs and laptops. I judge every
+    variant by KL divergence against the 16-bit model and by task metrics by slice, especially Hindi and JSON.
+  followups:
+    - q: When does speculative decoding not help?
+      a: When decoding is not memory-bound - large batches at peak traffic, or a busy CPU - or when drafts are often rejected; it keeps outputs identical but can lower throughput, so I measure acceptance and tokens per second at real load.
+    - q: Why quantise the KV cache?
+      a: At high concurrency and long context the cache, not the weights, fills GPU memory; FP8 or q8_0 halves it and doubles the conversations that fit, at a small quality cost that grows with context length.
+recall:
+  line: Fewer bits, less memory, faster decode; pick the format the hardware runs, calibrate on your traffic, and measure KL and task metrics by slice.
+  cards:
+    - front: Compare INT4 (GPTQ/AWQ), FP8 and GGUF in one line each.
+      back: INT4 GPTQ/AWQ - calibrated 4-bit weights for GPU serving, about a quarter of FP16; FP8 - 8-bit floats, near-lossless, fast on Ada, Hopper and Blackwell; GGUF - llama.cpp's file format with k-quant mixes (Q8_0 to Q3_K) for CPUs and laptops.
+    - front: How do you measure quantisation quality loss?
+      back: KL divergence and top-token agreement against the 16-bit model on text like yours (llama-perplexity), then task metrics on the test split by slice (languages, numbers, JSON, long context).
+    - front: When does speculative decoding speed things up?
+      back: When decoding is memory-bound with spare compute (a GPU at low to moderate traffic) and drafts are often accepted; at large batches or on a busy CPU it can slow decoding.
+quick:
+  - id: m12-l6-k1
+    type: single
+    q: Why does a 4-bit model usually decode faster than the same model in FP16?
+    options:
+      - text: Each decode step reads about a quarter of the bytes, and decoding is limited by memory bandwidth
+        why: Correct. Fewer bytes per token means more tokens per second at the same bandwidth.
+      - text: 4-bit arithmetic is always faster on every GPU
+        why: Many weight-only schemes dequantise and compute in 16-bit; the gain comes from memory traffic.
+      - text: The model generates fewer tokens
+        why: The number of tokens does not change with precision.
+    answer: 0
+  - id: m12-l6-k2
+    type: multi
+    q: Which formats can vLLM run on a T4 (Turing)? (Choose all that apply.)
+    options:
+      - text: AWQ INT4
+        why: Correct. Supported on Turing.
+      - text: GPTQ INT4
+        why: Correct. Supported on Turing.
+      - text: FP8 W8A8 with FP8 compute
+        why: FP8 W8A8 kernels need Ada or Hopper; on Turing it falls back to weight-only.
+      - text: bitsandbytes
+        why: Correct. Supported on Turing.
+    answer: [0, 1, 3]
+  - id: m12-l6-k3
+    type: short
+    q: Which 4-bit floating-point format uses one FP8 scale per 16 values plus a per-tensor scale?
+    accept: [nvfp4, nv fp4, nvidia fp4]
+    why: NVFP4; MXFP4 uses one power-of-two scale per 32 values.
+refs:
+  - title: "Frantar et al., GPTQ: Accurate Post-Training Quantization for Generative Pre-trained Transformers"
+    url: https://arxiv.org/abs/2210.17323
+  - title: "Lin et al., AWQ: Activation-aware Weight Quantization for LLM Compression and Acceleration"
+    url: https://arxiv.org/abs/2306.00978
+  - title: vLLM documentation, quantization and supported hardware
+    url: https://docs.vllm.ai/en/stable/features/quantization/

@@ -1,0 +1,521 @@
+id: m12-l5
+num: "12.5"
+title: Inference and serving engines
+minutes: 60
+label: High priority
+prereqs: [m12-l4, m02-l6]
+summary: Prefill versus decode, why decoding is memory-bound, KV-cache maths, time to first token and inter-token latency; vLLM's PagedAttention, continuous batching, prefix caching, LoRA adapters and OpenAI-compatible server; the llama.cpp server; SGLang and TensorRT-LLM as awareness.
+simple: |
+  Answering a request has two phases. First the model reads the whole prompt at once, which decides how long the
+  user waits for the first word. Then it writes the answer one token at a time, and each token needs the whole
+  model to be read from memory again. A serving engine keeps the GPU busy by writing tokens for many users in the
+  same step and by storing each conversation's memory in small pages, so that many more conversations fit at
+  once.
+analogy:
+  text: |
+    Think of the Hadapsar centre's service bay. Reading the job card and diagnosing the scooter is quick and
+    thorough work done once (prefill). Then the technician does one small task at a time and walks to the parts
+    store between tasks (decode); the walk, not the task, takes most of the time. A good bay manager sends one
+    technician to fetch parts for several scooters on each walk, starts a new scooter in a free bay the moment one
+    leaves, and keeps parts in numbered bins instead of reserving a whole shelf per scooter.
+  limit: |
+    A technician's walk takes the same time however many parts he carries; a GPU's step gets slower once the batch
+    is large enough to keep its arithmetic units busy, which is where batching stops paying.
+how: |
+  ### Prefill and decode
+
+  **Prefill** runs all prompt tokens through the model in one pass. It is a large matrix-matrix product, so it
+  keeps the GPU's arithmetic units busy (compute-bound), and it writes every prompt token's keys and values into
+  the **KV cache** (lesson 1.2). **Decode** then produces one token per step for each sequence: every step reads
+  all the weights and that sequence's KV cache from memory to do a small amount of arithmetic.
+
+  {{diagram:continuous-batching}}
+
+  Three numbers describe what a user feels and what a server delivers:
+
+  - **Time to first token (TTFT)**: queueing plus prefill plus the first decode step. It grows with prompt
+    length and with the queue.
+  - **Inter-token latency (ITL)**, or time per output token: the duration of one decode step. Total latency is
+    roughly TTFT plus output tokens × ITL, which is why output length is a latency setting (lesson 12.6).
+  - **Throughput**: tokens per second across all users. Engines trade some ITL for much more throughput.
+
+  ### Why decoding is memory-bound
+
+  A decode step for one sequence does about two floating-point operations per weight while reading each 16-bit
+  weight (two bytes) from memory: one operation per byte. {{fact:m12.t4.specs}}. To keep 65 TFLOPS busy the T4
+  would need about 200 operations per byte, so at batch size 1 it uses well under 1% of its arithmetic. The speed
+  limit is memory bandwidth divided by the bytes read per token: a 4B model in FP16 (8.4 GB) cannot exceed about
+  38 tokens per second on a T4, and the same model in 4-bit (2.2 GB) about 145. Two consequences follow. Smaller
+  weights decode faster (lesson 12.6), and **batching** is nearly free at first: one read of the weights serves every
+  sequence in the step, so 16 sequences cost little more than one until compute or KV-cache reads catch up. The
+  worked example measures this on a CPU.
+
+  ### KV-cache maths
+
+  Per token, the cache holds a key and a value for every KV head in every attention layer:
+
+  `bytes per token = 2 × attention layers × KV heads × head size × bytes per element`
+
+  Qwen2.5 7B (28 layers, 4 KV heads of size 128, FP16) needs 56 KB per token, so a 4,096-token conversation needs
+  235 MB. Hybrid models such as Qwen3.5 keep a cache only in their full-attention layers (one in four), and
+  sliding-window layers cap it at the window. Multiply by concurrent sequences and the cache, not the weights,
+  decides how many users fit. FP8 KV halves it ({{fact:m12.vllm.kv_fp8}}). The calculator below does the sums for
+  four models and three devices.
+
+  {{widget:gpucalc}}
+
+  ### vLLM: PagedAttention and continuous batching
+
+  vLLM (the course pins {{fact:ver.vllm}}; the newest release is {{fact:m12.vllm.latest}}) is the usual
+  open-source engine for serving many users on
+  NVIDIA GPUs. Does it run on a T4? The answer is {{fact:vllm.t4}}. Two ideas raise its throughput:
+
+  - **PagedAttention.** Older servers reserved a contiguous KV region per request for its maximum length, so most
+    of it sat empty. vLLM stores the cache in fixed blocks (16 tokens by default) addressed through a per-request
+    block table, like virtual-memory pages. A request takes blocks as it grows and returns them when it finishes,
+    waste falls to a part of the last block, and requests with the same prefix can share blocks. More sequences
+    fit in the same memory, so batches are larger.
+  - **Continuous batching.** Static batching waits until every sequence in a batch finishes, so short answers
+    leave slots idle while long ones run. vLLM schedules per step: finished sequences leave and waiting ones join
+    at the next iteration, and long prompts are prefilled in chunks between decode steps so they do not freeze
+    everyone else's tokens.
+
+  On top: **prefix caching** reuses the KV blocks of an identical prompt start ({{fact:m12.vllm.apc}}), which is
+  why a stable system prompt must come first and a timestamp must not; **LoRA serving** keeps one base model and
+  many adapters ({{fact:m12.vllm.lora}}); and `vllm serve`, which exposes {{fact:m02.vllm.apis}}. Protect it like
+  any API: `--api-key`, bind to localhost behind a gateway, and run a fixed
+  release ({{fact:vllm.rootpath_fix}}). Its dependencies are pinned tightly: {{fact:vllm.pins}}.
+
+  ### The llama.cpp server
+
+  `llama-server` (lesson 2.6) serves GGUF files on CPUs, Apple Silicon and modest GPUs: {{fact:m12.llamacpp.server}}.
+  Its context (`-c`) is split across the slots, so `-c 16384 -np 4` gives each of four users 4,096 tokens. It is the
+  right engine for a laptop, a CPU server or one GPU with a quantised model; vLLM wins when many users share an
+  NVIDIA GPU. Ollama wraps llama.cpp and exposes the same idea as `OLLAMA_NUM_PARALLEL` ({{fact:m02.ollama.parallel}}).
+
+  ### SGLang and TensorRT-LLM
+
+  Know that two other engines exist. {{fact:m12.sglang}}; its radix tree finds shared prefixes across requests,
+  which suits agents and multi-turn chat. {{fact:m12.trtllm}}; it aims at the highest throughput on NVIDIA
+  data-centre GPUs and runs only on NVIDIA hardware. Choose by measurement on your traffic, not by benchmark
+  charts.
+diagrams:
+  - id: continuous-batching
+    title: Static versus continuous batching
+    alt: >-
+      A timeline in steps with four lanes. In a static batch, request A takes one prefill step and 24 decode steps,
+      ending at step 25; request B ends after 7 steps and its slot then sits idle until step 25; request C arrives at
+      step 3 and waits for the whole batch to finish, so it runs only from step 25 to step 32. With continuous
+      batching, request C waits only until B's slot frees at step 7 and finishes at step 14.
+    type: timeline
+    unit: steps (one prefill step, then one step per output token)
+    lanes:
+      - label: "Static: request A"
+        segments:
+          - {from: 0, to: 25, label: prefill + 24 tokens}
+      - label: "Static: request B"
+        segments:
+          - {from: 0, to: 7, label: 6 tokens}
+          - {from: 7, to: 25, label: slot idle, tone: muted}
+      - label: "Static: request C"
+        segments:
+          - {from: 3, to: 25, label: waits for the batch, tone: warn}
+          - {from: 25, to: 32, label: 6 tokens}
+      - label: "Continuous: request C"
+        segments:
+          - {from: 3, to: 7, label: wait, tone: warn}
+          - {from: 7, to: 14, label: 6 tokens, tone: ok}
+example:
+  intro: |
+    The first tab measures time to first token, inter-token latency and throughput for real, through Ollama with
+    {{model:local.tiny}}, under three conditions: one user with a stable 683-token RAG prompt (warranty v2 sections
+    plus a question), one user whose prompt starts with a timestamp, and four users at once. Each condition sends
+    four questions, three rounds, and the table shows medians. It ends by measuring the machine's memory bandwidth to
+    compare with the decode speed. Start Ollama with `OLLAMA_NUM_PARALLEL=4` so four requests decode in the same
+    step; the sandbox ran a private server that way. The sandbox's copy of the tiny model carries a speculative
+    draft head ({{fact:m12.sandbox.tiny_mtp}}), so drafting is switched off here and measured separately in lesson
+    12.6. The numbers come from a shared 8-core CPU (the load average is printed), so read the ratios, not the
+    absolute values. The second tab is deterministic: KV-cache sizes for four models, how many 4K-token conversations
+    fit on a T4, a cross-check against Ollama's own memory report, and a PagedAttention comparison on 64 real
+    ticket-sized requests. The last two tabs are the GPU and llama.cpp versions, not run here.
+  tabs:
+    - id: latency-ollama
+      label: TTFT, ITL and throughput (Ollama)
+      lang: python
+      file: latency.py
+      run: python
+      services: [ollama]
+      deterministic: false
+      model: local.tiny
+      params: {temperature: 0, seed: 7, num_predict: 64, num_ctx: 4096, think: false, draft_num_predict: 0, OLLAMA_NUM_PARALLEL: 4}
+      timeout: 1500
+      code: |
+        import json
+        import os
+        import re
+        import statistics
+        import threading
+        import time
+
+        import httpx
+        import numpy as np
+        import torch
+
+        OLLAMA = os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434")
+        OLLAMA = OLLAMA if OLLAMA.startswith("http") else "http://" + OLLAMA
+        MODEL = "{{model:local.tiny}}"
+
+
+        def section(doc, sid):
+            text = open(f"data/docs/{doc}.md", encoding="utf-8").read()
+            return re.search(rf"## [^\n]*\{{#{sid}\}}\n(.*?)(?=\n## |\Z)", text, re.S).group(1).strip()
+
+
+        context = "\n\n".join(f"[{d}#{s}]\n{section(d, s)}" for d, s in
+                              (("warranty-v2", "water-damage"), ("warranty-v2", "claims"), ("warranty-v2", "conditions")))
+        SYSTEM = "You are Pravah Mitra. Answer only from the sections below and cite them as doc_id#section_id.\n\n" + context
+        QUESTIONS = ["E-17 came on after the society tank overflowed this morning. Is my Swift Pro covered?",
+                     "How do I make a warranty claim for water damage, and what do I need?",
+                     "My scooter was parked in floodwater above the floorboard. Will warranty pay?",
+                     "I reported E-17 after three days. Can I still claim?"]
+
+
+        def ask(question, out, prefix=""):
+            body = {"model": MODEL, "stream": True, "think": False,
+                    "messages": [{"role": "system", "content": prefix + SYSTEM}, {"role": "user", "content": question}],
+                    "options": {"temperature": 0, "seed": 7, "num_predict": 64, "num_ctx": 4096,
+                                "draft_num_predict": 0}}             # no speculative drafting (lesson 12.6)
+            t0, stamps, final = time.perf_counter(), [], {}
+            with httpx.stream("POST", f"{OLLAMA}/api/chat", json=body, timeout=900) as r:
+                for line in r.iter_lines():
+                    chunk = json.loads(line)
+                    if chunk.get("message", {}).get("content"):
+                        stamps.append(time.perf_counter() - t0)    # one streamed chunk per token
+                    if chunk.get("done"):
+                        final = chunk
+            out.append({"ttft": stamps[0], "itl": np.diff(stamps).tolist(), "tokens": final["eval_count"],
+                        "total": time.perf_counter() - t0, "prompt": final["prompt_eval_count"],
+                        "cached": final.get("prompt_eval_cached_count", 0),
+                        "prefill_tps": final["prompt_eval_count"] / (final["prompt_eval_duration"] / 1e9),
+                        "decode_tps": final["eval_count"] / (final["eval_duration"] / 1e9)})
+
+
+        def run(users, stamp_first=False):
+            results, start = [], time.perf_counter()
+            if users == 1:
+                for q in QUESTIONS:
+                    ask(q, results, f"Current time: {time.time():.6f}\n" if stamp_first else "")
+            else:
+                threads = [threading.Thread(target=ask, args=(q, results)) for q in QUESTIONS]
+                for t in threads:
+                    t.start()
+                for t in threads:
+                    t.join()
+            return results, sum(r["tokens"] for r in results) / (time.perf_counter() - start)
+
+
+        ask("Warm-up: say OK.", [])                                  # load the model before timing
+        CONDITIONS = (("1 user, stable prefix", 1, False), ("1 user, timestamp first", 1, True),
+                      ("4 users, stable prefix", 4, False))
+        rows = {name: [] for name, _, _ in CONDITIONS}
+        for _ in range(3):                                           # three rounds, medians below
+            for name, users, stamp in CONDITIONS:
+                load = os.getloadavg()[0]
+                rows[name].append((*run(users, stamp), load))
+        med = statistics.median
+        print(f"{'condition':<26}{'TTFT':>7}{'ITL':>7}{'tok/s per req':>14}{'tok/s total':>12}{'cached':>9}{'load':>6}")
+        for name, runs in rows.items():
+            res = [r for rr, _, _ in runs for r in rr]
+            itl = [x for r in res for x in r["itl"]]
+            print(f"{name:<26}{med(r['ttft'] for r in res):>6.2f}s{med(itl) * 1000:>5.0f}ms"
+                  f"{med(r['tokens'] / (r['total'] - r['ttft']) for r in res):>14.1f}{med(a for _, a, _ in runs):>12.1f}"
+                  f"{med(r['cached'] for r in res):>5.0f}/{res[0]['prompt']}{med(l for _, _, l in runs):>6.1f}")
+        cold = [r for rr, _, _ in rows["1 user, timestamp first"] for r in rr]
+        warm = [r for rr, _, _ in rows["1 user, stable prefix"] for r in rr]
+        print(f"\ncold prefill (timestamp first): {med(r['prefill_tps'] for r in cold):.0f} tok/s; "
+              f"server-side decode at 1 user: {med(r['decode_tps'] for r in warm):.1f} tok/s")
+        x = torch.ones(200_000_000, dtype=torch.float32)            # 0.8 GB, about the size of the weights
+        best = min((lambda t: (x.sum(), time.perf_counter() - t)[1])(time.perf_counter()) for _ in range(5))
+        bw = x.numel() * 4 / best / 1e9
+        print(f"memory read bandwidth (PyTorch sum over 0.8 GB, {torch.get_num_threads()} threads): {bw:.0f} GB/s -> "
+              f"batch-1 decode ceiling about {bw / 0.80:.0f} tok/s for the model's 0.80 GB of weights")
+    - id: kv-maths
+      label: KV-cache maths and PagedAttention
+      lang: python
+      file: kv_maths.py
+      run: python
+      deterministic: true
+      timeout: 300
+      code: |
+        import json
+        import math
+
+        from transformers import AutoTokenizer
+
+        GB, MB = 1e9, 1e6
+        # From each model's config.json (the GPU calculator's presets, research/recordings/gpucalc.json).
+        PRESETS = {
+            "Qwen3.5 0.8B": dict(params=752_393_024, kv_layers=6, kv_heads=2, head_dim=256),
+            "Qwen3.5 4B": dict(params=4_205_751_296, kv_layers=8, kv_heads=4, head_dim=256),
+            "Qwen2.5 7B": dict(params=7_615_616_512, kv_layers=28, kv_heads=4, head_dim=128),
+            "gpt-oss 20B": dict(params=20_914_757_184, kv_layers=12, kv_heads=8, head_dim=64, window_layers=12, window=128),
+        }
+
+
+        def kv_bytes(m, tokens, elem=2):                   # K and V for one sequence
+            per = 2 * m["kv_heads"] * m["head_dim"] * elem
+            return m["kv_layers"] * per * tokens + m.get("window_layers", 0) * per * min(tokens, m.get("window", 0))
+
+
+        T4 = 15 * GB                                       # usable of 16 GB after the CUDA context
+        print(f"{'model':<14}{'KV/token fp16':>14}{'4K seq fp16':>12}{'weights int4':>13}{'4K seqs on T4 fp16 / fp8':>26}")
+        for name, m in PRESETS.items():
+            w = m["params"] * 4.25 / 8                     # INT4 (AWQ or GPTQ) with group-128 scales
+            free = T4 - w - 1 * GB                         # assume 1 GB for activations and CUDA graphs
+            fit = [max(0, int(free // kv_bytes(m, 4096, e))) for e in (2, 1)]
+            print(f"{name:<14}{kv_bytes(m, 1) / 1024:>11.0f} KB{kv_bytes(m, 4096) / MB:>9.0f} MB{w / GB:>10.2f} GB{fit[0]:>15} / {fit[1]}")
+
+        # Cross-check against Ollama's own memory report in the build sandbox (Ollama 0.40.25, CPU, 25 Dec 2026).
+        OLLAMA_PS = {"Qwen3.5 0.8B": (934_375_585, 1_274_166_637), "Qwen3.5 4B": (3_993_124_205, 6_163_718_468)}
+        for name, (at4k, at32k) in OLLAMA_PS.items():
+            formula = kv_bytes(PRESETS[name], 32768) - kv_bytes(PRESETS[name], 4096)
+            print(f"{name}: Ollama grew {(at32k - at4k) / MB:,.0f} MB from 4K to 32K context; the KV formula predicts {formula / MB:,.0f} MB")
+
+        # PagedAttention: reserve each request's maximum length up front, or take 16-token blocks as it grows?
+        tok = AutoTokenizer.from_pretrained("{{model:hf.small}}")
+        tickets = [json.loads(line) for line in open("data/tickets/test.jsonl", encoding="utf-8")][:64]
+        system = 850                                        # tokens of instructions plus three retrieved sections
+        lengths = [system + len(tok(r["text"])["input_ids"]) + len(tok(json.dumps(r["label"]))["input_ids"]) for r in tickets]
+        m, max_len, block = PRESETS["Qwen2.5 7B"], 4096, 16
+        budget = T4 - m["params"] * 4.25 / 8 - 1 * GB
+        per_tok = kv_bytes(m, 1)
+        reserved = len(lengths) * max_len * per_tok
+        paged = sum(math.ceil(n / block) * block for n in lengths) * per_tok
+        used = sum(lengths) * per_tok
+        print(f"\n64 Pravah requests of {min(lengths)}-{max(lengths)} tokens (prompt + JSON answer), Qwen2.5 7B int4 on a T4:")
+        print(f"  reserve max_len {max_len} each: {reserved / GB:.2f} GB, {used / reserved:.0%} of it ever used; "
+              f"{int(budget // (max_len * per_tok))} requests fit in the {budget / GB:.1f} GB KV budget")
+        print(f"  paged, {block}-token blocks: {paged / GB:.2f} GB, {used / paged:.1%} used; "
+              f"about {int(budget // (paged / len(lengths)))} requests of this size fit")
+    - id: vllm-t4
+      label: vLLM on a T4
+      lang: bash
+      file: serve_vllm.sh
+      run: none
+      reason: Needs an NVIDIA GPU (vLLM's CUDA build); run it in a Kaggle or Colab notebook with a T4.
+      code: |
+        # Own environment: vLLM pins its own torch and transformers. Use the release your lab notebook records.
+        pip install -q "vllm==0.35.0"
+        export VLLM_API_KEY="$(python -c 'import secrets; print(secrets.token_hex(16))')"
+
+        # --dtype half: the T4 has no BF16.   --max-model-len: the longest prompt + answer you accept.
+        # --gpu-memory-utilization: share of the 16 GB vLLM may take (weights, KV pool, CUDA graphs).
+        # --max-num-seqs: sequences per step.  --enable-prefix-caching: reuse KV blocks of identical prompt starts.
+        # --enable-lora / --lora-modules: one base model, adapters chosen per request by name.
+        vllm serve {{model:hf.small}} \
+          --dtype half \
+          --max-model-len 4096 \
+          --gpu-memory-utilization 0.90 \
+          --max-num-seqs 16 \
+          --enable-prefix-caching \
+          --enable-lora --lora-modules pravah-intent=./pravah-intent-lora/best --max-lora-rank 16 \
+          --api-key "$VLLM_API_KEY" --host 127.0.0.1 --port 8000 > vllm.log 2>&1 &
+
+        # The startup log states the KV cache size in tokens and the maximum concurrency at --max-model-len.
+        sleep 120 && grep -i "kv cache" vllm.log | tail -3
+        curl -s http://127.0.0.1:8000/v1/chat/completions \
+          -H "Authorization: Bearer $VLLM_API_KEY" -H "Content-Type: application/json" \
+          -d '{"model": "pravah-intent", "max_tokens": 200, "temperature": 0,
+               "messages": [{"role": "user", "content": "Received: 2026-12-27T10:00:00+05:30\nTicket: E-17 aa raha hai, scooter Baner mein hai"}]}'
+        # Lab 12b then measures TTFT, ITL and throughput at 1, 4 and 16 users with `vllm bench serve`.
+    - id: llama-server
+      label: llama-server with four slots
+      lang: bash
+      file: serve_llama.sh
+      run: none
+      reason: llama.cpp is not installed in the course sandbox; Ollama runs the same engine in the first tab.
+      code: |
+        export LLAMA_API_KEY="$(openssl rand -hex 16)"
+        # -c is split across the slots: 16,384 / 4 = 4,096 tokens per user. Continuous batching is on by default.
+        llama-server -m ./pravah-intent-Q4_K_M.gguf -c 16384 -np 4 \
+          --host 127.0.0.1 --port 8080 --api-key "$LLAMA_API_KEY" &
+        sleep 10
+        curl -s http://127.0.0.1:8080/v1/chat/completions \
+          -H "Authorization: Bearer $LLAMA_API_KEY" -H "Content-Type: application/json" \
+          -d '{"max_tokens": 200, "messages": [{"role": "user", "content": "Ticket: E-17 aa raha hai"}]}'
+  after: |
+    **Prefix caching decides TTFT.** With a stable prompt start, Ollama reused 674 of the 683 prompt tokens from the
+    previous request, and the first token arrived after a median of 0.41 s. Putting a timestamp at the very start
+    made every prompt new: nothing was cached, prefill ran at 74 tokens per second on this CPU, and TTFT rose to
+    9.56 s, more than 20 times worse from one line of prompt layout. The answers had the same length, so total
+    throughput for that user fell from 15.5 to 4.8 tokens per second purely from prefill.
+
+    **Decode is memory-bound, and batching uses that.** One user decoded at 17.3 tokens per second (58 ms between
+    tokens). The machine read memory at about 26 GB/s, which caps batch-1 decoding of 0.80 GB of weights near 32
+    tokens per second; the measured speed is about half that ceiling, the gap being KV-cache reads, compute
+    overhead and the other agents on the CPU. With four users decoding in the same steps, each request slowed to
+    6.5 tokens per second (153 ms between tokens) but the server produced 23.9 tokens per second in total, about
+    54% more than one user. On a CPU the gain is modest because four streams share eight busy cores; on a GPU, where
+    a batch-1 step leaves the arithmetic units almost idle, the same effect is far larger. All of these numbers come
+    from a shared CPU at a load average near 9 (printed in the last column), so compare ratios between rows, not
+    absolute values.
+
+    **KV maths and paging.** At FP16, Qwen2.5 7B needs 56 KB per token, 235 MB per 4K-token conversation, so a T4
+    holding its INT4 weights (4.05 GB) fits about 42 such conversations, or 84 with an FP8 cache. The hybrid Qwen3.5
+    models need far less per token (12 and 32 KB). Ollama's measured growth from a 4K to a 32K context matches the
+    formula for the 0.8B model (340 MB measured, 352 MB predicted); for the 4B model it grew 2,171 MB against 940 MB
+    predicted, the rest being compute buffers that also scale with context. On 64 real ticket-sized requests
+    (987 to 1,155 tokens), reserving 4,096 tokens each uses only 26% of the reserved memory and admits 42
+    requests; 16-token pages are 99.3% used and admit about 164. That is PagedAttention's gain in one line: about
+    four times the concurrency on the same GPU.
+tryit:
+  - id: kv-numeric
+    type: numeric
+    prompt: |
+      A dense model has 32 layers, 8 KV heads of size 128 and an FP16 KV cache. How many GB of KV cache do
+      16 concurrent conversations of 8,192 tokens need? (1 GB = 10⁹ bytes.)
+    answer: 68.72
+    tolerance: 0.01
+    unit: GB
+    reveal: |
+      Per token: 2 × 32 × 8 × 128 × 2 bytes = 131,072 bytes. Per conversation: × 8,192 = 1.07 GB. Sixteen
+      conversations: **about 68.7 GB**, four times a T4. FP8 KV, a shorter `--max-model-len` or fewer concurrent
+      sequences are the levers; this is the "vLLM runs out of memory at 16 users" drill.
+  - id: oom-fix
+    type: choose
+    prompt: |
+      vLLM on Pravah's T4 serves the 4B model fine at 4 users but stalls and preempts requests at 16, and the startup
+      log reports a KV cache of about 60,000 tokens. Prompts are 1,000 to 1,200 tokens and answers under 300.
+      `--max-model-len` is 32,768. What do you change first?
+    options:
+      - text: Lower `--max-model-len` to 4,096 and add `--kv-cache-dtype fp8`
+        why: Correct. The longest request needs about 1,500 tokens; a smaller maximum frees scheduling headroom, and an FP8 cache doubles the tokens that fit.
+      - text: Raise `--max-num-seqs` to 64
+        why: More sequences per step need more KV memory, which is what is running out.
+      - text: Turn off prefix caching
+        why: Shared prefix blocks save memory; turning caching off makes it worse.
+      - text: Switch to a larger GPU without measuring
+        why: Possibly needed later, but the configuration wastes memory first.
+    answer: 0
+    reveal: |
+      Size `--max-model-len` from real traffic, quantise the KV cache, then re-measure TTFT and ITL at 16 users.
+      Watch the preemption count in vLLM's metrics; preemptions mean the KV pool is too small for the batch.
+  - id: ttft-predict
+    type: predict
+    prompt: |
+      Pravah Mitra's prompt starts with 3,000 tokens of instructions and retrieved sections that are the same for a
+      minute at a time, followed by a 40-token question. A change moves "Current date and time" with seconds to the
+      first line. What happens to TTFT and cost on a server or provider with prefix caching?
+    options:
+      - text: Both rise, because no two requests now share a prefix, so every request prefills and pays for all 3,040 tokens
+        why: Correct. Caching matches from the first token; a value that changes every call breaks the match for everything after it.
+      - text: Nothing changes, because the timestamp is only a few tokens
+        why: The size of the change does not matter; its position does.
+      - text: Only output cost rises
+        why: The output is unchanged; the input is no longer cached.
+    answer: 0
+    reveal: |
+      Keep the stable prefix first and put dynamic values (date, user details, retrieved chunks that vary) at the
+      end, rounded where you can (the date, not the second). The worked example measured TTFT rising from 0.41 s to
+      9.56 s on a CPU for exactly this change.
+mistakes:
+  - mistake: Setting `--max-model-len` to the model's maximum context "to be safe".
+    fix: Size it from real prompt plus answer lengths; a large maximum shrinks how many sequences the scheduler can admit.
+  - mistake: Measuring a serving engine with one request at a time and reporting its throughput.
+    fix: Measure TTFT, ITL and aggregate tokens per second at several concurrency levels with realistic prompts (Lab 12b uses 1, 4 and 16).
+  - mistake: Putting a timestamp or user-specific value at the start of the prompt.
+    fix: Stable content first, dynamic values last, so prefix caching (vLLM, llama.cpp, Ollama, hosted providers) can match.
+  - mistake: Running vLLM in the same environment as the training stack.
+    fix: Give vLLM its own environment or container; it pins exact torch and transformers versions.
+  - mistake: Exposing a vLLM or llama-server port without authentication.
+    fix: Set an API key, bind to localhost behind a gateway, and use a release with known security fixes.
+production: |
+  For Pravah's tuned intent model, one T4 running vLLM with prefix caching and the adapter loaded handles far more
+  traffic than the triage queue needs; the decision is about latency targets and cost, not raw capacity. Set
+  targets per step (lesson 13.3): TTFT p95 under 1 s for the router, under 2 s for answers; ITL under 100 ms so
+  streamed text reads smoothly. Then find the concurrency at which those targets break, and cap admission there.
+
+  Watch the engine's own metrics. vLLM exposes Prometheus metrics for running and waiting requests, KV-cache
+  usage, preemptions, prefix-cache hit rate, TTFT and ITL histograms; alert on queue growth and on a falling
+  cache hit rate, which is the early sign of a prompt change like the festive-weekend incident. Capacity valves
+  belong in configuration: {{fact:m12.vllm.queue}}, so overload returns a fast 503 your router can act on instead of
+  a slow timeout.
+
+  Cost follows utilisation. A GPU that serves one user at a time wastes most of its bandwidth; continuous batching
+  only helps when requests overlap, so self-hosting pays at steady volume and loses at spiky, low volume (lesson
+  12.7). Keep prompts short and cacheable, cap `max_tokens`, and pin engine versions: defaults such as the memory
+  utilisation have changed between releases ({{fact:m12.vllm.gpu_mem}}).
+deeper: |
+  - **Chunked prefill.** A 30,000-token prompt prefilled in one step would pause every other user's decoding. vLLM
+    splits long prefills into chunks scheduled alongside decode steps, bounding ITL at the cost of a slightly longer
+    TTFT for the long request.
+  - **Disaggregated prefill and decode.** Large deployments run prefill and decode on separate GPU pools, since one
+    is compute-bound and the other memory-bound, and move the KV cache between them.
+  - **Preemption.** When the KV pool fills, vLLM pauses some sequences and later recomputes or swaps their cache.
+    Frequent preemption means the batch is larger than memory supports; lower `--max-num-seqs` or shrink the cache.
+  - **Tensor parallelism.** `--tensor-parallel-size 2` splits each layer across Kaggle's two T4s. Over PCIe the
+    communication cost is high; for models that fit on one T4, running one replica per GPU usually gives more
+    throughput.
+  - **Hybrid models and caching.** Recurrent layers keep a state that cannot be cut at an arbitrary token, so prefix
+    caching on Qwen3.5-style hybrids resumes only at saved checkpoints or block boundaries
+    ({{fact:m02.ollama.hybrid_cache}}). Measure the hit rate on your model rather than assuming it.
+interview:
+  answer: |
+    Serving has two phases: prefill reads the whole prompt in parallel and sets time to first token; decode writes
+    one token per step and is memory-bound, because each step reads all the weights for very little arithmetic.
+    vLLM raises throughput in two ways. Continuous batching schedules per step, so finished sequences leave and
+    waiting ones join immediately instead of idling until a static batch ends. PagedAttention stores the KV cache
+    in small blocks through a block table instead of reserving each request's maximum length, so far more
+    sequences fit and batches get larger. On top, prefix caching reuses blocks for identical prompt starts, which is
+    why stable content goes first.
+  followups:
+    - q: How big is the KV cache for a request?
+      a: Two times layers times KV heads times head size times bytes per element, per token, times the tokens; for a 7B model with grouped-query attention that is about 56 KB per token in FP16, so a 4K conversation takes about 235 MB.
+    - q: When would you choose llama.cpp over vLLM?
+      a: For a laptop, a CPU server or Apple Silicon, or one modest GPU with a quantised GGUF model and few users; vLLM when many concurrent users share NVIDIA GPUs and throughput matters.
+recall:
+  line: Prefill sets TTFT, decode is memory-bound and sets ITL; continuous batching and paged KV blocks let one GPU serve many users; stable prefixes first.
+  cards:
+    - front: Why is decoding memory-bound?
+      back: Each step reads every weight (and the KV cache) to produce one token per sequence, about one floating-point operation per byte at batch 1, far below what the GPU's arithmetic can do; bandwidth sets the speed.
+    - front: How do continuous batching and PagedAttention raise vLLM's throughput?
+      back: Continuous batching schedules per step so sequences join and leave without waiting for a batch to finish; PagedAttention stores KV in small blocks via block tables, so little memory is wasted and more sequences fit in each batch.
+    - front: What is the KV-cache formula per token?
+      back: 2 × attention layers × KV heads × head size × bytes per element (sliding-window layers capped at the window; hybrid models count only attention layers).
+quick:
+  - id: m12-l5-k1
+    type: single
+    q: Which quantity mainly sets time to first token for a long prompt on an idle server?
+    options:
+      - text: Prefill time for the prompt tokens not found in the prefix cache
+        why: Correct. TTFT is queueing plus prefill plus the first step; prefill dominates for long, uncached prompts.
+      - text: The number of output tokens requested
+        why: Output length sets total latency, not the first token.
+      - text: The sampling temperature
+        why: Temperature does not change the amount of computation.
+    answer: 0
+  - id: m12-l5-k2
+    type: multi
+    q: Which raise the number of concurrent conversations a T4 can serve? (Choose all that apply.)
+    options:
+      - text: An FP8 KV cache
+        why: Correct. It halves the bytes per cached token.
+      - text: A smaller `--max-model-len` sized to real traffic
+        why: Correct. The scheduler needs less headroom per sequence.
+      - text: INT4 weights instead of FP16
+        why: Correct. Smaller weights leave more memory for the KV pool.
+      - text: A higher sampling temperature
+        why: Sampling settings do not change memory use.
+    answer: [0, 1, 2]
+  - id: m12-l5-k3
+    type: short
+    q: What does vLLM call its technique of storing the KV cache in fixed-size blocks addressed through block tables?
+    accept: [pagedattention, paged attention, paging]
+    why: PagedAttention, modelled on virtual-memory paging.
+refs:
+  - title: "Kwon et al., Efficient Memory Management for Large Language Model Serving with PagedAttention"
+    url: https://arxiv.org/abs/2309.06180
+  - title: vLLM documentation, automatic prefix caching
+    url: https://docs.vllm.ai/en/stable/features/automatic_prefix_caching/
+  - title: llama.cpp server README
+    url: https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md

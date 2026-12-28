@@ -1,0 +1,547 @@
+id: m12-l4
+num: "12.4"
+title: Evaluating and shipping a tuned model
+minutes: 60
+label: Core
+prereqs: [m12-l3, m10-l3]
+summary: Proving a tuned model is better on task metrics than the base model and a prompted frontier model, checking for regression on general ability, choosing between merged weights and served adapters, exporting GGUF for Ollama, and writing the model card and licence record.
+simple: |
+  A tuned model is only worth shipping if it beats the alternatives on the same test examples, by more than luck
+  could explain, without getting worse at the things it still needs to do. Then you decide how to deliver it:
+  fold the small adapter into the model's weights, or keep it as a separate file that a server loads beside the
+  base model. Finally you package it for the runtime, such as a GGUF file for Ollama, and write down what it is
+  for, how it was tested and under which licence it may be used.
+analogy:
+  text: |
+    A new brake-pad supplier for the Swift Pro is not approved because its pads stop well on the supplier's test
+    track. Pravah tests them on its own track against the current pads and against the premium brand, checks that
+    they do not wear out the discs (the thing that must not get worse), and only then decides whether to fit them at
+    the factory or sell them as a kit for service centres to install. The approval sheet goes in the parts file.
+  limit: |
+    Brake tests are repeatable physics; model evaluations depend on which examples you happened to pick, so you
+    must also report how uncertain the comparison is.
+how: |
+  ### Compare on the same items, against the right rivals
+
+  Score every candidate on the same frozen test split (lesson 12.2), with the same metric and the same parsing of
+  outputs. For Pravah's triage the metric is macro-F1 over the 12 intents (every intent counts equally, so a model
+  cannot win by being good at the common ones), plus field accuracy for the `ServiceRequest` JSON and the share of
+  outputs that fail schema validation. The rivals are:
+
+  | Rival | Why it is in the table |
+  |---|---|
+  | The base model with the best few-shot prompt | proves tuning beat prompting on the same weights; Lab 12a's bar is +10 macro-F1 points |
+  | A prompted frontier model, such as {{model:openai.balanced}} with structured outputs | the quality you give up (or not) for cost and control |
+  | A cheap classical baseline | proves the LLM was needed at all (lesson 12.1's TF-IDF classifier scored 0.654) |
+  | The current production system | the bar for launch |
+
+  Report slices as well as the total: languages (English, Hindi, Hinglish), each intent, and the boundary families
+  that test the precedence rule. A tuned model that wins overall but loses on Hindi is a regression for Hindi
+  speakers.
+
+  ### Is the difference real?
+
+  With 240 test tickets a few lucky predictions move macro-F1 by a point or two. Use a **paired bootstrap** (lesson
+  10.3): resample tickets with replacement, score both systems on the same resample, and keep the difference; the
+  2.5th and 97.5th percentiles give a 95% interval. Pairing matters because the two systems face the same hard
+  tickets, which cancels much of the noise. Also count discordant tickets (right for one system only); if those
+  counts are small, no metric can separate the systems. The worked example runs the report on two real classifiers.
+
+  ### Regression on general ability
+
+  Tuning narrows a model. Before shipping, rerun a small general set that represents what the model must still do:
+  for Pravah Mitra's router that is staying silent outside its label set, following the "reply with the intent
+  id" instruction, and answering in Hindi when asked in Hindi. For a model that also chats, add short general
+  questions and a safety set (lesson 11.4). Compare losses or scores with the base model; a gate such as "no more
+  than 5% worse" catches forgetting early. Signs to look for by hand: the model answers every message with an
+  intent id, invents intents, or drops languages it handled before.
+
+  ### Merge the adapter or serve it?
+
+  {{diagram:ship-paths}}
+
+  A LoRA adapter can be **merged**: `merge_and_unload()` adds `(α / r) · B A` into each frozen weight, leaving a
+  normal model with no extra computation per token. Or it can be **served** beside the base model, which keeps the
+  adapter a small file and lets one server host many adapters.
+
+  | | Merge into the weights | Serve as an adapter |
+  |---|---|---|
+  | Latency | none added | a small extra matmul per wrapped layer |
+  | Size to ship | the whole model (1.5 GB in BF16 for 0.8B) | tens of MB |
+  | Many tasks on one GPU | one model per task | one base, many adapters ({{fact:m12.vllm.lora}}) |
+  | Runtimes | any, including Ollama and llama.cpp GGUF | vLLM, llama.cpp `--lora`, PEFT |
+  | Rollback | redeploy the old model | switch the adapter name |
+
+  If you trained with QLoRA, the adapter learned against 4-bit weights. Merging it into 16-bit weights changes the
+  base slightly, so evaluate the merged model again before you trust it; the score you report must come from the
+  artefact you ship.
+
+  ### GGUF export for Ollama
+
+  Ollama and llama.cpp run GGUF files. The path is: merge the adapter into the 16-bit base, save it as
+  Safetensors, convert and quantise with llama.cpp ({{fact:m12.llamacpp.quantize}}), and import the file with a
+  Modelfile. In Ollama: {{fact:m12.ollama.import}}. Unsloth does the merge, conversion and quantisation in one call
+  ({{fact:m12.unsloth.gguf}}). Then score the GGUF model through Ollama on the test split once more, because
+  quantisation (lesson 12.6) and a different chat template are two more chances for the score to move. The
+  Modelfile pins the runtime settings: `temperature 0`, a small `num_predict`, `num_ctx` sized to your prompts, and
+  the system prompt the model was tuned with.
+
+  ### Model cards and licences
+
+  A model card is the label on the bottle. Hugging Face model cards use a README with YAML metadata (licence, base
+  model, datasets, metrics) and sections for intended use, out-of-scope use, training data, evaluation, limitations
+  and risks. Write one even for an internal model. The licence comes from the base model: derivatives inherit its
+  terms. Qwen3.5 is Apache 2.0, which allows commercial use and redistribution with the licence notice; other
+  families add acceptable-use policies or regional limits ({{fact:m02.licence.llama4}}). Record also the terms of
+  any teacher model whose outputs trained it (lesson 12.2). In the EU, fine-tuning makes you the provider of a new
+  general-purpose model {{fact:euai.finetune}}.
+diagrams:
+  - id: ship-paths
+    title: Two ways to ship a LoRA adapter
+    alt: >-
+      A trained adapter and its base model lead to two paths. The merge path adds the adapter into the base
+      weights, saves a 16-bit model, converts it to GGUF, quantises it and imports it into Ollama or llama.cpp. The
+      adapter path keeps the base model on a vLLM server and loads one or more adapters by name, so each request
+      chooses an adapter. Both paths end with a final evaluation on the test split of the artefact that will ship.
+    type: flow
+    direction: lr
+    nodes:
+      - {id: ad, label: Adapter + base, icon: model, sub: from Lab 12a}
+      - {id: merge, label: Merge and save, icon: code, sub: 16-bit Safetensors}
+      - {id: gguf, label: GGUF Q4_K_M, icon: doc, sub: llama.cpp or Unsloth}
+      - {id: ollama, label: Ollama or llama-server, icon: api}
+      - {id: vllm, label: vLLM with LoRA, icon: gpu, sub: one base, many adapters}
+      - {id: eval, label: Final test-split eval, icon: check, sub: of the shipped artefact}
+    edges:
+      - {from: ad, to: merge}
+      - {from: merge, to: gguf}
+      - {from: gguf, to: ollama}
+      - {from: ad, to: vllm, label: serve adapter}
+      - {from: ollama, to: eval}
+      - {from: vllm, to: eval}
+example:
+  intro: |
+    Two tabs run here. The first is a ship check at laptop scale with PEFT on {{model:hf.small}}: it measures the
+    base model, trains a small adapter for six steps, measures it again on a task probe (loss and exact-match
+    accuracy on 12 validation tickets) and a general probe (loss on 12 English FAQ answers, standing in for "what
+    the model must still do"), then saves the adapter, merges it and checks that the merged model gives the same
+    logits. It needs about 4 GB of RAM and a few minutes of CPU. The second is the evaluation report Lab 12a uses,
+    run on two real systems that train in seconds: the TF-IDF classifier from lesson 12.1 trained on the tickets
+    as given, and the same classifier with the 36 flipped labels removed (lesson 12.2). It prints macro-F1 by
+    language, a paired bootstrap interval for the difference, and the lab's acceptance rule. The last two tabs are
+    the GGUF export to Ollama and a model card, which need llama.cpp's converter and a tuned adapter from a T4, so
+    they are not run here.
+  tabs:
+    - id: ship-check
+      label: Ship check (CPU)
+      lang: python
+      file: ship_check.py
+      run: python
+      deterministic: false
+      timeout: 1500
+      code: |
+        import json
+        import os
+        import statistics
+        import time
+        import warnings
+        from pathlib import Path
+
+        warnings.filterwarnings("ignore")
+        os.environ["TRANSFORMERS_VERBOSITY"] = "error"
+        import torch
+        from peft import LoraConfig, get_peft_model
+        from transformers import AutoModelForCausalLM, AutoTokenizer
+
+        torch.manual_seed(0)
+        MODEL = "{{model:hf.small}}"
+        tok = AutoTokenizer.from_pretrained(MODEL)
+        model = AutoModelForCausalLM.from_pretrained(MODEL, dtype=torch.float32)
+        load = lambda p: [json.loads(line) for line in open(p, encoding="utf-8")]
+        flipped = {r["id"] for r in load("data/tickets/label-noise.jsonl")}
+        train = [r for r in load("data/tickets/train.jsonl") if r["id"] not in flipped]
+        intents = sorted({r["intent"] for r in train})
+        SYSTEM = f"Classify the Pravah support ticket into exactly one intent: {', '.join(intents)}. Reply with the intent id only."
+        train_rows = [next(r for r in train[i::7] if r["intent"] == k) for i in range(2) for k in intents]  # 24
+        val_rows = [next(r for r in load("data/tickets/validation.jsonl") if r["intent"] == k) for k in intents]
+        faq = [r for r in load("data/faq.jsonl") if r["language"] == "en"][::20][:12]      # general probe
+
+
+        def encode(system, user, answer):
+            prompt = tok.apply_chat_template([{"role": "system", "content": system}, {"role": "user", "content": user}],
+                                             tokenize=False, add_generation_prompt=True, enable_thinking=False)
+            p, a = tok(prompt)["input_ids"], tok(answer + "<|im_end|>")["input_ids"]
+            return torch.tensor([p + a]), torch.tensor([[-100] * len(p) + a])     # loss on the answer only
+
+
+        task = [encode(SYSTEM, r["text"], r["intent"]) for r in val_rows]
+        general = [encode("You are Pravah Mitra, the support assistant of Pravah Electric.", r["question"], r["answer"])
+                   for r in faq]
+
+
+        @torch.no_grad()
+        def mean_loss(m, batch):
+            return statistics.mean(m(input_ids=x, labels=y).loss.item() for x, y in batch)
+
+
+        @torch.no_grad()
+        def accuracy(m):
+            said = []
+            for r in val_rows:
+                x = encode(SYSTEM, r["text"], "")[0][:, :-1]                     # the prompt alone
+                out = m.generate(x, max_new_tokens=6, do_sample=False)
+                said.append(tok.decode(out[0, x.shape[1]:], skip_special_tokens=True).strip())
+            return sum(s == r["intent"] for s, r in zip(said, val_rows)) / len(val_rows), said
+
+
+        def measure(m):
+            acc, said = accuracy(m)
+            return {"task loss": mean_loss(m, task), "task accuracy": acc, "general loss": mean_loss(m, general)}, said
+
+
+        base, said_base = measure(model)
+        # A small adapter: 6 steps of 4 tickets in a plain PyTorch loop (lesson 12.3 used SFTTrainer).
+        pm = get_peft_model(model, LoraConfig(r=8, lora_alpha=16, target_modules="all-linear", task_type="CAUSAL_LM"))
+        opt = torch.optim.AdamW([p for p in pm.parameters() if p.requires_grad], lr=2e-4)
+        batches = [encode(SYSTEM, r["text"], r["intent"]) for r in train_rows]
+        pm.train()
+        for step in range(6):
+            for x, y in batches[step * 4:(step + 1) * 4]:
+                pm(input_ids=x, labels=y).loss.div(4).backward()                 # 4 tickets per step
+            opt.step()
+            opt.zero_grad()
+        pm.eval()
+        tuned, said_tuned = measure(pm)
+        print(f"{'':<15}{'base':>8}{'adapter':>9}")
+        for k in base:
+            print(f"{k:<15}{base[k]:>8.3f}{tuned[k]:>9.3f}")
+        print("base said:   ", said_base[:5])
+        print("adapter said:", said_tuned[:5], " gold:", [r["intent"] for r in val_rows[:5]])
+        change = tuned["general loss"] / base["general loss"] - 1
+        print(f"general probe: {change:+.1%} loss on 12 FAQ answers (gate: fail above +5%)")
+
+        # Serve the adapter on top of the base, or merge it in?
+        pm.save_pretrained("adapter")
+        size = sum(f.stat().st_size for f in Path("adapter").iterdir())
+        x = task[0][0]
+
+
+        def forward_ms(m, n=5):
+            times = []
+            with torch.no_grad():
+                for _ in range(n):
+                    t = time.perf_counter()
+                    m(input_ids=x)
+                    times.append((time.perf_counter() - t) * 1000)
+            return statistics.median(times)
+
+
+        with torch.no_grad():
+            before = pm(input_ids=x).logits
+        t_adapter = forward_ms(pm)
+        merged = pm.merge_and_unload()                                   # W <- W + (alpha / r) * B @ A
+        with torch.no_grad():
+            after = merged(input_ids=x).logits
+        t_merged = forward_ms(merged)
+        n = sum(p.numel() for p in merged.parameters())
+        print(f"\nadapter folder: {size / 1e6:.1f} MB {sorted(p.name for p in Path('adapter').iterdir())}")
+        print(f"merged model: {n:,} parameters = {n * 2 / 1e9:.2f} GB in BF16, before GGUF quantisation")
+        print(f"largest logit difference, adapter vs merged: {(before - after).abs().max().item():.1e}")
+        print(f"one forward pass of {x.shape[1]} tokens: adapter {t_adapter:.0f} ms, merged {t_merged:.0f} ms "
+              f"(median of 5; load average {os.getloadavg()[0]:.1f} on a shared CPU)")
+    - id: eval-report
+      label: Evaluation report
+      lang: python
+      file: eval_report.py
+      run: python
+      deterministic: true
+      timeout: 900
+      code: |
+        import json
+        import warnings
+
+        import numpy as np
+        from sklearn.feature_extraction.text import TfidfVectorizer
+        from sklearn.linear_model import LogisticRegression
+        from sklearn.metrics import f1_score
+        from sklearn.pipeline import make_pipeline
+
+        warnings.filterwarnings("ignore")
+        load = lambda p: [json.loads(line) for line in open(p, encoding="utf-8")]
+        train, test = load("data/tickets/train.jsonl"), load("data/tickets/test.jsonl")
+        flipped = {r["id"] for r in load("data/tickets/label-noise.jsonl")}
+        y = np.array([r["intent"] for r in test])
+
+
+        def predict(rows):
+            clf = make_pipeline(TfidfVectorizer(analyzer="char_wb", ngram_range=(2, 5), sublinear_tf=True, min_df=2),
+                                LogisticRegression(max_iter=2000, C=10))
+            clf.fit([r["text"] for r in rows], [r["intent"] for r in rows])
+            return clf.predict([r["text"] for r in test])
+
+
+        # Two real systems on the same 240 test tickets. In Lab 12a: the tuned model and the few-shot base model.
+        systems = {"A: labels as given": predict(train),
+                   "B: 36 flips removed": predict([r for r in train if r["id"] not in flipped])}
+        f1 = lambda pred, idx: f1_score(y[idx], pred[idx], average="macro")
+        everything = np.arange(len(y))
+        for name, pred in systems.items():
+            by_lang = {lang: f1(pred, np.array([i for i, r in enumerate(test) if r["language"] == lang]))
+                       for lang in ("en", "hi", "hinglish")}
+            print(f"{name:<21} macro-F1 {f1(pred, everything):.3f}  " + "  ".join(f"{k} {v:.3f}" for k, v in by_lang.items()))
+
+        # Paired bootstrap: resample tickets, score BOTH systems on the same resample, keep the difference.
+        rng = np.random.default_rng(0)
+        a, b = systems.values()
+        diffs = np.array([f1(b, idx) - f1(a, idx) for idx in (rng.integers(0, len(y), len(y)) for _ in range(2000))])
+        lo, hi = np.percentile(diffs, [2.5, 97.5])
+        print(f"\nB - A: {f1(b, everything) - f1(a, everything):+.3f} macro-F1, 95% paired bootstrap interval "
+              f"[{lo:+.3f}, {hi:+.3f}], B ahead in {np.mean(diffs > 0):.0%} of 2,000 resamples")
+        print(f"discordant tickets: only B right {int(((b == y) & (a != y)).sum())}, "
+              f"only A right {int(((a == y) & (b != y)).sum())}")
+
+        # Lab 12a's acceptance rule against the recorded few-shot base score (DATASETS.md).
+        BASE_FEW_SHOT = 0.618
+        for name, pred in systems.items():
+            gain = f1(pred, everything) - BASE_FEW_SHOT
+            print(f"{name:<21} vs few-shot {{model:local.tiny}} 0.618: {gain:+.3f} -> "
+                  f"{'PASS' if gain >= 0.10 else 'FAIL'} (needs +0.100)")
+    - id: gguf-ollama
+      label: GGUF export to Ollama
+      lang: bash
+      file: export_gguf.sh
+      run: none
+      reason: Needs the tuned adapter from Lab 12a and llama.cpp's converter and quantisation tool, which are not installed in the course sandbox; run it on Kaggle or Colab after training, or on a laptop with llama.cpp built.
+      code: |
+        # 1. Merge the adapter into the 16-bit base (on the T4 or on a 16 GB laptop for small models).
+        python - <<'EOF'
+        import torch
+        from peft import PeftModel
+        from transformers import AutoModelForCausalLM, AutoTokenizer
+        base = AutoModelForCausalLM.from_pretrained("{{model:hf.small}}", dtype=torch.float16)
+        merged = PeftModel.from_pretrained(base, "pravah-intent-lora/best").merge_and_unload()
+        merged.save_pretrained("pravah-intent-merged", safe_serialization=True)
+        AutoTokenizer.from_pretrained("{{model:hf.small}}").save_pretrained("pravah-intent-merged")
+        EOF
+
+        # 2. Convert to GGUF and quantise with llama.cpp (pin the release you tested).
+        git clone --depth 1 https://github.com/ggml-org/llama.cpp && pip install -r llama.cpp/requirements.txt
+        python llama.cpp/convert_hf_to_gguf.py pravah-intent-merged --outtype bf16 --outfile pravah-intent-bf16.gguf
+        cmake -S llama.cpp -B llama.cpp/build && cmake --build llama.cpp/build --target llama-quantize -j
+        llama.cpp/build/bin/llama-quantize pravah-intent-bf16.gguf pravah-intent-Q4_K_M.gguf Q4_K_M
+
+        # 3. Import into Ollama with the runtime settings the model was evaluated with.
+        cat > Modelfile <<'EOF'
+        FROM ./pravah-intent-Q4_K_M.gguf
+        PARAMETER temperature 0
+        PARAMETER num_predict 200
+        PARAMETER num_ctx 2048
+        SYSTEM """You triage Pravah Electric support tickets. Return the ServiceRequest JSON for the ticket: issue_category is one of the 12 intents, and fields not in the text are null or unknown."""
+        LICENSE """Apache License 2.0 (inherited from the base model; see the model card)"""
+        EOF
+        ollama create pravah-intent -f Modelfile
+        ollama show pravah-intent | head -20       # check quantisation, parameters and template
+        # 4. Re-run the test-split evaluation against "pravah-intent" through Ollama before anyone uses it.
+    - id: model-card
+      label: Model card
+      lang: text
+      file: README.md
+      run: none
+      reason: A document template; it is filled in with Lab 12a's measured numbers, not executed.
+      code: |
+        ---
+        license: apache-2.0
+        base_model: "{{model:hf.small}}"
+        library_name: peft
+        language: [en, hi]
+        tags: [intent-classification, information-extraction, lora, pravah-course]
+        datasets: [pravah-tickets-v2026-12-25]
+        ---
+        # pravah-intent: ticket triage for Pravah Mitra
+
+        Intended use: classify Pravah Electric support tickets (English, Hindi, Hinglish) into 12 intents and fill
+        the ServiceRequest JSON, for routing inside Pravah's support tools. Out of scope: answering customers,
+        safety advice, any decision about warranty claims, languages other than the three above.
+
+        Training: QLoRA (NF4, r=16, alpha 32, all linear layers), 2 epochs, lr 2e-4, 1,164 synthetic tickets
+        (36 flipped labels removed), one Kaggle T4, <GPU minutes from the notebook>.
+
+        Evaluation (240 held-out tickets, families unseen in training): macro-F1 <tuned> vs <few-shot base> and
+        <frontier>, with 95% paired bootstrap intervals; by language; JSON schema failures; general probe change.
+
+        Limitations: synthetic training data; short tickets only; no attachments or voice notes; weak on
+        <slices from the report>. Fallback: low-confidence tickets go to the prompted model (lesson 12.7).
+
+        Licence: Apache 2.0, inherited from the base model. Teacher-model outputs: none used.
+  after: |
+    **The ship check.** With the 12 intent ids listed in the system prompt, the base model already answers in the
+    right format, and gets 5 of the 12 validation tickets right (0.417). Six small steps of tuning lower the task
+    loss from 0.632 to 0.550 and the accuracy moves to 6 of 12 (0.500). One ticket is noise at this size, which is
+    why the lab scores 240 tickets with an interval. The "said" lines show the actual answers: both models still
+    confuse neighbouring intents (`charging_problem` for `battery_range`, `water_ingress` for `book_service`), the
+    boundary cases a full training run has to learn. The general probe is the regression check: the adapter's
+    loss on 12 FAQ answers fell by 5.6% instead of rising, so this tiny run shows no forgetting and passes the 5%
+    gate. A real run trains for hundreds of steps, where forgetting is far more likely, so the gate matters more
+    there.
+
+    **Merge or serve.** The adapter folder is 21.7 MB (its config, its weights and a generated README), while the
+    merged model is the full 752,393,024 parameters, 1.50 GB in BF16. Merging changed the logits by at most 1.0e-04,
+    floating-point rounding, so the merged model is the same model. On this shared CPU (load average 9.4) one forward
+    pass took 1,611 ms with the adapter and 1,461 ms merged, about 9% faster because the adapter's extra matmuls are
+    gone. On a GPU serving many adapters, vLLM's batched LoRA kernels shrink that overhead, and keeping adapters
+    separate wins.
+
+    **The evaluation report.** Removing the 36 flipped labels raises test macro-F1 from 0.600 to 0.654 (+0.054), with
+    gains in all three languages; Hindi is the weakest slice for both systems (0.528 and 0.595). The paired bootstrap
+    interval, [+0.018, +0.091], excludes zero, and B is ahead in all 2,000 resamples: 18 tickets are right only for
+    B and 3 only for A. So the clean-up is a real improvement, yet neither classifier passes Lab 12a's rule. A sits
+    0.018 below the few-shot score of 0.618 and B only 0.036 above it, far from the required +0.100. That is the bar
+    the tuned model must clear, with an interval that stays clear of zero.
+tryit:
+  - id: merge-or-serve
+    type: choose
+    prompt: |
+      Pravah wants three tuned behaviours on one T4: ticket triage, Hindi reply polishing and warranty-claim
+      summaries, each a LoRA adapter on the same 4B base model. Traffic is modest and new versions ship weekly.
+      How do you serve them?
+    options:
+      - text: One vLLM server with the base model and the three adapters loaded by name
+        why: Correct. One copy of the base weights, three small adapters, and each request picks one; weekly updates swap an adapter, not a model.
+      - text: Three merged models, each in its own vLLM server on the T4
+        why: Three copies of the base weights do not fit next to their KV caches on 16 GB, and every update ships a full model.
+      - text: Merge all three adapters into one model
+        why: Adding unrelated adapters into the same weights mixes their behaviours; quality must be re-measured and usually drops.
+    answer: 0
+    reveal: |
+      Merge when there is one behaviour, the runtime needs a plain model (Ollama, GGUF) or every millisecond counts.
+      Serve adapters when many behaviours share a base or adapters change often.
+  - id: ci-read
+    type: predict
+    prompt: |
+      Lab 12a's tuned model scores 0.742 macro-F1 on the 240 test tickets against the few-shot base model's 0.618.
+      The 95% paired bootstrap interval for the difference is [+0.071, +0.178]. Does it meet the acceptance rule of
+      "beat the base by at least 10 points", and what do you write in the report?
+    options:
+      - text: The point estimate (+0.124) meets the rule, but the interval's lower end (+0.071) does not, so report both and say the +10 claim is not yet certain
+        why: Correct. The data support "better", and support "+10 points" only at the point estimate; a larger test set or repeated seeds would settle it.
+      - text: It fails, because the interval includes values below +0.10
+        why: The rule as written is on the score difference; the honest report gives the estimate and its uncertainty rather than inventing a stricter rule afterwards.
+      - text: It passes beyond doubt, because the interval excludes zero
+        why: Excluding zero shows the tuned model is better, not that it is at least 10 points better.
+    answer: 0
+    reveal: |
+      Separate "is it better?" (the interval excludes zero) from "is it better by the margin we promised?" (where the
+      interval sits relative to the margin). State both in the model card.
+  - id: ship-order
+    type: order
+    prompt: Put the release steps for Lab 12a's tuned model in order.
+    items:
+      - Pick the checkpoint at the validation minimum
+      - Score it on the test split against the few-shot base, a frontier model and the classical baseline
+      - Run the general-ability and safety probes against the base model
+      - Merge the adapter and export a Q4_K_M GGUF
+      - Score the GGUF model through Ollama on the test split again
+      - Write the model card with the numbers, limitations and licence
+    reveal: |
+      The last evaluation is of the artefact you ship, after merging and quantisation, because both can move the
+      score. The model card reports that number, not the one from the training notebook.
+mistakes:
+  - mistake: Comparing the tuned model with the base model zero-shot only.
+    fix: Compare with the best few-shot prompt on the same base, a prompted frontier model and a cheap baseline, all on the same test items.
+  - mistake: Reporting a single macro-F1 without uncertainty.
+    fix: Add a 95% paired bootstrap interval for each difference and the counts of discordant items, and report slices by language and intent.
+  - mistake: Evaluating the adapter in the notebook and shipping a merged, quantised GGUF without re-testing it.
+    fix: Re-run the test-split evaluation on the exact artefact and runtime you ship, with the same chat template and settings.
+  - mistake: Skipping the general-ability check because the task metric went up.
+    fix: Keep a small regression set (instructions, languages, refusals, safety) and gate on it.
+  - mistake: Shipping a model without recording the base model's licence and acceptable-use terms.
+    fix: Put the licence, the base model and revision, the dataset version and any teacher-model terms in the model card and the registry.
+production: |
+  Ship tuned models behind the same gate as prompts (lesson 10.5): a pull request that changes the adapter, the
+  base model or the quantisation runs the test-split evaluation, the general probe and the safety set, and blocks
+  the merge if any gate fails. Store the evaluation report next to the artefact in the registry, with its digest,
+  so the number in the model card can be traced to a file.
+
+  Roll out in stages. Run the tuned model in shadow beside the prompted system, compare decisions on live tickets
+  (without customer impact), then send a small share of traffic to it with automatic fallback to the prompted path
+  on low confidence or schema failure. Watch the share of fallbacks, the intent distribution (a model that starts
+  predicting one intent far more often is drifting) and the error analysis samples each week.
+
+  Costs: a merged Q4_K_M model of 4B parameters is about 2.6 GB and runs on a laptop or a small CPU server for
+  internal tools; a vLLM server on one T4 can hold the base model and several adapters. Keep the prompted model
+  available as the fallback; it is also the reference you compare against when you retrain. Licences and security
+  belong in the release checklist: the base model's licence travels with every derivative, and adapters downloaded
+  from elsewhere are untrusted code until reviewed (lesson 11.6).
+deeper: |
+  - **McNemar's test.** For two classifiers on the same items, McNemar's test uses only the discordant counts (18
+    and 3 in the worked example) and asks whether the split is more lopsided than chance. It answers the same
+    question as the paired bootstrap for accuracy; the bootstrap also works for macro-F1.
+  - **Repeated seeds.** Fine-tuning results vary with the seed. Train three seeds and report the spread; a gain
+    smaller than the seed-to-seed spread is not a gain.
+  - **Calibration.** A router (lesson 12.7) uses the model's confidence. Measure calibration on validation (do
+    tickets scored 0.9 turn out right 90% of the time?) and set the routing threshold there, not on test.
+  - **Adapter composition.** PEFT can add or weight several adapters at run time, and vLLM serves many at once.
+    Composing behaviours by adding adapters is unreliable; train a combined adapter if you need both behaviours in
+    one call.
+  - **Quantisation-aware export.** If a Q4_K_M export loses too much, try Q5_K_M or Q8_0, or quantise with an
+    importance matrix computed on Pravah tickets in all three languages (lesson 12.6).
+interview:
+  answer: |
+    I evaluate the tuned model on a frozen, held-out test set against three rivals on the same items: the best
+    few-shot prompt on the same base, a prompted frontier model and a cheap baseline, with macro-F1, schema
+    failures and slices by language and intent. I report a paired bootstrap interval for each difference, because
+    a two-point gain on 240 items can be noise. I also run a general-ability and safety probe against the base model
+    to catch forgetting. For shipping, I merge the adapter when one behaviour needs a plain model, such as a GGUF in
+    Ollama, and serve adapters on vLLM when many tasks share a base. The final score is always of the exported
+    artefact, and the model card records it with the licence.
+  followups:
+    - q: Why re-evaluate after exporting to GGUF?
+      a: Merging a QLoRA adapter into 16-bit weights, quantising to 4 bits and switching to Ollama's chat template each change outputs slightly; the score that counts is the shipped artefact's.
+    - q: How do you detect forgetting?
+      a: A fixed regression set of what the model must still do - instructions, languages, refusals and a few general questions - scored for the base and tuned model with a gate such as no more than 5% worse; plus a weekly look at live outputs.
+recall:
+  line: Same test items, three rivals, paired intervals, a regression probe, then merge or serve, export, re-test the artefact and write the card.
+  cards:
+    - front: Which three systems must a tuned model beat on the same test items?
+      back: The best few-shot prompt on the same base model, a prompted frontier model, and a cheap classical baseline (plus the current production system for launch).
+    - front: Merge a LoRA adapter or serve it - when each?
+      back: Merge for one behaviour, plain-model runtimes such as Ollama GGUF, and zero added latency; serve adapters when many tasks share one base or adapters change often (vLLM loads them by name).
+    - front: Why is a paired bootstrap better than two separate intervals?
+      back: Both systems are scored on the same resampled items, so shared difficulty cancels and the interval for the difference is much tighter.
+quick:
+  - id: m12-l4-k1
+    type: single
+    q: What does `merge_and_unload()` do to a PEFT LoRA model?
+    options:
+      - text: Adds (alpha / r) · B A into each wrapped weight and returns a plain model without adapter layers
+        why: Correct. The result computes the same function with no extra matmuls.
+      - text: Quantises the model to 4 bits
+        why: Merging does not change the precision; quantisation is a separate step.
+      - text: Saves only the adapter to disk
+        why: That is `save_pretrained` on the PEFT model.
+    answer: 0
+  - id: m12-l4-k2
+    type: multi
+    q: Which belong in a tuned model's model card? (Choose all that apply.)
+    options:
+      - text: Intended and out-of-scope uses
+        why: Correct. Readers need to know where the model must not be used.
+      - text: Test-split results with uncertainty and slices
+        why: Correct. The numbers that justified shipping, with their intervals.
+      - text: The base model's licence and the training data version
+        why: Correct. Derivatives inherit the licence; the data version makes results traceable.
+      - text: The Hugging Face token used for training
+        why: Never. Secrets belong in a secret store.
+    answer: [0, 1, 2]
+  - id: m12-l4-k3
+    type: short
+    q: Which llama.cpp tool turns a 16-bit GGUF file into a Q4_K_M file?
+    accept: [llama-quantize, llama quantize, quantize]
+    why: "`llama-quantize in.gguf out.gguf Q4_K_M`, after `convert_hf_to_gguf.py` made the 16-bit GGUF."
+refs:
+  - title: Hugging Face Hub, model cards
+    url: https://huggingface.co/docs/hub/model-cards
+  - title: llama.cpp, quantize tool README
+    url: https://github.com/ggml-org/llama.cpp/blob/master/tools/quantize/README.md
+  - title: vLLM documentation, LoRA adapters
+    url: https://docs.vllm.ai/en/stable/features/lora/

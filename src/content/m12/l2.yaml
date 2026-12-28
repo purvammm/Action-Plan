@@ -1,0 +1,462 @@
+id: m12-l2
+num: "12.2"
+title: Preparing training data
+minutes: 60
+label: Core
+prereqs: [m12-l1, m10-l2]
+summary: Turning a task into training examples - task definition, chat-format datasets and templates, quality over quantity, synthetic data from a teacher model and its licence terms, de-duplication, splits, contamination checks and PII scrubbing - on Pravah's 1,590 tickets.
+simple: |
+  A fine-tuned model can only be as good as the examples it learns from. Preparing data means deciding exactly
+  what the model should output, writing every example in the same chat format the model will see when it runs,
+  removing duplicates and wrong labels, keeping test examples completely separate from training ones, and taking
+  personal data out. A few hundred clean, varied examples usually beat thousands of sloppy ones.
+analogy:
+  text: |
+    Preparing training data is like writing the answer key for a recruitment test at the Pune service centre. If
+    two questions are copies of each other, the key over-rewards one topic. If some answers in the key are wrong,
+    good candidates are marked down. If the questions leaked to the coaching class beforehand, a high score tells
+    you nothing. And you would never print real customers' phone numbers in a practice paper.
+  limit: |
+    A test key is checked by the people who wrote it; a model trains on every row it is given, so a mistake you
+    did not find becomes behaviour you will see in production.
+how: |
+  ### Define the task before collecting data
+
+  Write the task as a contract: the input the model sees, the output it must produce and what counts as correct.
+  For Lab 12a the input is the ticket text plus the time it was received (the label's `preferred_date` is resolved
+  against it), and the output is the `ServiceRequest` JSON from M3, whose `issue_category` is one of the 12 intents
+  in `schemas/intents.json`. The precedence rule (roadside help, then water ingress, then complaint, then the main
+  request) is part of the contract, so every label must follow it. Metadata used for analysis, such as the ticket's
+  `family` and `template`, must never reach the model.
+
+  ### Chat format and the chat template
+
+  Instruction-tuned models were trained on conversations rendered with a **chat template**: special tokens that
+  mark each turn. Training examples must use the same template the model will see at inference, or the model learns
+  a format it is never shown again. In TRL the cleanest shape is conversational prompt-completion: `prompt` holds
+  the system and user messages, `completion` holds the assistant message, and the loss is computed on the
+  completion only ({{fact:m12.trl.sft_defaults}}). Qwen3.5's template inserts an empty thinking block
+  (`<think>` and `</think>`) before the answer when thinking is off; the worked example checks that the rendered
+  training text starts with exactly the prompt that inference will send.
+
+  {{diagram:data-pipeline}}
+
+  ### Quality over quantity
+
+  For narrow tasks, a few hundred to a few thousand varied, correct examples are usually enough; past that, every
+  extra row costs labelling time and adds little. Variety matters more than volume: three languages, typos,
+  spaced IDs, Devanagari digits and every boundary case of the precedence rule. Balance the labels, or the model
+  learns that rare intents are rare. Lesson 12.1's learning curve showed the pattern on the classical baseline;
+  measure your own curve on the validation split before paying for more labels.
+
+  ### Synthetic data from a teacher model
+
+  When real examples are scarce, a strong teacher model can write or label them. Three rules keep this honest:
+
+  1. **Generate from specifications, not from test items.** Give the teacher the label definitions, slot values and
+     styles; never show it validation or test tickets.
+  2. **Check every generated row** with code (schema validation, the precedence rule, the error-code table) and
+     review a sample by hand. Discard rather than repair.
+  3. **Read the teacher's terms.** In short: {{fact:m12.terms.openai}}; {{fact:m12.terms.anthropic}}; and
+     {{fact:m12.terms.google}}. Open-weight teachers under permissive licences, such as {{model:local.oss}} (Apache
+     2.0 in the model matrix), carry fewer such restrictions, but read their model cards too. On free tiers your
+     prompts may be used as well: {{fact:free.gemini.datause}}. Record the teacher, its version and the terms you
+     relied on in the dataset card.
+
+  Pravah's tickets are themselves synthetic: `build_d2a.py` fills hand-written templates with seeded slot values,
+  which is why they carry `family` and `template` fields.
+
+  ### De-duplication
+
+  Exact duplicates over-weight a pattern; near-duplicates (the same ticket with a different name or date) do the
+  same more quietly. Fold case, accents, punctuation and spacing, then hash for exact matches; compare character
+  n-gram vectors or MinHash signatures for near-matches. Within the training set a few near-duplicates are fine.
+  Across splits they are not.
+
+  ### Splits and contamination
+
+  A random split puts siblings of a training ticket into the test set, and the score then measures memory of
+  templates rather than skill. Split by **group**: here, by template family, so every test family is a way of asking
+  that training never shows. Then check **contamination** in both directions: no test item may be close to a
+  training item, and no training item may be close to the golden set (M10) or to any public benchmark you will
+  report on. Use the validation split for every choice (learning rate, epochs, threshold) and touch the test split
+  once.
+
+  ### Label noise
+
+  The model learns wrong labels faithfully. Cross-validated confidence finds them: train a cheap classifier on
+  folds, and flag rows whose given label gets a very low out-of-fold probability. Here the grouping rule reverses.
+  For *evaluation* you hold out whole families, but for *noise finding* you want the classifier to see a row's
+  siblings, because a flipped ticket stands out against its correctly labelled template mates. Review flagged rows
+  by hand; do not auto-relabel.
+
+  ### Personal data
+
+  Training data outlives the conversation it came from: it is copied to notebooks, registries and adapters. Apply
+  lesson 11.5 before training. For an extraction task you cannot simply delete phone numbers, because the model
+  must learn to extract them. **Pseudonymise** instead: replace each real value with a consistent surrogate from a
+  fictional range, in the text and in the label, so the pattern survives and the person does not. Drop
+  free-text fields you do not need, record the legal basis and retention for the training set, and be ready to
+  retrain if someone asks for erasure.
+diagrams:
+  - id: data-pipeline
+    title: From raw tickets to training files
+    alt: >-
+      A flow from left to right. Raw tickets pass through a task definition, then de-duplication, then a group
+      split by template family, then a contamination check against the test split and the golden set, then label
+      noise review and personal-data pseudonymisation, and finally rendering with the model's chat template into
+      train, validation and test files. A dotted arrow from the test split back to the contamination check shows
+      that the test split is only read, never trained on.
+    type: flow
+    direction: lr
+    nodes:
+      - {id: raw, label: Raw tickets, icon: doc}
+      - {id: task, label: Task definition, icon: code, sub: input, output, rule}
+      - {id: dedup, label: De-duplicate, icon: check, sub: exact and near}
+      - {id: split, label: Group split, icon: db, sub: by family}
+      - {id: clean, label: Noise and PII, icon: guard, sub: review, pseudonymise}
+      - {id: render, label: Chat template, icon: model, sub: prompt + completion}
+    edges:
+      - {from: raw, to: task}
+      - {from: task, to: dedup}
+      - {from: dedup, to: split}
+      - {from: split, to: clean, label: train only}
+      - {from: clean, to: render}
+      - {from: split, to: render, label: test read once, style: dotted}
+example:
+  intro: |
+    One script prepares Lab 12a's data from `./data/tickets/` and prints the evidence for each step. It renders a
+    record with the Qwen3.5 chat template from {{model:hf.small}}'s tokeniser and checks it against the inference
+    prompt; looks for exact and near-duplicates (character n-gram cosine similarity); checks that no family, no
+    test ticket and no golden-set question leaks into training; counts personal data and pseudonymises one phone
+    number consistently; looks for the 36 deliberately flipped labels with cross-validated logistic regression,
+    once with family-grouped folds and once with stratified folds; and writes the chat-format JSONL files. It
+    needs only the course venv and takes about three minutes on a laptop CPU, mostly the cross-validation.
+  tabs:
+    - id: prepare-data
+      label: Prepare and audit the tickets
+      lang: python
+      file: prepare_data.py
+      run: python
+      deterministic: true
+      timeout: 900
+      code: |
+        import hashlib
+        import json
+        import re
+        import unicodedata
+        import warnings
+
+        import numpy as np
+        from sklearn.feature_extraction.text import TfidfVectorizer
+        from sklearn.linear_model import LogisticRegression
+        from sklearn.model_selection import GroupKFold, StratifiedKFold, cross_val_predict
+        from sklearn.pipeline import make_pipeline
+        from transformers import AutoTokenizer
+
+        warnings.filterwarnings("ignore")
+        load = lambda path: [json.loads(line) for line in open(path, encoding="utf-8")]
+        splits = {s: load(f"data/tickets/{s}.jsonl") for s in ("train", "validation", "test")}
+        train, test = splits["train"], splits["test"]
+        flipped = {r["id"] for r in load("data/tickets/label-noise.jsonl")}
+        golden = [r["input"] for r in load("data/golden-set.jsonl")]
+
+        # 1. Task definition -> chat records. received_at is in the prompt because preferred_date is resolved
+        #    against it; family and template are analysis metadata and never reach the model.
+        SYSTEM = ("You triage Pravah Electric support tickets. Return the ServiceRequest JSON for the ticket: "
+                  "issue_category is one of the 12 intents, and fields not in the text are null or unknown.")
+
+
+        def to_chat(r):
+            return {"prompt": [{"role": "system", "content": SYSTEM},
+                               {"role": "user", "content": f"Received: {r['received_at']}\nTicket: {r['text']}"}],
+                    "completion": [{"role": "assistant", "content": json.dumps(r["label"], ensure_ascii=False,
+                                                                               separators=(",", ":"))}]}
+
+
+        tok = AutoTokenizer.from_pretrained("{{model:hf.small}}")
+        rec = to_chat(train[0])
+        full = tok.apply_chat_template(rec["prompt"] + rec["completion"], tokenize=False)
+        prompt = tok.apply_chat_template(rec["prompt"], tokenize=False, add_generation_prompt=True,
+                                         enable_thinking=False)              # what inference will send
+        assert full.startswith(prompt), "training and inference templates disagree"
+        n_prompt, n_full = len(tok(prompt)["input_ids"]), len(tok(full)["input_ids"])
+        print("completion starts:", repr(full[len(prompt) - 30:len(prompt) + 32]))
+        print(f"tokens: prompt {n_prompt}, completion {n_full - n_prompt} (the loss covers the completion only)")
+
+
+        # 2. Exact duplicates after folding case, accents, punctuation and spaces.
+        def fold(t):
+            return re.sub(r"[\W_]+", " ", unicodedata.normalize("NFKC", t).casefold()).strip()
+
+
+        seen = {}
+        exact = sum(1 for r in train if seen.setdefault(hashlib.sha1(fold(r["text"]).encode()).hexdigest(), r["id"]) != r["id"])
+        print(f"\nexact duplicates in train after folding: {exact}")
+
+        # 3. Near-duplicates and contamination: character n-gram cosine similarity within and across splits.
+        vec = TfidfVectorizer(analyzer="char_wb", ngram_range=(3, 5), sublinear_tf=True).fit([r["text"] for r in train])
+        X = {s: vec.transform([r["text"] for r in rows]) for s, rows in splits.items()}
+        within = (X["train"] @ X["train"].T).toarray()
+        np.fill_diagonal(within, 0)
+        print(f"near-duplicate pairs inside train (cosine >= 0.9): {int((np.triu(within) >= 0.9).sum())}")
+        cross = (X["test"] @ X["train"].T).toarray().max(axis=1)
+        print(f"test tickets with a train ticket at cosine >= 0.9: {int((cross >= 0.9).sum())} of {len(test)} "
+              f"(closest pair {cross.max():.2f})")
+        fam = {s: {r["family"] for r in rows} for s, rows in splits.items()}
+        print(f"families shared: train-test {len(fam['train'] & fam['test'])}, "
+              f"train-validation {len(fam['train'] & fam['validation'])}")
+        print(f"golden-set questions vs train tickets, highest cosine: {(vec.transform(golden) @ X['train'].T).toarray().max():.2f}")
+
+        # 4. Personal data: count it, then pseudonymise consistently in text AND label. The model must still
+        #    learn to extract a phone number, so the field stays; the person behind it does not.
+        counts = {k: sum(1 for r in train if r["label"][k]) for k in ("phone", "email", "vehicle_id", "registration", "customer_name")}
+        print("\ntrain tickets carrying personal data:", counts)
+        PHONE = re.compile(r"\+91[\s-]?\d{5}[\s-]?\d{5}")
+
+
+        def surrogate(phone):                                      # same input -> same surrogate, every time
+            digest = int(hashlib.sha256(("pravah-salt:" + phone).encode()).hexdigest(), 16)
+            return f"+91 98765 5{digest % 10_000:04d}"              # the course's fictional 5xxxx range
+
+
+        r = next(x for x in train if x["label"]["phone"])
+        new, digits = surrogate(r["label"]["phone"]), re.sub(r"\D", "", r["label"]["phone"])
+        text = PHONE.sub(lambda m: new if re.sub(r"\D", "", m.group()) == digits else m.group(), r["text"])
+        print(f"{r['id']}: {r['label']['phone']} -> {new} in text and label (found in text: {new in text})")
+
+        # 5. Label noise: rows whose given label gets a very low out-of-fold probability.
+        clf = make_pipeline(TfidfVectorizer(analyzer="char_wb", ngram_range=(2, 5), sublinear_tf=True, min_df=2),
+                            LogisticRegression(max_iter=2000, C=10))
+        texts, y = [r["text"] for r in train], np.array([r["intent"] for r in train])
+        classes = np.array(sorted(set(y)))
+        for name, cv, groups in (("family-grouped folds", GroupKFold(n_splits=5), [r["family"] for r in train]),
+                                 ("stratified folds", StratifiedKFold(5, shuffle=True, random_state=0), None)):
+            proba = cross_val_predict(clf, texts, y, cv=cv, groups=groups, method="predict_proba")
+            p_given = proba[np.arange(len(y)), np.searchsorted(classes, y)]
+            flagged = {train[i]["id"] for i in np.where(p_given < 0.05)[0]}
+            hit = len(flagged & flipped)
+            print(f"{name:<21} p(label) < 0.05: {len(flagged):>3} flagged, {hit} of {len(flipped)} known flips "
+                  f"(precision {hit / max(1, len(flagged)):.2f})")
+
+        # 6. Write the prompt-completion files that SFTTrainer reads (known noise dropped for the review queue).
+        for s, rows in splits.items():
+            keep = [to_chat(r) for r in rows if not (s == "train" and r["id"] in flipped)]
+            with open(f"{s}.chat.jsonl", "w", encoding="utf-8") as f:
+                f.writelines(json.dumps(k, ensure_ascii=False) + "\n" for k in keep)
+            print(f"wrote {s}.chat.jsonl: {len(keep)} records")
+  after: |
+    **Template.** The rendered training text continues exactly from the inference prompt, including the empty
+    thinking block that Qwen3.5's template adds when thinking is off, so the assertion passes. The example's prompt
+    is 120 tokens and its JSON completion 118; only those 118 carry loss. Had the training text omitted the empty
+    `<think>` block, the model would learn a layout that inference never sends.
+
+    **Duplicates and leaks.** There are no exact duplicates after folding and 15 near-duplicate pairs inside
+    training, which is harmless at this size. Across splits the data is clean: no family is shared, no test ticket
+    has a training ticket closer than cosine 0.45, and the closest golden-set question is at 0.72, worth a manual
+    look but not a copy. Run the same checks on any data you add, synthetic data above all.
+
+    **Personal data.** Training rows carry phone numbers (444), names (519), vehicle IDs (337), registrations (209)
+    and emails (9). The pseudonymiser replaces TK-0003's number with a stable surrogate in the fictional
+    `5xxxx` range in both text and label, so the extraction skill is still taught.
+
+    **Label noise.** The grouping rule matters. With family-grouped folds the classifier never sees a row's
+    template siblings, flags 165 rows and catches only 17 of the 36 flips. With stratified folds it flags 33 rows,
+    and all 33 are known flips: precision 1.00 and recall 33 of 36. Use groups to estimate how well a model
+    generalises; use neighbours to find labels that disagree with them. The files written last are the input to
+    lesson 12.3: 1,164 training records with the flips held for review, 150 validation and 240 test.
+tryit:
+  - id: split-choice
+    type: choose
+    prompt: |
+      A colleague splits the 1,590 tickets 75/10/15 at random and reports that a tuned model reaches 0.97
+      macro-F1 on the test split. What is the most likely problem?
+    options:
+      - text: Tickets from the same template family sit in both training and test, so the score rewards memorised templates
+        why: Correct. A random split puts siblings in both splits; split by family so test ways of asking are unseen.
+      - text: The test split is too small to measure anything
+        why: Two hundred tickets is small but usable; the bigger issue is that the items are not independent of training.
+      - text: The model was trained for too few epochs
+        why: Too little training would lower the score, not inflate it.
+    answer: 0
+    reveal: |
+      Leakage inflates scores silently. Group by whatever makes two items near-copies (template family here,
+      customer or thread in real data), then check nearest-neighbour similarity across splits.
+  - id: pseudonymise
+    type: python
+    file: pseudonymise.py
+    prompt: |
+      Write `pseudonymise(text, label)` that replaces the phone number in `label["phone"]` with a consistent
+      surrogate in both the label and the text. The text may write the number with spaces or hyphens
+      (`+91 98765 43003`, `+91-98765-43003`). Use `surrogate(phone)` as given. If `label["phone"]` is `None`,
+      return both unchanged.
+    starter: |
+      import hashlib
+      import re
+
+
+      def surrogate(phone):
+          digest = int(hashlib.sha256(("pravah-salt:" + phone).encode()).hexdigest(), 16)
+          return f"+91 98765 5{digest % 10_000:04d}"
+
+
+      def pseudonymise(text, label):
+          # return (new_text, new_label); do not modify the label passed in
+          ...
+    solution: |
+      import hashlib
+      import re
+
+
+      def surrogate(phone):
+          digest = int(hashlib.sha256(("pravah-salt:" + phone).encode()).hexdigest(), 16)
+          return f"+91 98765 5{digest % 10_000:04d}"
+
+
+      def pseudonymise(text, label):
+          phone = label.get("phone")
+          if not phone:
+              return text, dict(label)
+          new = surrogate(re.sub(r"[\s-]", " ", phone))
+          digits = re.sub(r"\D", "", phone)
+          pattern = re.compile(r"\+91[\s-]?\d{5}[\s-]?\d{5}")
+          new_text = pattern.sub(lambda m: new if re.sub(r"\D", "", m.group()) == digits else m.group(), text)
+          return new_text, {**label, "phone": new}
+    tests: |
+      t, l = pseudonymise("Call me on +91-98765-43003 please", {"phone": "+91 98765 43003", "urgency": "high"})
+      assert l["phone"].startswith("+91 98765 5") and l["phone"] in t and "43003" not in t
+      assert l["urgency"] == "high"
+      t2, l2 = pseudonymise("Again: +91 98765 43003", {"phone": "+91 98765 43003"})
+      assert l2["phone"] == l["phone"], "the same number must map to the same surrogate"
+      assert pseudonymise("no phone here", {"phone": None}) == ("no phone here", {"phone": None})
+      other = "Mine is +91 98765 43003, my brother's is +91 98765 40002"
+      t3, _ = pseudonymise(other, {"phone": "+91 98765 43003"})
+      assert "+91 98765 40002" in t3, "only the labelled number is replaced"
+      src = {"phone": "+91 98765 43003"}
+      pseudonymise("x +91 98765 43003", src)
+      assert src["phone"] == "+91 98765 43003", "do not mutate the input label"
+    reveal: |
+      Normalise before comparing (digits only), replace only the number that the label names, and derive the
+      surrogate deterministically so the same customer maps to the same surrogate across tickets. A random
+      surrogate per ticket would teach the model nothing wrong, but it breaks joins you may need for analysis.
+  - id: what-goes-in
+    type: selfcheck
+    prompt: |
+      Pravah's growth team offers 20,000 more tickets labelled overnight by a hosted frontier model, plus the
+      150 validation tickets "to give the model more examples". Write the three conditions under which you would
+      accept the generated tickets, and your answer about the validation tickets.
+    checklist:
+      - The provider's terms allow using outputs to train this model, and the decision is recorded
+      - Every generated label passes the schema, the precedence rule and the error-code table in code, with a hand-reviewed sample
+      - The new tickets are de-duplicated against each other and checked for closeness to validation, test and the golden set
+      - The validation tickets stay out of training because they choose the learning rate, epochs and thresholds
+    model_answer: |
+      I would take the generated tickets only if the teacher's terms permit training on its outputs for this use
+      (for example the OpenAI agreement's exception for internal classifiers that are not distributed), every
+      label passes the same code checks as the hand-labelled data and a reviewed sample agrees with the rules, and
+      the set is de-duplicated and checked for leaks against validation, test and the golden set. I would also cap
+      the synthetic share and compare runs with and without it on validation. The validation tickets stay out:
+      they are the instrument for every training choice, and once trained on they stop measuring anything.
+    reveal: |
+      More data helps only if it is allowed, correct and independent of your evaluation sets. Synthetic volume
+      that fails any of the three makes the model worse and the measurement meaningless.
+mistakes:
+  - mistake: Splitting tickets at random when many come from the same template, customer or thread.
+    fix: Split by group (family, customer or thread) and check nearest-neighbour similarity between splits.
+  - mistake: Rendering training examples with a different template from the one inference uses.
+    fix: Build both strings with the tokeniser's `apply_chat_template` and assert that the training text starts with the inference prompt.
+  - mistake: Computing the loss on the system and user turns as well as the answer.
+    fix: Use a prompt-completion dataset (loss on the completion by default in TRL) or `assistant_only_loss=True` with a template that marks assistant turns.
+  - mistake: Deleting phone numbers and IDs from an extraction dataset.
+    fix: Pseudonymise consistently in text and label so the model still learns to extract them, and keep real values out of every copy.
+  - mistake: Auto-relabelling every row a classifier disagrees with.
+    fix: Treat flags as a review queue; relabel or drop after a person checks them against the labelling rules.
+production: |
+  Treat the dataset as a versioned artefact with a card: source, collection dates, labelling guidelines and who
+  applied them, the split rule, de-duplication and contamination results, known noise, personal-data handling,
+  the teacher model and terms for any synthetic rows, and the licence. The adapter you train should name the
+  dataset version it came from, so a regression can be traced to a data change.
+
+  Real tickets come with problems the synthetic set only hints at: attachments and screenshots, forwarded threads
+  with several customers in them, agents' internal notes, and labels applied by tired people under different
+  versions of the taxonomy. Sample before you scale: label 200 tickets with two annotators, measure agreement (M10),
+  fix the guidelines, then label the rest. When the taxonomy changes, relabel the affected intents rather than
+  mixing old and new labels.
+
+  Cost sits in people's time. A day of an adviser's review catches more than a week of extra GPU runs. For
+  privacy, keep raw tickets inside the systems that already hold them, export only pseudonymised training files,
+  restrict access to the notebooks, and delete intermediate copies after training. Data that came from customers
+  falls under India's DPDP Act and, for EU customers, GDPR; lesson 11.5 covers the duties.
+deeper: |
+  - **Near-duplicate detection at scale.** Pairwise cosine is fine for thousands of rows; for millions, MinHash with
+    locality-sensitive hashing (for example the `datasketch` package) finds candidate pairs without comparing
+    everything.
+  - **Contamination of public benchmarks.** If you report on a public benchmark, check n-gram overlap between your
+    training data and the benchmark's test items; synthetic data from a teacher can carry benchmark text it saw.
+  - **Packing.** Short examples waste compute when padded to a long `max_length`. TRL's packing joins examples into
+    full-length sequences; on recurrent hybrids such as Qwen3.5 it flattens packed batches so examples do not leak
+    state into each other.
+  - **Confident learning.** The out-of-fold probability rule is a simple form of confident learning (the
+    `cleanlab` package implements the full method with per-class thresholds).
+  - **Response formats for extraction.** Compact JSON without spaces saves completion tokens; keep the key order
+    fixed so the model does not spend capacity on ordering.
+interview:
+  answer: |
+    I start by writing the task as a contract: the exact input, the output schema and the rule that decides
+    ambiguous cases. Then I render every example with the model's own chat template, prompt and completion, so the
+    loss covers only the answer and training matches inference. I de-duplicate, split by group so templates or
+    customers never sit on both sides, and check contamination against the test and golden sets. I look for label
+    noise with cross-validated confidence and review the flags by hand. Personal data is pseudonymised
+    consistently in text and label. For synthetic data I check the teacher's terms, validate every row in code and
+    keep a dataset card with the version.
+  followups:
+    - q: How many examples do you need?
+      a: For a narrow classification or extraction task, usually hundreds to a few thousand varied, correct examples; I measure a learning curve on validation and stop adding data when the curve flattens.
+    - q: Can you train on outputs from a hosted model?
+      a: Only if its terms allow it for the use; for example the OpenAI agreement forbids building competing models but allows internal classifiers that are not distributed. I prefer an open-weight teacher with a permissive licence and record the decision in the dataset card.
+recall:
+  line: Contract first, same chat template, loss on the completion, group splits, no leaks, review noise, pseudonymise PII.
+  cards:
+    - front: Why must training examples use the model's own chat template?
+      back: The model learned its turn markers in post-training; examples in another layout teach a format inference never sends. Build both with `apply_chat_template` and check that training text starts with the inference prompt.
+    - front: Why split by group, and when do you not group?
+      back: Grouping (by template family, customer or thread) keeps near-copies out of the test split. For finding label noise you do the opposite, so the classifier sees a row's siblings and a flipped label stands out.
+    - front: How do you remove PII from an extraction dataset without losing the skill?
+      back: Pseudonymise - replace each value with a consistent fictional surrogate in both text and label - so the pattern is still taught.
+quick:
+  - id: m12-l2-k1
+    type: single
+    q: In TRL, what does a conversational prompt-completion dataset give you by default?
+    options:
+      - text: Loss computed on the completion tokens only
+        why: Correct. completion_only_loss defaults to the completion for prompt-completion datasets.
+      - text: Automatic de-duplication
+        why: TRL does not de-duplicate; that is your data pipeline's job.
+      - text: A random train-test split
+        why: You pass the splits yourself.
+    answer: 0
+  - id: m12-l2-k2
+    type: multi
+    q: Which checks belong before training? (Choose all that apply.)
+    options:
+      - text: Nearest-neighbour similarity between test and training items
+        why: Correct. It catches leaks a split rule missed.
+      - text: Overlap between training data and the golden set
+        why: Correct. The golden set must stay an independent instrument.
+      - text: A review of rows whose label gets a very low out-of-fold probability
+        why: Correct. That is where flipped labels show up.
+      - text: Tuning the learning rate on the test split
+        why: Choices are made on validation; the test split is read once.
+    answer: [0, 1, 2]
+  - id: m12-l2-k3
+    type: short
+    q: What is replacing each real phone number with a consistent fictional one, in both text and label, called?
+    accept: [pseudonymisation, pseudonymization, pseudonymising, pseudonymizing, tokenisation, surrogate replacement]
+    why: Pseudonymisation keeps the extraction pattern while removing the real person from the data.
+refs:
+  - title: Hugging Face TRL, dataset formats and types
+    url: https://huggingface.co/docs/trl/dataset_formats
+  - title: Hugging Face Transformers, chat templates
+    url: https://huggingface.co/docs/transformers/chat_templating
+  - title: "Northcutt et al., Confident Learning: Estimating Uncertainty in Dataset Labels"
+    url: https://arxiv.org/abs/1911.00068

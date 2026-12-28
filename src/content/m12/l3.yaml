@@ -1,0 +1,512 @@
+id: m12-l3
+num: "12.3"
+title: LoRA and QLoRA with PEFT and TRL
+minutes: 60
+label: Core
+prereqs: [m12-l2, m01-l2]
+summary: How LoRA trains small adapter matrices beside frozen weights, how QLoRA adds 4-bit NF4 weights and paged optimisers, the memory maths for a 16 GB T4, SFTTrainer settings, learning rate and epochs, overfitting signs, Unsloth for speed, DPO on a small preference set and GRPO in concept.
+simple: |
+  Full fine-tuning updates every weight in the model, which needs several times the model's size in GPU memory.
+  LoRA freezes the original weights and trains two thin matrices beside some of them, so only a fraction of a
+  percent of the parameters learn. QLoRA goes further by storing the frozen weights in 4 bits, so a 4-billion
+  parameter model can be tuned on a free 16 GB GPU. You still choose a few settings carefully and watch the
+  validation loss to stop before the model starts memorising.
+analogy:
+  text: |
+    A full rewrite of the Swift service manual means reprinting every page. LoRA is a slim book of correction
+    slips clipped to the pages that matter: the manual stays as printed, the slips change how certain pages read,
+    and you can swap one set of slips for another. QLoRA also shrinks the printed manual to pocket size, so it fits
+    in a small bag with room left for the slips.
+  limit: |
+    Correction slips only add text, while a LoRA adapter can change a layer's behaviour in any direction within a
+    low-rank space, and shrinking the base weights to 4 bits does lose a little precision.
+how: |
+  ### LoRA: train a low-rank change beside a frozen weight
+
+  A linear layer computes `y = W x` with a weight matrix `W` of shape `d_out × d_in`. Full fine-tuning learns a
+  change `ΔW` of the same shape. LoRA (low-rank adaptation) assumes the useful change has low rank and learns it as
+  a product of two thin matrices, `ΔW = B A`, where `A` is `r × d_in` and `B` is `d_out × r`. The layer becomes
+  `y = W x + (α / r) · B A x`, with `W` frozen. Only `A` and `B` train: `r × (d_in + d_out)` numbers per layer instead
+  of `d_in × d_out`. In PEFT's terms, {{fact:m12.peft.scaling}}.
+
+  {{diagram:lora-layer}}
+
+  Three settings decide an adapter's size and reach:
+
+  - **Rank `r`.** The capacity of the change. 8 to 16 suits classification and format tasks; 32 to 64 for richer
+    generation. Doubling `r` doubles the trainable parameters.
+  - **Alpha `lora_alpha`.** The scale of the update. With the default scaling the effective step is `α / r`, so teams
+    keep the ratio fixed (α = 2r is common) when they change `r`; rsLoRA scales by `α / √r` so higher ranks keep
+    learning. For reference, {{fact:m12.peft.defaults}}.
+  - **Target modules.** Which layers get adapters. Attention-only (`q_proj`, `v_proj`) was the original recipe;
+    `"all-linear"` (attention, MLP and, on Qwen3.5, the gated-DeltaNet projections) usually learns better for the
+    same rank and is what QLoRA used.
+
+  ### Where the memory goes, and what LoRA and QLoRA save
+
+  Training memory has five parts. For a model with `N` parameters and `L` trainable ones:
+
+  | Part | Full fine-tuning (mixed precision) | LoRA, 16-bit base | QLoRA |
+  |---|---|---|---|
+  | Frozen or trained weights | 16-bit copy 2N plus FP32 master copy 4N | 2N | NF4 ≈ 0.52N |
+  | Gradients | 2N to 4N | 4L | 4L |
+  | Optimiser state (AdamW) | 8N | 8L | 2L with an 8-bit optimiser |
+  | Activations | batch × sequence × layers | the same | the same, kept small with gradient checkpointing |
+  | Logits for the loss | batch × sequence × vocabulary × 4 bytes | the same | the same |
+
+  The saving is in the first three rows: gradients and optimiser state exist only for the adapter, and QLoRA
+  shrinks the frozen weights fourfold. bitsandbytes provides the pieces: {{fact:m12.bnb.qlora}}. NF4 ("normal float 4") places its 16 levels at the
+  quantiles of a normal distribution, which suits weights; double quantisation compresses the per-block scales
+  too. Paged optimisers move optimiser state to CPU memory when the GPU runs short instead of crashing.
+
+  The last row surprises people. Qwen3.5's vocabulary has 248,320 tokens, so the logits for a batch of 8 sequences
+  of 512 tokens take 8 × 512 × 248,320 × 4 bytes ≈ 4.1 GB in FP32, before the loss makes another copy. On a T4,
+  activations and logits, not weights, usually set the batch size. Lower the per-device batch, keep the effective
+  batch with gradient accumulation, and use fused or chunked loss kernels where the stack offers them.
+
+  {{widget:gpucalc}}
+
+  ### Memory maths for a 16 GB T4
+
+  {{fact:m12.t4.specs}}. Two consequences: train in FP16 (`fp16=True`, `bf16=False`, and an FP16 compute dtype for
+  the 4-bit weights), and budget about 15 GB because the CUDA context takes the rest. Kaggle offers
+  {{fact:kaggle.gpu}}, and {{changed:kaggle-gpus}}. For the 4B Qwen3.5 model (the same one Ollama serves as
+  {{model:local.small}}): NF4 weights about 2.2 GB, an r=16 all-linear adapter of 32 million parameters with
+  gradients and 8-bit optimiser state about 0.3 GB, checkpointed activations a few hundred MB, and logits 1 GB per
+  2 × 512 tokens. A per-device batch of 2 with accumulation of 8 fits comfortably; a batch of 8 at 512 tokens is
+  near the limit.
+
+  ### SFTTrainer settings that matter
+
+  TRL's `SFTTrainer` wraps the Hugging Face `Trainer` with chat formatting, completion-only loss and PEFT. Its
+  defaults ({{fact:m12.trl.sft_defaults}}) are tuned for full fine-tuning of large models on modern GPUs, so
+  change these for LoRA on a T4:
+
+  | Setting | LoRA or QLoRA on a T4 | Why |
+  |---|---|---|
+  | `learning_rate` | 1e-4 to 2e-4 | adapters start at zero and need larger steps than full fine-tuning's 2e-5 |
+  | `num_train_epochs` | 1 to 3 | narrow tasks overfit quickly; pick by validation loss |
+  | `per_device_train_batch_size`, `gradient_accumulation_steps` | 2 and 8 | logits memory; effective batch 16 |
+  | `bf16`, `fp16` | `False`, `True` | the T4 has no BF16 |
+  | `optim` | `paged_adamw_8bit` | optimiser state in 8 bits, paged under pressure |
+  | `max_length` | measured from your data | truncating JSON labels teaches broken JSON |
+  | `eval_strategy`, `eval_steps` | `"steps"`, every 25 to 50 steps | the curve you stop on |
+  | `lr_scheduler_type`, `warmup_steps` | `"cosine"` or linear; 0.03 to 0.1 (a float below 1 is a share of all steps) | stable start, gentle finish |
+
+  ### Learning rate, epochs and overfitting
+
+  Watch training and validation loss together. Training loss falling while validation loss rises is overfitting;
+  stop at the validation minimum (save adapters at each evaluation and keep the best). Other signs: the model
+  repeats training phrasings or names, outputs collapse to the majority intent, JSON from validation tickets copies
+  values from training tickets, or general answers degrade (lesson 12.4). A loss that jumps or turns to `nan`
+  usually means the learning rate is too high or FP16 overflowed; lower it or add warm-up. A loss that barely
+  moves means the rate is too low, the adapter targets too little, or the labels are masked out by mistake.
+
+  ### Unsloth for speed
+
+  Unsloth patches the model with hand-written kernels for attention, LoRA and the loss: {{fact:m12.unsloth.speed}}.
+  Requirements: {{fact:m12.unsloth.gpu}}. It exports GGUF directly ({{fact:m12.unsloth.gguf}}) and changes fast,
+  so pin it: {{fact:unsloth.pins}}. Use it in its own environment and compare its adapter with the PEFT one on the same
+  validation set before trusting it.
+
+  ### DPO and GRPO
+
+  SFT teaches the answer; preference tuning teaches which of two acceptable answers to prefer. **DPO** (direct
+  preference optimisation, lesson 1.3) trains on triples of prompt, chosen and rejected answers and raises the
+  chosen answer's likelihood relative to a frozen reference model: {{fact:m12.trl.dpo}}. A few hundred pairs that
+  encode one preference ("cite the warranty section", "ask before booking", "answer in 120 words") are enough to
+  move a tuned model; run it after SFT, with LoRA, at a learning rate around 5e-6 to 5e-5. **GRPO** (group
+  relative policy optimisation) needs no preference pairs: {{fact:m12.trl.grpo}}. It suits tasks with checkable
+  rewards, such as "the JSON validates and the intent matches", but it generates many samples per step, so it is a
+  stretch on a T4.
+diagrams:
+  - id: lora-layer
+    title: A LoRA adapter beside a frozen weight
+    alt: >-
+      The input x goes two ways. On the main path the frozen weight W, d out by d in, produces W x. On the side
+      path a trainable matrix A of shape r by d in shrinks x to r numbers and a trainable matrix B of shape d out by
+      r expands them back; the result is scaled by alpha over r. The two results are added to give y. Only A and B
+      receive gradients.
+    type: flow
+    direction: lr
+    nodes:
+      - {id: x, label: Input x, icon: model, sub: d_in values}
+      - {id: w, label: Frozen W, icon: lock, sub: d_out × d_in}
+      - {id: a, label: Trainable A, icon: code, sub: r × d_in}
+      - {id: b, label: Trainable B, icon: code, sub: "d_out × r, starts at 0"}
+      - {id: y, label: "y = Wx + (α/r)·BAx", icon: check}
+    edges:
+      - {from: x, to: w}
+      - {from: w, to: y, label: W x}
+      - {from: x, to: a, label: shrink to r}
+      - {from: a, to: b}
+      - {from: b, to: y, label: "× α/r"}
+example:
+  intro: |
+    The first tab runs for real on a laptop CPU with the course venv (PEFT and TRL are installed there). It counts
+    trainable parameters for three LoRA configurations of {{model:hf.small}} and of the 4B model, building both
+    on PyTorch's meta device so no weights load; prints the memory budget for the CPU run and for QLoRA of the 4B
+    model on a T4; then trains an r=8, all-linear adapter with TRL's `SFTTrainer` for 6 steps on 24 Pravah tickets
+    (two per intent, intent label only, so sequences stay short) and reports the validation loss on 12 unseen
+    tickets before and after, the time per step and the peak memory. The memory figures are cross-checked against
+    the sandbox recording behind the GPU calculator (`research/recordings/gpucalc.json`). Expect about four
+    minutes and 6 GB of RAM. The next two tabs are the same job as a learner runs it on a Kaggle or Colab T4, with
+    PEFT and bitsandbytes and then with Unsloth; they need an NVIDIA GPU, so they are not run here.
+  tabs:
+    - id: lora-cpu
+      label: LoRA with SFTTrainer (CPU)
+      lang: python
+      file: lora_cpu.py
+      run: python
+      deterministic: false
+      timeout: 1500
+      code: |
+        import json
+        import os
+        import resource
+        import time
+        import warnings
+
+        warnings.filterwarnings("ignore")
+        os.environ["TRANSFORMERS_VERBOSITY"] = "error"
+        import torch
+        from datasets import Dataset
+        from peft import LoraConfig, get_peft_model
+        from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
+        from transformers.trainer_callback import PrinterCallback
+        from trl import SFTConfig, SFTTrainer
+
+        MODEL, GB = "{{model:hf.small}}", 1e9
+        torch.manual_seed(0)
+
+        # 1. Trainable parameters, counted on the meta device (shapes only, no weights loaded).
+        small = AutoConfig.from_pretrained(MODEL).text_config
+        four = type(small)(**{**small.to_dict(), "hidden_size": 2560, "intermediate_size": 9216,
+                              "num_hidden_layers": 32, "num_attention_heads": 16, "num_key_value_heads": 4,
+                              "linear_num_value_heads": 32, "layer_types": None})   # the 4B text model's config
+        sizes = {}
+        print(f"{'model':<6}{'LoRA targets':<20}{'r':>3}{'trainable':>12}{'share':>7}")
+        for label, cfg in (("0.8B", small), ("4B", four)):
+            for r, targets in ((8, ["q_proj", "k_proj", "v_proj", "o_proj"]), (8, "all-linear"), (16, "all-linear")):
+                with torch.device("meta"):
+                    m = AutoModelForCausalLM.from_config(cfg)
+                n = sum(p.numel() for p in m.parameters())
+                pm = get_peft_model(m, LoraConfig(r=r, lora_alpha=2 * r, target_modules=targets, task_type="CAUSAL_LM"))
+                lora = sum(p.numel() for p in pm.parameters() if p.requires_grad)
+                sizes[(label, r)] = (n, lora)
+                print(f"{label:<6}{'q,k,v,o only' if isinstance(targets, list) else targets:<20}{r:>3}{lora:>12,}{lora / n:>7.2%}")
+
+        # 2. Memory budget (estimates; activations are approximate). Vocabulary 248,320 for both models.
+        def budget(n, lora, weight_bytes, opt_bytes, batch, seq, hidden, layers):
+            parts = {"weights": n * weight_bytes, "adapter+grads+optimiser": lora * (4 + 4 + opt_bytes),
+                     "logits x2 (fp32)": 2 * batch * seq * 248_320 * 4, "activations": batch * seq * hidden * layers * 2}
+            return parts, sum(parts.values())
+
+        n08, l08 = sizes[("0.8B", 8)]
+        n4, l4 = sizes[("4B", 16)]
+        for title, (parts, total) in (
+                ("CPU run below: 0.8B fp32, r=8, batch 4 x 100 tokens", budget(n08, l08, 4, 8, 4, 100, 1024, 24)),
+                ("T4 QLoRA: 4B NF4, r=16, 8-bit AdamW, batch 2 x 512", budget(n4, l4, 4.127 / 8, 2, 2, 512, 2560, 32)),
+                ("T4 QLoRA: same, batch 8 x 512", budget(n4, l4, 4.127 / 8, 2, 8, 512, 2560, 32))):
+            print(f"{title}: " + ", ".join(f"{k} {v / GB:.2f}" for k, v in parts.items()) + f" -> {total / GB:.1f} GB + runtime")
+        print(f"check: bf16 weights of the 0.8B model = {n08 * 2 / GB:.3f} GB (sandbox measured 1.505 GB); "
+              f"Ollama's 4-bit 4B weighs 2.64 GB, NF4 estimate {n4 * 4.127 / 8 / GB:.2f} GB")
+
+        # 3. Train an adapter for a few steps with TRL (prompt-completion data; loss on the completion only).
+        tok = AutoTokenizer.from_pretrained(MODEL)
+        SYSTEM = "Classify the Pravah support ticket into one of the 12 intents. Reply with the intent id."
+
+
+        def example(r):
+            prompt = tok.apply_chat_template([{"role": "system", "content": SYSTEM}, {"role": "user", "content": r["text"]}],
+                                             tokenize=False, add_generation_prompt=True, enable_thinking=False)
+            return {"prompt": prompt, "completion": r["intent"]}          # TRL appends <|im_end|>
+
+
+        load = lambda s: [json.loads(line) for line in open(f"data/tickets/{s}.jsonl", encoding="utf-8")]
+        flipped = {json.loads(line)["id"] for line in open("data/tickets/label-noise.jsonl", encoding="utf-8")}
+        by_intent = {}
+        for r in load("train"):
+            if r["id"] not in flipped:
+                by_intent.setdefault(r["intent"], []).append(r)
+        train_rows = [rows[i] for i in range(2) for rows in by_intent.values()]   # 24 tickets, 2 per intent
+        val_rows = [next(r for r in load("validation") if r["intent"] == k) for k in by_intent]   # 12 unseen
+        t0 = time.time()
+        model = AutoModelForCausalLM.from_pretrained(MODEL, dtype=torch.float32)       # CPUs lack fast BF16
+        args = SFTConfig(output_dir="out", max_steps=6, per_device_train_batch_size=4, per_device_eval_batch_size=12,
+                         learning_rate=2e-4, lr_scheduler_type="constant", logging_steps=1, save_strategy="no",
+                         report_to="none", bf16=False, fp16=False, use_cpu=True, gradient_checkpointing=True,
+                         max_length=160, seed=0, dataloader_pin_memory=False, disable_tqdm=True)
+        trainer = SFTTrainer(model=model, args=args, processing_class=tok,
+                             train_dataset=Dataset.from_list([example(r) for r in train_rows]),
+                             eval_dataset=Dataset.from_list([example(r) for r in val_rows]),
+                             peft_config=LoraConfig(r=8, lora_alpha=16, target_modules="all-linear", task_type="CAUSAL_LM"))
+        trainer.remove_callback(PrinterCallback)                 # keep the log history, skip printing every dict
+        row = trainer.train_dataset[0]
+        target = [t for t in row["labels"] if t != -100]               # -100 marks tokens without loss
+        trainable = sum(p.numel() for p in trainer.model.parameters() if p.requires_grad)
+        print(f"\nfirst example: {len(row['input_ids'])} tokens, loss on {len(target)}: {tok.decode(target)!r}; "
+              f"trainable {trainable:,}")
+        before = trainer.evaluate()["eval_loss"]
+        t1 = time.time()
+        trainer.train()
+        step_s = (time.time() - t1) / args.max_steps
+        after = trainer.evaluate()["eval_loss"]
+        losses = [round(h["loss"], 2) for h in trainer.state.log_history if "loss" in h]
+        print(f"training loss by step: {losses}")
+        print(f"validation loss on 12 unseen tickets: {before:.2f} before -> {after:.2f} after 6 steps")
+        print(f"{step_s:.0f} s per step, peak RAM {resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1e6:.1f} GB, "
+              f"total {time.time() - t0:.0f} s, load average {os.getloadavg()[0]:.1f} on {os.cpu_count()} CPUs")
+    - id: qlora-t4
+      label: QLoRA on a T4 (Kaggle or Colab)
+      lang: python
+      file: qlora_t4.py
+      run: none
+      reason: Needs an NVIDIA GPU; bitsandbytes' 4-bit training kernels run on CUDA. Run it in a Kaggle or Colab notebook with a T4.
+      code: |
+        # Kaggle: Settings -> Accelerator -> GPU T4 x2 (this script uses one T4). Colab: Runtime -> T4 GPU.
+        # !pip install -q "transformers==5.27.1" "peft==0.22.0" "trl==1.20.0" "bitsandbytes==0.51.0" datasets
+        import time
+
+        import torch
+        from datasets import load_dataset
+        from peft import LoraConfig
+        from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
+        from trl import SFTConfig, SFTTrainer
+
+        BASE = "{{model:hf.small}}"            # Lab 12a also tries the 4B model on the same T4
+        bnb = BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type="nf4", bnb_4bit_use_double_quant=True,
+                                 bnb_4bit_compute_dtype=torch.float16)       # the T4 has no BF16
+        tok = AutoTokenizer.from_pretrained(BASE)
+        model = AutoModelForCausalLM.from_pretrained(BASE, quantization_config=bnb, dtype=torch.float16,
+                                                     device_map={"": 0})
+        data = load_dataset("json", data_files={"train": "train.chat.jsonl", "validation": "validation.chat.jsonl"})
+
+        args = SFTConfig(
+            output_dir="pravah-intent-lora", num_train_epochs=2, learning_rate=2e-4,
+            per_device_train_batch_size=2, gradient_accumulation_steps=8,       # effective batch 16
+            lr_scheduler_type="cosine", warmup_steps=0.05, max_length=512,      # 5% warm-up; longest ticket + JSON
+            bf16=False, fp16=True, optim="paged_adamw_8bit", gradient_checkpointing=True,
+            eval_strategy="steps", eval_steps=25, save_strategy="steps", save_steps=25,
+            load_best_model_at_end=True, metric_for_best_model="eval_loss", save_total_limit=3,
+            logging_steps=5, report_to="none", seed=0,
+        )
+        peft = LoraConfig(r=16, lora_alpha=32, lora_dropout=0.05, target_modules="all-linear", task_type="CAUSAL_LM")
+        trainer = SFTTrainer(model=model, args=args, train_dataset=data["train"], eval_dataset=data["validation"],
+                             processing_class=tok, peft_config=peft)
+        torch.cuda.reset_peak_memory_stats()
+        start = time.time()
+        trainer.train()
+        print(f"GPU minutes {(time.time() - start) / 60:.1f}, peak {torch.cuda.max_memory_allocated() / 1e9:.1f} GB")
+        trainer.save_model("pravah-intent-lora/best")    # adapter files only: adapter_config.json + safetensors
+    - id: unsloth-t4
+      label: The same with Unsloth
+      lang: python
+      file: unsloth_t4.py
+      run: none
+      reason: Needs an NVIDIA GPU, and Unsloth pins older torch and transformers than the course venv; run it in its own Kaggle or Colab environment.
+      code: |
+        # Fresh notebook, own environment (Unsloth pins its own torch, transformers and TRL):
+        # !pip install -q "unsloth==2026.12.16"
+        from unsloth import FastLanguageModel                  # import before transformers and TRL
+        from datasets import load_dataset
+        from trl import SFTConfig, SFTTrainer
+
+        model, tok = FastLanguageModel.from_pretrained("{{model:hf.small}}", max_seq_length=512, load_in_4bit=True)
+        model = FastLanguageModel.get_peft_model(model, r=16, lora_alpha=32, lora_dropout=0.0,
+                                                 target_modules=["q_proj", "k_proj", "v_proj", "o_proj",
+                                                                 "gate_proj", "up_proj", "down_proj"],
+                                                 use_gradient_checkpointing="unsloth", random_state=0)
+        data = load_dataset("json", data_files={"train": "train.chat.jsonl", "validation": "validation.chat.jsonl"})
+        trainer = SFTTrainer(model=model, processing_class=tok, train_dataset=data["train"],
+                             eval_dataset=data["validation"],
+                             args=SFTConfig(output_dir="pravah-intent-unsloth", num_train_epochs=2, learning_rate=2e-4,
+                                            per_device_train_batch_size=4, gradient_accumulation_steps=4,
+                                            fp16=True, bf16=False, optim="adamw_8bit", eval_strategy="steps",
+                                            eval_steps=25, logging_steps=5, report_to="none", seed=0))
+        trainer.train()
+        model.save_pretrained_gguf("pravah-intent-gguf", tok, quantization_method="q4_k_m")   # merged + GGUF (12.4)
+  after: |
+    **Parameter counts.** On {{model:hf.small}}, attention-only LoRA at r=8 trains 540,672 parameters (0.07%), while
+    all-linear at r=8 trains 5,411,328 (0.72%) because it also wraps the MLP and the gated-DeltaNet projections that
+    make up 18 of the 24 layers; r=16 doubles that to 10.8 million. The 4B model's r=16 all-linear adapter has
+    32,464,896 parameters, 0.77% of 4,205,751,296. Adapter size grows with rank and layer count, not with the
+    vocabulary, so a 4B adapter is still a file of tens of megabytes.
+
+    **Memory.** For the CPU run the FP32 weights (3.01 GB) dominate the estimate; the adapter, its gradients and
+    AdamW state add only 0.09 GB. The formula's BF16 weight size for the 0.8B model, 1.505 GB, equals the bytes the
+    sandbox measured when `transformers` loaded it. For QLoRA of the 4B model on a T4 the NF4 weights come to about
+    2.17 GB, below the 2.64 GB of Ollama's 4-bit build, which keeps a third of its bytes in 6-bit blocks. The budget
+    lines make the section's point: at a batch of 2 × 512 tokens the logits take about 2 GB, and at 8 × 512 they
+    take 8.14 GB, almost four times the weights, for an 11.3 GB total before the CUDA runtime.
+
+    **Training.** The first example is 76 tokens long and only 5 carry loss, the intent `roadside_assistance` and
+    the end-of-turn token, so the system prompt and the ticket are context, not targets. Training loss jumps
+    between 5.13 and 2.23 from step to step, as it does with four examples per step, while the validation loss on 12
+    tickets the adapter never saw falls from 5.52 to 1.68 after six steps: the model has learned the output format
+    and part of the label vocabulary. That is not yet a usable classifier; Lab 12a trains on all 1,164 tickets for
+    two epochs on a T4. The run took 51 s per step on a shared CPU (load average 10.4 on 8 CPUs, so expect it to be
+    several times faster on an idle laptop) and peaked at 6.5 GB of RAM: the 3.9 GB estimate plus the Python,
+    PyTorch and data-loading overhead that the formula leaves out.
+tryit:
+  - id: lora-params
+    type: numeric
+    prompt: |
+      A linear layer maps 2,560 inputs to 9,216 outputs (the 4B model's `gate_proj`). How many trainable parameters
+      does one LoRA adapter of rank 16 add to it?
+    answer: 188416
+    tolerance: 0.001
+    unit: parameters
+    reveal: |
+      r × (d_in + d_out) = 16 × (2,560 + 9,216) = **188,416**, against 23,592,960 weights in the frozen matrix
+      (0.8%). Across 32 layers and seven projection types this adds up to the 32 million of the worked example.
+  - id: t4-config
+    type: fixbug
+    prompt: |
+      This QLoRA run on a Kaggle T4 stops at the first step with an error about BF16 not being supported. Which fix
+      is right?
+    code: |
+      bnb = BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type="nf4", bnb_4bit_compute_dtype=torch.bfloat16)
+      args = SFTConfig(output_dir="out", learning_rate=2e-4, per_device_train_batch_size=2,
+                       gradient_accumulation_steps=8, optim="paged_adamw_8bit")
+    options:
+      - text: Set `bnb_4bit_compute_dtype=torch.float16` and `SFTConfig(..., bf16=False, fp16=True)`
+        why: Correct. The T4 has no BF16, and SFTConfig turns BF16 on by default unless FP16 is set.
+      - text: Lower the learning rate to 2e-5
+        why: The learning rate does not change which number formats the GPU supports.
+      - text: Use `optim="adamw_torch"`
+        why: The optimiser is not the problem; the BF16 compute and mixed-precision settings are.
+    answer: 0
+    solution: |
+      bnb = BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type="nf4", bnb_4bit_use_double_quant=True,
+                               bnb_4bit_compute_dtype=torch.float16)
+      args = SFTConfig(output_dir="out", learning_rate=2e-4, per_device_train_batch_size=2,
+                       gradient_accumulation_steps=8, optim="paged_adamw_8bit", bf16=False, fp16=True)
+    reveal: |
+      Two places set the number format: the compute dtype of the 4-bit layers and the trainer's mixed precision.
+      Both must be FP16 on a Turing GPU. If FP16 training then shows `nan` losses, lower the learning rate or add
+      warm-up.
+  - id: read-curves
+    type: choose
+    prompt: |
+      Lab 12a's run logs these validation losses at steps 25 to 150: 0.71, 0.42, 0.31, 0.29, 0.33, 0.41, while the
+      training loss keeps falling to 0.05. What do you ship?
+    options:
+      - text: The checkpoint from step 100, at the validation minimum, then score it on the test split once
+        why: Correct. Validation loss is lowest at step 100 and rises after it while training loss keeps falling, the signature of overfitting.
+      - text: The checkpoint from step 150, because its training loss is lowest
+        why: Training loss measures memorisation of the training set, not generalisation.
+      - text: Train for three more epochs to see whether validation loss falls again
+        why: More epochs on a narrow set make the overfitting worse.
+    answer: 0
+    reveal: |
+      Save a checkpoint at every evaluation and keep the best by validation loss (`load_best_model_at_end`). Then
+      check task metrics, not only loss, because a lower loss does not always mean a higher macro-F1.
+mistakes:
+  - mistake: Using full fine-tuning's learning rate (2e-5, TRL's default) for a LoRA adapter.
+    fix: Start LoRA and QLoRA at 1e-4 to 2e-4 and choose by validation loss; adapters start at zero and need larger steps.
+  - mistake: Leaving `bf16` on (TRL's default) on a T4.
+    fix: Set `bf16=False, fp16=True` and an FP16 compute dtype for the 4-bit weights.
+  - mistake: Raising the batch size until memory runs out without counting the logits.
+    fix: With a 248K-token vocabulary, logits take batch × sequence × vocabulary × 4 bytes; keep the per-device batch small and use gradient accumulation.
+  - mistake: Changing `r` without changing `lora_alpha`, then comparing runs.
+    fix: Keep α / r fixed (for example α = 2r) or use rsLoRA, so a rank change does not silently change the step size.
+  - mistake: Judging a run by training loss.
+    fix: Evaluate on the validation split every 25 to 50 steps, keep the best checkpoint, and confirm with task metrics.
+production: |
+  In practice the training run is the short part. A typical Lab 12a run on one T4 tunes the 0.8B model on 1,164
+  tickets for two epochs in minutes and the 4B model in well under an hour, inside Kaggle's weekly quota. What
+  takes time is the loop around it: data versions, the evaluation in lesson 12.4, and repeat runs with different
+  seeds to see how much the score varies.
+
+  Record everything that defines a run next to the adapter: base model and revision, dataset version and hash,
+  the full `SFTConfig` and `LoraConfig`, library versions, seed, GPU type, GPU minutes and the validation curve. A
+  run you cannot reproduce cannot be debugged when the retrained model regresses. Pin library versions in the
+  notebook's first cell; TRL, PEFT and Unsloth change defaults between releases.
+
+  Security and cost on free notebooks: keep the Hugging Face token in Kaggle or Colab secrets, never in a cell;
+  do not open the notebook or a model endpoint through a public tunnel; download the adapter and stop the session
+  when done so the quota is not burnt idle. Treat downloaded checkpoints as code (lesson 11.6): prefer safetensors
+  and pinned revisions from publishers you trust.
+
+  When a 4B model is not enough, the same recipe scales: QLoRA fits a 7B or 8B model on a T4 with a short
+  sequence length, and a 24 GB GPU raises the batch and sequence length. Beyond that, multi-GPU training belongs to
+  the MLOps and ML Platform Engineering course.
+deeper: |
+  - **Why low rank works.** Fine-tuning updates of large pretrained models have low "intrinsic dimension": most of
+    the useful change lies in a small subspace. LoRA's paper showed that r of 4 to 8 often matches full
+    fine-tuning on narrow tasks.
+  - **Variants.** DoRA splits each weight into magnitude and direction and adapts the direction with LoRA; PiSSA
+    and other initialisations start the adapter from the weight's principal components; LoftQ initialises the
+    adapter to compensate for quantisation error. PEFT exposes them through `LoraConfig` options; each is worth a
+    run only if your validation set shows a difference.
+  - **Gradient checkpointing.** It stores only each layer's input and recomputes the rest during the backward pass,
+    trading roughly a third more compute for a large cut in activation memory. Turn it off only when memory is
+    plentiful and speed matters.
+  - **QLoRA's quality.** The QLoRA paper reported that 4-bit NF4 base weights with LoRA on all linear layers matched
+    16-bit LoRA on its benchmarks. The adapter is trained against the quantised weights, so merge it into the same
+    quantised base or evaluate the merged 16-bit model again (lesson 12.4).
+  - **DPO's beta.** β controls how far the policy may move from the reference: higher β keeps it closer. Watch the
+    logged `rewards/margins` and `rewards/accuracies`; margins that grow while validation quality falls mean the
+    model is gaming the preference.
+interview:
+  answer: |
+    LoRA freezes the pretrained weights and learns each layer's update as the product of two thin matrices of rank
+    r, scaled by alpha over r, so only a fraction of a percent of parameters train. The memory saving comes from not
+    keeping gradients and optimiser state for the frozen weights; full fine-tuning needs roughly 16 bytes per
+    parameter for those. QLoRA also stores the frozen weights in 4-bit NF4 with double quantisation and uses paged
+    8-bit optimisers, so a 4B model's weights take about 2 GB. On a T4 I train in FP16, use a learning rate around
+    2e-4, two epochs, a small per-device batch with gradient accumulation, and stop at the validation minimum.
+  followups:
+    - q: How do you choose the rank and the target modules?
+      a: I start with r=8 or 16 on all linear layers with alpha at twice the rank, compare one or two ranks on validation, and only go higher for generative tasks that need more capacity; adapters on all linear layers usually beat attention-only at the same rank.
+    - q: What dominates memory on a T4 besides the weights?
+      a: Activations and the logits for the loss. With a 248K vocabulary, logits take batch times sequence times vocabulary times four bytes, so I keep the per-device batch small, use gradient checkpointing and accumulate gradients.
+recall:
+  line: LoRA learns ΔW = BA beside frozen weights; QLoRA stores them in NF4; on a T4 use FP16, lr about 2e-4, small batches and the validation minimum.
+  cards:
+    - front: How many trainable parameters does a LoRA adapter add to a d_in × d_out layer?
+      back: r × (d_in + d_out), against d_in × d_out frozen weights.
+    - front: Where do LoRA's and QLoRA's memory savings come from?
+      back: Gradients and optimiser state exist only for the small adapter (full fine-tuning needs about 16 bytes per parameter); QLoRA also stores the frozen weights in 4-bit NF4 with double quantisation and pages the optimiser state.
+    - front: Which SFTConfig settings change for QLoRA on a T4?
+      back: "learning_rate about 2e-4, bf16=False and fp16=True, optim paged_adamw_8bit, a small per-device batch with gradient accumulation, gradient checkpointing, evaluation every 25-50 steps."
+    - front: DPO versus GRPO in one line each?
+      back: DPO learns from chosen and rejected answer pairs against a frozen reference; GRPO samples a group of answers per prompt, scores them with reward functions and favours those above the group average.
+quick:
+  - id: m12-l3-k1
+    type: single
+    q: With `lora_alpha=32` and `r=16`, by how much is the adapter's output scaled (default LoRA scaling)?
+    options:
+      - text: "2"
+        why: Correct. The scale is alpha / r = 32 / 16.
+      - text: "0.5"
+        why: That is r / alpha, the inverse.
+      - text: "4"
+        why: That would be alpha divided by the square root of r, the rsLoRA scaling.
+    answer: 0
+  - id: m12-l3-k2
+    type: multi
+    q: Which reduce GPU memory in a QLoRA run? (Choose all that apply.)
+    options:
+      - text: Gradient checkpointing
+        why: Correct. Fewer activations are stored; they are recomputed in the backward pass.
+      - text: A smaller per-device batch with gradient accumulation
+        why: Correct. Activations and logits shrink with the per-device batch; the effective batch stays.
+      - text: An 8-bit paged optimiser
+        why: Correct. Optimiser state shrinks and can be paged to CPU memory.
+      - text: A higher LoRA rank
+        why: A higher rank adds trainable parameters, so memory grows slightly.
+    answer: [0, 1, 2]
+  - id: m12-l3-k3
+    type: short
+    q: Which 4-bit data type, built from the quantiles of a normal distribution, does QLoRA use for the frozen weights?
+    accept: [nf4, normal float 4, normalfloat4, "4-bit normalfloat", normal float]
+    why: NF4 places its 16 levels where normally distributed weights are densest.
+refs:
+  - title: "Hu et al., LoRA: Low-Rank Adaptation of Large Language Models"
+    url: https://arxiv.org/abs/2106.09685
+  - title: "Dettmers et al., QLoRA: Efficient Finetuning of Quantized LLMs"
+    url: https://arxiv.org/abs/2305.14314
+  - title: Hugging Face PEFT, LoRA developer guide
+    url: https://huggingface.co/docs/peft/developer_guides/lora

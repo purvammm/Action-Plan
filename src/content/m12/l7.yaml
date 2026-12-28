@@ -1,0 +1,479 @@
+id: m12-l7
+num: "12.7"
+title: Cost, routing and capacity
+minutes: 60
+label: High priority
+prereqs: [m12-l5, m02-l5]
+summary: Model cascades and routers, semantic caches, batch processing, cost per resolved conversation, self-hosting versus API break-even, load testing with realistic prompts, p50, p95 and p99, and graceful degradation when traffic outruns capacity.
+simple: |
+  Not every request needs the biggest model. A router sends easy requests to a small, cheap model and passes only
+  the hard ones to a large model, and caches answer repeated questions without calling a model at all. To know
+  what that saves, count the cost of each conversation that actually got resolved, not just the price per token.
+  Then test the system with realistic traffic, look at the slowest requests as well as the typical ones, and
+  decide in advance what the service does when traffic exceeds what it can handle.
+analogy:
+  text: |
+    Pravah's service desk works like a clinic's front desk. The receptionist handles appointment changes and
+    opening hours herself, sends routine problems to the general technician, and sends only the hard cases to the
+    senior specialist, whose time is expensive. On a festive weekend the queue grows, so the desk switches to a
+    shorter script, books call-backs instead of keeping people waiting, and calls in extra staff only if the queue
+    stays long.
+  limit: |
+    A receptionist knows when she is unsure and says so; a small model's confidence must be measured and calibrated
+    before you trust it to decide what it can handle.
+how: |
+  ### Cost per resolved conversation
+
+  Price per million tokens is an input, not the metric. What the business pays for is a resolved conversation:
+  a ticket routed correctly, a question answered without a human, a booking made. So compute
+
+  `cost per resolved conversation = (model cost + infrastructure + human hand-over cost) ÷ resolved conversations`
+
+  A cheaper model that resolves fewer conversations can cost more per resolution once the hand-overs to advisers
+  are counted. Measure resolution on the golden set (M10) and in production from outcomes (ticket reopened, human
+  hand-over, thumbs down).
+
+  ### Routers and cascades
+
+  {{diagram:cascade}}
+
+  A **router** decides up front which model handles a request: by rule (an error-code lookup never needs a large
+  model), by a classifier, or by the task (intent triage to the tuned small model, open questions to a frontier
+  model). A **cascade** tries the small model first and escalates when its confidence is low or a check fails
+  (schema invalid, no citation, a guard flags it). Cascades need a confidence that means something:
+
+  - Use the small model's probability for its answer (logprobs, lesson 3.4) or a calibrated classifier score, not
+    a self-reported number.
+  - Choose the threshold on validation to meet a quality target, and report **coverage** (the share the small model
+    keeps) and **selective accuracy** (its accuracy on what it keeps). The worked example prints both.
+  - Escalation adds the small model's latency to every escalated request, so a cascade only pays when coverage is
+    high and the small model is fast.
+
+  ### Caches and batches
+
+  An **exact cache** keyed on a normalised request answers repeats at no model cost. A **semantic cache** matches
+  near-duplicates by embedding similarity; lesson 6.5 showed its risks (stale answers, "Swift" matched to "Swift
+  Pro", one user's answer served to another), so scope it by product and policy version, set a high similarity
+  threshold, and expire on document changes. **Prompt caching** discounts the repeated prefix
+  ({{fact:openai.cache}}), which is why stable content goes first. **Batch APIs** halve the price of work that can
+  wait ({{fact:batch.openai}}): the overnight backfill of 5,000 emails, nightly evaluation runs, re-tagging after a
+  taxonomy change.
+
+  ### Self-hosting versus API
+
+  A self-hosted GPU costs the same per hour whether it is busy or idle; an API costs per token. The break-even
+  volume is where a day of GPU time equals a day of API spend:
+
+  `break-even requests per day = GPU cost per day ÷ API cost per request`
+
+  Above it, self-hosting is cheaper only if one GPU can carry the **peak** at your latency target (Lab 12b measures
+  that), and only after adding the people who run it: on-call, upgrades, security patches
+  ({{fact:vllm.rootpath_fix}}), monitoring. Spiky traffic favours APIs; steady, high-volume, narrow work favours a
+  small self-hosted model. Data residency can decide it regardless of cost. The calculator below prices policies
+  from the dated table.
+
+  {{widget:costcalc}}
+
+  ### Load testing with realistic prompts
+
+  A load test answers one question: at what traffic does the service break its latency target? Make it realistic:
+
+  - **Prompts from real traffic**: the mix of intents, languages and lengths, the real system prompt and retrieved
+    context. Uniform short prompts make every engine look fast.
+  - **Open-loop arrivals**: requests arrive on a schedule (Poisson at a target rate), whether or not earlier ones
+    finished. Closed-loop tests ("10 users, each waits for its reply") hide queueing, because the load drops as the
+    service slows.
+  - **Percentiles**: p50 is the typical user, p95 the unlucky one in twenty, p99 the one in a hundred. You need
+    hundreds of requests before p99 means anything; report how many you had.
+  - **Steps**: run several rates, and note where p95 bends upwards. Below capacity latency is flat; past it, queues
+    grow without bound and latency rises for as long as the overload lasts.
+
+  ### Graceful degradation
+
+  Decide before the festive weekend what the service does when it is over capacity, in order of preference:
+
+  1. **Shed optional work**: shorter answers, no reranker, fewer retrieved chunks.
+  2. **Route down**: triage through the cheap classifier, answers through a smaller model.
+  3. **Answer from caches** for FAQs and error-code lookups.
+  4. **Queue with honesty**: tell the customer an adviser will call back, and create the ticket (M7's hand-over).
+  5. **Reject fast**: an HTTP 503 at admission ({{fact:m12.vllm.queue}}) beats a 60-second timeout.
+
+  Combine these with cost guardrails (lesson 11.6): per-user rate limits, daily budgets with alerts, and a hard cap
+  on `max_tokens`. Pravah's festive weekend shows why both matter: more traffic is expected and planned for; a
+  prompt change that silently doubles cost per conversation is not, and only per-conversation metrics catch it.
+diagrams:
+  - id: cascade
+    title: A two-model cascade with graceful degradation
+    alt: >-
+      A request first meets an exact or semantic cache. A miss goes to the router. Rules handle error-code look-ups
+      directly. Everything else goes to the small tuned model; if its confidence is above the threshold and its
+      output passes the schema check, the answer is returned. Otherwise the request escalates to the large hosted
+      model. When the small model's queue is full, a dotted degradation path sends triage to the cheap classifier and
+      answers to a shorter mode.
+    type: flow
+    direction: lr
+    nodes:
+      - {id: req, label: Request, icon: user}
+      - {id: cache, label: Cache, icon: cache, sub: exact or semantic}
+      - {id: router, label: Router, icon: code, sub: rules, intent}
+      - {id: small, label: Small tuned model, icon: model, sub: self-hosted}
+      - {id: check, label: "Confident and valid?", icon: check}
+      - {id: large, label: Large hosted model, icon: api, sub: escalation}
+      - {id: degrade, label: Degraded mode, icon: guard, sub: classifier, short answers}
+    edges:
+      - {from: req, to: cache}
+      - {from: cache, to: router, label: miss}
+      - {from: router, to: small}
+      - {from: small, to: check}
+      - {from: check, to: large, label: no}
+      - {from: router, to: degrade, label: queue full, style: dotted, tone: warn}
+example:
+  intro: |
+    Two tabs run here. The first is a deterministic cost model for Pravah's triage at the festive-weekend volume
+    of 40,000 tickets a day. Its small model is lesson 12.1's TF-IDF classifier, standing in for Lab 12a's tuned
+    model because it trains in seconds and gives a probability for each label; the script picks confidence
+    thresholds on the validation split and reports coverage and selective accuracy on the test split. It then
+    prices four policies with the dated price table: everything to {{model:openai.balanced}}, everything to
+    {{model:openai.low}}, a cascade, and the small model alone, with the few-shot prompt's measured token counts.
+    The hosted models' accuracies are assumptions (marked in the code) until Lab 12b measures them, and the T4's
+    hourly price is illustrative; use your own quote. The second tab is a real open-loop load test against Ollama
+    with {{model:local.tiny}}: Poisson arrivals at three rates for 40 seconds each, 70% triage requests and 30%
+    warranty questions with retrieved sections, and then the highest rate again with graceful degradation (triage
+    falls back to the classifier and answers shorten when both model slots are busy). It runs on a shared CPU with
+    two Ollama slots, so the absolute seconds are far slower than a GPU; read where the curve bends.
+  tabs:
+    - id: router-cost
+      label: Router and cost per 1,000
+      lang: python
+      file: router_cost.py
+      run: python
+      deterministic: true
+      timeout: 600
+      code: |
+        import json
+        import warnings
+
+        import numpy as np
+        from sklearn.feature_extraction.text import TfidfVectorizer
+        from sklearn.linear_model import LogisticRegression
+        from sklearn.pipeline import make_pipeline
+
+        warnings.filterwarnings("ignore")
+        load = lambda p: [json.loads(line) for line in open(p, encoding="utf-8")]
+        flipped = {r["id"] for r in load("data/tickets/label-noise.jsonl")}
+        train = [r for r in load("data/tickets/train.jsonl") if r["id"] not in flipped]
+        val, test = load("data/tickets/validation.jsonl"), load("data/tickets/test.jsonl")
+
+        # The small model: lesson 12.1's TF-IDF classifier stands in for Lab 12a's tuned model (label + confidence).
+        small = make_pipeline(TfidfVectorizer(analyzer="char_wb", ngram_range=(2, 5), sublinear_tf=True, min_df=2),
+                              LogisticRegression(max_iter=2000, C=10)).fit([r["text"] for r in train], [r["intent"] for r in train])
+
+
+        def scored(rows):
+            p = small.predict_proba([r["text"] for r in rows])
+            return p.max(1), small.classes_[p.argmax(1)] == np.array([r["intent"] for r in rows])
+
+
+        conf_v, ok_v = scored(val)
+        conf_t, ok_t = scored(test)
+        print(f"{'keep if confidence >=':<22}{'kept (val)':>11}{'acc kept (val)':>15}{'kept (test)':>12}{'acc kept (test)':>16}")
+        for t in (0.0, 0.3, 0.5, 0.7):
+            kv, kt = conf_v >= t, conf_t >= t
+            print(f"{t:<22.1f}{kv.mean():>11.0%}{ok_v[kv].mean():>15.3f}{kt.mean():>12.0%}{ok_t[kt].mean():>16.3f}")
+
+        # Cost per 1,000 tickets. Tokens from lesson 12.1: the few-shot prompt is 2,371 input tokens, 80% of it a
+        # stable, cacheable prefix; the ServiceRequest JSON answer is about 120 output tokens.
+        TOK_IN, TOK_OUT, CACHED = 2371, 120, 0.80
+        LARGE, LOW = "{{model:openai.balanced}}", "{{model:openai.low}}"
+        PRICES = {LARGE: ({{price:openai.balanced:input}}, {{price:openai.balanced:cached_input}}, {{price:openai.balanced:output}}),
+                  LOW: ({{price:openai.low:input}}, {{price:openai.low:cached_input}}, {{price:openai.low:output}})}
+        ACCURACY = {LARGE: 0.95, LOW: 0.90}               # ASSUMED until Lab 12b measures them on the test split
+        VOLUME = 40_000                                    # tickets a day on the festive weekend
+        GPU_DAY = 24 * {{usd:0.53}}                        # one T4 server all day: an illustrative price, use your quote
+
+
+        def api_cost(model):                               # USD per ticket
+            pin, pcached, pout = PRICES[model]
+            return (TOK_IN * (1 - CACHED) * pin + TOK_IN * CACHED * pcached + TOK_OUT * pout) / 1e6
+
+
+        t = 0.5                                            # threshold chosen on validation above
+        keep = (conf_t >= t).mean()
+        gpu_per_1000 = GPU_DAY / VOLUME * 1000
+        policies = [(f"all to {LARGE}", api_cost(LARGE) * 1000, ACCURACY[LARGE]),
+                    (f"all to {LOW}", api_cost(LOW) * 1000, ACCURACY[LOW]),
+                    (f"cascade at {t}: small, else {LARGE}", (1 - keep) * api_cost(LARGE) * 1000 + gpu_per_1000,
+                     keep * ok_t[conf_t >= t].mean() + (1 - keep) * ACCURACY[LARGE]),
+                    ("all to the small self-hosted model", gpu_per_1000, ok_t.mean())]
+        print(f"\n{'policy at 40,000 tickets a day':<44}{'USD per 1,000':>14}{'accuracy':>10}{'USD per 1,000 resolved':>24}")
+        for name, usd, acc in policies:
+            print(f"{name:<44}{usd:>14.2f}{acc:>10.3f}{usd / acc:>24.2f}")
+        print(f"\nbreak-even: a T4 all day costs USD {GPU_DAY:.2f}, the same as {GPU_DAY / api_cost(LARGE):,.0f} tickets "
+              f"on {LARGE} or {GPU_DAY / api_cost(LOW):,.0f} on {LOW}")
+    - id: load-test
+      label: Open-loop load test (Ollama)
+      lang: python
+      file: load_test.py
+      run: python
+      services: [ollama]
+      deterministic: false
+      model: local.tiny
+      params: {temperature: 0, seed: 7, think: false, num_predict: "8 or 48", draft_num_predict: 0, OLLAMA_NUM_PARALLEL: 2}
+      timeout: 1600
+      code: |
+        import json
+        import os
+        import random
+        import re
+        import threading
+        import time
+        import warnings
+
+        import httpx
+        import numpy as np
+        from sklearn.feature_extraction.text import TfidfVectorizer
+        from sklearn.linear_model import LogisticRegression
+        from sklearn.pipeline import make_pipeline
+
+        warnings.filterwarnings("ignore")
+        OLLAMA = os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434")
+        OLLAMA = OLLAMA if OLLAMA.startswith("http") else "http://" + OLLAMA
+        MODEL = "{{model:local.tiny}}"
+        SLOTS = 2                                          # start Ollama with OLLAMA_NUM_PARALLEL=2
+        load = lambda p: [json.loads(line) for line in open(p, encoding="utf-8")]
+        IDS = [i["id"] for i in json.load(open("data/schemas/intents.json", encoding="utf-8"))["intents"]]
+        TRIAGE = "Classify the Pravah support ticket into exactly one intent: " + ", ".join(IDS) + ". Reply with the intent id."
+        doc = open("data/docs/warranty-v2.md", encoding="utf-8").read()
+        sections = re.findall(r"## [^\n]*\{#(water-damage|claims|conditions)\}\n(.*?)(?=\n## |\Z)", doc, re.S)
+        ANSWER = ("You are Pravah Mitra. Answer from these sections and cite them.\n\n" +
+                  "\n\n".join(f"[warranty-v2#{s}]\n{t.strip()}" for s, t in sections))
+        tickets = [r["text"] for r in load("data/tickets/validation.jsonl")]
+        questions = ["Is water damage covered if I report E-17 the next day?", "How do I claim for water damage?",
+                     "What if my scooter was in floodwater?", "Do I need photos for a warranty claim?"]
+        train = load("data/tickets/train.jsonl")
+        fallback = make_pipeline(TfidfVectorizer(analyzer="char_wb", ngram_range=(2, 5), sublinear_tf=True, min_df=2),
+                                 LogisticRegression(max_iter=2000, C=10)).fit([r["text"] for r in train],
+                                                                              [r["intent"] for r in train])
+        http = httpx.Client(base_url=OLLAMA, timeout=900)
+        lock, busy = threading.Lock(), [0]
+
+
+        def call(kind, text, degraded):
+            if kind == "triage" and degraded:
+                fallback.predict([text])                     # degraded triage: the local classifier, no model call
+                return
+            system, n = (TRIAGE, 8) if kind == "triage" else (ANSWER, 16 if degraded else 48)   # shorter answers
+            http.post("/api/chat", json={"model": MODEL, "stream": False, "think": False,
+                                         "messages": [{"role": "system", "content": system}, {"role": "user", "content": text}],
+                                         "options": {"temperature": 0, "seed": 7, "num_predict": n, "num_ctx": 4096,
+                                                     "draft_num_predict": 0}})
+
+
+        def scenario(rate, seconds, degrade=False, seed=7):
+            rng, t, plan = random.Random(seed), 0.0, []
+            while (t := t + rng.expovariate(rate)) < seconds:          # open loop: Poisson arrivals
+                kind = "triage" if rng.random() < 0.7 else "answer"
+                plan.append((t, kind, rng.choice(tickets if kind == "triage" else questions)))
+            lat, start, threads, degraded_n = [], time.perf_counter(), [], [0]
+
+            def one(at, kind, text):
+                time.sleep(max(0.0, start + at - time.perf_counter()))
+                t0 = time.perf_counter()
+                with lock:                                   # degrade when every model slot is already busy
+                    degraded = degrade and busy[0] >= SLOTS
+                    degraded_n[0] += degraded
+                    uses_model = not (degraded and kind == "triage")
+                    busy[0] += uses_model
+                call(kind, text, degraded)
+                with lock:
+                    busy[0] -= uses_model
+                    lat.append(time.perf_counter() - t0)
+
+            for item in plan:
+                threads.append(threading.Thread(target=one, args=item))
+                threads[-1].start()
+            for th in threads:
+                th.join()
+            return len(lat), np.percentile(lat, [50, 95, 99]), max(lat), degraded_n[0]
+
+
+        call("answer", questions[0], False)                              # warm-up
+        print(f"{'arrivals per second':<28}{'n':>4}{'p50':>7}{'p95':>7}{'p99':>7}{'max':>7}{'degraded':>10}{'load':>6}")
+        for rate, degrade in ((0.2, False), (0.5, False), (1.0, False), (1.0, True)):
+            n, p, worst, deg = scenario(rate, 40, degrade)
+            label = f"{rate:.1f}" + (", degrade when full" if degrade else "")
+            print(f"{label:<28}{n:>4}{p[0]:>6.1f}s{p[1]:>6.1f}s{p[2]:>6.1f}s{worst:>6.1f}s{deg:>10}{os.getloadavg()[0]:>6.1f}")
+  after: |
+    **The router.** The classifier's confidence is informative: on the test split, a threshold of 0.5 keeps 26% of
+    tickets at 0.873 accuracy, and 0.7 keeps 11% at 0.962, against 0.679 on everything.
+    The validation split keeps fewer at each threshold (20% at 0.5) because its ways of asking are further from
+    training, which is why thresholds are chosen on validation and checked on test. A weak small model gives a
+    cascade little to work with: at 0.5 it carries only a quarter of the traffic.
+
+    **The money.** With the dated prices and the few-shot prompt's token counts, sending all 40,000 tickets to
+    {{model:openai.balanced}} costs USD 2.34 per 1,000 and to {{model:openai.low}} USD 0.13. The cascade saves only in
+    proportion to its 26% coverage and adds the GPU's fixed cost, landing at USD 2.04. The small model alone costs
+    USD 0.32 per 1,000 on an illustrative T4 price, but it resolves only 67.9% of tickets, so per resolved ticket it
+    costs USD 0.47 against the low tier's 0.14, if the low tier's assumed 0.90 accuracy holds. The break-even line
+    makes the same point as a volume: a T4 running all day equals 5,440 tickets on the balanced tier but 100,642 on
+    the low tier. At these prices a self-hosted model wins against a cheap hosted tier only on quality, latency,
+    data control or much larger volume, not on token price. The two numbers that decide it are the low tier's real
+    accuracy on Pravah triage and the coverage of Lab 12a's tuned model; Lab 12b measures both and reruns this
+    script.
+
+    **The load test.** At 0.2 and 0.5 requests per second the service keeps up, and p50 latency (10.7 s and 5.0 s)
+    is the service time of a shared CPU. The gap between those two rows is probably the request mix and prompt-cache
+    hits in small samples rather than load: a warranty question whose prompt is not in a slot's cache pays about 9 s
+    of prefill on this CPU (lesson 12.5 measured 74 tokens per second cold). At
+    1.0 request per second the two slots cannot keep up: requests queue, p95 reaches 52.8 s and the slowest request
+    took 56.6 s, and the queue would keep growing for as long as the overload lasted. With degradation on, 43 of the
+    45 requests arrived while both slots were busy: their triage went to the local classifier at once (p50 0.0 s)
+    and answers shortened, so p95 fell to 23.6 s. The price is lower triage quality during the peak, accepted
+    deliberately. Tens of requests make p99 rough, which is why Lab 12b runs hundreds. In a trial run in the build
+    sandbox that gave triage and answers one shared 700-token prompt to improve caching, capacity collapsed
+    instead (p50 above 90 s at 0.25 requests per second), because every triage request now carried the long prompt.
+    Measure prompt layouts under load, not one request at a time.
+tryit:
+  - id: cost-resolved
+    type: numeric
+    prompt: |
+      Policy A costs USD 2.30 per 1,000 tickets and routes 95% correctly. Policy B costs USD 0.40 per 1,000 but routes
+      only 80% correctly, and every misrouted ticket costs an adviser USD 0.05 of time to fix. What is policy B's total
+      cost per 1,000 tickets, including the fixes?
+    answer: 10.4
+    tolerance: 0.01
+    unit: USD
+    reveal: |
+      200 misrouted tickets × USD 0.05 = USD 10.00, plus USD 0.40 of model cost = **USD 10.40**. Policy A: USD 2.30 +
+      50 × 0.05 = USD 4.80. The cheaper model is more than twice as expensive per resolved ticket once hand-overs are
+      counted. (Prices here are illustrative.)
+  - id: threshold
+    type: choose
+    prompt: |
+      Your cascade's small model keeps 60% of tickets at 0.94 accuracy when the threshold is 0.6, chosen on the
+      validation split. In production a month later, coverage at the same threshold has risen to 75% and complaints
+      about misrouted tickets have doubled. What happened, and what do you do?
+    options:
+      - text: Traffic shifted towards inputs the small model is over-confident on; re-measure selective accuracy on fresh labelled samples and recalibrate the threshold
+        why: Correct. Coverage rising without a model change means the input distribution moved; confidence is only calibrated for the data it was checked on.
+      - text: The small model improved by itself; lower the threshold to save more
+        why: Models do not improve on their own; rising coverage plus more errors is a calibration failure.
+      - text: The large model became worse
+        why: Misrouted tickets come from what the small model kept, not from escalations.
+    answer: 0
+    reveal: |
+      Monitor coverage and a weekly labelled sample of kept tickets. A threshold is a calibration against a
+      distribution; when the distribution moves, recalibrate or retrain.
+  - id: degrade-order
+    type: order
+    prompt: Put Pravah Mitra's graceful-degradation steps in the order you would apply them as load rises.
+    items:
+      - Shorten answers and skip the reranker
+      - Send triage to the cheap classifier and answers to a smaller model
+      - Answer FAQs and error-code lookups from caches
+      - Offer a call-back and create the ticket for an adviser
+      - Reject new requests fast with HTTP 503 at admission
+    reveal: |
+      Give up quality you can afford first, then capability, then synchronous service, and refuse only at the end,
+      quickly and honestly. Every step should be a flag you can switch in seconds and have rehearsed in a load test.
+mistakes:
+  - mistake: Comparing models by price per million tokens.
+    fix: Compare cost per resolved conversation, including retries, escalations and human hand-overs.
+  - mistake: Choosing a cascade threshold on the test split, or never re-checking it.
+    fix: Choose it on validation, confirm on test once, and monitor coverage and selective accuracy in production.
+  - mistake: Load testing with a closed loop of identical short prompts.
+    fix: Use open-loop arrivals at several rates with prompts sampled from real traffic, and report p50, p95 and p99 with sample sizes.
+  - mistake: Reporting average latency.
+    fix: Report percentiles; averages hide the queueing tail that customers feel.
+  - mistake: Discovering the overload behaviour during the festive weekend.
+    fix: Decide and rehearse degradation steps in advance, each behind a flag, with alerts on queue depth and cost per conversation.
+production: |
+  The festive advertising weekend is a capacity and cost event at the same time. Plan capacity from the expected
+  peak (traffic forecast times a safety factor) and the load-test curve; plan cost from cost per conversation times
+  volume, with alerts at 1.5 times the normal cost per conversation as well as on the daily total. The daily total
+  rises with traffic, which is expected; cost per conversation rising is a regression (a prompt change, a broken
+  cache, longer outputs) and needs a person within the hour. The M12 checkpoint is an incident of exactly that
+  kind.
+
+  Routers are products in their own right: version the routing policy, log the route and the confidence on every
+  trace (M13), and evaluate the policy as a whole on the golden set, since a router can lower quality on a slice
+  (Hindi, safety questions) while the average looks fine. Never route safety-critical intents (roadside help, smoke,
+  brake faults) to a cheaper path because it is cheaper; route them by rule to the most reliable path and a human.
+
+  For cost control, the levers in order of usual payoff are: cache-friendly prompt layout, output caps and concise
+  instructions, routing easy work to small models, batch APIs for anything that can wait, and only then
+  self-hosting. Self-hosting brings its own costs: idle GPUs, on-call engineers and upgrades. Keep a hosted fallback
+  for when the self-hosted path fails, with a budget cap so the fallback cannot run away.
+deeper: |
+  - **Learned routers.** Routers can be trained on pairs of (request, which model's answer was good enough), from
+    preference data or from your own evaluation logs. They work when the cheap model is good on a large, recognisable
+    share of traffic; measure them like any classifier, with coverage and selective accuracy.
+  - **Queueing theory in one line.** With arrival rate λ and service rate μ per server, a queue is stable only when
+    λ is below the total service rate; as utilisation approaches 100%, waiting time grows without bound. Run at a
+    utilisation that leaves headroom (often 60 to 70%) for bursts.
+  - **Little's law.** Requests in the system = arrival rate × time in the system. At 2 requests per second and 3 s
+    each, 6 requests are in flight on average; size slots and connection pools from it.
+  - **Tail latency at scale.** If an answer needs several parallel calls (retrieval, a guard, the model), its latency
+    is the slowest of them, so per-call p99s compound into the user's p95.
+  - **Rupee budgets.** Convert daily cost with the dated rate ({{fact:fx.usd_inr}}) for finance dashboards, and keep
+    the USD figure next to it so prices can be traced to the matrix.
+interview:
+  answer: |
+    I route on evidence. Rules handle what needs no model, such as error-code lookups. A small tuned model takes
+    intent triage, and I escalate to a large model when its calibrated confidence is below a threshold chosen on
+    validation or its output fails the schema check. I report coverage and selective accuracy, and I compare
+    policies by cost per resolved conversation, including escalations and human hand-overs. I add caches where
+    repeats are safe, batch APIs for offline work, and I self-host only above the break-even volume when one GPU
+    carries the peak. Before launch I load test open-loop with real prompts, read p95 and p99, and rehearse
+    degradation: shorter answers, routing down, then fast rejection.
+  followups:
+    - q: How do you pick the routing threshold?
+      a: On a validation set, as the lowest threshold whose selective accuracy meets the quality target, then I confirm it once on test and monitor coverage and a labelled sample of kept requests in production, recalibrating when coverage drifts.
+    - q: When is self-hosting cheaper than an API?
+      a: When steady volume is above the break-even point (GPU cost per day divided by API cost per request), one GPU carries the peak at the latency target, and the team can run it; spiky or small volume stays on the API.
+recall:
+  line: Price per resolved conversation; route with calibrated confidence; cache and batch; break-even before self-hosting; open-loop load tests, percentiles and rehearsed degradation.
+  cards:
+    - front: What two numbers describe a cascade's small model at a threshold?
+      back: Coverage (the share of requests it keeps) and selective accuracy (its accuracy on the kept requests), chosen on validation and confirmed on test.
+    - front: How do you compute self-hosting break-even?
+      back: GPU cost per day divided by the API cost per request gives the requests per day above which self-hosting is cheaper, provided one GPU carries the peak and you count the people who run it.
+    - front: Why must a load test be open-loop?
+      back: Requests must arrive on a schedule regardless of earlier replies; a closed loop slows its own arrivals when the service slows, hiding the queueing that real users see.
+quick:
+  - id: m12-l7-k1
+    type: single
+    q: During the festive weekend Pravah's daily model cost doubles while traffic doubles. Cost per conversation is flat. What does that indicate?
+    options:
+      - text: Expected growth from traffic, not a regression
+        why: Correct. Per-conversation cost is the regression signal; it stayed flat.
+      - text: A broken prompt cache
+        why: A broken cache would raise cost per conversation.
+      - text: Longer outputs after a prompt change
+        why: That would also raise cost per conversation.
+    answer: 0
+  - id: m12-l7-k2
+    type: multi
+    q: Which belong in a realistic load test? (Choose all that apply.)
+    options:
+      - text: Prompts sampled from real traffic, with real system prompts and retrieved context
+        why: Correct. Prompt length and mix drive prefill and caching.
+      - text: Poisson arrivals at several rates
+        why: Correct. Open-loop arrivals expose queueing and the capacity knee.
+      - text: p50, p95 and p99 with the number of requests
+        why: Correct. Percentiles show the tail, and the count shows how much to trust them.
+      - text: One identical short prompt repeated
+        why: It hits caches and hides prefill cost, so every engine looks fast.
+    answer: [0, 1, 2]
+  - id: m12-l7-k3
+    type: short
+    q: What is the name for trying a small model first and passing the request to a larger model only when the small one is unsure?
+    accept: [cascade, model cascade, a cascade, llm cascade, cascading]
+    why: A cascade; a router can also decide up front without trying the small model first.
+refs:
+  - title: "Chen, Zaharia and Zou, FrugalGPT: How to Use Large Language Models While Reducing Cost and Improving Performance"
+    url: https://arxiv.org/abs/2305.05176
+  - title: vLLM documentation, benchmark CLI (load patterns)
+    url: https://docs.vllm.ai/en/stable/benchmarking/cli/
+  - title: OpenAI API documentation, prompt caching
+    url: https://developers.openai.com/api/docs/guides/prompt-caching
