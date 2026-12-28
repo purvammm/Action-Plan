@@ -1,0 +1,450 @@
+# Interview bank, part E (2 of 3): Java integration (A10 category "java", at least 6). Must-include question 36
+# carries `must: 36`. Frequencies follow research/notes/interview-frequency.md: Java appears in about a fifth of the
+# Indian 2026 postings in the course's sample, and none of the 99 names Spring AI or LangChain4j, so every answer is
+# framed as adding a measured LLM feature to an existing Java service. Measurements come from the Maven projects of M14
+# lessons 14.1-14.4, run against Ollama, pgvector, the fake Pravah API and Lab 8's MCP server (their `after:` text and
+# research/example-outputs/m14-*.json).
+questions:
+  - id: iq-java-01
+    category: java
+    type: design
+    difficulty: 2
+    frequency: sometimes
+    must: 36
+    modules: [m14, m05, m07]
+    q: >-
+      How would you add RAG and tool calling to an existing Spring Boot service?
+    answer: |
+      I treat the model as one more dependency of a service that already has a database, transactions and an audit
+      trail, and I lean on those.
+
+      **The model.** The Spring AI starter for the provider gives an auto-configured `ChatClient` builder. I wrap it
+      behind an interface such as `DeskAssistant`, with the system prompt in a versioned classpath file, so callers
+      never see the framework.
+
+      **RAG on the PostgreSQL we already run.** The pgvector starter gives a `PgVectorStore` on the service's
+      `DataSource`. I create the table and HNSW index with Flyway and keep `initialize-schema` off, because the
+      application user should not run `CREATE EXTENSION`. Ingestion is a reader, a splitter and the store, with
+      stable chunk IDs and metadata for document, version, status and access level. Every search carries a filter:
+      in my run, without `status == 'current'` the superseded warranty section ranked first, 0.627 against 0.621,
+      because the two tables are worded almost alike. The retrieval advisor gets an order below the tool-calling
+      advisor, so it searches once per request, not once per tool round.
+
+      **Tools.** `@Tool` methods on beans that wrap our existing services, with short descriptions and only the
+      arguments the model must choose. Identity, permissions and the idempotency key come from `ToolContext`,
+      filled by code, and API errors come back as codes with hints. Writes use `requiresConfirmation`: the loop
+      pauses, an adviser approves, code runs the call. I keep the paused reply server-side, check that this adviser
+      may approve, and make the write idempotent. One confirmed booking left two API calls and one write in the
+      audit log.
+
+      **Memory and shared tools.** Session memory on JDBC, keyed per conversation; tools another team owns come
+      over MCP with a name filter and authentication.
+
+      Then the same evaluation as in Python: exact retrieval assertions, an intent eval with an interval, tokens
+      per conversation and p95 latency.
+    why: |
+      The Java must-include question, asked where Java services dominate. Credit for building on the existing
+      database and audit trail, pgvector with migrations and filters, advisor order, tools that take identity from
+      context, confirmation with its three duties (storage, approver check, idempotency), and evaluating the Java
+      path as rigorously as the Python one.
+    followups:
+      - q: >-
+          When would you not put the vectors in the service's own PostgreSQL?
+        a: >-
+          When the index outgrows comfortable memory on the primary, or vector queries start competing with
+          transactions. Then a read replica or a dedicated vector store, filtered by the same metadata; the
+          service's code changes little because `VectorStore` is an interface.
+      - q: >-
+          How do you stop retrieval leaking documents a user may not see?
+        a: >-
+          The filter is built per request from the authenticated user and passed through the advisor's filter
+          expression, with the access level stored on every chunk. The model never decides, and a test asserts
+          that a customer's search never returns a staff-only chunk.
+    evidence: >-
+      Must-include 36. Java appears in 19% of the Indian and 8% of the European 2026 postings in the course's
+      sample, for example Java and Spring Boot with agent work at Zscaler
+      ([Bengaluru](https://job-boards.greenhouse.io/zscaler/jobs/5267221007)), but none of the 99 names Spring AI or
+      LangChain4j, so frame the answer as adding a feature to an existing service.
+
+  - id: iq-java-02
+    category: java
+    type: debugging
+    difficulty: 2
+    frequency: sometimes
+    modules: [m14, m03]
+    q: >-
+      Your Spring Boot service maps the model's reply straight into a Java record with `entity()`. In testing,
+      tickets that mention no vehicle come back with `vehicleId` set to "PRV". What is happening, and how do you make
+      structured output safe to write to the database?
+    answer: |
+      The schema forced the model to invent a value. Spring AI derives a JSON Schema from the record: every
+      component is required and `additionalProperties` is false. A plain `String vehicleId` becomes a required
+      string, and under constrained decoding the model must write one, so it wrote the ID prefix the prompt
+      mentions. When I declared `Optional<String>`, the schema allowed `["string", "null"]` and the same tickets
+      came back with `null`.
+
+      **Making it safe, layer by layer:**
+      1. **An honest schema.** Optional components where data can be missing, enums for intents and urgency, and
+         no field the model cannot know. The schema is part of the prompt.
+      2. **Provider-native structured output** where the provider supports it, and schema validation with a
+         retry: {{fact:m14.spring_ai.validate_schema}}.
+      3. **Validation in code** after parsing: IDs against their pattern, error codes against the known list,
+         empty or invalid IDs turned into null. This is not optional, because frameworks differ: with the same
+         model, prompt and seed, LangChain4j's optional string still came back once as "PRV" and once empty.
+      4. **A path to a person.** A record that fails validation becomes a ticket for an adviser, never a row.
+
+      **Watch the model too:** {{fact:m14.spring_ai.ollama_thinking}}, so extraction calls run with thinking off,
+      and the parse result is checked.
+
+      **Then measure.** A valid record is not a correct one. On three tickets two intents of three were right: a
+      Hinglish request for a new booking came back as `MANAGE_BOOKING`. So the records go through the same golden
+      set and per-field accuracy as the Python extractor before anyone trusts them.
+    why: |
+      Interviewers use this to see whether you understand that a schema shapes the content, not just the format.
+      Credit for diagnosing a required field under constrained decoding, fixing the schema, layering native
+      structured output, retries and code validation, routing failures to a person, and still measuring
+      correctness.
+    followups:
+      - q: >-
+          Why not make every field optional?
+        a: >-
+          Then the model can leave out what it does know, and every consumer has to handle nulls everywhere. Fields
+          that are always present stay required; optional only where the input can lack the data, and code decides
+          what a missing value means.
+      - q: >-
+          How many schema retries would you allow?
+        a: >-
+          One or two. Each retry is a full model call and usage adds up over the attempts, so a generous default
+          multiplies cost on a bad prompt. A record that still fails rarely improves with more retries; it goes to a
+          person, and the email joins the eval set.
+    evidence: >-
+      Structured output is one of the core questions in European loops and common in Indian sets
+      ([AI Engineering Insider, Nov 2026](https://aiengineeringinsider.substack.com/p/ai-engineering-interviews-in-europe));
+      the Java form comes up where teams add LLM calls to existing Java services, which Java-heavy GCCs and product
+      companies do ([Zscaler, Bengaluru](https://job-boards.greenhouse.io/zscaler/jobs/5267221007)).
+
+  - id: iq-java-03
+    category: java
+    type: concept
+    difficulty: 3
+    frequency: sometimes
+    modules: [m14, m07, m09]
+    q: >-
+      In LangChain4j, how would you let a desk assistant book a service slot only after an adviser approves it, and
+      what would you be careful about?
+    answer: |
+      **The AI Service.** I declare an interface, say `DeskAssistant`, with the system prompt in `@SystemMessage`
+      loaded from a versioned resource and `@MemoryId` so each adviser has their own conversation. `AiServices`
+      builds the implementation from the chat model, the tools and a chat-memory provider; methods return records,
+      or `Result<T>` with token usage, sources and the tools that ran.
+
+      **Approval.** `bookSlot` is a `@Tool` with `requiresApproval = true`. When the model asks for it, the service
+      runs none of that reply's calls and returns a `Result` whose `toolApprovalRequest()` lists the pending calls.
+      The desk shows the adviser the centre, date, time and vehicle in plain words. The decision, `approve()` or
+      `reject("a reason the model will read")`, goes to a resume method of the same interface, and I attach the
+      adviser's ID to it for the audit trail.
+
+      **Guardrails before people.** A tool input guardrail rejects calls this desk may not make before anyone is
+      asked. In my run, a request to book Baner from the Bengaluru desk failed in the guardrail, and the model passed
+      its message on: ask the Pune desk. A tool output guardrail withholds tool results that carry instructions.
+
+      **What I'm careful about:**
+      - The feature is {{fact:langchain4j.approval}}. Its limits: {{fact:m14.langchain4j.approval_limits}}. I pin
+        the BOM and rerun recorded tests on every upgrade.
+      - The suspension lives in chat memory, so the store must be persistent, keep message attributes and send one
+        conversation's resumes to one instance.
+      - A model-based auto-approver is not a security boundary.
+      - Writes are counted from the booking service's audit log, never from framework events: one approved booking
+        left three API calls and one write there.
+
+      Unit tests with a scripted model pin the behaviour on every build: a rejected booking runs nothing, an
+      approved one runs exactly once.
+    why: |
+      A framework-specific question for Java teams that build agents. Credit for the AI Service model, the
+      suspend-decide-resume flow, guardrails that act before a person is asked, knowing what is experimental and
+      where approval does not apply, persistence of the suspension, and counting writes from the system of record.
+    followups:
+      - q: >-
+          How does this compare with Spring AI's tool confirmation?
+        a: >-
+          Same shape: `@Tool(requiresConfirmation = true)` pauses the loop and your code runs the decided calls.
+          Spring AI keeps nothing on the framework side, so you store the paused reply yourself; LangChain4j keeps
+          the suspension in chat memory. In both, checking who may approve is your job.
+      - q: >-
+          What if the adviser never answers?
+        a: >-
+          The pending call must not wait for ever. Give the suspension an expiry, reject it with a reason when it
+          expires or when new input arrives, and tell the customer that nothing was booked.
+    evidence: >-
+      Spring AI and LangChain4j specifics are named in none of the 99 postings in the course's 2026 sample, so expect
+      this where a team already uses LangChain4j; human approval for risky agent actions is common in both markets
+      ([Weekday, Nov 2026](https://www.weekday.works/post/gen-ai-interview-questions)).
+
+  - id: iq-java-04
+    category: java
+    type: design
+    difficulty: 3
+    frequency: sometimes
+    modules: [m14, m08]
+    q: >-
+      Your Java service desk needs the booking tools a Python team already serves over MCP, and the Python agent
+      needs the desk's ticket lookup. How do you connect them with Spring AI, and what do the defaults get wrong?
+    answer: |
+      Both directions work with Spring AI's starters, and both need settings changed before production.
+
+      **Java as the client.** The MCP client starter creates one client per configured connection, over STDIO or
+      Streamable HTTP, and exposes every remote tool as a tool callback that I pass to the `ChatClient`. What I
+      change:
+      - **Protocol:** {{fact:m14.spring_ai.mcp_client}}. Against the Python team's server it negotiated
+        2025-11-25.
+      - **Which tools reach the model:** an `McpToolFilter` by name. On the desk's read-only route, four read
+        tools reached the model and `book_slot` and `create_ticket` did not. I filter by name because annotations
+        are the server's claims, trustworthy only when my team controls the server.
+      - **Identity:** a legacy MCP session is shared by every caller of the client bean, so it is not a user
+        boundary. Each call carries the user's own credential, or the server must be stateless and authorise every
+        request. The default converter also sends every tool-context entry to the server as metadata, so secrets
+        stay out of the tool context of MCP calls.
+      - **Pins:** reviewed tool definitions are pinned, and a changed definition is refused, as the Python host
+        does.
+
+      **Java as the server.** The WebMVC server starter publishes `@McpTool` methods, and two defaults bite:
+      {{fact:m14.spring_ai.mcp_server}}. I set the protocol, bind to an internal address, and put an OAuth resource
+      server or an API-key filter in front of `/mcp`. In my run the desk's filter answered 401 without a token and
+      403 for a foreign `Origin`; Spring AI on its own would have let both through, which is {{owasp:MCP07}}. With a
+      token, the Python SDK connected, saw one read-only tool and got the two open Baner tickets.
+    why: |
+      MCP from Java is new enough that interviewers look for someone who has wired it, not read about it. Credit for
+      both directions, the protocol default, filtering by name instead of trusting annotations, knowing a shared
+      session is not a user boundary, and securing the server starter's open endpoint.
+    followups:
+      - q: >-
+          Why not call the Python team's REST API instead of MCP?
+        a: >-
+          If only the desk needs it, a versioned REST endpoint is simpler. MCP pays off when several hosts, such as
+          the Python agent, the desk and an IDE assistant, need the same tools with one definition, discovery and one
+          security model.
+      - q: >-
+          What do you log for MCP calls?
+        a: >-
+          The tool name, the arguments with personal data masked, the result status, the caller's identity and the
+          server version, as spans that join the Python side's trace through `traceparent`. Never the bearer token.
+    evidence: >-
+      MCP appears in 12% of postings in both markets in the course's 2026 sample and Java in about a fifth of the
+      Indian ones; MCP from Java specifically is rarer, so expect it in Java-heavy teams adding agent features
+      ([Zscaler, Bengaluru](https://job-boards.greenhouse.io/zscaler/jobs/5267221007)).
+
+  - id: iq-java-05
+    category: java
+    type: design
+    difficulty: 2
+    frequency: sometimes
+    modules: [m14, m10]
+    q: >-
+      How do you test a Spring Boot service that calls an LLM so that the build stays fast and deterministic, yet
+      still catches quality regressions?
+    answer: |
+      I split the tests by what each kind can prove, and only one layer calls a real model.
+
+      1. **Wiring, with a scripted model.** LangChain4j's `MockChatModel`, or a fake `ChatModel` bean in Spring AI,
+         returns the tool calls and replies I script. These tests pin approvals, guardrails, parsing and error
+         mapping in milliseconds: a rejected booking runs nothing, an approved one runs exactly once, and an
+         instruction planted in a tool result reaches the model only as a "withheld" notice.
+      2. **Recorded responses.** Real answers recorded once, keyed by a hash of model, schema and prompt, replay
+         through the real code on every build. In my run the replay rebuilt six records in 1.3 seconds with Ollama
+         pointed at a closed port, and an edited ticket failed with "no recording", which keeps recordings honest. A
+         prompt change re-records in the same pull request.
+      3. **Retrieval, exactly.** Retrieval is deterministic, so it gets exact assertions: the right section in the
+         top three for each question, and never a superseded or staff-only chunk. "In the top three" and "first"
+         are different assertions; one of my four questions passed the first and not the second.
+      4. **Quality, as an eval in JUnit.** A golden set with a threshold and a confidence interval, run nightly and
+         before a model change. Six tickets gave 4 of 6 intents right with a Wilson interval from 0.30 to 0.90, so
+         that gate catches only a collapse; a real gate needs a bigger set.
+      5. **Integration** with Testcontainers, PostgreSQL with pgvector and Ollama in containers, or shared services
+         where CI has no Docker. {{fact:m14.testcontainers.modules}}.
+
+      The tiny local model is for wiring and load tests only: none of its eight answers in my run matched the
+      label.
+    why: |
+      Testing AI features is where Java teams' habits help or hurt. Credit for separating wiring, recorded replays,
+      exact retrieval checks and statistical evals, keying recordings by hash, knowing how a small sample limits a
+      gate, and using containers for integration without making every build call a model.
+    followups:
+      - q: >-
+          Isn't a recorded-response test just testing the recording?
+        a: >-
+          It tests our code around the model, the parsing, validation, guardrails and error paths, against real
+          output and deterministically. Drift in the model itself is a separate question, answered by the nightly
+          eval against the live model.
+      - q: >-
+          Why not run the eval on every pull request?
+        a: >-
+          Model calls are slow and cost money, so pull requests replay recordings and run the eval only when a
+          prompt, schema or model changes, and the full set runs nightly. Answers are cached by a hash of what the
+          model sees, so unchanged items never call it again.
+    evidence: >-
+      Evaluation appears in 55-58% of the 2026 postings in the course's sample, and "how do you know it works" is
+      the main shift in 2026 loops
+      ([Landed, awesome-ai-engineer-interview, 2026](https://github.com/landedjobs/awesome-ai-engineer-interview));
+      the Java form comes up in Java-heavy teams.
+
+  - id: iq-java-06
+    category: java
+    type: debugging
+    difficulty: 2
+    frequency: sometimes
+    modules: [m14, m02]
+    q: >-
+      A batch job in your Spring Boot service makes a hundred model calls and takes minutes on a pool of ten
+      threads. A colleague suggests virtual threads. What happens, and what else do you change?
+    answer: |
+      Virtual threads remove our thread limit, not the provider's. A model call mostly waits on the network, and a
+      platform thread costs memory and scheduling while it waits; a virtual thread makes waiting cheap. The status
+      in Java: {{fact:m14.jdk.virtual_threads}}. In Spring Boot, {{fact:m14.boot.virtual_threads}}.
+
+      I measured it against a stand-in server that answers after 500 ms. A hundred calls took 5.2 seconds on a
+      pool of ten platform threads, ten waves, and 1.6 seconds with a virtual thread per call. Then the server
+      served only two at a time, and both versions took 5.0 seconds for twenty calls. Once threads stop being the
+      limit, the server's capacity is.
+
+      **So I also change:**
+      - **Bounded concurrency.** A semaphore sized to the provider's rate and token limits, or to what our own model
+        server can serve, so a thousand virtual threads do not become a burst of 429s.
+      - **Timeouts and deadlines.** Connect and read timeouts on the HTTP client and a deadline per item with a
+        fallback. In my run, a 500 ms deadline ended the call at 0.51 seconds and the item fell back to
+        `needs_review`.
+      - **Retries, capped.** Spring AI's defaults suit a patient batch more than a waiting adviser:
+        {{fact:m14.spring_ai.retry}}. I lower the attempts, retry I/O errors and 429s that carry a retry hint,
+        and retry in one layer only.
+      - **Observations.** Spring AI's Micrometer metrics give model-call latency and the
+        `gen_ai.client.token.usage` counter by type, exported over OpenTelemetry with content off: that is where the
+        batch's cost comes from.
+
+      And if the job can wait hours, a provider's batch API may beat all of this on price.
+    why: |
+      A Java concurrency question with an LLM twist. Credit for knowing what virtual threads fix and what they do
+      not, a measurement showing the provider becomes the bottleneck, bounded concurrency, deadlines with fallbacks,
+      capped retries in one layer, and token metrics for cost.
+    followups:
+      - q: >-
+          Does `synchronized` still pin virtual threads?
+        a: >-
+          Not since JDK 24 (JEP 491). On JDK 21, a long blocking call inside `synchronized` could pin the carrier
+          thread, which is why older code switched to `ReentrantLock`; on JDK 25 it is no reason to rewrite.
+      - q: >-
+          Would structured concurrency help here?
+        a: >-
+          It would make a fan-out with one deadline and sibling cancellation neater, but it is still a preview API
+          in JDK 25, so in production I use an executor with virtual threads, a semaphore and a deadline on each
+          future.
+    evidence: >-
+      Adding LLM calls to existing Java services with timeouts and concurrency limits is where Java comes up: Java
+      appears in 19% of the Indian 2026 postings in the course's sample, often with distributed-systems work
+      ([Zscaler, Bengaluru](https://job-boards.greenhouse.io/zscaler/jobs/5267221007)).
+
+  - id: iq-java-07
+    category: java
+    type: design
+    difficulty: 2
+    frequency: sometimes
+    modules: [m14, m09, m10]
+    q: >-
+      When would you keep the AI logic in a Python service behind an API instead of building it into the Java service
+      with Spring AI or LangChain4j?
+    answer: |
+      I decide by where the work's tooling lives, who will change it and how many services need it.
+
+      **In the Java service** when one application owns the feature: ticket triage with structured output, RAG over
+      documents in its own PostgreSQL, a few tools that wrap its own services with confirmation. Spring AI fits a
+      Spring Boot service's configuration, observability and tests; LangChain4j fits Quarkus, Helidon or plain
+      Java. Transactions, authorisation and the audit trail are already there.
+
+      **In a Python service** when the work leans on Python's tooling (LangGraph checkpoints and interrupts, Ragas
+      or promptfoo evals, fine-tuning and serving), when several services need the same retrieval, guardrails and
+      budgets, because two copies of that logic drift, or when the people who tune prompts and run evals work in
+      Python.
+
+      **The contract** is one versioned endpoint with a JSON Schema for request and response, a deadline, an
+      idempotency key for anything that writes, and SSE if the caller shows text as it arrives. MCP fits shared
+      tools, A2A a whole remote agent. Either way, Java keeps identity, authorisation and the system of record.
+
+      **Two stacks cost something, and I measured some of it.** The same model, prompt and seed gave different JSON
+      through two Java frameworks, and their retrieval scores sit on different scales, because LangChain4j reports
+      (cosine + 1) / 2, so a threshold does not carry over. Switching Spring AI from the Ollama starter to the
+      OpenAI-compatible one kept the records identical but broke my token count for streams. Every switch means
+      re-running the golden set.
+
+      **The market says the same:** in the course's sample Java appears in about a fifth of Indian AI postings and
+      none names Spring AI or LangChain4j. What sells is adding a measured LLM feature to the Java systems a company
+      already runs, and knowing when not to.
+    why: |
+      A judgement question for companies with both stacks. Credit for criteria rather than preference (tooling,
+      ownership, number of consumers), a concrete contract, keeping identity and the system of record in Java, and
+      evidence that portability between frameworks has costs that only re-evaluation reveals.
+    followups:
+      - q: >-
+          What about ADK for Java or Embabel?
+        a: >-
+          ADK for Java suits Gemini-centred teams that want code-first agents and A2A; Embabel plans actions towards
+          goals on top of Spring AI. Both are younger than Spring AI and LangChain4j, so I would choose them for a
+          specific need and pin their versions.
+      - q: >-
+          The Python service is down. What does the Java desk do?
+        a: >-
+          Its client has a deadline and a circuit breaker: triage falls back to the advisers' manual queue with a
+          banner, and nothing that writes is retried without its idempotency key. The desk keeps working without AI.
+    evidence: >-
+      Splitting work between Java and Python services comes up in Java-heavy product companies and GCCs, for example
+      Java stacks with agent features at Hevo in Pune and MongoDB's forward-deployed AI role in Bengaluru, which asks
+      for Java and SQL stored procedures ([MongoDB](https://www.mongodb.com/careers/job/?gh_jid=8304154)).
+
+  - id: iq-java-08
+    category: java
+    type: concept
+    difficulty: 3
+    frequency: sometimes
+    modules: [m14]
+    q: >-
+      What are Spring AI advisors, and why does their order matter in an assistant that uses tools?
+    answer: |
+      An advisor wraps every call through the `ChatClient`: it can change the request on the way in and read or
+      change the response on the way out. Memory, retrieval, safeguards, logging, structured-output validation and
+      the tool loop itself are advisors, so cross-cutting concerns live in one place instead of in every caller.
+
+      **Order decides which round an advisor sees.** Advisors run by their order value, and the tool loop is one of
+      them. An advisor ordered inside the loop runs on every tool round; one outside it runs once per request.
+      Spring AI's defaults: {{fact:m14.spring_ai.advisor_orders}}.
+
+      Three consequences I have hit or checked:
+      1. **Retrieval inside the loop searches every round.** The retrieval advisors default to order 0, inside the
+         tool loop, so a request with three tool rounds searches three times. An order below the tool-calling
+         advisor retrieves once, unless tool results should change what is retrieved.
+      2. **Memory must sit inside the loop for confirmation.** The session memory advisor stores each round, tool
+         calls included, so a confirmed booking resumes with the slot list the model saw.
+      3. **A token-counting advisor can count wrong.** Mine summed usage in `after()`. With the Ollama starter it
+         worked. With the OpenAI-compatible starter on the same model, the stream's usage arrived in a separate last
+         chunk after the finish reason, the advisor never saw it, and streams counted zero tokens. I count from
+         Spring AI's own `gen_ai.client.token.usage` metric instead.
+
+      **The rule I follow:** every advisor must be safe to run on every round and every retry, which means
+      idempotent and cheap. Logging advisors also keep to the content rules: prompts and completions are not
+      recorded by default, and in production they stay that way.
+    why: |
+      Advisors are Spring AI's central abstraction, and order bugs are silent: extra searches, missing memory,
+      wrong costs. Credit for explaining the tool loop as an advisor, the inside-versus-outside consequence with the
+      real defaults, a real accounting bug with its fix, and the idempotency rule.
+    followups:
+      - q: >-
+          Where would you put a check that blocks instructions injected into retrieved documents?
+        a: >-
+          Inside the loop, after retrieval and before the model call, so it sees every round's context, and cheap,
+          because it runs each round. Writes still need confirmation and ownership checks in the tools, because any
+          filter misses some injections.
+      - q: >-
+          How do you test advisor order?
+        a: >-
+          With a scripted model that asks for two tool rounds, asserting how many times the vector store was
+          queried and what the session memory holds afterwards. A changed order then fails a test instead of showing
+          up on a bill.
+    evidence: >-
+      Framework internals such as Spring AI advisors are asked mainly in teams that already use Spring AI; none of
+      the 99 postings in the course's 2026 sample names it, so `sometimes` applies only to Java-heavy Indian teams.

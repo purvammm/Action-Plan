@@ -1,0 +1,673 @@
+# Interview bank, part E (1 of 3): observability, product and deployment (A10 category "observability", at least
+# 10). Must-include question 35 carries `must: 35`. Frequencies follow research/notes/interview-frequency.md (India
+# label by default). Measurements quoted in answers come from the course's own runs: M13 lessons 13.1-13.5 (their
+# `after:` text and research/example-outputs/m13-*.json), Lab 7's recorded traces and Lab 10's gate. The alert replay
+# in lesson 13.2 runs over the M12 incident data, which is simulated, and the answers say so.
+questions:
+  - id: iq-observability-01
+    category: observability
+    type: design
+    difficulty: 2
+    frequency: common
+    must: 35
+    modules: [m13, m10, m12]
+    q: >-
+      Which traces and metrics would you collect for an LLM feature, and what would you alert on?
+    answer: |
+      Three questions drive it: where did one request's time and money go, is the feature healthy now, and are its
+      answers still good?
+
+      **Traces, per request.** OpenTelemetry spans with the GenAI conventions: an `invoke_agent` root, a
+      `retrieval` span, an `execute_tool` span per tool call and a CLIENT `chat` span per model call with provider,
+      model, request settings, finish reason and token usage. I add the prompt name and version,
+      `service.version`, the route and a keyed customer reference, so a regression points at a prompt or a deploy.
+      Content capture stays off in production. Healthy traffic is head-sampled; tail sampling keeps every error,
+      budget breach, slow or expensive trace and every trace with feedback.
+
+      **Metrics, complete and unsampled.** GenAI client metrics for duration, time to first chunk and tokens by
+      type and model, which give cost; errors by `error.type`, tool and provider, 429s and deadline hits; and
+      quality signals: hand-over rate, "not in the documents" rate, citation-check failures, guard flags,
+      thumbs-down by reason and sampled judge scores.
+
+      **Alerts.** I page for what costs money or hurts customers now, and open a ticket for drift:
+      - cost per conversation against its recent median, paired with an absolute hourly burn rate;
+      - error rate with a minimum volume, so one failure at 3 a.m. pages nobody;
+      - p95 latency above budget for two windows in a row;
+      - zero-tolerance rules: an unapproved write, another customer's data, a superseded source.
+
+      Replayed over the course's simulated festive-weekend data, the ratio rule fired in the hour the bad prompt
+      went out and went quiet 9 hours later, once the bad state was its own baseline; the burn-rate rule fired for
+      35 hours; the error-rate rule never did. The cache-read share, 77% before and 0% after, pointed at the cause.
+      Behind the alerts sit limits that need nobody awake: provider spend limits, a daily token budget and a cloud
+      spend cap.
+    why: |
+      This is the standard operations question for LLM roles, and the interviewer listens for LLM-specific signals
+      beyond CPU and HTTP 500s. Credit for traces that attribute time and tokens to steps, metrics as the source of
+      totals, quality signals that need no labels, alert rules that pair a ratio with an absolute rate, and
+      evidence that the rules were tested against a replayed incident.
+    followups:
+      - q: >-
+          How do you alert on answer quality when live traffic has no labels?
+        a: >-
+          Through proxies that move when quality breaks: hand-over, decline and citation-failure rates, thumbs-down
+          by reason, and labelled canary questions replayed against production. A failing canary pages someone;
+          drift in the soft signals and the weekly sampled judge scores goes to a daily review, because they are
+          noisy.
+      - q: >-
+          Why take totals from metrics rather than from traces?
+        a: >-
+          Traces are sampled. In my replay, 1-in-60 head-sampled traces scaled up by 60 came within 2% of the
+          metrics' four-day total: fine for exploring, wrong for a bill. Tail-kept traces are biased towards errors
+          and expensive requests, so they never enter an estimate.
+    evidence: >-
+      Must-include 35. What to monitor after launch is in Indian question sets
+      ([Weekday, Nov 2026](https://www.weekday.works/post/gen-ai-interview-questions)), and observability or
+      tracing appears in 35% of the Indian and 20% of the European 2026 postings in the course's sample, for
+      example Everpure's Bengaluru posting, which asks for observability of latency, drift and cost
+      ([Everpure](https://job-boards.greenhouse.io/purestorage/jobs/8330271)).
+
+  - id: iq-observability-02
+    category: observability
+    type: concept
+    difficulty: 2
+    frequency: sometimes
+    modules: [m13, m07, m14]
+    q: >-
+      How do the OpenTelemetry GenAI semantic conventions describe an LLM request, and what traps do you watch for
+      when you adopt them?
+    answer: |
+      A request becomes one trace: a tree of spans sharing a trace ID, carried across services by the W3C
+      `traceparent` header, so a Java service desk and a Python service add spans to the same tree.
+
+      **The shapes.** In the current release, {{fact:m13.otel.span_shapes}}. Every span names its operation in
+      `gen_ai.operation.name`; inference spans also need `gen_ai.provider.name` and, where known,
+      `gen_ai.request.model`. Usage is recorded as {{fact:m13.otel.usage_attrs}}. Prompts, completions, tool
+      arguments and retrieved text are opt-in content attributes, off by default.
+
+      **Traps I watch for:**
+      1. **Instability.** The conventions are {{fact:otel.genai.status}}. They also moved house:
+         {{changed:otel-genai-repo}}. I pin the release, keep every attribute name in one module, and do not
+         trust generated constants blindly: {{fact:m13.otel.python_semconv}}.
+      2. **Counting twice.** An agent span repeats its children's usage, so tokens and cost are summed over
+         inference spans only. On a trace from the course's incident data, summing every span gave exactly twice
+         the real cost.
+      3. **Retries and streams.** One inference span covers a logical call with its retries; attempts go in child
+         spans. A streamed call's span ends when the stream completes, fails or is closed by the caller.
+      4. **Backends interpret.** When I sent Lab 7's 225 spans to Phoenix, its chart showed 108 tool spans for 48
+         real tool calls, because API attempts and approval cards also carried `gen_ai.tool.name`. Decide which
+         spans carry which attributes before anyone builds a chart, and test the backend with one real trace.
+      5. **Mixed stacks.** Spring AI's observations in my Java desk still carried `gen_ai.system`, an older name
+         than `gen_ai.provider.name`, so a dashboard filtered on provider would miss them unless the Collector
+         maps the attribute.
+      6. **`error.type` is a class** such as `timeout` or `forbidden`, never a message that quotes a customer.
+    why: |
+      Interviewers who ask about OpenTelemetry want to know whether you have instrumented something real. Credit
+      for the span tree and its required attributes, knowing the conventions are unstable and how to live with
+      that, the double-counting rule, and concrete backend and cross-stack mismatches found by testing.
+    followups:
+      - q: >-
+          Would you use an auto-instrumentation library instead of writing spans yourself?
+        a: >-
+          For SDK calls, yes, if it follows the release I pinned, which I check by reading one exported trace. The
+          spans that matter most, the agent step, tool policy, approvals and retrieval filters, are our own code,
+          so I write those wrappers myself.
+      - q: >-
+          Where do the conversation ID and the customer go?
+        a: >-
+          `gen_ai.conversation.id` on the agent span when the application has a real conversation ID, never a
+          generated fallback; the customer as a keyed hash, so traces join without being reversible; and never in
+          W3C baggage, which travels in headers to every downstream service.
+    evidence: >-
+      OpenTelemetry is named in none of the 99 postings in the course's 2026 sample, while LangSmith appears in 15%
+      of the Indian ones; tracing questions come up inside LLMOps and production rounds
+      ([Landed, awesome-ai-engineer-interview, 2026](https://github.com/landedjobs/awesome-ai-engineer-interview)),
+      so the label is `sometimes`.
+
+  - id: iq-observability-03
+    category: observability
+    type: debugging
+    difficulty: 2
+    frequency: sometimes
+    modules: [m13, m11]
+    q: >-
+      A teammate switched on prompt and completion capture in production traces last week to chase a bug, and it is
+      still on. What risks has that created, and what do you do now and afterwards?
+    answer: |
+      I treat it as a small data incident: personal data now sits in a system that was not designed to hold it.
+
+      **What the traces now hold.** `chat` spans carry the system prompt, customer messages and answers; tool spans
+      carry arguments and results: names, phone numbers, registrations, booking IDs, whole documents. Credentials
+      ride along in exception messages and URLs. The trace store has wide engineering access, its own retention
+      and exports, so every copy is now in scope for an erasure request: {{owasp:LLM02}} through the back door.
+
+      **Now:**
+      1. Switch capture back to `NO_CONTENT` in configuration and confirm in fresh traces that no content
+         attribute appears.
+      2. Find the spans: query the window for `gen_ai.input.messages`, `gen_ai.output.messages`,
+         `gen_ai.tool.call.arguments` and `gen_ai.tool.call.result`, including exports, datasets built from traces
+         and backups.
+      3. Delete or redact them, and record what was exposed, to whom and for how long.
+      4. Give the privacy owner those facts to decide whether it is a reportable breach. If it is, the DPDP Rules,
+         whose main duties apply from {{fact:dpdp.main_date}}, require you to {{fact:dpdp.breach}}.
+
+      **Afterwards, so it cannot recur silently:**
+      - capture becomes a per-environment setting with an owner and an expiry, never a quick code change;
+      - an alert fires whenever a content attribute appears in a production span;
+      - the exporter keeps an allow-list of attribute keys and drops the rest, so it fails closed. In my test it
+        dropped an `Authorization` header, a phone attribute and a raw prompt, and masked the phone and the bearer
+        token inside the exception event it kept;
+      - a Collector redaction processor runs before anything leaves our network;
+      - the few traces that need content, such as consented feedback or a sampled quality review, go to a
+        restricted store with short retention, referenced from the span by ID.
+    why: |
+      A realistic operations scenario: debugging pressure versus data protection. Credit for knowing what content
+      attributes contain, a cleanup that reaches exports and backups, leaving the breach decision to the privacy
+      owner with facts, and preventions that work without anyone remembering: configuration with expiry, an alert
+      and a fail-closed exporter.
+    followups:
+      - q: >-
+          How do engineers debug bad answers if content is never captured?
+        a: >-
+          From what is safe to keep: prompt versions, retrieved chunk IDs and versions, tool names and statuses,
+          token counts and finish reasons. For the cases that need text, they replay the request in staging, or read
+          consented conversations in the restricted store.
+      - q: >-
+          Why a keyed hash for the customer rather than a plain hash?
+        a: >-
+          A plain hash of a phone number or a short customer ID can be reversed by hashing every possible value. An
+          HMAC with a secret key still lets traces join on the same customer, but nobody without the key can recover
+          who it is.
+    evidence: >-
+      PII in prompts, logs and traces is a common question in India and a very common one in Europe
+      ([AI Engineering Insider, Nov 2026](https://aiengineeringinsider.substack.com/p/ai-engineering-interviews-in-europe));
+      as an incident scenario it comes up less often, so the lower label of the two rows is used.
+
+  - id: iq-observability-04
+    category: observability
+    type: design
+    difficulty: 2
+    frequency: sometimes
+    modules: [m13, m10]
+    q: >-
+      Phoenix, Langfuse or the APM your company already runs: how would you choose an observability tool for an
+      LLM feature, and what would you check before trusting it?
+    answer: |
+      I instrument with plain OpenTelemetry, so the backend stays a reversible choice, and choose by what the team
+      needs beyond latency and errors.
+
+      **What an LLM tool adds** to a general APM: search over messages and tool calls, evaluations attached to
+      spans (code checks on every trace, a calibrated judge on a sample, human labels), datasets and experiments
+      built from hard traces, and cost per trace from tokens.
+
+      **The two I know:**
+      - **Arize Phoenix**, {{fact:ver.phoenix}}, is {{fact:m13.phoenix.deploy}}. It runs offline on a laptop,
+        which is why my capstone uses it: Lab 7's 225 spans arrived intact, 40 annotations went in through one
+        REST call, and the seven conversations with tool errors or a hand-over became a dataset.
+      - **Langfuse**, {{fact:ver.langfuse}}, is strong on managed hosting and prompt management, under
+        {{fact:m13.langfuse.licence}}. Self-hosted, {{fact:m13.langfuse.selfhost}}.
+
+      **Before I trust either:**
+      1. **The mapping.** {{fact:otel.genai.ingest}}. Phoenix counted 108 tool spans in my agent's traces
+         against 48 real calls, because other spans carried `gen_ai.tool.name`.
+      2. **Cost for local models.** Price tables cover hosted models, so a local model shows tokens and no cost;
+         unknown cost must not read as zero.
+      3. **Security defaults.** {{fact:m13.phoenix.auth}}. A trace store holds customer content, so it gets the
+         access control, retention and backups of a production database.
+      4. **Where alerts live.** Phoenix offers {{fact:m13.phoenix.dashboard}}. Paging stays on metrics, where
+         on-call already works.
+      5. **The hot path.** A batch exporter with a short timeout, so a backend outage loses spans instead of slowing
+         customers.
+
+      For offline work and experiments next to traces I pick Phoenix; for a team that wants a managed service with
+      EU data residency and shared prompts, Langfuse Cloud.
+    why: |
+      Tool questions test judgement more than brand knowledge. Credit for keeping instrumentation vendor-neutral,
+      knowing what LLM backends add over APM, real deployment and licence trade-offs, and checking mapping, cost,
+      security and alerting before trusting a dashboard.
+    followups:
+      - q: >-
+          Your company already pays for an APM. Why not send the spans there?
+        a: >-
+          Do both if it reads OTLP: the APM keeps latency, errors and paging where on-call works, and a Collector
+          sends the same spans to an LLM backend for messages, evaluations and datasets. Judge scores and datasets
+          need a tool that can show the messages they are about.
+      - q: >-
+          How would you migrate from one backend to the other?
+        a: >-
+          Through the Collector: export to both for a few weeks, compare a day's trace counts, costs and annotation
+          counts, then move dashboards and stop the old export. The instrumentation does not change, which is the
+          point of plain OpenTelemetry. One date to watch if Langfuse is involved: {{changed:langfuse-v3}}.
+    evidence: >-
+      Observability tools are named in some postings: LangSmith in 15% of the Indian ones in the course's 2026
+      sample, and Langfuse or LangSmith as a nice-to-have at Delivery Hero
+      ([Berlin](https://jobs.smartrecruiters.com/DeliveryHero/744000133609345)); OpenTelemetry is named in none of
+      the 99, hence `sometimes`.
+
+  - id: iq-observability-05
+    category: observability
+    type: coding
+    difficulty: 2
+    frequency: sometimes
+    modules: [m13, m02]
+    q: >-
+      Write a function that computes the cost of one trace from its exported OpenTelemetry GenAI spans, and explain
+      how you would turn sampled traces into a daily figure.
+    answer: |
+      The rules I encode: price inference spans only, because agent spans repeat their children's usage; separate
+      fresh input, cache reads, cache writes and output; and never turn an unknown price into zero.
+
+      ```python
+      INFERENCE = {"chat", "generate_content", "text_completion", "realtime_inference"}
+
+      def trace_cost_usd(spans: list[dict], prices: dict) -> tuple[float | None, list]:
+          """prices[(provider, model)] = USD per 1M tokens: input, cached_input, output, cache_write?"""
+          total, unpriced = 0.0, []
+          for span in spans:
+              a = span["attributes"]
+              if a.get("gen_ai.operation.name") not in INFERENCE:
+                  continue                                  # invoke_agent and friends repeat the same tokens
+              model = a.get("gen_ai.response.model") or a.get("gen_ai.request.model")
+              p = prices.get((a.get("gen_ai.provider.name"), model))
+              if p is None:
+                  unpriced.append(model)                    # unknown is not zero
+                  continue
+              inp = a.get("gen_ai.usage.input_tokens", 0)   # includes cache reads and writes
+              read = a.get("gen_ai.usage.cache_read.input_tokens", 0)
+              write = a.get("gen_ai.usage.cache_write.input_tokens", 0)
+              out = a.get("gen_ai.usage.output_tokens", 0)  # includes reasoning tokens
+              total += ((inp - read - write) * p["input"] + read * p["cached_input"]
+                        + write * p.get("cache_write", p["input"]) + out * p["output"]) / 1_000_000
+          return (None if unpriced else total), unpriced
+      ```
+
+      A retried model call is one inference span covering every attempt, so it is priced once; attempt spans, if
+      you add them, need another operation name or they are counted again. The served model wins over the
+      requested one, because aliases resolve to dated models.
+
+      **From traces to a day.** With 1-in-N head sampling each kept trace stands for N, so the estimate is the
+      sum times N. Traces kept by tail sampling (errors, slow or expensive ones, feedback) are a biased sample:
+      they serve investigations and stay out of estimates. The bill comes from the token metrics, which are not
+      sampled. In my replay of the course's simulated incident data, the scaled 1-in-60 sample came within 2% of
+      the metrics total: good for exploring, not for finance.
+
+      Prices live in a dated table under version control, never on spans. Tokens are facts and prices change, so
+      keeping them apart lets me recompute history, and rupees use a dated exchange rate.
+    why: |
+      A practical cost question for LLMOps-flavoured roles. The interviewer checks that you sum inference spans
+      only, separate token types, keep unknown prices explicit, treat a retried call as one call, and know that
+      sampled traces estimate while metrics bill. Spotting that tail samples are biased earns extra credit.
+    followups:
+      - q: >-
+          How would you test the function?
+        a: >-
+          With hand-built traces: an agent root whose usage equals its two chat spans, where the result must equal
+          the two chat spans priced by hand; a local model missing from the table, which must give None and name
+          the model; a span with cache reads and writes; and a served model that differs from the requested alias.
+      - q: >-
+          What changes for a model you host yourself?
+        a: >-
+          There is no price per token, so cost comes from the machine: its hourly cost divided by the tokens it
+          served at the measured utilisation. I record tokens the same way and price them at that internal rate,
+          labelled as an estimate.
+    evidence: >-
+      Cost control is reported as part of live coding with an LLM API in a 2026 European loop
+      ([AI Engineering Insider, Nov 2026](https://aiengineeringinsider.substack.com/p/ai-engineering-interviews-in-europe)),
+      and cost appears in 40% of the Indian 2026 postings in the course's sample; costing from traces is asked
+      mainly in LLMOps-heavy roles, hence `sometimes`.
+
+  - id: iq-observability-06
+    category: observability
+    type: design
+    difficulty: 2
+    frequency: sometimes
+    modules: [m13, m02, m05]
+    q: >-
+      Your assistant's answers take about 20 seconds to finish on the model you can afford. Design what the customer
+      sees while they wait. What do you stream, what do you never stream, and how do you know it works?
+    answer: |
+      Streaming does not make the model faster; it changes what the customer waits for. So I design three moments
+      and a budget for each step.
+
+      **Three moments.** Within about 100 ms the app acknowledges the message. Within a second or two the service
+      sends a progress event in plain words ("Checking the E-17 rules and your warranty…") before the model has
+      produced anything. Then the prose streams. On my CPU model the first words arrived after 4.2 seconds and the
+      last after 22.6: a 22-second spinner became reading after four.
+
+      **A p95 budget per step**, traced and owned: about 50 ms for authentication and the input guard, a few
+      hundred for retrieval, 300 per tool call, 1.5 seconds to the first token and 8 for the whole answer on a
+      hosted model. When a step overruns, the service degrades, for example by skipping the reranker, instead of
+      waiting.
+
+      **Never streamed:** approval cards, slot lists and booking confirmations. Code builds them from tool results
+      and shows them whole, because half a slot ID is worse than none and output checks need the complete text.
+      Links and images wait until the sanitiser has passed them.
+
+      **Honest while waiting.** A Stop button cancels the model call on the server, not just in the UI. The app
+      shows the sources retrieval returned and the quote check verified: in the same run the model cited a real FAQ
+      entry and still stretched its rule. Uncertainty is a state (sourced, partly answered, not in the documents),
+      never an invented percentage.
+
+      **Mobile networks.** SSE events carry an `id`, so the app resumes with `Last-Event-ID`; keep-alives stop
+      proxies closing quiet streams; I test on a throttled 3G profile.
+
+      **Proof:** p95 time to first token per route, the stop and regenerate rates, and an A/B test with hand-over
+      and thumbs-down rates as guardrails.
+    why: |
+      Product-minded interviewers, especially in European loops, test whether you design for perceived latency
+      rather than only model speed. Credit for staged feedback, a per-step budget with degradation, knowing what
+      must not stream, server-side cancellation, honest uncertainty states and a way to measure the result.
+    followups:
+      - q: >-
+          The first token takes four seconds because of a cold start. What would you change?
+        a: >-
+          A cold start is the price of scaling to zero; in my run, loading the model and producing a first token took
+          4.0 seconds by itself. For a launch I would weigh one warm minimum instance against its cost, keep the model
+          loaded on a self-hosted server, and send the progress event first so the wait is explained.
+      - q: >-
+          How do you make streamed text work for screen-reader users?
+        a: >-
+          Announce sentences, not tokens: update an `aria-live="polite"` region once per finished sentence and
+          respect reduced-motion settings for typing effects, because a region that changes every 50 ms cannot be
+          followed.
+    evidence: >-
+      UX and feedback questions are asked more in Europe than in India: resolution-rate and feedback questions in
+      Intercom's loop
+      ([AI Engineering Insider, Nov 2026](https://aiengineeringinsider.substack.com/p/ai-engineering-interviews-in-europe))
+      and feedback collection in AI system design rounds
+      ([AI Engineering Field Guide, Sep 2026](https://aishippinglabs.com/blog/ai-engineering-interview-process));
+      streaming is named in 10-14% of the course's 2026 postings.
+
+  - id: iq-observability-07
+    category: observability
+    type: design
+    difficulty: 2
+    frequency: sometimes
+    modules: [m13, m10, m11]
+    q: >-
+      How would you turn users' feedback on an LLM assistant into improvements, without breaking privacy or fooling
+      yourself?
+    answer: |
+      Feedback is a signal for routing work, not a satisfaction score, so I design how it is captured, who acts on
+      each kind and how it becomes eval items.
+
+      **Capture.** A thumb plus one-tap reasons after the answer, in English and Hindi: wrong information, not
+      helpful, wanted a person, too slow, unsafe. A separate question asks whether we may use the conversation,
+      without contact details, to improve the assistant, and the consent is stored with the version of its wording.
+
+      **Read it with its biases.** Unhappy customers answer more often and UI changes move the rate, so I compare
+      rates across prompt versions and routes rather than reading one number.
+
+      **Route by reason, to an owner.** Wrong information goes to the eval set, too slow to the latency backlog,
+      unsafe to the security on-call, "wanted a person" to the hand-over rules.
+
+      **From feedback to eval items.** A pipeline joins each event to its trace if the trace still exists, redacts
+      identifiers, merges duplicates and writes candidates that a service adviser reviews and completes with a
+      reference answer before they join the golden set. Each item keeps its provenance (feedback IDs, trace ID,
+      prompt version, consent), so a withdrawn consent deletes the item and results can be split by source.
+
+      In my run on a synthetic day, ten feedback events across 640 conversations gave five candidates. The other
+      five stopped for stated reasons: two had no consent, one pointed at a trace no longer kept, the "too slow"
+      report went to the latency backlog and a duplicate complaint was merged. All five candidates waited for
+      review, and the final check found no personal data left.
+
+      **Closing the loop.** Confirmed failures join the dev split. If complaints rise while offline scores stay
+      flat, the golden set is missing a slice.
+    why: |
+      This tests product sense and data discipline together. Credit for feedback with reasons, reading it as a
+      biased sample, owners per reason, a consented and redacted path into the golden set with human review and
+      provenance, and the insight that diverging online and offline signals mean the eval set is incomplete.
+    followups:
+      - q: >-
+          Why not let an LLM judge label the feedback conversations automatically?
+        a: >-
+          It can sort and cluster them, but a candidate needs a correct reference answer, and the judge would be
+          grading with the same blind spots that produced the complaint. An adviser writes the reference; the
+          judge only helps triage.
+      - q: >-
+          What does "telling people they are talking to an AI" have to do with feedback?
+        a: >-
+          Disclosure sets expectations, so customers report limits instead of feeling misled, and in the EU it is
+          required: {{fact:euai.art50}}. My service sends the disclosure in the first event of every stream.
+    evidence: >-
+      Feedback loops are asked more in Europe (resolution-rate and feedback questions in Intercom's loop,
+      [AI Engineering Insider, Nov 2026](https://aiengineeringinsider.substack.com/p/ai-engineering-interviews-in-europe))
+      and appear as feedback collection in AI system design rounds
+      ([AI Engineering Field Guide, Sep 2026](https://aishippinglabs.com/blog/ai-engineering-interview-process)).
+
+  - id: iq-observability-08
+    category: observability
+    type: design
+    difficulty: 2
+    frequency: common
+    modules: [m13, m02, m11]
+    q: >-
+      You are putting an LLM feature behind a FastAPI service that the mobile app and a Java service desk will both
+      call. Apart from the model call, what goes into the service?
+    answer: |
+      Everything that must not depend on a client: identity, limits, deadlines, the AI disclosure, guardrails, logs
+      and traces. The contract is versioned, `/v1/answer`, because the app on customers' phones updates slowly.
+
+      **Async all the way.** Endpoints are `async def` and share one pooled `httpx.AsyncClient` from the lifespan,
+      so one process holds many slow streams; a single blocking call would freeze them all.
+
+      **The stream contract.** SSE with typed events: `meta` with the request ID and the AI disclosure, `token`
+      pieces, `done` with usage and timings, `error` with a code. After the first byte the status is already 200,
+      so later failures can only be events.
+
+      **Validation and identity.** Pydantic rejects bad bodies with 422 before a token is spent: a question of 1 to
+      2,000 characters, a language from a fixed set, a caller deadline of at most 60 seconds. Each calling system
+      has its own API key, compared in constant time; customers' own tokens still go to every tool call.
+
+      **Limits.** A token bucket per client answers 429 with `Retry-After`, and a cap on concurrent streams answers
+      503 at once instead of queueing behind a model that serves one request at a time.
+
+      **Deadlines and cancellation.** `asyncio.timeout` wraps the stream, below the platform's own limit. When the
+      client disconnects, the cancellation reaches the upstream call and the model stops generating.
+
+      **Operations.** `/healthz` depends on nothing and `/readyz` checks the model; settings come from the
+      environment with keys as `SecretStr`; logs are JSON lines with a request ID and no question text.
+
+      In my service, a client that stopped reading after three tokens ended its request in 1.5 seconds instead of
+      about 23, a one-second deadline ended with a `deadline_exceeded` event at 1,005 ms, and a burst of seven calls
+      got five 200s and two 429s. Eight offline tests pin it all, with the model replaced by a dependency override.
+    why: |
+      Service-design questions check whether you can run an LLM feature, not only call one. Credit for async
+      discipline, an SSE contract where errors are events, validation before cost, per-client keys and limits, a
+      stream cap tied to model capacity, deadlines with real cancellation, separate liveness and readiness, and
+      tests without a model.
+    followups:
+      - q: >-
+          Why a stream cap as well as a rate limit?
+        a: >-
+          The rate limit keeps clients fair to each other; the cap protects the model. A CPU model serves one stream
+          at a time by default, so a queue in front of it misses every deadline, while a 503 with `Retry-After` lets
+          the app back off or fall back at once.
+      - q: >-
+          Where would you enforce a daily token budget per client?
+        a: >-
+          In this service, next to the rate limit, because every channel passes through it: count input and output
+          tokens per client from the usage the model returns, refuse with a clear error before the provider's own
+          429, and alert when a client nears its budget.
+    evidence: >-
+      FastAPI is named in 23% and Docker in 25% of the Indian 2026 postings in the course's sample, and Indian
+      coding rounds ask candidates to wrap an LLM call in FastAPI
+      ([Weekday, Nov 2026](https://www.weekday.works/post/gen-ai-interview-questions)); streaming and rate limiters
+      appear in applied coding rounds
+      ([Landed, awesome-ai-engineer-interview, 2026](https://github.com/landedjobs/awesome-ai-engineer-interview)).
+
+  - id: iq-observability-09
+    category: observability
+    type: debugging
+    difficulty: 2
+    frequency: common
+    modules: [m13, m02]
+    q: >-
+      Your FastAPI answer service streams fine for one user, but in a load test with ten users every stream stalls
+      at the same moments, and on Cloud Run containers restart whenever the model is slow. What is wrong?
+    answer: |
+      Two separate bugs, both classic.
+
+      **Streams stalling together: something blocks the event loop.** Uvicorn runs each process on one event loop,
+      and an `async def` endpoint gives the loop back only at an `await`. One synchronous call inside it, such as
+      `requests.post`, a synchronous `httpx.Client`, a synchronous SDK, `time.sleep` or CPU-heavy work like
+      tokenising a long document, freezes every stream in the process until it returns. That is exactly the
+      symptom: fine alone, lock-step stalls under load.
+      - **Find it** with asyncio's debug mode, which logs slow callbacks, or a profiler during the load test.
+      - **Fix it** with a pooled `httpx.AsyncClient` created in the lifespan. Push unavoidable blocking work to a
+        thread with `run_in_threadpool`, or make that endpoint a plain `def` so FastAPI runs it in a thread. My
+        own provider client is synchronous, which is why the service streams from Ollama with an async client.
+
+      **Restarts when the model is slow: the liveness probe depends on the model.** A failed liveness probe
+      restarts the container, so a slow model becomes a restart loop that also drops every open stream.
+      - Liveness, `/healthz`, depends on nothing and should almost never fail.
+      - Readiness, `/readyz`, checks that the model is reachable and loaded and returns 503 when it is not. On
+        Cloud Run there are {{fact:m13.cloudrun.probes}}.
+
+      **Two more checks while I am there.** Cancellation must not be swallowed: catching `CancelledError` without
+      re-raising keeps a disconnected stream generating, and billing. And shutdown must flush: on Cloud Run,
+      {{fact:m13.cloudrun.lifecycle}}, so the lifespan stops taking new streams, lets short ones finish and shuts
+      down the trace exporter.
+
+      Then I rerun the same load test and compare p95 time to first token and the stream cap's 503 rate.
+    why: |
+      A debugging question that separates people who have run async services from people who have read about them.
+      Credit for naming the event-loop block from its symptom, the liveness-versus-readiness mistake, how to find
+      and fix each, and the related cancellation and shutdown traps.
+    followups:
+      - q: >-
+          Would more Uvicorn workers fix the stalls?
+        a: >-
+          They would hide them: each process still freezes during its blocking call, just for fewer streams. Fix
+          the call. On Cloud Run, keep one process per container and let the platform add instances.
+      - q: >-
+          Why not make every endpoint a plain `def` to be safe?
+        a: >-
+          Then each stream holds a worker thread for its whole length, and the thread pool becomes the concurrency
+          limit. Async endpoints with an async client hold hundreds of waiting streams in one process for the cost
+          of the coroutines.
+    evidence: >-
+      Async Python services come up in Indian coding rounds and product-company loops
+      ([Weekday, Nov 2026](https://www.weekday.works/post/gen-ai-interview-questions)), and FastAPI and Docker are
+      named in about a quarter of the Indian 2026 postings in the course's sample.
+
+  - id: iq-observability-10
+    category: observability
+    type: design
+    difficulty: 2
+    frequency: common
+    modules: [m13, m02, m11]
+    q: >-
+      You are deploying the assistant's FastAPI service to a managed container service for a pilot, inside a free
+      allowance. How do you make sure it cannot run up a bill or leak a key, and how do you roll back and tear it
+      down?
+    answer: |
+      I put the guardrails in the deploy files and check them in CI, because none of these mistakes shows up in a
+      test of the service itself.
+
+      **The image.** Multi-stage: uv installs the locked dependencies in a build stage, and a slim runtime stage
+      runs as a non-root user with only the virtual environment and the code, from base images pinned by version
+      or digest. No secrets in `ENV` or `ARG`, and `.env` and `.venv` never enter the build context.
+
+      **The service**, Cloud Run in my case:
+      - minimum 0 and maximum 1 instance at first, set at service level, and no GPU. The maximum matters:
+        {{fact:m13.cloudrun.scaling}};
+      - the IAM invoker check on, so only callers with a Google-signed identity token reach the service;
+      - model keys from Secret Manager through a dedicated service account, never in `--set-env-vars`;
+      - content capture off.
+
+      **Money.** A USD 1 budget alert created before the first deploy, because an alert only notifies, plus a spend
+      cap: {{fact:m13.gcp.spend_cap}}. The model bill needs its own limits: a provider spend limit and the service's
+      daily token budget, which is {{owasp:LLM06}} handled in units that cost money.
+
+      **Rollback and teardown.** A release goes out with no traffic and a tag; promoting or rolling back is one
+      traffic move between revisions. `teardown.sh` deletes the service, images, secrets and service account, then
+      lists what is left, and I disable billing before shutting a project down, because
+      {{fact:m13.gcp.project_delete}}.
+
+      My preflight script runs 18 such checks; a rushed launch variant with ten instances, a public endpoint and the
+      key pasted into an environment variable failed exactly three. And a 30-minute soak at two requests a second
+      uses about 1% of the monthly free vCPU-seconds: the model, not the container, is the cost, so the soak runs
+      against a stub or a capped key.
+    why: |
+      Deployment questions check whether you can ship without surprises. Credit for a hardened image, explicit
+      scaling limits, private invocation and secrets from a manager, a budget alert plus a real cap (alerts alone do
+      not stop spend), separate limits for model spend, traffic-based rollback, a verified teardown, and checking
+      all of it automatically.
+    followups:
+      - q: >-
+          Why a maximum of one instance? Will it not fall over at launch?
+        a: >-
+          For a pilot, one instance with a stream cap degrades politely with 503s and `Retry-After`, while ten
+          instances multiply in-memory rate limits and model spend. I raise the maximum only after a load test shows
+          the model behind it can serve more.
+      - q: >-
+          Would you do the same on AWS?
+        a: >-
+          The same guardrails on different services. {{fact:m13.aws.apprunner}}; that load balancer bills while
+          idle, which the course's guardrails avoid, so I would price it first. As for credit,
+          {{fact:m13.aws.free_plan}}.
+    evidence: >-
+      Deploying a FastAPI service in Docker on one cloud is common in Indian postings (Docker in 25% and each of the
+      three big clouds in 48-54% of the course's 2026 sample), and token-cost control appears in postings such as
+      Staffnix's in Pune
+      ([Cutshort](https://cutshort.io/job/AI-Engineer-Agentic-AI-LLM-Python-Pune-Staffnixcom-ahxBpCtX)).
+
+  - id: iq-observability-11
+    category: observability
+    type: debugging
+    difficulty: 3
+    frequency: sometimes
+    modules: [m13, m10, m03]
+    q: >-
+      An hour after a prompt change, the hand-over rate has doubled while error rates, latency and cost look normal.
+      Walk me through your first 30 minutes.
+    answer: |
+      A silent quality regression: nothing is broken in the HTTP sense, so I trust the quality signals and move from
+      evidence to a decision quickly.
+
+      **Minutes 0-5: confirm and scope.** Split the hand-over rate by `gen_ai.prompt.version`, `service.version`,
+      route and language, to see whether it lines up with the new prompt or with something else: an index refresh,
+      a provider-side model update, or a traffic shift such as a campaign bringing more Hinglish questions. Check
+      the neighbours: decline and "not in the documents" rates, citation-check failures, guard flags, thumbs-down by
+      reason.
+
+      **Minutes 5-15: read, do not guess.** Open a sample of handed-over traces from before and after. Typical
+      shapes: the new prompt dropped an instruction, so the model declines more; its answers fail the quote check
+      and code withholds them; or it now trips the escalation rules on ordinary words. More hand-overs on brake or
+      battery faults may even be the intended behaviour, so I look at which slices moved.
+
+      **Minutes 15-20: decide.** If the timing matches the prompt and customers are affected, roll back first and
+      diagnose second. Rolling back a harmless change costs little; leaving a harmful one costs customers. A prompt
+      version flag takes seconds, and on Cloud Run {{fact:m13.cloudrun.rollback}}.
+
+      **Minutes 20-30: reproduce and record.** Replay the new prompt on the golden set and compare by slice with
+      paired intervals. Write the timeline, evidence and decision in the incident channel.
+
+      **Afterwards:** find out why the eval gate missed it. Either the change skipped the gate, or the golden set
+      lacks the slice that failed, and both get fixed. In my capstone, a hotfix prompt that looked better on
+      answerable questions failed the unanswerable floor, 3 of 8 against 75%: exactly the slice a spot check of a few
+      answers misses.
+    why: |
+      Incident questions test calm, evidence-led triage. Credit for slicing by prompt and deploy versions, checking
+      other causes, reading traces before theorising, noticing that more hand-overs can be correct, rolling back
+      before root-causing when customers are affected, replaying on the golden set, and asking why the gate missed
+      it.
+    followups:
+      - q: >-
+          How would you have caught it before customers did?
+        a: >-
+          The eval gate on every prompt change, with slice floors fixed in advance; a canary release to a small share
+          of customers with automatic rollback on the hand-over rate; and an alert on that rate against its recent
+          baseline per route.
+      - q: >-
+          The rollback did not bring the rate down. Now what?
+        a: >-
+          Then the prompt was a coincidence. I look at what else changed in the same window: the index version on the
+          retrieval spans, the model the provider actually served (`gen_ai.response.model`), the traffic mix by
+          language and route, and the guard configuration.
+    evidence: >-
+      Incident response for silent regressions is asked more in Europe than in India; 2026 interview material
+      stresses silent regressions
+      ([Landed, awesome-ai-engineer-interview, 2026](https://github.com/landedjobs/awesome-ai-engineer-interview)),
+      and GitLab's Bengaluru agent postings include on-call duty for the systems you own
+      ([GitLab](https://job-boards.greenhouse.io/gitlab/jobs/8987961002)).
