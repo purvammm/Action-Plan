@@ -1,0 +1,897 @@
+# Interview bank, part D (3 of 3): serving, optimisation and cost (A10 category "serving", at least 14).
+# Must-include questions 32-34 carry `must: N`. Frequencies follow research/notes/interview-frequency.md (India
+# label by default). Measurements quoted in answers come from the course's own runs in M12 lessons 12.5-12.7
+# (their `after:` text and research/example-outputs/m12-l5..l7-*.json), the KV-cache presets in
+# research/recordings/gpucalc.json and, for semantic caching, lesson 6.5. Dollar figures for policies are computed
+# from the dated model matrix and an illustrative T4 price, as in lesson 12.7.
+questions:
+  - id: iq-serving-01
+    category: serving
+    type: concept
+    difficulty: 2
+    frequency: sometimes
+    must: 32
+    modules: [m12, m01]
+    q: >-
+      How do continuous batching and PagedAttention raise vLLM's throughput?
+    answer: |
+      Both attack the same constraint. Decoding is memory-bound: each step reads all the weights to produce one
+      token per sequence, so a step that serves 16 sequences costs little more than a step that serves one.
+      Throughput therefore comes from keeping as many sequences in each step as memory allows.
+
+      **Continuous batching fixes the scheduling.** Static batching starts a batch together and waits for its
+      longest answer, so the slots of finished short answers sit idle. vLLM schedules per step: finished sequences
+      leave, waiting ones join at the next iteration, and long prompts are prefilled in chunks between decode steps
+      so they do not freeze everyone else's tokens. Even on our shared CPU, four users decoding in the same steps
+      produced 54% more tokens per second in total than one user, while each stream slowed. On a GPU, where a
+      batch-1 step leaves the arithmetic units almost idle, the gain is far larger.
+
+      **PagedAttention fixes the memory.** Older servers reserved a contiguous KV-cache region for each request's
+      maximum length. vLLM stores the cache in fixed blocks, 16 tokens by default, addressed through a per-request
+      block table like virtual-memory pages: a request takes blocks as it grows and returns them when it finishes,
+      so the waste is part of one block. We simulated it for 64 ticket-sized requests of about 1,000 tokens on a T4
+      serving a 7B model in INT4. Reserving 4,096 tokens each used 26% of the reserved memory and admitted 42
+      requests; 16-token pages were 99.3% used and admitted about 164. More sequences per step means more
+      throughput.
+
+      **A bonus:** blocks can be shared, so prefix caching reuses the KV blocks of an identical prompt start. That
+      is why the stable system prompt goes first and a timestamp must not.
+    why: |
+      This is the standard serving-engine question for AI-platform roles. Credit for starting from why decoding is
+      memory-bound, separating the scheduling fix (per-step batching, chunked prefill) from the memory fix (paged KV
+      blocks), and quantifying the effect; mentioning prefix sharing as a consequence of paging shows depth.
+    followups:
+      - q: >-
+          What happens when the KV pool fills up?
+        a: >-
+          vLLM pauses some sequences and later recomputes or swaps their cache. Occasional preemption is fine;
+          frequent preemption means the batch is larger than memory supports, so I lower `--max-num-seqs`, shorten
+          `--max-model-len` or shrink the cache with FP8.
+      - q: >-
+          Does continuous batching help a single user?
+        a: >-
+          No. One user's latency is set by prefill and decode speed. Batching raises total throughput when requests
+          overlap, and each user's inter-token latency rises a little as the batch grows, which is why I cap
+          concurrency at the latency target.
+    evidence: >-
+      PagedAttention and batching are in 2026 inference content
+      ([Landed, awesome-ai-engineer-interview, 2026](https://github.com/landedjobs/awesome-ai-engineer-interview)),
+      and vLLM work appears in AI-infrastructure postings
+      ([Intercom, Dublin](https://job-boards.greenhouse.io/intercom/jobs/7820671)); application roles ask it less
+      often.
+
+  - id: iq-serving-02
+    category: serving
+    type: concept
+    difficulty: 2
+    frequency: sometimes
+    must: 33
+    modules: [m12, m02]
+    q: >-
+      What does quantisation do to memory, speed and quality? Compare INT4, FP8 and GGUF.
+    answer: |
+      Quantisation stores numbers in fewer bits: always the weights, sometimes the activations and the KV cache.
+      Most formats are block-wise, with one scale shared by a block of weights, which is why "4-bit" formats
+      really use 4.25 to 4.9 bits per weight.
+
+      **Memory** falls in proportion. Our 0.8B model's weights took 1.55 GB in BF16 and 0.80 GB in `Q8_0`, at 8.52
+      bits per weight.
+
+      **Speed.** Decoding is memory-bound, so fewer bytes per token decode faster: 23.0 tokens per second for
+      `Q8_0` against 15.4 for BF16 on the same CPU. Prefill is compute-bound and depends on the kernels, so it can
+      move either way; in that run it was slower for `Q8_0`. Weight-only schemes save memory and bandwidth;
+      schemes that also quantise activations need hardware with fast low-precision arithmetic.
+
+      **Quality** usually drops a little, and unevenly. Our two precisions chose the same intent for 22 of 24
+      tickets, and their wording diverged early while the meaning held. So I judge by KL divergence against the
+      16-bit model on our own text, then by task metrics per slice: Hindi, exact numbers, tool-call JSON and long
+      contexts degrade first.
+
+      **The formats:**
+      - **INT4 through GPTQ or AWQ:** calibrated 4-bit weights for GPU serving, a quarter of FP16. Calibrate on
+        our own traffic in every language, or Hindi suffers most. This is the practical choice on a T4.
+      - **FP8:** near-lossless and the usual serving precision on Ada, Hopper and Blackwell GPUs. On a T4 it runs
+        only as a weight-only scheme, because {{fact:m12.vllm.quant_turing}}.
+      - **GGUF:** llama.cpp's file format, with k-quant mixes such as `Q4_K_M` at about 5 bits per weight, for
+        CPUs, laptops and Apple Silicon through llama.cpp and Ollama.
+    why: |
+      The interviewer checks that you connect bits to memory, memory to decode speed, and both to measured quality
+      loss, and that you know which format runs where. Credit for real numbers, the hardware caveat (FP8 needs
+      newer GPUs), calibration on your own languages, and judging by task metrics per slice rather than by reading
+      a few outputs.
+    followups:
+      - q: >-
+          Would you quantise the KV cache as well?
+        a: >-
+          At high concurrency or long context, yes: the cache can outgrow the weights, and FP8 or `q8_0` halves it.
+          In our T4 arithmetic that doubled the 4K-token conversations that fit beside a 7B INT4 model from 42 to
+          84. Keys are more sensitive than values and errors grow with context, so I evaluate at the lengths we
+          serve.
+      - q: >-
+          What are MXFP4 and NVFP4?
+        a: >-
+          Four-bit floating-point formats with fine-grained scales: {{fact:m12.fp4.formats}}. On a T4 they are not
+          an option.
+    evidence: >-
+      Quantisation is covered in 2026 inference content
+      ([Landed, awesome-ai-engineer-interview, 2026](https://github.com/landedjobs/awesome-ai-engineer-interview)), but
+      it is named in none of 48 Indian and 2 of 51 European postings in the course's sample, so it comes up in
+      AI-platform roles and as a cost follow-up.
+
+  - id: iq-serving-03
+    category: serving
+    type: design
+    difficulty: 2
+    frequency: common
+    must: 34
+    modules: [m12, m02, m10]
+    q: >-
+      How would you route requests between a small model and a large one?
+    answer: |
+      I route on evidence, and I compare routing policies by cost per resolved conversation, not by price per
+      token.
+
+      **Three kinds of routing:**
+      1. **Rules** for what needs no model or a fixed path. An error-code lookup goes to a table, and
+         safety-critical intents such as smoke, brake faults or roadside help go by rule to the most reliable path
+         and a human, never to the cheap one.
+      2. **A router** that decides up front by task: intent triage to a small tuned model, open questions to a
+         frontier model.
+      3. **A cascade** that tries the small model first and escalates when its confidence is low or a check fails:
+         invalid schema, no citation, a guard flag.
+
+      **The confidence must mean something.** I use the small model's probability for its answer or a calibrated
+      classifier score, never a self-reported number. I choose the threshold on validation, confirm it once on
+      test and report coverage and selective accuracy. With our weak classifier, a threshold of 0.5 kept 26% of the
+      test split at 0.873 accuracy and 0.7 kept 11% at 0.962, against 0.679 on everything.
+
+      **Then the money.** At 40,000 tickets a day and the course's dated prices, that cascade saved only in
+      proportion to its 26% coverage: USD 2.04 per 1,000 tickets against 2.34 for sending everything to
+      {{model:openai.balanced}}. Sending everything to {{model:openai.low}} cost USD 0.14 per 1,000 resolved tickets,
+      if its assumed 0.90 accuracy holds, against 0.47 for the small classifier alone, which resolved only 67.9%.
+      The classifier was a stand-in for the tuned model, which has to reach far higher coverage before the cascade
+      pays.
+
+      **In production** I log the route and the confidence on every trace, watch coverage and escalations per
+      intent, and evaluate the whole policy on the golden set by slice, because a router can lower Hindi quality
+      while the average looks fine.
+    why: |
+      Routing is the main cost lever in system-design answers. Credit for separating rules, routers and cascades,
+      insisting on calibrated confidence with thresholds chosen on validation, reporting coverage and selective
+      accuracy, comparing policies by cost per resolved conversation, and keeping safety-critical intents off the
+      cheap path.
+    followups:
+      - q: >-
+          What does escalation cost in latency?
+        a: >-
+          Every escalated request pays the small model's time first, so a cascade pays only when coverage is high
+          and the small model is fast. Where latency matters more than cost, I route up front instead of cascading.
+      - q: >-
+          How do you know the router still works a month later?
+        a: >-
+          Dashboards for coverage and the confidence distribution per intent, a labelled weekly sample of kept
+          requests to recheck selective accuracy, and recalibration when coverage drifts, for example after a
+          campaign brings new phrasings.
+    evidence: >-
+      Routing easy queries to cheaper models is in Indian question sets
+      ([Weekday, Nov 2026](https://www.weekday.works/post/gen-ai-interview-questions)), tiered routing in 2026 banks
+      ([Landed, awesome-ai-engineer-interview, 2026](https://github.com/landedjobs/awesome-ai-engineer-interview)),
+      and load balancing and gateways in European loops
+      ([AI Engineering Insider, Nov 2026](https://aiengineeringinsider.substack.com/p/ai-engineering-interviews-in-europe)).
+
+  - id: iq-serving-04
+    category: serving
+    type: concept
+    difficulty: 2
+    frequency: common
+    modules: [m12, m13, m01]
+    q: >-
+      Product says Pravah Mitra "feels slow". Which latency numbers do you measure, and which levers move each one?
+    answer: |
+      "Slow" is three numbers, and each has its own levers.
+
+      - **Time to first token (TTFT):** queueing plus prefill plus the first decode step. It decides when the
+        customer sees something happen.
+      - **Inter-token latency (ITL):** the time per output token once streaming starts. It decides whether the text
+        reads smoothly.
+      - **Total time:** roughly TTFT plus output tokens times ITL, plus every retrieval step and tool call before
+        the model answers.
+
+      I measure each at p50 and p95 per step from traces with real prompts, because averages hide the queueing
+      tail.
+
+      **Levers for TTFT:**
+      - **Prefix caching.** A stable prompt start lets the server reuse the KV cache. On our CPU a stable prefix gave
+        a median TTFT of 0.41 s; one timestamp at the start made every prompt new, and TTFT rose to 9.56 s.
+      - **Shorter prompts:** fewer, better chunks, and tool definitions only for the route.
+      - **Less queueing:** enough capacity, and admission limits.
+      - **Streaming** moves the first visible words forward without changing the total.
+
+      **Levers for ITL:**
+      - **Smaller weights**, because decoding is memory-bound: our `Q8_0` build decoded 23.0 tokens per second
+        against 15.4 in BF16.
+      - **Less concurrency per server:** batching raises throughput but slows each stream; four users on our CPU
+        slowed each one from 17.3 to 6.5 tokens per second.
+      - **Speculative decoding**, measured before it is trusted.
+
+      **Levers for total time:**
+      - **Fewer output tokens:** on the same model, 32 tokens took 1.9 s and 128 took 7.0 s.
+      - **Structured outputs:** the schema slowed each token slightly but stopped the answer sooner, 6.5 s against
+        9.3 s.
+      - **Fewer sequential tool calls**, and parallel ones where they are safe.
+
+      Then I set a latency budget per step and fix the step that breaks it.
+    why: |
+      The interviewer checks that you decompose latency instead of reaching for a bigger GPU. Credit for TTFT, ITL
+      and total time with their causes, percentiles per step from traces, and levers matched to each number, backed
+      by measured effects such as prefix caching and output caps.
+    followups:
+      - q: >-
+          Why does a long RAG prompt hurt TTFT more than ITL?
+        a: >-
+          Prefill must process every prompt token before the first output token, so TTFT grows with prompt length.
+          ITL depends on the weights and KV cache read at each step, which grow only slowly with context.
+      - q: >-
+          What targets would you set?
+        a: >-
+          Per step: TTFT p95 under 1 s for the router and under 2 s for answers, ITL under 100 ms so that streamed
+          text reads smoothly, and a total budget per route that includes retrieval and tools. Then I find the
+          concurrency at which those break.
+    evidence: >-
+      Why the first token is slow is a first pillar of 2026 question banks
+      ([Landed, awesome-ai-engineer-interview, 2026](https://github.com/landedjobs/awesome-ai-engineer-interview));
+      latency appears in 35% of Indian and 22% of European postings in the course's sample.
+
+  - id: iq-serving-05
+    category: serving
+    type: debugging
+    difficulty: 3
+    frequency: sometimes
+    modules: [m12]
+    q: >-
+      In your load test, vLLM on a Kaggle T4 serves the tuned model fine at 1 and 4 concurrent users, then fails at
+      16 with out-of-memory errors and timeouts. Debug it.
+    answer: |
+      "Out of memory" covers three different failures, so I first find out which one I have.
+
+      1. **A start-up refusal:** one sequence at `--max-model-len` does not fit the KV pool. The startup log
+         prints the KV cache size and the maximum concurrency at that length.
+      2. **KV pool exhaustion under load:** no crash, but the scheduler preempts and recomputes sequences, queues
+         grow, and TTFT and timeouts explode. vLLM's metrics show KV-cache usage near 100% and rising preemptions.
+      3. **A real CUDA out-of-memory error:** something allocated GPU memory outside vLLM's budget.
+
+      **Check the arithmetic first.** Take the 4B Qwen3.5 model: it keeps 32 KB of KV cache per token, about 134
+      MB per 4K-token conversation, and its INT4 weights take about 2.2 GB, so a T4 holds roughly 87 such
+      conversations. Sixteen users at 4K need about 2 GB. If 16 users break it, the cause is configuration, not
+      load.
+
+      **Likely causes, by failure:**
+      - **Exhaustion (2):** `--max-model-len` left at the model's maximum of 262,144 tokens, and no `max_tokens`
+        cap at the gateway. A few long agent histories or runaway answers then hold gigabytes of blocks each.
+        Fix: size `--max-model-len` from real prompt and answer lengths (4,096 here), cap `max_tokens` on every
+        request, set `--max-num-seqs` at the concurrency the latency target allows, and use an FP8 KV cache if more
+        room is needed.
+      - **A real OOM (3):** another process on the same GPU, typically the notebook kernel that ran QLoRA training
+        or an evaluation cell that loads the model with `transformers` after vLLM started. In current releases
+        {{fact:m12.vllm.gpu_mem}}, so vLLM sizes itself for memory that the other process then takes. Fix: run vLLM
+        in its own process and environment after freeing the training kernel, and set the fraction explicitly
+        whenever anything else shares the GPU.
+
+      Then I add admission limits, so that overload becomes a fast 503, and re-run the 1, 4 and 16-user benchmark.
+    why: |
+      This drill separates people who change flags at random from those who identify the failure first. Credit for
+      distinguishing start-up refusal, KV exhaustion and a real CUDA error, checking capacity with KV arithmetic,
+      sizing the maximum length from real traffic, finding memory used outside vLLM, and turning overload into fast
+      rejections.
+    followups:
+      - q: >-
+          Why does a large `--max-model-len` hurt when most requests are short?
+        a: >-
+          It lets a few requests grow very long, and each long sequence holds its blocks for its whole life, so they
+          crowd out many short ones and trigger preemption. Sizing it from real lengths bounds the worst case.
+      - q: >-
+          Would tensor parallelism across Kaggle's two T4s fix it?
+        a: >-
+          It adds memory, but over PCIe the communication cost is high. For a model that fits on one T4, one replica
+          per GPU behind a load balancer usually gives more throughput, and I would fix the configuration first.
+    evidence: >-
+      The vLLM out-of-memory drill is part of A10's scenario set; memory budgets are reported from Mistral and
+      PagedAttention is in 2026 inference content
+      ([AI Engineering Insider, Nov 2026](https://aiengineeringinsider.substack.com/p/ai-engineering-interviews-in-europe);
+      [Landed, awesome-ai-engineer-interview, 2026](https://github.com/landedjobs/awesome-ai-engineer-interview)), so
+      it is asked mostly for AI-platform roles.
+
+  - id: iq-serving-06
+    category: serving
+    type: debugging
+    difficulty: 3
+    frequency: rare
+    modules: [m12, m01]
+    q: >-
+      You turned on speculative decoding for the vLLM server after a benchmark showed lower latency. Night-time
+      responses are now faster, but during the daytime peak inter-token latency is worse than before. Why, and what
+      do you do?
+    answer: |
+      Speculative decoding spends spare compute to save sequential steps, and at the peak there is no spare
+      compute.
+
+      **How it works.** A cheap drafter (a small model, MTP heads trained with the model, or n-gram lookup) proposes
+      several tokens, and the large model verifies them in one forward pass and keeps the longest correct run, so
+      the output follows the large model's distribution exactly. It pays when decoding is memory-bound and the
+      arithmetic units are idle, because verifying several tokens then costs about as much as producing one.
+
+      **Why the peak is worse:**
+      1. **Batching already uses the idle compute.** At night, with a few users, each step is memory-bound and
+         drafts are nearly free. At the peak, continuous batching fills each step with many sequences, the step
+         becomes compute-bound, and verifying drafts adds real work to every step.
+      2. **Acceptance falls with the traffic mix.** Night traffic may be repetitive (status checks, templated
+         answers); daytime traffic is varied and multilingual, so more drafts are rejected and their compute is
+         wasted.
+      3. **Hybrid models pay extra.** On recurrent hybrids every rejected draft forces a state restore.
+
+      We saw the extreme case on a busy CPU: with the model's MTP head proposing 2 or 4 tokens, decoding fell from
+      about 18 tokens per second to between 3.0 and 6.1, even on a copy-heavy prompt where drafts should be
+      accepted most often.
+
+      **What I do:**
+      - Benchmark at real concurrency levels, by time of day, measuring acceptance rate, ITL and total throughput,
+        never one user at a time.
+      - Keep it only where it wins: a low-traffic route, a separate replica, or fewer draft tokens.
+      - Monitor acceptance in production and switch drafting off by flag when it drops.
+    why: |
+      This tests whether you understand why speculative decoding works, not just that it exists. Credit for linking
+      it to memory-bound decoding, explaining why batching at the peak removes the benefit, naming acceptance rate
+      as the variable that moves with traffic, and measuring at real concurrency before turning it on.
+    followups:
+      - q: >-
+          Does speculative decoding change the answers?
+        a: >-
+          No: verification keeps the output distributed exactly as the large model's, so the decision is about
+          speed alone. I still run the evaluation once after enabling it, because implementations have bugs.
+      - q: >-
+          Which drafter would you choose?
+        a: >-
+          MTP heads or EAGLE when the model supports them, since they need no second model in memory; n-gram or
+          suffix matching for copy-heavy output such as JSON or quoted manual text; a separate draft model only if it
+          shares the tokeniser and fits in memory.
+    evidence: >-
+      Speculative decoding is in 2026 inference content
+      ([Landed, awesome-ai-engineer-interview, 2026](https://github.com/landedjobs/awesome-ai-engineer-interview)) and
+      in European efficiency questions such as Hugging Face's
+      ([AI Engineering Insider, Nov 2026](https://aiengineeringinsider.substack.com/p/ai-engineering-interviews-in-europe));
+      it is rare in Indian application loops and sometimes asked in Europe.
+
+  - id: iq-serving-07
+    category: serving
+    type: design
+    difficulty: 2
+    frequency: sometimes
+    modules: [m12, m06]
+    q: >-
+      A vendor promises that its semantic cache will cut Pravah Mitra's model bill by 30%. How do you evaluate the
+      claim before buying?
+    answer: |
+      I turn the promise into an expected value on our own traffic: what a hit saves, minus what a wrong hit costs.
+
+      **1. What can be cached at all.** A semantic cache returns a stored answer to a different but similar
+      question. Personal answers (bookings, warranty status, anything from a tool) can never be shared, so I replay
+      a week of logs and count the share of generic questions: FAQs, error codes, policies. Only that share is in
+      play: if generic questions are a third of traffic, a 30% saving needs a hit rate of about 90% on them.
+
+      **2. Hit rate against wrong-hit rate.** On that replay I label pairs of true paraphrases and near-misses.
+      Support traffic is full of near-misses where one token flips the answer: Swift or Swift Pro, E-20 or E-40,
+      warranty v1 or v2. We measured this on Pravah's FAQ: at a similarity threshold of 0.80 the cache served the
+      right answer for 6 of 11 paraphrases and a wrong one for 92 of 183 near-misses; at 0.95 it caught one
+      paraphrase and still served four wrong answers. Our closest near-miss scored 0.997.
+
+      **3. The money.** The saving is hits times the cost per answer avoided, minus embedding and lookup costs on
+      every request. The cost is wrong hits times their price: a hand-over to an adviser, a repeat contact, a
+      complaint, plus the compliance risk of one customer's data reaching another. With numbers like ours, the
+      wrong-hit term wins.
+
+      **4. Cheaper options first.** Provider prompt caching of the stable prefix is exact and needs no threshold;
+      an exact-match cache keyed on intent and entities (model, error code, policy version) serves FAQ and
+      error-code answers safely; output caps and routing usually save more.
+
+      If the vendor's cache survives this, I accept it only for generic intents, partitioned by entity keys, with
+      every entry tied to its source documents and purged when they change.
+    why: |
+      This checks whether you evaluate a cost lever with both sides of the ledger. Credit for limiting the cache to
+      shareable answers, measuring hits and wrong hits on your own near-misses, pricing a wrong answer, and
+      comparing with exact, lower-risk alternatives such as prompt caching and entity-keyed caches.
+    followups:
+      - q: >-
+          Is a semantic cache ever clearly worth it?
+        a: >-
+          Where many people ask the same generic questions in varied words and a near-miss answer is harmless, such
+          as internal documentation search, and where entity keys confine similarity to one product, code and
+          policy version.
+      - q: >-
+          How does it differ from prompt caching?
+        a: >-
+          Prompt caching reuses the provider's computation for an identical prefix and still generates a fresh
+          answer, so it can never serve the wrong one. A semantic cache skips generation and returns an old answer
+          to a new question.
+    evidence: >-
+      Semantic caching appears in LLMOps and RAG production content
+      ([Landed, awesome-ai-engineer-interview, 2026](https://github.com/landedjobs/awesome-ai-engineer-interview);
+      [Landed, 2026](https://github.com/landedjobs/rag-engineer-interview-questions)); cost reduction is in 40% of
+      Indian and 25% of European postings in the course's sample.
+
+  - id: iq-serving-08
+    category: serving
+    type: design
+    difficulty: 2
+    frequency: sometimes
+    modules: [m12, m02]
+    q: >-
+      Your team wants to move ticket triage from a hosted model to the tuned small model on its own T4 to save
+      money. Make the case or kill it.
+    answer: |
+      I compute three things before deciding: the break-even volume, whether one GPU carries the peak, and the cost
+      per resolved ticket.
+
+      **Break-even.** A self-hosted GPU costs the same per hour whether busy or idle; an API costs per request. The
+      break-even volume is the GPU's cost per day divided by the API cost per request. With the illustrative T4
+      price in our cost model, a T4 running all day cost USD 12.72, the same as 5,440 tickets on
+      {{model:openai.balanced}} with the few-shot prompt, but 100,642 on {{model:openai.low}}. At 40,000 tickets a
+      day the GPU beats the balanced tier but not the cheap one, so token price alone does not justify it.
+
+      **Quality, per resolved ticket.** The number that matters is cost per 1,000 resolved tickets, including
+      escalations and hand-overs. The stand-in we priced on the GPU, a TF-IDF classifier in place of the tuned
+      model, resolved only 67.9% of tickets, so it cost USD 0.47 per 1,000 resolved against 0.14 for the low tier,
+      if that tier's assumed 0.90 accuracy holds. The tuned model has to do far better than that before the GPU
+      pays.
+
+      **Capacity at the peak.** The GPU must carry the festive-weekend peak at the latency target, with headroom,
+      which only a load test at realistic concurrency shows. If one T4 cannot, it is two, and the break-even
+      doubles.
+
+      **People.** Someone owns upgrades, monitoring, on-call and security patches; one recent vLLM release closed
+      an authentication bypass ({{fact:vllm.rootpath_fix}}). That cost is usually larger than the GPU bill.
+
+      **Where self-hosting wins anyway:** data that must stay on our machines, latency without a network hop,
+      steady high volume, or no hosted model that reaches the quality bar.
+
+      So for triage today I would kill the move on cost, keep it as a measured experiment until the tuned model's
+      accuracy and coverage are known, and keep a hosted fallback either way.
+    why: |
+      Self-hosting questions test cost reasoning beyond list prices. Credit for the break-even formula, comparing
+      against the cheapest adequate hosted tier rather than the most expensive one, cost per resolved ticket, peak
+      capacity, the people cost, and the non-cost reasons that can still decide it.
+    followups:
+      - q: >-
+          What utilisation makes self-hosting pay?
+        a: >-
+          Steady traffic that keeps the GPU busy most of the day, in batches large enough to use its bandwidth. A GPU
+          serving one user at a time wastes most of its capacity, so spiky or small volume stays on the API.
+      - q: >-
+          What would change your mind?
+        a: >-
+          A tuned model whose accuracy on held-out tickets beats the low tier's measured accuracy on our triage, a
+          data-residency requirement, or volume several times the break-even with a peak that one GPU can carry.
+    evidence: >-
+      Open-weight total cost of ownership is a European core question for regulated clients
+      ([AI Engineering Insider, Nov 2026](https://aiengineeringinsider.substack.com/p/ai-engineering-interviews-in-europe)),
+      and hosted against self-hosted cost comes up in the cost answers of Indian sets
+      ([Weekday, Nov 2026](https://www.weekday.works/post/gen-ai-interview-questions)).
+
+  - id: iq-serving-09
+    category: serving
+    type: design
+    difficulty: 2
+    frequency: common
+    modules: [m12, m13]
+    q: >-
+      How would you load test Pravah Mitra before the festive weekend, and what do p50, p95 and p99 tell you?
+    answer: |
+      A load test answers one question: at what traffic does the service break its latency target, and what happens
+      then?
+
+      **Make the traffic realistic.**
+      - **Prompts from real traffic:** the mix of intents, languages and lengths, with the real system prompt, tools
+        and retrieved context. Uniform short prompts make every engine look fast.
+      - **Open-loop arrivals:** requests arrive on a schedule, Poisson at a target rate, whether or not earlier ones
+        have finished. A closed loop ("ten users, each waits for its reply") hides queueing, because the load drops
+        as the service slows.
+      - **Steps:** several rates, each long enough to reach a steady state, up to the expected peak times a safety
+        factor.
+
+      **Read percentiles, with sample sizes.** p50 is the typical customer, p95 the unlucky one in twenty and p99
+      one in a hundred; averages hide the tail. We ran a small version on a CPU with two model slots. At 0.2 and
+      0.5 requests per second it kept up, with p95 between 11 and 17 s. At 1.0 request per second requests queued,
+      p95 reached 52.8 s, the slowest took 56.6 s, and the queue would have kept growing for as long as the overload
+      lasted. Those steps had 14 to 45 requests each, so their p99 means little; I want hundreds per step.
+
+      **Test the degraded mode too.** With degradation on, requests that arrived while both slots were busy went to
+      the cheap classifier and got shorter answers, and p95 fell to 23.6 s, at a cost in triage quality agreed in
+      advance.
+
+      **Test prompt layouts under load.** In one trial, giving triage and answers a shared, longer prompt to improve
+      caching collapsed capacity, because every short triage request now carried the long prompt.
+
+      The output is a curve of latency against rate, with the knee marked and the admission limit set below it.
+    why: |
+      The interviewer looks for open-loop arrivals, realistic prompts, percentiles with sample sizes and a clear
+      capacity knee. Credit for explaining why closed-loop tests and averages mislead, testing the degraded mode,
+      and turning the curve into an admission limit.
+    followups:
+      - q: >-
+          How do per-call percentiles combine across one request?
+        a: >-
+          Parallel steps wait for the slowest, so each component's p99 leaks into the user's p95, and sequential
+          steps add up. I budget per step and measure end to end.
+      - q: >-
+          How many requests are in flight at 2 requests per second?
+        a: >-
+          By Little's law, arrival rate times time in the system: at 2 per second and 3 s each, about 6 on average. I
+          size slots and connection pools from that, with headroom for bursts.
+    evidence: >-
+      Latency and p95 appear in 35% of Indian and 22% of European postings in the course's sample; serving content
+      in 2026 banks covers load and percentiles
+      ([Landed, awesome-ai-engineer-interview, 2026](https://github.com/landedjobs/awesome-ai-engineer-interview)).
+
+  - id: iq-serving-10
+    category: serving
+    type: design
+    difficulty: 2
+    frequency: sometimes
+    modules: [m12, m13, m11]
+    q: >-
+      During the festive campaign, traffic is twice what your load test planned for, and the self-hosted model's
+      queue keeps growing. What should the service do?
+    answer: |
+      Past capacity, a queue grows without bound and every customer waits longer, so the service must do less work
+      per request, in an order decided before the weekend, with each step behind a flag.
+
+      1. **Shed optional work:** shorter answers, no reranker, fewer retrieved chunks, no follow-up suggestions.
+         Output length is the cheapest lever, because total time is roughly TTFT plus output tokens times
+         inter-token latency.
+      2. **Route down:** triage through the cheap classifier, generic answers through a smaller model. In our load
+         test, sending triage to the local classifier whenever both slots were busy cut p95 from 52.8 s to 23.6 s at
+         the same arrival rate, at a known cost in triage quality.
+      3. **Answer from caches** for FAQs and error-code lookups, with exact keys.
+      4. **Queue honestly:** for bookings and complaints, create the ticket and tell the customer an adviser will
+         call back, instead of leaving them watching a spinner.
+      5. **Reject fast at admission.** In vLLM, {{fact:m12.vllm.queue}}. A quick "busy, try again in a minute" that
+         the client retries with backoff beats a 60-second timeout.
+
+      Two things never degrade: safety-critical intents (smoke, brake faults, roadside help) go by rule to the
+      reliable path and a person, and approvals for writes stay on.
+
+      **It is also a cost event.** A hosted overflow path keeps answers flowing, with a budget cap so that it cannot
+      run away, and alerts watch cost per conversation as well as the daily total, because the total rises with
+      traffic while cost per conversation should not.
+
+      Afterwards the load-test curve gets a step at the observed peak, and capacity planning uses the forecast times
+      a safety factor.
+    why: |
+      This tests operational judgement under overload. Credit for an ordered, pre-agreed degradation ladder,
+      keeping safety-critical paths and approvals untouched, rejecting fast instead of timing out, a capped
+      overflow path, and cost alerts that separate expected traffic growth from regressions.
+    followups:
+      - q: >-
+          How do you know which step to trigger?
+        a: >-
+          From queue depth, waiting requests and p95 TTFT against thresholds taken from the load-test curve. Each
+          step has an alert and an owner, and the team rehearses it before the event.
+      - q: >-
+          Why not autoscale instead?
+        a: >-
+          Where the platform allows it, yes, but GPU capacity takes minutes to add and may not be available, and on
+          a single free GPU it is not an option at all. Degradation covers the minutes before new capacity arrives.
+    evidence: >-
+      Gateway, fallback and circuit-breaker questions are reported from European loops
+      ([AI Engineering Insider, Nov 2026](https://aiengineeringinsider.substack.com/p/ai-engineering-interviews-in-europe));
+      throughput and concurrency limits are in 2026 serving content
+      ([Landed, awesome-ai-engineer-interview, 2026](https://github.com/landedjobs/awesome-ai-engineer-interview)).
+
+  - id: iq-serving-11
+    category: serving
+    type: debugging
+    difficulty: 2
+    frequency: common
+    modules: [m12, m02, m13]
+    q: >-
+      The morning after a prompt change, the model bill for Pravah Mitra is three times the usual figure, and
+      traffic is up only slightly. How do you find the cause?
+    answer: |
+      I normalise first, then split the bill by token type, then line the change up with the deploy log.
+
+      1. **Cost per conversation, not the daily total.** A small rise in traffic cannot triple the bill, so cost per
+         conversation must have jumped. I plot it by hour and by prompt version.
+      2. **Split the cost** into uncached input, cached input, output and reasoning tokens per conversation, from
+         the usage fields of every call.
+      3. **Diff the prompts** and confirm the mechanism on a replay of recorded inputs.
+
+      Two shapes are common:
+
+      - **Caching broke.** Cached input tokens fall to zero. Providers cache on an exact prefix, so anything dynamic
+        at the start, such as the current date and time, a request ID or the user's name, makes every prompt new.
+        Our gateway logs a hash of each prompt's opening part: one hash shared across calls before, a new hash on
+        every call after.
+      - **Outputs grew.** An instruction such as "be thorough and explain step by step", or a removed length limit,
+        multiplies output tokens, which cost several times as much as input tokens.
+
+      At prices per million tokens of {{usd:2}} input, {{usd:0.10}} cached input and {{usd:10}} output, a call with
+      5,000 input tokens, 4,000 of them cached, and 200 output tokens costs {{usd:0.0044}}. Lose the cache and
+      triple the output, and the same call costs {{usd:0.016}}: more than three times as much with no change in
+      traffic.
+
+      **Fixes:** stable content first and dynamic values last, rounded (the date, not the second); the length limit
+      restored, with a `max_output_tokens` cap; and a gate that replays recorded inputs on every prompt change and
+      checks tokens per conversation and prefix stability, with no exemption for "copy changes". Alerts on cost
+      per conversation and on the cached share catch it within the hour next time.
+    why: |
+      This is one of the most common LLM cost drills. Credit for normalising by conversation, splitting cost by
+      token type, knowing that prefix caching needs an identical start, spotting output growth, confirming on a
+      replay, and the process fix: a gate on cost per conversation and prefix stability for every prompt change.
+    followups:
+      - q: >-
+          Does the same mistake hurt latency?
+        a: >-
+          Yes. A server that cannot reuse the prefix must prefill the whole prompt: on our CPU a timestamp at the
+          start raised the median TTFT from 0.41 s to 9.56 s for the same prompt.
+      - q: >-
+          Why did the daily cost alert not catch it sooner?
+        a: >-
+          The change landed just before a traffic rise, so the total looked like growth. Alerts belong on cost per
+          conversation, for example 1.5 times its seven-day median, and on the cached share, which move only when
+          something is wrong.
+    evidence: >-
+      The doubled-bill scenario is in Indian question sets
+      ([Weekday, Nov 2026](https://www.weekday.works/post/gen-ai-interview-questions)), and caching and silent
+      regressions are in 2026 banks
+      ([Landed, awesome-ai-engineer-interview, 2026](https://github.com/landedjobs/awesome-ai-engineer-interview)); cost
+      appears in 40% of Indian and 25% of European postings in the course's sample.
+
+  - id: iq-serving-12
+    category: serving
+    type: concept
+    difficulty: 2
+    frequency: sometimes
+    modules: [m12, m02]
+    q: >-
+      Which serving engine would you use for Pravah's models on a developer laptop, on one T4 serving the tuned
+      triage model, and on a fleet of data-centre GPUs? What would make you switch?
+    answer: |
+      I choose by hardware and concurrency, then confirm with a benchmark on our own traffic.
+
+      **Laptop: Ollama or llama.cpp's server, with GGUF.** They run quantised models on CPUs, Apple Silicon and
+      modest GPUs. Ollama wraps llama.cpp's engine and is what the course's development loop and fixtures use.
+      `llama-server` splits its context across slots: `-c 16384 -np 4` gives four users 4,096 tokens each, with
+      continuous batching on. Concurrency is low, which is fine for development and internal tools.
+
+      **One T4 with the tuned model: vLLM.** It is built for many concurrent users on NVIDIA GPUs: PagedAttention,
+      continuous batching, prefix caching, LoRA adapters chosen per request and an OpenAI-compatible API. On the T4
+      question the answer is {{fact:vllm.t4}}. Two cautions: it pins exact torch and transformers versions, so it
+      gets its own environment, and it is protected like any API, with `--api-key`, a localhost bind behind a
+      gateway and a release with known security fixes.
+
+      **A fleet: vLLM, SGLang or TensorRT-LLM, chosen by measurement.** SGLang's radix-tree prefix cache suits
+      agents and multi-turn chat with shared prefixes. TensorRT-LLM aims at the highest throughput on NVIDIA
+      data-centre GPUs, at the cost of NVIDIA-only builds and its own pinned stack.
+
+      **What would make me switch:** a benchmark at our real prompt lengths and concurrency showing better p95 TTFT
+      and ITL at the same cost; a feature we need, such as many adapters or a quantisation format our hardware
+      runs; or an operational fact, such as whether the team can patch and upgrade it. Vendors' benchmark charts
+      use their traffic, not ours.
+    why: |
+      The interviewer checks that you match engines to hardware and traffic rather than naming a favourite. Credit
+      for knowing what each engine is for, the T4 compatibility and environment pinning, securing the server, and
+      switching only on a benchmark with your own prompts and concurrency.
+    followups:
+      - q: >-
+          Why not run vLLM on the laptop too?
+        a: >-
+          It targets NVIDIA GPUs and high concurrency. On a CPU laptop a quantised GGUF through llama.cpp or Ollama
+          is far more practical, and development needs one user, not throughput.
+      - q: >-
+          How do you keep the same client code across engines?
+        a: >-
+          Ollama, llama.cpp's server, vLLM and SGLang all offer OpenAI-compatible endpoints, so the provider-neutral
+          client changes only `base_url` and the model name. I still run contract tests per engine, because
+          compatible servers differ in which options they honour.
+    evidence: >-
+      vLLM work appears in AI-infrastructure postings
+      ([Intercom, Dublin](https://job-boards.greenhouse.io/intercom/jobs/7820671)) and serving engines in 2026
+      inference content
+      ([Landed, awesome-ai-engineer-interview, 2026](https://github.com/landedjobs/awesome-ai-engineer-interview)); it
+      is asked mostly for AI-platform roles.
+
+  - id: iq-serving-13
+    category: serving
+    type: design
+    difficulty: 3
+    frequency: sometimes
+    modules: [m12, m13]
+    q: >-
+      A benchmark of your vLLM server shows total throughput tripling from 1 to 16 concurrent users, while p95
+      inter-token latency rises past 100 ms and p95 time to first token past 2 seconds. At what concurrency do you
+      run it?
+    answer: |
+      At the highest concurrency that still meets the latency targets, not at peak throughput. Throughput is the
+      operator's number; latency is the customer's.
+
+      **Why the curve looks like that.** Decoding is memory-bound, so adding sequences to a step is nearly free at
+      first and total tokens per second climb. As the batch grows, each step does more work and reads more KV
+      cache, so each stream slows and inter-token latency rises. Time to first token rises because new prompts wait
+      for prefill between decode steps. Even on our CPU, four users raised total throughput by 54% while each
+      stream fell from 17.3 to 6.5 tokens per second.
+
+      **Choosing the operating point:**
+      1. **Targets per route.** For answers, TTFT p95 under 2 s and ITL p95 under 100 ms, so that streamed text
+         reads smoothly. For the triage router, TTFT under 1 s; its outputs are short, so ITL matters little.
+      2. **Read the benchmark at each concurrency**, with realistic prompts, and find the last level at which both
+         targets hold, say 8 of the 16.
+      3. **Cap admission there:** `--max-num-seqs` at that level, and queue or reject beyond it with a fast 503
+         rather than letting every stream slow down.
+      4. **Different routes, different points.** Batch work such as nightly re-tagging can run at full
+         concurrency, because nobody watches its tokens arrive; a separate instance or a priority class keeps it
+         away from interactive traffic.
+      5. **Headroom.** Run at 60 to 70% of the capacity that meets the targets, because bursts push utilisation up
+         and waiting time grows without bound as it nears 100%.
+
+      The cost per conversation at that operating point, not at peak throughput, then goes into the self-hosting
+      comparison.
+    why: |
+      This checks whether you can turn a benchmark into a configuration. Credit for explaining the trade-off from
+      memory-bound decoding, choosing the operating point from latency targets per route, capping admission,
+      separating batch from interactive traffic and keeping headroom.
+    followups:
+      - q: >-
+          Would chunked prefill change the picture?
+        a: >-
+          Yes. Long prompts prefilled in chunks between decode steps stop one big prompt from freezing every stream,
+          which bounds ITL at the cost of a slightly longer TTFT for that request. I benchmark with and without it
+          at our prompt lengths.
+      - q: >-
+          The business wants the cheaper configuration at 16 users. What do you say?
+        a: >-
+          I show cost per conversation at each concurrency next to the p95 numbers and what customers would see. If
+          16 users means waiting more than 2 seconds for the first word and choppy streaming, the saving must be
+          weighed against abandonment and hand-overs.
+    evidence: >-
+      Throughput against latency and concurrency limits are in 2026 serving content
+      ([Landed, awesome-ai-engineer-interview, 2026](https://github.com/landedjobs/awesome-ai-engineer-interview)), and
+      latency targets come up in system-design rounds
+      ([AI Engineering Field Guide, Sep 2026](https://aishippinglabs.com/blog/ai-engineering-interview-process)).
+
+  - id: iq-serving-14
+    category: serving
+    type: coding
+    difficulty: 2
+    frequency: common
+    modules: [m12, m10]
+    q: >-
+      Write the code that chooses a cascade threshold: given the small model's confidence and correctness on a
+      validation set, return the lowest threshold whose selective accuracy meets a target, then report coverage and
+      selective accuracy on the test set.
+    answer: |
+      ```python
+      import math
+      from dataclasses import dataclass
+
+
+      @dataclass(frozen=True)
+      class Point:
+          threshold: float
+          kept: int                  # requests the small model answers
+          coverage: float            # kept / all
+          selective_accuracy: float  # accuracy on the kept requests (nan if none kept)
+
+
+      def evaluate(conf: list[float], correct: list[bool], threshold: float) -> Point:
+          if len(conf) != len(correct) or not conf:
+              raise ValueError("need two non-empty lists of the same length")
+          kept = [ok for p, ok in zip(conf, correct) if p >= threshold]
+          acc = sum(kept) / len(kept) if kept else math.nan
+          return Point(threshold, len(kept), len(kept) / len(conf), acc)
+
+
+      def choose_threshold(conf, correct, target: float, min_kept: int = 30) -> Point | None:
+          """Lowest threshold (so the most coverage) whose selective accuracy on validation meets the target.
+
+          Candidates are the observed confidences, so the search is exact. min_kept stops a threshold being
+          chosen on a handful of lucky items. None means no threshold is safe: send everything to the large model."""
+          for t in sorted(set(conf)):
+              p = evaluate(conf, correct, t)
+              if p.kept >= min_kept and p.selective_accuracy >= target:
+                  return p
+          return None
+
+
+      # Choose on validation, confirm once on test:
+      # best = choose_threshold(val_conf, val_ok, target=0.95)
+      # report = evaluate(test_conf, test_ok, best.threshold) if best else None
+      ```
+
+      What I would say while writing it:
+
+      - **Validation chooses, test confirms.** Thresholds move between splits. In our run a threshold of 0.5 kept
+        20% of validation tickets at 0.867 accuracy but 26% of test tickets at 0.873, because the validation
+        families were harder. Choosing on test would leak.
+      - **An exact search.** Selective accuracy changes only at observed confidences, so those are the only
+        candidates worth checking, and scanning upwards returns the lowest qualifying threshold, which gives the
+        most coverage.
+      - **Guard against tiny slices.** Near the top, a threshold can keep three lucky items at 100%; `min_kept`
+        stops that. A stronger version compares a lower confidence bound, such as Wilson's, with the target.
+      - **Fail explicitly.** `None` means the cascade should not run; the caller sends everything to the large
+        model rather than inventing a threshold.
+
+      My tests cover a known threshold on a four-item set, an empty selection returning `nan`, the `min_kept` guard,
+      the no-safe-threshold case, mismatched inputs and a validation-then-test run.
+    why: |
+      Practical rounds use small, testable pieces of an LLM system. Credit for choosing on validation and
+      confirming on test, an exact search over observed confidences, a guard against thresholds chosen on a
+      handful of items, an explicit "no safe threshold" result, and the link from coverage to cost.
+    followups:
+      - q: >-
+          How do you turn coverage into cost and quality?
+        a: >-
+          Expected cost per request is the small model's cost plus (1 − coverage) times the large model's, because
+          escalations pay for both; expected accuracy is coverage times selective accuracy plus (1 − coverage) times
+          the large model's accuracy. Add hand-over costs for the errors to get cost per resolved request.
+      - q: >-
+          Where does the confidence come from?
+        a: >-
+          The small model's probability for the label it chose, from log-probabilities of the label tokens, or a
+          calibrated classifier score; never a number the model writes about itself. I check calibration on
+          validation with a reliability plot before trusting any threshold.
+    evidence: >-
+      Routing easy queries to cheaper models is in Indian question sets
+      ([Weekday, Nov 2026](https://www.weekday.works/post/gen-ai-interview-questions)), and practical Python coding
+      rounds are common in India and very common in Europe
+      ([AI Engineering Insider, Nov 2026](https://aiengineeringinsider.substack.com/p/ai-engineering-interviews-in-europe)).
+
+  - id: iq-serving-15
+    category: serving
+    type: behavioural
+    difficulty: 2
+    frequency: common
+    modules: [m12, m13]
+    q: >-
+      Tell me about a time an LLM service could not keep up with the load you expected. What did you try, what did
+      not work, and what trade-off did you accept?
+    answer: |
+      **Situation.** In my Pravah Mitra project I load-tested the local serving path before the festive campaign:
+      two model slots on a CPU, open-loop arrivals and real ticket and warranty prompts. At 0.2 and 0.5 requests per
+      second it kept up. At 1.0 it did not: requests queued, p95 reached 52.8 s and the queue kept growing.
+
+      **Task.** Keep the service usable at the expected peak without new hardware, and make the trade-off explicit.
+
+      **Action.** I first looked at where the time went. A warranty question whose prompt was not in a slot's cache
+      paid about 9 s of prefill, because cold prefill ran at 74 tokens per second on that machine. My first idea
+      was to give triage and answers one shared 700-token prompt, so that the cache would hit more often. Under
+      load it made things far worse, with p50 above 90 s at only 0.25 requests per second, because every short
+      triage request now carried the long prompt. I reverted it. Then I built a degradation step: when both slots
+      were busy, triage went straight to the local classifier and answers were capped shorter.
+
+      **Result.** At the same 1.0 request per second, 43 of 45 requests took the degraded path and p95 fell to 23.6
+      s. The price was lower triage quality during the peak, because the classifier alone is right on about 68% of
+      test tickets. The product owner and I agreed that before the campaign and wrote the trigger into the
+      runbook.
+
+      **What I learnt.** Measure prompt layouts under load, not one request at a time, and decide degradation
+      before the event, not during it.
+    why: |
+      Behavioural questions about performance look for diagnosis before action, honesty about what failed, and a
+      trade-off owned with stakeholders. The story works because it has a measured baseline, a reasonable idea
+      that a measurement killed, a fix with numbers and a quality cost agreed in advance.
+    followups:
+      - q: >-
+          Why did the shared prompt make things worse if caching improved?
+        a: >-
+          Every triage request now had 700 more tokens to prefill whenever its slot's cache missed, and on our hybrid
+          model the cache reused only part of a shared prefix, so the work per request rose more than the hits saved.
+      - q: >-
+          What would you do with real GPUs?
+        a: >-
+          Run the same open-loop test on vLLM at 1, 4 and 16 users, set admission at the last concurrency that meets
+          the latency targets and keep the same degradation ladder, because a GPU moves the knee but does not
+          remove it.
+    evidence: >-
+      STAR stories about a cost or performance fix are part of the course's behavioural preparation (A10), and
+      European loops ask for measured impact
+      ([AI Engineering Insider, Nov 2026](https://aiengineeringinsider.substack.com/p/ai-engineering-interviews-in-europe);
+      [AI Engineering Field Guide, Sep 2026](https://aishippinglabs.com/blog/ai-engineering-interview-process)).

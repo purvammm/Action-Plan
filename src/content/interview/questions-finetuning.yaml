@@ -1,0 +1,755 @@
+# Interview bank, part D (2 of 3): fine-tuning (A10 category "finetuning", at least 12). Must-include question 31
+# carries `must: 31`. Frequencies follow research/notes/interview-frequency.md (India label by default).
+# Measurements quoted in answers come from the course's own runs in M12 lessons 12.1-12.4 (their `after:` text and
+# research/example-outputs/m12-l1..l4-*.json), with lesson 6.3's superseded-warranty replay where noted.
+questions:
+  - id: iq-finetuning-01
+    category: finetuning
+    type: concept
+    difficulty: 2
+    frequency: common
+    must: 31
+    modules: [m12, m05, m03]
+    q: >-
+      When should you fine-tune? Explain LoRA and QLoRA and where the memory savings come from.
+    answer: |
+      **When.** Last, after instructions, examples, retrieval and tools, and only for a narrow, stable behaviour:
+      a fixed output format, a label taxonomy, a house style, or moving one task from a frontier model to a small
+      one for cost, latency or data residency. Never for facts that change, such as prices or warranty terms;
+      retrieval does that. For Pravah's 12-intent ticket triage the case was volume: the few-shot prompt costs
+      about 2,371 input tokens per ticket against 63 for a tuned model, 37 times fewer, on every call. I also want
+      a held-out test set and baselines first. A TF-IDF classifier at 0.654 macro-F1 already beat the small
+      model's few-shot score of 0.618.
+
+      **LoRA** freezes the pretrained weight `W` and learns its change as a product of two thin matrices,
+      `ΔW = BA` with rank `r`, scaled by alpha over `r`. `B` starts at zero, so a new adapter changes nothing.
+      Only `A` and `B` train: on our 0.8B model, rank 8 on all linear layers is 5.4 million parameters, 0.72%.
+
+      **Where the memory goes.** Full fine-tuning in mixed precision needs about 16 bytes per parameter: 16-bit
+      weights, an FP32 master copy, gradients and two AdamW moments. LoRA keeps the frozen weights in 16 bits,
+      2 bytes per parameter, and pays for gradients and optimiser state only on the adapter. **QLoRA** also
+      stores the frozen weights in 4-bit NF4 with double quantisation and uses paged 8-bit optimisers, so a 4B
+      model's weights take about 2.2 GB on a T4.
+
+      **The surprise.** After that, activations and the logits dominate. With a 248K-token vocabulary, a batch of
+      8 sequences of 512 tokens needs about 8 GB for the logits and the loss alone, so I keep the per-device
+      batch small and accumulate gradients.
+    why: |
+      This is the classic opener plus its most common follow-up. Credit for putting tuning last and saying what it
+      cannot do, a decision based on volume and baselines, the LoRA mechanism (frozen W, low-rank BA, alpha over
+      r), and locating the savings precisely: no gradients or optimiser state for frozen weights, 4-bit storage in
+      QLoRA, and the honest note that activations and logits then dominate.
+    followups:
+      - q: >-
+          Why not fine-tune the model on the product manual instead of using RAG?
+        a: >-
+          The manual changes and the weights do not, and research on knowledge injection found that
+          {{fact:m05.ft_vs_rag}}. A tuned model also cannot cite a source or hide a staff-only page from a
+          customer. I tune behaviour and retrieve facts.
+      - q: >-
+          Does QLoRA cost quality compared with LoRA on 16-bit weights?
+        a: >-
+          Usually little on narrow tasks, but the adapter learns against 4-bit weights, so merging it into 16-bit
+          weights shifts the base slightly. I evaluate the merged, exported artefact, not the training notebook.
+    evidence: >-
+      When to fine-tune is a classic opener in Indian sets and deep-dive rounds
+      ([Weekday, Nov 2026](https://www.weekday.works/post/gen-ai-interview-questions);
+      [AI Engineering Field Guide, Sep 2026](https://aishippinglabs.com/blog/ai-engineering-interview-process)); LoRA
+      is in the European shared core and UiPath's 2026 rapid round
+      ([AI Engineering Insider, Nov 2026](https://aiengineeringinsider.substack.com/p/ai-engineering-interviews-in-europe)).
+
+  - id: iq-finetuning-02
+    category: finetuning
+    type: design
+    difficulty: 2
+    frequency: sometimes
+    modules: [m12, m10, m11]
+    q: >-
+      You have 1,590 historical support tickets and want to tune a small model to triage them into 12 intents.
+      Walk me through preparing the data.
+    answer: |
+      I treat the dataset as a versioned artefact with a contract, and most of the time goes into checks rather
+      than volume.
+
+      1. **Write the task contract.** Input: the ticket text and when it was received. Output: one of the 12
+         intent ids inside the service-request JSON. The precedence rule for mixed tickets (roadside help beats
+         water ingress, which beats a complaint) is part of the contract, so every label must follow it. Metadata
+         used for analysis never reaches the model.
+      2. **Render with the model's own chat template.** Prompt and completion exactly as inference will send them,
+         with the loss on the completion only. Qwen3.5's template inserts an empty thinking block when thinking is
+         off; if training leaves it out, the model learns a layout it never sees again. Our check asserts that the
+         training text starts with exactly the inference prompt.
+      3. **De-duplicate and split by group.** A random split puts template siblings on both sides, and the score
+         then measures memory. We split by template family and checked contamination: no test ticket came closer
+         than cosine 0.45 to a training ticket, and the closest golden-set question sat at 0.72, worth a look but
+         not a copy.
+      4. **Find label noise** with cross-validated confidence from a cheap classifier. Here the grouping rule
+         flips: with family-grouped folds it flagged 165 rows and caught 17 of 36 planted flips; with stratified
+         folds it flagged 33, every one a real flip. People review the flags; nothing is relabelled automatically.
+      5. **Pseudonymise personal data** consistently in text and label: phone numbers become fictional surrogates,
+         so the extraction skill survives and the person does not.
+      6. **Write a dataset card**: source, labelling guidelines, splits, checks, personal-data handling, any
+         teacher model and its terms, and the licence.
+    why: |
+      The interviewer checks whether you know that data quality and leakage decide a tuned model's real score.
+      Credit for the task contract, template-exact rendering with completion-only loss, group splits and
+      contamination checks, label-noise detection with human review, and privacy handled before training.
+    followups:
+      - q: >-
+          How many examples do you need?
+        a: >-
+          For a narrow classification task, usually hundreds to a few thousand varied, correct ones. I plot a
+          learning curve on validation: our cheap baseline rose from 0.310 macro-F1 with 100 tickets to 0.496 with
+          1,164, and I stop paying for labels when the curve flattens.
+      - q: >-
+          Two annotators disagree on one ticket in seven. What do you do?
+        a: >-
+          Measure agreement properly on a shared sample, find where the disagreements cluster (usually the boundary
+          rules), fix the guidelines and relabel those intents. Training on contradictory labels teaches the model
+          the disagreement.
+    evidence: >-
+      Training-data preparation and synthetic data come up as follow-ups in fine-tuning discussions; synthetic
+      data is a nice-to-have in European postings
+      ([Delivery Hero, Berlin](https://jobs.smartrecruiters.com/DeliveryHero/744000133609345)), and fine-tuning
+      appears in 17-18% of the 2026 postings in the course's sample.
+
+  - id: iq-finetuning-03
+    category: finetuning
+    type: debugging
+    difficulty: 2
+    frequency: sometimes
+    modules: [m12, m02, m01]
+    q: >-
+      Your tuned triage adapter scored well in the notebook, but after you merge it, export it to GGUF and run it
+      in Ollama, macro-F1 drops sharply and some answers come back as prose instead of an intent id. Debug it.
+    answer: |
+      The notebook measured one artefact and production runs another, so I check every step that changed between
+      them, cheapest first.
+
+      1. **The prompt the model actually sees.** Training used the model's chat template, with an empty thinking
+         block and a specific system prompt. If the Modelfile's template or `SYSTEM` line differs, or the gateway
+         sends another instruction, the model is outside its training distribution and drifts into prose. I render
+         the same ticket through both paths and compare the token IDs, not the text.
+      2. **Runtime settings.** Ollama applies its own defaults unless the Modelfile pins them: `temperature 0`, a
+         small `num_predict` and a `num_ctx` sized to the prompt plus the answer.
+      3. **The merge.** If I trained with QLoRA, the adapter learned against 4-bit weights, and merging it into
+         16-bit weights shifts the base slightly. I score the merged 16-bit model before quantising, to isolate
+         this step.
+      4. **Quantisation.** `Q4_K_M` is about five bits per weight. I compare it with the 16-bit GGUF by KL
+         divergence on our tickets and by macro-F1 per language; Hindi and exact labels degrade first. If the loss
+         is real, I try `Q5_K_M` or `Q8_0`, or quantise with an importance matrix computed on our tickets.
+      5. **Parsing.** The evaluation's parser must be identical in both places; one may strip whitespace and accept
+         the JSON while the other rejects it.
+
+      Then the rule I should have followed from the start: the score that counts is the exported artefact,
+      through the runtime it ships on, with the same template, settings and parser. That evaluation goes in the
+      model card, and CI re-runs it whenever the adapter, the quantisation or the runtime changes.
+    why: |
+      This tests whether you evaluate what you ship. Credit for isolating each transformation (template, runtime
+      settings, merge, quantisation, parser), comparing token IDs rather than eyeballing text, measuring
+      quantisation loss by KL divergence and task metrics per slice, and the process fix: evaluate the exported
+      artefact in CI.
+    followups:
+      - q: >-
+          Would you merge at all?
+        a: >-
+          For Ollama or llama.cpp, yes: GGUF needs one plain model. On vLLM I would serve the adapter beside the
+          base model instead, which keeps the file small, avoids re-quantising and makes rollback a name switch.
+      - q: >-
+          How do you catch a template mismatch automatically?
+        a: >-
+          A golden test renders a fixed ticket through the training code and through the serving path and
+          compares the token IDs. It runs whenever the base model, the runtime or the template changes.
+    evidence: >-
+      Shipping and re-evaluating tuned models comes up as a follow-up to fair-comparison questions, such as
+      deciding whether a new model can replace production (DeepL, as reported in
+      [AI Engineering Insider, Nov 2026](https://aiengineeringinsider.substack.com/p/ai-engineering-interviews-in-europe)),
+      and in AI-infrastructure roles ([Intercom, Dublin](https://job-boards.greenhouse.io/intercom/jobs/7820671)).
+
+  - id: iq-finetuning-04
+    category: finetuning
+    type: concept
+    difficulty: 2
+    frequency: common
+    modules: [m12]
+    q: >-
+      How do you choose LoRA's rank, alpha, target modules, learning rate and number of epochs, and how do you tell
+      that a run is going wrong?
+    answer: |
+      I start from settings that work for narrow tasks and let the validation curve decide.
+
+      - **Rank `r`** is the capacity of the change: 8 to 16 for classification and format tasks, 32 to 64 for
+        richer generation. Trainable parameters scale with it; on our 0.8B model, all-linear adapters have 5.4
+        million parameters at rank 8 and 10.8 million at rank 16.
+      - **Alpha** scales the update by alpha over `r`. I keep the ratio fixed, typically alpha = 2r, so that a rank
+        change does not silently change the step size; rsLoRA divides by the square root of `r` instead. In PEFT,
+        {{fact:m12.peft.defaults}}, so I set alpha explicitly.
+      - **Target modules.** All linear layers usually beat attention-only at the same rank. On our model,
+        attention-only at rank 8 trained 0.07% of the parameters; all-linear, which also wraps the MLP and the
+        gated-DeltaNet projections, trained 0.72%.
+      - **Learning rate:** 1e-4 to 2e-4, because the adapter starts at zero. TRL's default of 2e-5 suits full
+        fine-tuning and barely moves an adapter.
+      - **Epochs:** one to three, since narrow tasks overfit quickly. I evaluate every 25 to 50 steps and keep the
+        best checkpoint.
+
+      **Signs of trouble:**
+      - Training loss falls while validation loss rises: overfitting, so stop at the validation minimum.
+      - Outputs collapse to the majority intent, or copy names and values from training tickets.
+      - The loss jumps or turns to `nan`: a learning rate that is too high, or an FP16 overflow.
+      - The loss barely moves: a rate too low, too few target modules, or the completion masked out by mistake.
+
+      With four examples per step the training loss is noisy: in our short CPU run it jumped between 5.13 and 2.23
+      while validation loss fell from 5.52 to 1.68. I judge by validation, then by task metrics.
+    why: |
+      This separates people who have run training from those who have read about it. Credit for linking each
+      setting to its effect, keeping alpha over r fixed when comparing ranks, knowing that LoRA needs a higher
+      learning rate than full fine-tuning, choosing by validation rather than training loss, and recognising the
+      common failure signatures.
+    followups:
+      - q: >-
+          Your validation loss is lowest after 0.6 of an epoch. Is that a problem?
+        a: >-
+          Not in itself: narrow tasks with clean labels converge quickly. I keep that checkpoint and confirm with
+          task metrics, and I check for leakage if the score looks too good, because near-duplicates across splits
+          also produce an early, low validation loss.
+      - q: >-
+          What does LoRA dropout do, and do you need it?
+        a: >-
+          It drops inputs to the adapter path during training as a regulariser. With a few thousand examples and
+          early stopping it rarely matters; I try a small value only if validation loss turns up early and more
+          data is not available.
+    evidence: >-
+      LoRA detail is part of the European shared core and UiPath's 2026 rapid round
+      ([AI Engineering Insider, Nov 2026](https://aiengineeringinsider.substack.com/p/ai-engineering-interviews-in-europe));
+      fine-tuning content in 2026 banks covers hyperparameters and overfitting
+      ([Landed, awesome-ai-engineer-interview, 2026](https://github.com/landedjobs/awesome-ai-engineer-interview)).
+
+  - id: iq-finetuning-05
+    category: finetuning
+    type: debugging
+    difficulty: 3
+    frequency: sometimes
+    modules: [m12]
+    q: >-
+      Your QLoRA run of a 4B model on a Kaggle T4 runs out of GPU memory at batch size 8, although the 4-bit
+      weights are only about 2 GB. What is using the memory, and how do you fix it?
+    answer: |
+      Once the weights are in 4 bits they are the small part. I add up the five parts of training memory for this
+      run:
+
+      - **Frozen weights in NF4:** about 2.17 GB for the 4B model.
+      - **Adapter, gradients and 8-bit optimiser state:** about 0.3 GB for a rank-16 all-linear adapter of 32
+        million parameters.
+      - **Activations:** a few hundred MB with gradient checkpointing, several GB without it at this batch size.
+      - **Logits for the loss:** batch × sequence × vocabulary × 4 bytes in FP32. Qwen3.5's vocabulary has 248,320
+        tokens, so 8 × 512 tokens is about 4.1 GB, and the loss makes another copy.
+      - **The CUDA context and fragmentation**, roughly the last gigabyte of the T4's 16 GB.
+
+      Our estimate for 8 × 512 came to 11.3 GB before the runtime, against 4.7 GB at a batch of 2. The logits, not
+      the weights, set the batch size.
+
+      **Fixes, in order:**
+      1. **Per-device batch 2 with gradient accumulation 8**: the same effective batch of 16, a quarter of the
+         logits memory.
+      2. **Gradient checkpointing on**, and `max_length` measured from the data rather than a round number.
+         Truncating JSON labels teaches broken JSON; padding everything to a large maximum wastes memory.
+      3. **FP16, not BF16.** The T4 has no BF16, so `bf16=False, fp16=True` and an FP16 compute dtype for the
+         4-bit weights.
+      4. **`paged_adamw_8bit`**, so optimiser state can page to CPU memory under pressure.
+      5. **Fused or chunked loss kernels** where the stack offers them. {{fact:m12.unsloth.speed}}.
+
+      I also check that the notebook is not still holding a model from an earlier cell, the other common cause of
+      out-of-memory errors on a free GPU.
+    why: |
+      Memory budgeting for fine-tuning is asked in teams that build models. Credit for itemising memory instead of
+      blaming the model size, knowing that logits scale with the vocabulary and can dwarf 4-bit weights, fixing
+      with accumulation and checkpointing rather than a smaller model, and the T4-specific details (FP16, no BF16).
+    followups:
+      - q: >-
+          Would a 7B model fit on the same T4?
+        a: >-
+          With QLoRA and a short sequence length, yes: about 4 GB of NF4 weights plus the same logits arithmetic
+          for that model's vocabulary. I compute the budget first, start at a batch of 1 or 2 and measure peak
+          memory over the first steps.
+      - q: >-
+          How do you measure peak memory rather than estimate it?
+        a: >-
+          `torch.cuda.max_memory_allocated()` after a few steps, plus `nvidia-smi` for the process total, which
+          includes the CUDA context and the allocator's cache that PyTorch's counter leaves out.
+    evidence: >-
+      Memory budgets for fine-tuning a 7B model are reported from Mistral's 2026 loop
+      ([AI Engineering Insider, Nov 2026](https://aiengineeringinsider.substack.com/p/ai-engineering-interviews-in-europe));
+      fine-tuning appears in 17-18% of the 2026 postings in the course's sample.
+
+  - id: iq-finetuning-06
+    category: finetuning
+    type: debugging
+    difficulty: 2
+    frequency: common
+    modules: [m12, m10]
+    q: >-
+      Your tuned triage model scores 0.95 macro-F1 on its test split, but in shadow traffic it disagrees with
+      advisers on about a third of real tickets. What went wrong?
+    answer: |
+      A score that falls apart on live traffic usually means the test split did not represent live traffic. I
+      check four things.
+
+      1. **Leakage through the split.** If tickets were split at random, near-copies of training tickets sit in the
+         test set: the same template with a different name or date, or the same customer's follow-up. The model
+         scores well by remembering templates. I re-split by group (template family, customer, thread) and check
+         every test item's nearest training neighbour. In our pipeline no test ticket came closer than cosine 0.45
+         to a training ticket, and the validation families were ways of asking that training never showed. That is
+         what makes a score honest.
+      2. **Distribution shift.** Real tickets contain forwarded threads with several customers, screenshots,
+         internal notes and new phrasings, which cleaned or synthetic training data rarely has. I sample the
+         disagreements and label the failure types.
+      3. **Label drift.** Advisers may follow a newer taxonomy or precedence rule than the training labels. If the
+         disagreements cluster on boundaries such as water ingress versus complaint, the labels need fixing, not
+         the model.
+      4. **Pipeline differences.** The shadow path may send another prompt or template, truncate tickets, or run a
+         quantised build.
+
+      **What I change.** A group-split test set rebuilt from recent real tickets, labelled by two people with
+      agreement measured; slices per language and intent; a paired comparison with the prompted system on the same
+      tickets; and a shadow phase that continues until disagreement on fresh traffic is inside the target. The 0.95
+      should never have reached the launch deck, because it was never measured on unseen ways of asking.
+    why: |
+      This checks whether you distrust a score that looks too good. Credit for naming leakage through random splits
+      first, then distribution shift, label drift and pipeline differences, and for a concrete fix: group splits,
+      fresh labelled data from real traffic and a shadow phase with a target.
+    followups:
+      - q: >-
+          How would you check for leakage quickly?
+        a: >-
+          Embed every ticket, or compare character n-grams, find each test item's nearest training item and read
+          the closest pairs; also confirm that no group ID, such as a template family or a customer, appears in
+          both splits.
+      - q: >-
+          Is agreement in shadow traffic enough to launch?
+        a: >-
+          It measures agreement, not correctness, and advisers make mistakes too. I review a sample of the
+          disagreements by hand, then send a small share of traffic to the model with a fallback to the prompted
+          path on low confidence.
+    evidence: >-
+      Comparing a tuned model fairly with prompting, and deciding whether it can replace production, are reported
+      European questions (DeepL, in
+      [AI Engineering Insider, Nov 2026](https://aiengineeringinsider.substack.com/p/ai-engineering-interviews-in-europe));
+      evaluation of fine-tuning against prompting is covered in 2026 banks
+      ([Landed, awesome-ai-engineer-interview, 2026](https://github.com/landedjobs/awesome-ai-engineer-interview)).
+
+  - id: iq-finetuning-07
+    category: finetuning
+    type: design
+    difficulty: 2
+    frequency: common
+    modules: [m12, m10]
+    q: >-
+      Your tuned model beats the base model by 12 macro-F1 points on the test set. Is that enough to ship it?
+    answer: |
+      Not on its own. It shows that tuning helped against one weak rival. Before shipping I want a table on the
+      same frozen test items, with the same metric and the same parser:
+
+      | Rival | Why it is there |
+      |---|---|
+      | The base model with the best few-shot prompt | did tuning beat prompting on the same weights? |
+      | A prompted frontier model with structured outputs | what quality do we give up for cost and control? |
+      | A cheap classical baseline | was an LLM needed at all? |
+      | The current production system | the bar for launch |
+
+      The cheap baseline is not a formality: our TF-IDF classifier scored 0.654 on the test split, above the small
+      model's few-shot 0.618.
+
+      **Is the difference real?** A paired bootstrap over tickets gives an interval for each difference. When we
+      compared two label versions of the same classifier, the gain was +0.054 with an interval of [+0.018,
+      +0.091], and 18 tickets were right only for the cleaner version against 3 only for the other. With 240 test
+      items, a two-point gain can be noise.
+
+      **Slices.** Macro-F1 per language and per intent, plus the boundary cases of the precedence rule. Hindi was
+      the weakest slice for both classifiers, and a model that wins overall but loses on Hindi is a regression for
+      those customers.
+
+      **What ships with it:** the schema-failure rate; a general-ability and safety probe against the base model,
+      with a gate such as no more than 5% worse; cost and latency per 1,000 tickets; and the score of the exported
+      artefact, not of the notebook adapter.
+
+      Only if it clears the bar we set beforehand, such as 10 points over the best few-shot prompt with an interval
+      clear of zero, does it go to shadow traffic.
+    why: |
+      The interviewer wants a fair comparison, not a flattering one. Credit for the right rivals (best prompt on the
+      same base, a frontier model, a cheap baseline, production), intervals from a paired test, slices, a
+      regression probe and evaluating the shipped artefact against a bar fixed in advance.
+    followups:
+      - q: >-
+          Why macro-F1 rather than accuracy?
+        a: >-
+          Every intent counts equally, so a model cannot win by being good at the common intents and poor at rare
+          ones such as roadside help, which are often the ones that matter most.
+      - q: >-
+          The frontier model is two points better. Do you still ship the tuned one?
+        a: >-
+          If the two points sit inside the interval and the tuned model is far cheaper and faster, yes, with a
+          cascade that escalates low-confidence tickets to the frontier model. If the gap is concentrated in a
+          safety-critical intent, that intent goes by rule to the stronger path.
+    evidence: >-
+      Deciding whether a new model can replace production (DeepL) and proving claims numerically (Intercom) are
+      reported European questions ([AI Engineering Insider, Nov 2026](https://aiengineeringinsider.substack.com/p/ai-engineering-interviews-in-europe));
+      fine-tuning appears in 17-18% of the 2026 postings in the course's sample.
+
+  - id: iq-finetuning-08
+    category: finetuning
+    type: design
+    difficulty: 3
+    frequency: sometimes
+    modules: [m12, m01, m03]
+    q: >-
+      Three problems with Pravah's models: the triage model confuses neighbouring intents, the answer model is
+      correct but long-winded and too quick to offer a booking, and the extractor's JSON sometimes has wrong field
+      values. Would you use SFT, DPO or GRPO for each?
+    answer: |
+      I match each method to the training signal I can actually produce.
+
+      **Triage confusions: SFT.** There is one right label per ticket, so supervised fine-tuning on clean,
+      boundary-rich examples is the direct fix. First I check the labels, because confusions at boundaries often
+      come from inconsistent labelling of the precedence rule.
+
+      **Long answers that push bookings: DPO, after SFT.** Both answers are acceptable; I want the model to prefer
+      one style. DPO trains on triples of prompt, chosen answer and rejected answer, and raises the chosen one's
+      likelihood relative to a frozen reference. A few hundred pairs that encode one preference, such as "at most
+      120 words, and offer a booking only when asked", are enough. In TRL, {{fact:m12.trl.dpo}}; with LoRA I use a
+      learning rate around 5e-6 to 5e-5. Two cautions: build pairs from the model's own outputs, so it learns on
+      its own distribution, and check the pairs for length bias, or it may learn only to be short. Consent for
+      bookings stays in code; DPO shapes style, not safety.
+
+      **Wrong JSON values: try something cheaper than GRPO first.** The reward is checkable: the JSON validates,
+      the intent matches and the fields match the labels. In TRL, {{fact:m12.trl.grpo}}. But many samples per step
+      are a stretch on a T4, and a group in which every answer gets the same reward teaches nothing. So I start
+      with rejection sampling: generate several outputs per training ticket, keep those that pass the checks and
+      run SFT on them. If that plateaus, GRPO with a reward that is hard to game, for example one that penalises
+      empty fields as well as wrong ones.
+
+      Each method then faces the same evaluation table against the current model.
+    why: |
+      This tests whether you can match a post-training method to the data you can produce: labels for SFT,
+      preference pairs for DPO, a programmatic reward for GRPO. Credit for practical cautions (on-policy pairs,
+      length bias, reward gaming, compute on a T4), for trying the cheaper option first, and for keeping
+      safety-critical behaviour in code.
+    followups:
+      - q: >-
+          How do you evaluate the DPO model?
+        a: >-
+          Pairwise comparisons against the SFT model on held-out prompts, judged by people or a calibrated judge
+          with position swaps, plus the length distribution, the booking-offer rate on questions that did not ask
+          for one, and the regression set, because preference tuning can cost accuracy.
+      - q: >-
+          What does beta control in DPO?
+        a: >-
+          How far the model may move from the reference. A lower beta allows larger changes and more risk of drift
+          or degenerate outputs; a higher one keeps it close. I start at the default and compare one or two values
+          on held-out pairs.
+    evidence: >-
+      Preference tuning is part of the European shared core, with PPO versus GRPO reported at DeepMind in 2026
+      ([AI Engineering Insider, Nov 2026](https://aiengineeringinsider.substack.com/p/ai-engineering-interviews-in-europe));
+      post-training methods are covered in 2026 banks
+      ([Landed, awesome-ai-engineer-interview, 2026](https://github.com/landedjobs/awesome-ai-engineer-interview)).
+
+  - id: iq-finetuning-09
+    category: finetuning
+    type: design
+    difficulty: 2
+    frequency: sometimes
+    modules: [m12, m11]
+    q: >-
+      You have a trained LoRA adapter for ticket triage. How do you ship it: merge it into the model or serve it
+      as an adapter? And what goes in its model card?
+    answer: |
+      It depends on the runtime and on how many tuned tasks share one base model.
+
+      **Merge** adds the scaled `BA` product into each frozen weight and leaves an ordinary model, with no extra
+      computation per token. On our CPU one forward pass took 1,461 ms merged against 1,611 ms with the adapter, and
+      merging changed the logits by at most 1e-4, which is rounding. The price is size: the adapter folder was 21.7
+      MB, the merged 0.8B model 1.5 GB in BF16. GGUF needs a merge, so for Ollama or llama.cpp I merge into the
+      16-bit base, save safetensors, convert and quantise with llama.cpp, and import the file with a Modelfile that
+      pins the template, system prompt, temperature and context size.
+
+      **Serve as an adapter** when several tasks share a base model on a GPU. vLLM loads many adapters beside one
+      base model, and each request picks its adapter by name in the `model` field. Rollback is a name switch, and
+      each new version is tens of megabytes.
+
+      **Either way**, I re-run the test-split evaluation on the exact artefact and runtime, because merging a QLoRA
+      adapter, quantising and changing the chat template each move the score.
+
+      **The model card:** intended and out-of-scope use; base model and revision; dataset version and hash;
+      training settings, seed and GPU minutes; evaluation against the rivals, with intervals and slices by
+      language; known limitations; and the licence, which comes from the base model. Qwen3.5 is Apache 2.0, while
+      other families add acceptable-use policies. I also record the terms of any teacher model whose outputs went
+      into training. The card and the evaluation report sit in the registry next to the artefact's digest.
+    why: |
+      The interviewer checks that you know what each path costs (latency, size, rollback, runtime support), that
+      GGUF needs a merge, that the shipped artefact must be re-evaluated, and that a model card carries provenance
+      and the inherited licence. Measured numbers for the trade-off earn extra credit.
+    followups:
+      - q: >-
+          Can one server switch adapters per request?
+        a: >-
+          Yes on vLLM: each request names its adapter and the server batches requests for different adapters
+          together. I cap `--max-loras` and set `--max-lora-rank` to the largest adapter, because both reserve
+          memory.
+      - q: >-
+          Does fine-tuning make you a model provider under the EU AI Act?
+        a: >-
+          It makes you the provider of a new general-purpose model {{fact:euai.finetune}}, far beyond a QLoRA run on
+          a small model. Our duties come from how the system is used, such as Article 50 transparency.
+    evidence: >-
+      Serving tuned models on vLLM is named in AI-infrastructure postings
+      ([Intercom, Dublin](https://job-boards.greenhouse.io/intercom/jobs/7820671)), and fine-tuning plus production
+      deployment appear together in forward-deployed postings
+      ([Databricks, Bengaluru](https://databricks.com/company/careers/open-positions/job?gh_jid=8878948002)).
+
+  - id: iq-finetuning-10
+    category: finetuning
+    type: concept
+    difficulty: 2
+    frequency: sometimes
+    modules: [m12, m10, m11]
+    q: >-
+      You want to train the small triage model on labels produced by a frontier model, because you have only 300
+      human-labelled tickets. What are the technical and legal traps?
+    answer: |
+      This is sequence-level distillation: the teacher labels or writes examples and the student learns them by
+      SFT. It works, with four traps.
+
+      **1. Terms of service.** Hosted teachers restrict using their outputs to build models:
+      {{fact:m12.terms.openai}}; {{fact:m12.terms.anthropic}}; and {{fact:m12.terms.google}}. An internal intent
+      classifier may be allowed where a distributed model is not, which is a question for legal, recorded in the
+      dataset card. An open-weight teacher under a permissive licence, such as {{model:local.oss}}, carries fewer
+      restrictions, but I read its card too. Some free tiers also use prompts to improve the provider's products,
+      so only synthetic data goes there.
+
+      **2. The student inherits the teacher's mistakes.** I measure the teacher on the 300 human-labelled tickets
+      first, by intent and language, then filter: keep teacher labels that pass code checks (a valid intent, the
+      precedence rule, consistent fields), and discard rather than repair.
+
+      **3. Leakage.** If the teacher generates new tickets, it works from label definitions and slot values, never
+      from validation or test tickets, and generated rows pass the same de-duplication and contamination checks
+      as real ones. The 300 human labels become the test set, not training data.
+
+      **4. Low diversity.** Teachers produce fluent, similar text. I ask for the real mix of English, Hindi and
+      Hinglish, typos, spaced IDs and mixed intents, and compare the generated lengths and vocabulary with real
+      tickets.
+
+      The usual rule then applies: the student must beat the best prompted baseline on human-labelled test items,
+      with an interval.
+    why: |
+      Distillation is a common way to get training data, and the interviewer checks that you know its limits:
+      provider terms, inherited errors, leakage and low diversity. Credit for measuring the teacher on human labels,
+      filtering in code, keeping the human labels as the test set and recording the decision.
+    followups:
+      - q: >-
+          Would you distil logits instead of labels?
+        a: >-
+          Only with an open-weight teacher, since hosted APIs return at most a few log-probabilities per token.
+          Matching the teacher's full distribution can help a small student, but for a 12-intent classifier clean
+          labels capture most of the value.
+      - q: >-
+          How do you stop synthetic tickets all sounding alike?
+        a: >-
+          Generate from varied specifications (intent, language, register, length, typos, mixed intents), remove
+          near-duplicates, and compare the generated set's length and word distributions with real tickets before
+          training.
+    evidence: >-
+      Building your own models from larger ones comes up in European postings
+      ([Intercom, Dublin](https://job-boards.greenhouse.io/intercom/jobs/7820671)); synthetic data is a nice-to-have
+      in postings ([Delivery Hero, Berlin](https://jobs.smartrecruiters.com/DeliveryHero/744000133609345)).
+
+  - id: iq-finetuning-11
+    category: finetuning
+    type: debugging
+    difficulty: 2
+    frequency: sometimes
+    modules: [m12, m10]
+    q: >-
+      After tuning, Pravah's intent model answers "book_service" when a customer just says "hello", invents intents
+      that do not exist and stops answering in Hindi when asked in Hindi. What happened, and how do you prevent it?
+    answer: |
+      Tuning narrowed the model. It learned that every input is a ticket to classify, and with too many steps or
+      too high a learning rate it overwrote behaviour the base model had, such as handling inputs outside the label
+      set and following the language of the request. This is forgetting, and it shows up exactly where the
+      training data had no examples.
+
+      **Diagnose.** Run a fixed regression set on the base and the tuned model: greetings and off-topic messages,
+      Hindi requests, instruction-following checks and a few safety prompts, with a gate such as no more than 5%
+      worse than the base. Then look at the run: did task validation loss keep falling while general behaviour
+      degraded? Did the training data contain any input that was not a ticket?
+
+      **Fix.**
+      1. **Data:** add the missing cases as labelled examples, such as greetings mapped to `general_enquiry` or an
+         explicit "not a ticket" label, and Hindi examples for every intent.
+      2. **Constrain the output:** a schema whose enum holds the 12 ids, so invented intents cannot be produced,
+         and a rule in code for empty or greeting-only messages.
+      3. **Train less:** fewer steps, the best validation checkpoint, a lower learning rate or rank. LoRA forgets
+         less than full fine-tuning, but it still forgets with enough steps.
+      4. **Separate jobs:** if the model must also chat, mix in general data, or keep the base model for chat and
+         load the adapter only on the triage route.
+
+      **Prevent.** The regression set runs in the same gate as the task evaluation on every retraining. In our
+      short CPU run the general probe's loss fell by 5.6% instead of rising, but a real run of hundreds of steps is
+      where forgetting appears, so the gate matters most there.
+    why: |
+      Forgetting is the usual follow-up to "how do you know tuning worked?". Credit for explaining why it happens
+      (the model learns the training distribution's assumptions), detecting it with a fixed regression set and a
+      gate, and fixing it in data, output constraints and training settings rather than hoping a bigger model
+      avoids it.
+    followups:
+      - q: >-
+          Why does LoRA forget less than full fine-tuning?
+        a: >-
+          It learns a low-rank update beside frozen weights, so it cannot move the model as far, and the base is
+          unchanged when the adapter is off. It still overrides behaviour on the inputs it trains on, which is why
+          the regression gate stays.
+      - q: >-
+          How big should the regression set be?
+        a: >-
+          Small and stable: a few dozen items per behaviour you must keep, versioned with the model. It is an
+          alarm, not a benchmark; when it fires, I read the failures by hand.
+    evidence: >-
+      Forgetting after tuning comes up as a follow-up to fair-comparison questions in fine-tuning rounds
+      ([AI Engineering Insider, Nov 2026](https://aiengineeringinsider.substack.com/p/ai-engineering-interviews-in-europe));
+      no 2026 report asks it on its own.
+
+  - id: iq-finetuning-12
+    category: finetuning
+    type: behavioural
+    difficulty: 2
+    frequency: common
+    modules: [m12, m06, m05]
+    q: >-
+      Tell me about a time you decided not to fine-tune, or argued against it. How did you decide?
+    answer: |
+      **Situation.** In my Pravah Mitra project, customers were being told that faults must be reported "within 15
+      days", while the current warranty allows 30. A teammate proposed fine-tuning the answer model on the new
+      warranty so that it would "know" the rule.
+
+      **Task.** Decide whether tuning would fix it, and agree a fix quickly.
+
+      **Action.** I replayed the failing questions with full scoring instead of debating. The model cited the
+      superseded v1 warranty, and its faithfulness was 1.00: the answer matched its context perfectly, while
+      correctness and context recall collapsed. That pattern points at the index, not the model, and the logs
+      confirmed that a failed re-index had dropped warranty v2, so v1 looked current. Tuning would have baked one
+      version of a policy into weights that can neither cite it nor forget it at the next revision. Instead I
+      fixed the ingestion job, filtered retrieval by effective date and added the superseded-warranty questions to
+      the golden set.
+
+      **Result.** In the fixed index the same question got "30 days, and E-17 within 48 hours", correct on every
+      measure, and those traps now run in CI. We did fine-tune later, for a narrow, stable job: 12-intent ticket
+      triage, where the few-shot prompt cost 2,371 input tokens per ticket against 63 for a tuned model, with a bar
+      agreed before training.
+
+      **What I learnt.** Find the layer that failed before choosing a technique. Facts belong in retrieval and
+      behaviour in tuning, and a replay that changes one variable settles the argument faster than opinions.
+    why: |
+      Behavioural questions about fine-tuning check judgement: whether you diagnose before reaching for the
+      expensive tool, and whether you can explain the decision to colleagues. The story works because the evidence
+      (high faithfulness, low correctness) located the failure in the index, the fix matched the cause, and the
+      candidate can say when tuning is justified.
+    followups:
+      - q: >-
+          How did you convince your teammate?
+        a: >-
+          With the replay: the same question answered wrongly from v1 and correctly from v2, with the same model
+          and prompt. When the only change that moves the answer is the index, the case for tuning disappears.
+      - q: >-
+          When would you have agreed to tune?
+        a: >-
+          If the failures had been format or boundary errors that examples in the prompt could not fix cheaply at
+          our volume, shown on a held-out set. Here every failure traced back to one stale document.
+    evidence: >-
+      The when-to-fine-tune question is a very common opener in Indian sets and deep dives
+      ([Weekday, Nov 2026](https://www.weekday.works/post/gen-ai-interview-questions);
+      [AI Engineering Field Guide, Sep 2026](https://aishippinglabs.com/blog/ai-engineering-interview-process)); as a
+      story it comes up less often, in project deep dives and behavioural rounds.
+
+  - id: iq-finetuning-13
+    category: finetuning
+    type: coding
+    difficulty: 2
+    frequency: sometimes
+    modules: [m12]
+    q: >-
+      Implement a LoRA wrapper for a PyTorch `nn.Linear`: frozen base weights, trainable low-rank matrices with the
+      usual initialisation and scaling, and a `merge()` method. How would you test it?
+    answer: |
+      ```python
+      import math
+
+      import torch
+      from torch import nn
+
+
+      class LoRALinear(nn.Module):
+          """y = W x + b + (alpha / r) * B A x, with W and b frozen and only A and B trained."""
+
+          def __init__(self, base: nn.Linear, r: int = 8, alpha: float = 16.0, dropout: float = 0.0):
+              super().__init__()
+              if r < 1:
+                  raise ValueError("rank must be at least 1")
+              self.base = base
+              self.base.requires_grad_(False)                      # the pretrained layer stays frozen
+              self.scale = alpha / r
+              self.A = nn.Parameter(torch.empty(r, base.in_features))
+              self.B = nn.Parameter(torch.zeros(base.out_features, r))   # B = 0, so BA = 0 at the start
+              nn.init.kaiming_uniform_(self.A, a=math.sqrt(5))     # the same init nn.Linear uses
+              self.dropout = nn.Dropout(dropout)                   # on the adapter path only
+              self.merged = False
+
+          def forward(self, x: torch.Tensor) -> torch.Tensor:
+              y = self.base(x)
+              if not self.merged:
+                  y = y + self.scale * (self.dropout(x) @ self.A.T @ self.B.T)
+              return y
+
+          @torch.no_grad()
+          def merge(self) -> None:
+              """Fold the update into W, so inference costs nothing extra. Safe to call twice."""
+              if not self.merged:
+                  self.base.weight += self.scale * (self.B @ self.A)
+                  self.merged = True
+      ```
+
+      What I would say while writing it:
+
+      - **Frozen base, two thin matrices.** Only `A` (r × in) and `B` (out × r) train: r × (in + out) numbers
+        instead of in × out. The scale alpha over `r` keeps the step size comparable when the rank changes.
+      - **Zero `B`, random `A`.** The product starts at zero, so the wrapped model begins exactly as the base
+        model, and `B` still gets a gradient on the first step because `A x` is not zero.
+      - **Merge once.** Merging folds the update into `W`, and the flag stops a second call from adding it twice.
+
+      **Tests**, which I ran with pytest: a new adapter gives exactly the base output; the trainable parameters are
+      `A` and `B` and number 4 × (16 + 12) for a 16-to-12 layer at rank 4; a few optimiser steps change `B` but
+      leave the base weight bit-for-bit unchanged; outputs before and after `merge()` agree within 1e-5, and a
+      second `merge()` changes nothing; and with both matrices at zero no gradient reaches either.
+
+      In production I would use PEFT, which wraps modules by name, handles 4-bit bases for QLoRA and saves only the
+      adapter weights.
+    why: |
+      Implementing LoRA shows that you understand the mechanism rather than the library call. Credit for freezing
+      the base, zero-initialising one matrix, the alpha-over-r scale, a merge that is exact and idempotent, and
+      tests that prove the invariants: identity at the start, the trainable-parameter count, a frozen base and
+      equal outputs after merging.
+    followups:
+      - q: >-
+          Why initialise B to zero rather than A?
+        a: >-
+          Either choice makes BA zero at the start, and either way one matrix gets a gradient on the first step.
+          Zeroing B with a random A is the LoRA paper's convention, and a
+          [2024 analysis](https://arxiv.org/abs/2406.08447) found that it tolerates larger learning rates than the
+          reverse. Zero both and nothing ever learns, because each gradient is multiplied by the other matrix.
+      - q: >-
+          How does QLoRA change this layer?
+        a: >-
+          The base weight is stored in 4-bit NF4 and dequantised block by block in the forward pass, while A and B
+          stay in 16 or 32 bits. Merging then means dequantising the base, adding the update and saving a 16-bit
+          model, which is why the merged model has to be re-evaluated.
+    evidence: >-
+      Training internals come up in ML-heavy European loops (DeepL asks training maths, SAP PyTorch fill-in-the-blank
+      questions) and LoRA is in the European shared core
+      ([AI Engineering Insider, Nov 2026](https://aiengineeringinsider.substack.com/p/ai-engineering-interviews-in-europe)).
