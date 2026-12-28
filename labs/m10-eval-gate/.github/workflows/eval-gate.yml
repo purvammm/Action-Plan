@@ -1,0 +1,116 @@
+# Lab 10's eval gate in GitHub Actions: block pull requests that make Pravah Mitra worse.
+#
+# Copy this file to .github/workflows/eval-gate.yml at the root of your repository. It assumes the course's labs/
+# folder sits at the root, as in the course repository; if yours is elsewhere, change LAB_DIR and the paths below.
+# Every pull request that touches the system under test runs the 40-item smoke set; the full 150 items run nightly
+# and on demand. The job replays committed recordings (labs/m10-eval-gate/fixtures) and calls a model only for
+# requests that are not recorded, such as a changed prompt's answers: then it installs a pinned Ollama, pulls the
+# three local models and stores the new calls and the weights with actions/cache for the next run.
+name: eval-gate
+
+on:
+  pull_request:
+    paths:
+      - "labs/m10-eval-gate/**"
+      - "labs/m06-pravah-mitra-v1/solution/**"
+      - "labs/m06-pravah-mitra-v1/prompts/**"
+      - "labs/m05-pravah-mitra-v0/solution/**"
+      - "labs/m05-pravah-mitra-v0/prompts/**"
+      - "labs/m02-llmkit/solution/**"
+      - "labs/data/pravah/golden-set.jsonl"
+      - "labs/data/pravah/docs/**"
+      - ".github/workflows/eval-gate.yml"
+  schedule:
+    - cron: "30 20 * * *"            # nightly at 02:00 in India: the full set
+  workflow_dispatch:
+    inputs:
+      set:
+        description: "smoke (40 items) or full (150 items)"
+        required: false
+        default: full
+        type: choice
+        options: [smoke, full]
+
+permissions:
+  contents: read                     # the gate reads the repository; it never writes to it
+
+concurrency:
+  group: eval-gate-${{ github.ref }}
+  cancel-in-progress: true           # a new push replaces the gate that is still running
+
+env:
+  LAB_DIR: labs/m10-eval-gate
+  EVAL_SET: ${{ github.event_name == 'pull_request' && 'smoke' || inputs.set || 'full' }}
+  OLLAMA_MODELS: ${{ github.workspace }}/.ollama-models
+  OLLAMA_HOST: 127.0.0.1:11434
+
+jobs:
+  gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300             # a cold full set on a 4-vCPU runner takes hours; a warm smoke set, a minute
+    defaults:
+      run:
+        working-directory: labs/m10-eval-gate
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: astral-sh/setup-uv@v10
+        with:
+          version: "0.13.13"
+          python-version: "3.13"
+          enable-cache: true
+          cache-dependency-glob: labs/m10-eval-gate/uv.lock
+
+      - name: Restore calls recorded by earlier runs and the model weights
+        uses: actions/cache@v6
+        with:
+          path: |
+            labs/m10-eval-gate/.cache
+            .ollama-models
+          key: eval-gate-${{ env.EVAL_SET }}-${{ hashFiles('labs/m10-eval-gate/release.toml', 'labs/m10-eval-gate/prompts/**', 'labs/m05-pravah-mitra-v0/prompts/**', 'labs/data/pravah/golden-set.jsonl') }}
+          restore-keys: |
+            eval-gate-${{ env.EVAL_SET }}-
+            eval-gate-
+
+      - name: Install the lab's locked dependencies
+        run: uv sync --locked
+
+      - name: Plan the run (unrecorded calls, and whether the baseline covers the set)
+        id: plan
+        run: make plan SET="$EVAL_SET"
+
+      - name: Start a pinned Ollama with the three local models (only when a call is not recorded)
+        if: steps.plan.outputs.missing_calls != '0' && steps.plan.outputs.baseline_ok == 'true'
+        run: |
+          curl -fsSL https://ollama.com/install.sh | OLLAMA_VERSION=0.40.25 sh
+          sudo systemctl stop ollama || true          # serve as the runner user, from the cached model folder
+          nohup ollama serve > "$RUNNER_TEMP/ollama.log" 2>&1 &
+          for _ in $(seq 1 30); do curl -fsS "http://$OLLAMA_HOST/api/version" && break; sleep 1; done
+          ollama pull qwen3.5:0.8b                    # the generator (local.tiny)
+          ollama pull qwen3.5:4b                      # the judge and the translations (local.small)
+          ollama pull embeddinggemma:300m             # vectors for golden items that are not recorded
+
+      - name: Run the gate (only unrecorded answers and verdicts call a model)
+        if: steps.plan.outputs.baseline_ok == 'true'
+        run: make gate SET="$EVAL_SET"
+
+      - name: Explain a skipped run
+        if: steps.plan.outputs.baseline_ok != 'true'
+        run: echo "::notice::The stored baseline does not cover the $EVAL_SET set yet; the gate owner runs make baseline SET=$EVAL_SET once."
+
+      - name: Show the report on the run's summary page
+        if: always()
+        run: |
+          if [ -f out/report.md ]; then cat out/report.md >> "$GITHUB_STEP_SUMMARY"; fi
+
+      - name: Keep the report, pass or fail
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: eval-report-${{ env.EVAL_SET }}
+          path: |
+            labs/m10-eval-gate/out/report.md
+            labs/m10-eval-gate/out/report.json
+            labs/m10-eval-gate/out/candidate.json
+            labs/m10-eval-gate/out/eval-report.xml
+          if-no-files-found: ignore
