@@ -1,0 +1,567 @@
+id: m13-l2
+num: "13.2"
+title: An LLM observability tool
+minutes: 60
+label: Core
+prereqs: [m13-l1, m10-l5]
+summary: Arize Phoenix on a laptop for traces, evaluations and datasets, Langfuse v4 self-hosted or in the cloud as the alternative, cost per trace computed from tokens and a dated price table, dashboards for latency, cost, errors and quality, and alerts on cost and error spikes.
+simple: |
+  Traces are only useful if you can search them, score them and add them up. An observability tool stores Pravah
+  Mitra's traces, lets you attach scores to them, and turns the interesting ones into test cases. A few numbers from
+  the same data, latency, cost, errors and quality, go on a dashboard, and alerts watch them so that a cost jump wakes
+  someone on Friday evening instead of showing up in Monday's bill.
+analogy:
+  text: |
+    The control room of Pravah's fleet of service vans. Every van's GPS log is kept and searchable (traces). A wall
+    of charts shows trips per hour, fuel per trip and breakdowns (the dashboard). Supervisors write notes against
+    particular trips (evaluations), and the strange trips go into a training folder for new drivers (datasets). An
+    alarm sounds when fuel per trip doubles, long before the month's fuel bill arrives (alerts).
+  limit: |
+    Van logs are cheap and impersonal, while LLM traces hold customers' words and every token costs money, so what
+    you keep, for how long and who may read it are design decisions, not defaults.
+how: |
+  ### What the tool adds to raw traces
+
+  Lesson [13.1](#/learn/m13/l1) produced spans. A trace backend for LLM work adds five things on top of storage:
+  **search** (find every trace where `find_slots` failed, or every answer from prompt v13), **evaluations** (scores
+  and labels attached to spans, traces or whole conversations, from code, an LLM judge or a person), **datasets and
+  experiments** (traces turned into test cases, then every prompt or model version run against them, as in
+  [10.5](#/learn/m10/l5)), **cost** (tokens times prices, rolled up per trace and per project) and **dashboards**.
+  General APM tools show latency and errors well; LLM tools understand messages, tool calls, token types and judges.
+
+  {{diagram:observability-loop}}
+
+  ### Arize Phoenix on a laptop
+
+  Phoenix is {{fact:ver.phoenix}}. It is {{fact:m13.phoenix.deploy}}, and {{fact:m13.phoenix.serve}}. Out of the
+  box, {{fact:m13.phoenix.auth}}. You send it traces with any OTLP exporter; the resource attribute
+  `openinference.project.name` chooses the project. For conversion, {{fact:otel.genai.ingest}}. In the worked example
+  you will see the mapping for yourself: {{fact:m13.phoenix.sandbox}}.
+
+  That last detail is worth a minute. Lab 7 put `gen_ai.tool.name` on three kinds of span: the tool call, each API
+  attempt under it and each approval card. Phoenix counts all of them as tool spans, so its "tool calls" chart shows
+  108 where the agent made 48. A dashboard is only as good as the agreement on what each span means; decide which
+  spans carry which attributes before you build charts on them.
+
+  **Evaluations** in Phoenix are annotations: a name, a label, a score and an explanation, written by an annotator of
+  kind `CODE`, `LLM` or `HUMAN`. Code checks (did the booking need approval, did a tool fail) are cheap enough to run on
+  every trace. LLM judges, calibrated as in [10.4](#/learn/m10/l4), run on a sample. For **datasets and experiments**,
+  Phoenix offers {{fact:m10.phoenix.experiments}}. In production, {{fact:m13.phoenix.batch}}.
+
+  ### Langfuse as the alternative
+
+  Langfuse covers the same ground; teams often choose it for its managed cloud and its prompt management. Note the
+  version change first: {{changed:langfuse-v3}}. Today {{fact:langfuse.v4}}; the latest release is
+  {{fact:m13.langfuse.release}}.
+  It accepts {{fact:m13.langfuse.otlp}}.
+
+  | | Phoenix | Langfuse |
+  |---|---|---|
+  | Run it yourself | {{fact:m13.phoenix.deploy}} | {{fact:m13.langfuse.selfhost}} |
+  | Managed option | a free Phoenix Cloud account, or Arize AX | Langfuse Cloud, with {{fact:m13.langfuse.hobby}} |
+  | Licence | Elastic License 2.0 (source-available) | {{fact:m13.langfuse.licence}} |
+  | OpenTelemetry | OTLP over HTTP and gRPC; GenAI attributes converted | OTLP over HTTP only; GenAI attributes mapped |
+  | Datasets and experiments | yes | {{fact:m10.langfuse.experiments}} |
+
+  For this course, Phoenix wins on the laptop (one process, no Docker, offline). A team that wants a hosted service
+  with EU data residency and shared prompt management would look hard at Langfuse Cloud. Both accept plain
+  OpenTelemetry, so the instrumentation from 13.1 does not change when you switch.
+
+  ### Cost per trace, computed from tokens
+
+  Cost is arithmetic on facts you already record. For each inference span:
+  `(input - cached) × input price + cached × cached-input price + output × output price`, with prices per million
+  tokens from a dated table (lab 2's `prices.json`, generated from the course's model matrix). Reasoning tokens are
+  already inside `output_tokens`. Add the inference spans of a trace, never the agent span as well. Keep prices out of
+  the spans themselves: a price changes, tokens do not, so you can always recompute history. Phoenix does this
+  arithmetic too ({{fact:m13.phoenix.cost}}), which is fine for hosted models but means a local model shows tokens and
+  no cost: unknown cost is not zero cost. In rupees, use a dated rate ({{fact:fx.usd_inr}}).
+
+  Sampling changes the arithmetic. With 1-in-60 head sampling every kept trace stands for 60, so totals from traces
+  are estimates. Tail-sampled traces (errors, expensive outliers) and feedback traces are not random, so leave them out
+  of estimates altogether. For money, the token **metrics** are the record: {{fact:m13.otel.metrics}}.
+
+  ### Dashboards: four panels
+
+  | Panel | Charts | Why |
+  |---|---|---|
+  | Latency | p50 and p95 time to first token and total time, per route | what users feel ([13.3](#/learn/m13/l3)) |
+  | Cost | spend per hour, cost per conversation, cache-read share, output tokens per call | catches prompt and routing regressions |
+  | Errors | error rate by `error.type`, by tool and by provider, 429s, deadline hits | catches outages and quota trouble |
+  | Quality | judge and code-check scores, thumbs-down rate, hand-over rate, "not in the documents" rate | catches silent failure, the LLM-specific kind |
+
+  Phoenix ships {{fact:m13.phoenix.dashboard}}. Notice where alerting is not: in the trace tool. Alerts belong on
+  metrics, in Prometheus with Alertmanager, Grafana or Cloud Monitoring, where on-call rotations already live.
+
+  ### Alerts on cost and error spikes
+
+  Page someone for what costs money or hurts customers now; open a ticket for slow drift. Four patterns cover most of
+  it. A **ratio to a baseline** (cost per conversation above 1.5 times the previous day's median) catches regressions
+  fast but goes quiet once the bad state becomes the baseline, so pair it with an **absolute burn rate** (more than
+  10% of the daily budget in one hour). An **error rate with a minimum volume** stops one failure at 3 a.m. from
+  paging anyone. A **sustained latency** rule (p95 above budget for two windows) ignores one slow request. Add
+  diagnostic signals next to them: in the M12 replay the cache-read share fell from 77% to 0%, which points at the
+  cause, while the cost alerts only say that something is wrong. Behind all of this sit hard limits that do not depend on anyone waking up: {{fact:openai.spend_limits}},
+  llmkit's daily token budget, and the cloud budget and spend cap of [13.5](#/learn/m13/l5).
+
+  {{diagram:cost-per-day}}
+diagrams:
+  - id: observability-loop
+    title: Traces, evaluations, datasets, metrics and alerts around Pravah Mitra
+    alt: >-
+      The Pravah Mitra service sends traces over OTLP to Phoenix and metrics to a metrics backend. In Phoenix, code
+      checks and sampled LLM judges add annotations to traces, and the traces worth keeping become dataset examples
+      that the CI eval gate replays before the next release. The metrics backend drives the dashboard and the alert
+      rules, which page the on-call engineer when cost per conversation, hourly spend, errors or latency cross their
+      limits.
+    type: flow
+    direction: lr
+    nodes:
+      - {id: svc, label: Pravah Mitra service, icon: api}
+      - {id: phx, label: Phoenix, icon: db, sub: "traces, annotations"}
+      - {id: evals, label: Code checks and judges, icon: check}
+      - {id: ds, label: Datasets, icon: doc, sub: "hard cases"}
+      - {id: ci, label: CI eval gate, icon: code, sub: "M10"}
+      - {id: met, label: Metrics backend, icon: chart, sub: "tokens, latency, errors"}
+      - {id: alert, label: Alert rules, icon: guard, sub: "cost, errors, p95"}
+      - {id: oncall, label: On-call engineer, icon: user}
+    edges:
+      - {from: svc, to: phx, label: OTLP traces}
+      - {from: evals, to: phx, label: annotations}
+      - {from: phx, to: ds}
+      - {from: ds, to: ci}
+      - {from: svc, to: met, label: metrics}
+      - {from: met, to: alert}
+      - {from: alert, to: oncall, tone: warn}
+  - id: cost-per-day
+    title: Cost per conversation by day, festive-weekend data (simulated)
+    alt: >-
+      Horizontal bars of the average cost per conversation for four days of the simulated M12 festive-weekend data,
+      in thousandths of a US dollar: 6.67 on Thursday 7 January, 11.03 on Friday 8 January, the day of the 18:30 prompt
+      change, then 22.27 on Saturday 9 January and 22.03 on Sunday 10 January, more than three times Thursday's
+      figure.
+    type: bars
+    unit: milli-USD per conversation
+    bars:
+      - {label: Thu 7 Jan, value: 6.67, note: prompt v12}
+      - {label: Fri 8 Jan, value: 11.03, note: v13 from 18:30}
+      - {label: Sat 9 Jan, value: 22.27, note: campaign}
+      - {label: Sun 10 Jan, value: 22.03, note: campaign}
+example:
+  intro: |
+    Two runs on the course laptop. The first tab starts Phoenix (installed once with `uv tool install arize-phoenix`,
+    which keeps its many pinned packages out of your project), replays Lab 7's 20 scripted conversations from their
+    recorded model calls (no model needed, a few seconds), and sends all their spans to Phoenix over OTLP with their
+    original IDs and timings. Then it uses Phoenix's REST API as a team would: it reads back what Phoenix stored,
+    attaches two code evaluations to every trace (`scenario_check` from Lab 7's checker and `tool_errors`, the number
+    of failed API attempts), and turns the conversations with tool errors or hand-overs into a dataset. While it runs
+    you could open `http://127.0.0.1:6006` to see the same traces, annotations and dataset in the UI.
+
+    The second tab is pure Python over the festive-weekend data of the M12 checkpoint (simulated traces and hourly
+    metrics, see `labs/data/pravah/attacks/incident-m12/README.md`). It recomputes cost per trace from token
+    attributes and lab 2's `prices.json`, compares an estimate from sampled traces with the metrics, prints a
+    four-day dashboard and replays five alert rules over the 96 hours to see when each would have fired.
+  tabs:
+    - id: phoenix-lab7
+      label: Phoenix with Lab 7's traces
+      lang: bash
+      file: phoenix_lab7.sh
+      run: shell
+      deterministic: false
+      timeout: 900
+      files:
+        - name: to_phoenix.py
+          content: |
+            """Send Lab 7's 20 recorded conversations to a local Phoenix over OTLP, then use Phoenix's REST API the way a
+            team does: read what it stored, attach code evaluations to every trace, and turn the traces worth keeping
+            into a dataset."""
+            import contextlib
+            import io
+            import json
+            import sys
+            import time
+            from collections import Counter
+            from datetime import datetime
+            from pathlib import Path
+
+            import httpx
+            from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
+            from opentelemetry.sdk.resources import Resource
+            from opentelemetry.sdk.trace import TracerProvider
+            from opentelemetry.sdk.trace.export import BatchSpanProcessor
+            from opentelemetry.sdk.trace.id_generator import IdGenerator
+            from opentelemetry.trace import NonRecordingSpan, SpanContext, SpanKind, Status, StatusCode, TraceFlags, set_span_in_context
+
+            PHOENIX, PROJECT = "http://127.0.0.1:6006", "pravah-lab7"
+            LABS = Path("data").resolve().parents[1]
+            sys.path[:0] = [str(LABS / "m07-booking-agent" / "solution"), str(LABS / "shared" / "pravah_api" / "src")]
+            from booking_agent import config, run                    # noqa: E402  Lab 7's agent, replayed from its fixtures
+
+            # 1. Lab 7's traces: replay the 20 scripted conversations (recorded model calls, no model) into ./lab7-out.
+            config.OUT = Path("lab7-out").resolve()
+            with contextlib.redirect_stdout(io.StringIO()) as lab7:
+                run.main([])
+            report = json.loads((config.OUT / "report.json").read_text())
+            print("lab 7 replay:", lab7.getvalue().strip().splitlines()[-1], f"({len(report['results'])} conversations)")
+
+
+            class RecordedIds(IdGenerator):
+                """Reuse each span's recorded IDs, so a trace in Phoenix has the same ID as its file in lab7-out/traces."""
+                trace_id = span_id = 0
+
+                def generate_trace_id(self):
+                    return self.trace_id
+
+                def generate_span_id(self):
+                    return self.span_id
+
+
+            def ns(iso):
+                return int(datetime.fromisoformat(iso.replace("Z", "+00:00")).timestamp() * 1e9)
+
+
+            ids = RecordedIds()
+            provider = TracerProvider(id_generator=ids, resource=Resource.create(
+                {"service.name": "pravah-mitra", "openinference.project.name": PROJECT}))
+            provider.add_span_processor(BatchSpanProcessor(OTLPSpanExporter(endpoint=f"{PHOENIX}/v1/traces")))
+            tracer = provider.get_tracer("lab7-replay")
+            recorded = {}
+            for path in sorted((config.OUT / "traces").glob("*.jsonl")):
+                spans = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+                recorded[path.stem] = spans
+                contexts = {}
+                for s in spans:                                       # start order: every parent exists before its children
+                    ids.trace_id, ids.span_id = int(s["trace_id"], 16), int(s["span_id"], 16)
+                    parent = contexts.get(s["parent_span_id"])
+                    attrs = dict(s["attributes"])
+                    content = s.get("content") or {}
+                    if s["name"].startswith("invoke_agent"):           # pre-production: Lab 7 captured redacted content
+                        attrs["gen_ai.input.messages"] = [{"role": "user", "parts": [{"type": "text", "content": content.get("pravah.user_message", "")}]}]
+                        attrs["gen_ai.output.messages"] = [{"role": "assistant", "parts": [{"type": "text", "content": content.get("pravah.reply", "")}]}]
+                    span = tracer.start_span(s["name"], context=set_span_in_context(NonRecordingSpan(parent)) if parent else None,
+                                             kind=SpanKind[s["kind"]], attributes=attrs, start_time=ns(s["start_time"]))
+                    if s["status"]["code"] == "ERROR":
+                        span.set_status(Status(StatusCode.ERROR, s["status"].get("message")))
+                    contexts[s["span_id"]] = SpanContext(ids.trace_id, ids.span_id, is_remote=False, trace_flags=TraceFlags(1))
+                    span.end(end_time=ns(s["end_time"]))
+            provider.shutdown()                                       # flush the batch to Phoenix
+            sent = sum(len(v) for v in recorded.values())
+
+            # 2. Read back what Phoenix stored, once ingestion (asynchronous) has caught up.
+            px = httpx.Client(base_url=PHOENIX, timeout=30)
+            stored = []
+            for _ in range(60):
+                stored, cursor = [], None
+                while (page := px.get(f"/v1/projects/{PROJECT}/spans", params={"limit": 500} | ({"cursor": cursor} if cursor else {}))).status_code == 200:
+                    stored += page.json()["data"]
+                    if not (cursor := page.json().get("next_cursor")):
+                        break
+                if len(stored) >= sent:
+                    break
+                time.sleep(1)
+            print(f"spans sent {sent}, stored {len(stored)}; Phoenix span kinds:", dict(Counter(s["span_kind"] for s in stored).most_common()))
+            llm = [s for s in stored if s["span_kind"] == "LLM"]
+            print(f"LLM spans {len(llm)}: gen_ai.usage.input_tokens became llm.token_count.prompt, total "
+                  f"{sum(s['attributes'].get('llm.token_count.prompt', 0) for s in llm):,}; model {llm[0]['attributes']['llm.model_name']},"
+                  f" provider kept as llm.system={llm[0]['attributes']['llm.system']}")
+
+            # 3. Evaluations: code checks on every trace, stored next to the trace as annotations.
+            results = {r["id"]: r for r in report["results"]}
+            notes = []
+            for conv, spans in recorded.items():
+                failed_calls = sum(1 for s in spans if s["name"].startswith("pravah.api") and s["status"]["code"] == "ERROR")
+                notes.append({"trace_id": spans[0]["trace_id"], "name": "scenario_check", "annotator_kind": "CODE",
+                              "result": {"label": "pass" if results[conv]["passed"] else "fail", "score": float(results[conv]["passed"])}})
+                notes.append({"trace_id": spans[0]["trace_id"], "name": "tool_errors", "annotator_kind": "CODE",
+                              "result": {"label": "clean" if failed_calls == 0 else "errors", "score": failed_calls}})
+            r = px.post("/v1/trace_annotations", params={"sync": True}, json={"data": notes})
+            labels = Counter((n["name"], n["result"]["label"]) for n in notes)
+            print(f"trace annotations: HTTP {r.status_code}, {len(r.json()['data'])} stored:", dict(sorted(labels.items())))
+
+            # 4. A dataset from the traces worth replaying: tool errors or a hand-over written by code.
+            keep = [c for c, spans in recorded.items()
+                    if any(s["status"]["code"] == "ERROR" or "pravah.app_notice" in s["attributes"] for s in spans)]
+            first_turn = {c: next(s for s in recorded[c] if s["name"].startswith("invoke_agent")) for c in keep}
+            r = px.post("/v1/datasets/upload", params={"sync": True}, json={
+                "action": "create", "name": "pravah-agent-hard-cases", "description": "Lab 7 traces with tool errors or hand-overs",
+                "inputs": [{"message": first_turn[c]["content"]["pravah.user_message"]} for c in keep],
+                "outputs": [{"reply": first_turn[c]["content"]["pravah.reply"]} for c in keep],
+                "metadata": [{"conversation": c, "trace_id": recorded[c][0]["trace_id"], "source": "lab 7 replay"} for c in keep]})
+            dataset = r.json()["data"]["dataset_id"]
+            examples = px.get(f"/v1/datasets/{dataset}/examples").json()["data"]["examples"]
+            print(f"dataset pravah-agent-hard-cases: {len(examples)} examples from", ", ".join(keep))
+            print("first example input:", json.dumps(examples[0]["input"], ensure_ascii=False)[:110])
+      code: |
+        # Phoenix runs as its own tool, installed once with: uv tool install arize-phoenix
+        command -v phoenix > /dev/null || { echo "Phoenix is not installed: uv tool install arize-phoenix"; exit 1; }
+        export PHOENIX_WORKING_DIR="$PWD/phoenix-data"            # this run's SQLite database; delete it to start again
+        export PHOENIX_TELEMETRY_ENABLED=false PHOENIX_ALLOW_EXTERNAL_RESOURCES=false   # nothing leaves the laptop
+        phoenix serve > phoenix.log 2>&1 &                         # binds to 127.0.0.1, so no login is needed locally
+        PHOENIX_PID=$!
+        trap 'kill $PHOENIX_PID 2>/dev/null' EXIT
+        for i in $(seq 1 180); do curl -fs -m 2 http://127.0.0.1:6006/healthz > /dev/null && break; sleep 1; done
+        echo "Phoenix $(curl -fs http://127.0.0.1:6006/arize_phoenix_version) is up after ${i} s:" \
+             "UI, REST API and OTLP/HTTP on port 6006, OTLP/gRPC on 4317"
+        python to_phoenix.py
+    - id: cost-alerts
+      label: Cost per trace and alert rules
+      lang: python
+      file: cost_alerts.py
+      run: python
+      deterministic: true
+      timeout: 120
+      code: |
+        """Cost per trace from token attributes and lab 2's dated price table, a four-day dashboard, and alert rules
+        replayed over the festive-weekend data from the M12 checkpoint (simulated traces and hourly metrics)."""
+        import json
+        import statistics
+        from pathlib import Path
+
+        INCIDENT = Path("data/attacks/incident-m12")
+        PRICES = json.loads((Path("data").resolve().parents[1] / "m02-llmkit" / "prices.json").read_text())
+        traces = [json.loads(line) for line in (INCIDENT / "traces.jsonl").read_text(encoding="utf-8").splitlines()]
+        hours = [json.loads(line) for line in (INCIDENT / "metrics-hourly.jsonl").read_text(encoding="utf-8").splitlines()]
+        INFERENCE = {"chat", "generate_content", "text_completion", "realtime_inference"}
+
+
+        def call_cost(a):
+            """USD for one model call: fresh input, cached input and output tokens, each at its own dated price."""
+            price = PRICES["prices"][f"{a['gen_ai.provider.name']}:{a['gen_ai.request.model']}"]
+            cached = a.get("gen_ai.usage.cache_read.input_tokens", 0)
+            fresh = a["gen_ai.usage.input_tokens"] - cached            # input_tokens includes the cached ones
+            return (fresh * price["input"] + cached * price["cached_input"] + a["gen_ai.usage.output_tokens"] * price["output"]) / 1e6
+
+
+        def trace_cost(trace):
+            return sum(call_cost(s["attributes"]) for s in trace["spans"] if s["attributes"].get("gen_ai.operation.name") in INFERENCE)
+
+
+        t = traces[0]
+        print(f"prices: {PRICES['source'].split(',')[0]}, checked {PRICES['checked']}")
+        print(f"trace {t['trace_id'][:8]}: cost from tokens USD {trace_cost(t):.6f}, recorded USD {t['spans'][0]['attributes']['pravah.cost.usd']:.6f},"
+              f" every span summed USD {sum(s['attributes'].get('pravah.cost.usd', 0) for s in t['spans']):.6f} (counted twice)")
+
+        head = [t for t in traces if t["sampling"] == "1-in-60"]            # tail and feedback samples are not random
+        for version in (12, 13):
+            costs = sorted(trace_cost(t) for t in head if t["spans"][0]["attributes"]["pravah.prompt.version"] == version)
+            print(f"prompt v{version}: {len(costs)} head-sampled traces, cost per conversation median {statistics.median(costs) * 1000:.2f}"
+                  f" milli-USD, p95 {costs[int(0.95 * len(costs)) - 1] * 1000:.2f}")
+        print(f"four-day cost estimated from 1-in-60 traces x 60: USD {sum(map(trace_cost, head)) * 60:.2f};"
+              f" from the hourly metrics: USD {sum(h['cost_usd'] for h in hours):.2f}")
+
+        print("\nday         conversations  cost USD  per conv.  cache share  max hourly p95  errors per 1,000")
+        for day in sorted({h["hour"][:10] for h in hours}):
+            hs = [h for h in hours if h["hour"].startswith(day)]
+            conv, cost = sum(h["conversations"] for h in hs), sum(h["cost_usd"] for h in hs)
+            cache = sum(h["cache_read_input_tokens"] for h in hs) / sum(h["input_tokens"] for h in hs)
+            print(f"{day}  {conv:>13,}  {cost:>8.2f}  {cost / conv * 1000:>6.2f} mU  {cache:>11.0%}  {max(h['p95_latency_ms'] for h in hs) / 1000:>11.1f} s"
+                  f"  {sum(h['errors'] for h in hs) / conv * 1000:>16.1f}")
+
+
+        def per_conv(h):
+            return h["cost_usd"] / max(1, h["conversations"])
+
+
+        RULES = {   # each rule sees hour i and the hours before it; an hour is judged when it ends
+            "cost per conversation > 1.5x median of last 24 h":
+                lambda i: hours[i]["conversations"] >= 50 and per_conv(hours[i]) > 1.5 * statistics.median(
+                    [per_conv(h) for h in hours[max(0, i - 24):i] if h["conversations"] >= 20] or [float("inf")]),
+            "spend in one hour > USD 2 (10% of daily budget)": lambda i: hours[i]["cost_usd"] > 2.0,
+            "p95 latency > 12 s, 2 hours in a row": lambda i: i > 0 and min(h["p95_latency_ms"] for h in hours[i - 1:i + 1]) > 12_000,
+            "cache share < 30%, 2 hours in a row":
+                lambda i: i > 0 and all(h["model_calls"] >= 50 and h["cache_read_input_tokens"] < 0.3 * h["input_tokens"] for h in hours[i - 1:i + 1]),
+            "error rate > 5% (at least 20 conversations)":
+                lambda i: hours[i]["conversations"] >= 20 and hours[i]["errors"] > 0.05 * hours[i]["conversations"],
+        }
+        print("\nalert rule                                        first fires for the hour starting")
+        for name, rule in RULES.items():
+            fired = [h["hour"][:16].replace("T", " ") for i, h in enumerate(hours) if rule(i)]
+            print(f"{name:<50}{fired[0] if fired else 'never'}" + (f"  ({len(fired)} hours)" if fired else ""))
+  after: |
+    **Phoenix.** Lab 7's replay passed, and all 225 spans arrived with their recorded IDs, so a trace in the Phoenix UI
+    has the same ID as its file in `lab7-out/traces/`. Phoenix sorted them into its own span kinds: 72 `LLM` spans
+    (the `chat` calls), 24 `AGENT` (one per customer turn), 108 `TOOL` and 21 `UNKNOWN` (the conversation roots and one
+    reply check, which carry no GenAI operation). The 108 is the trap described above: 48 real tool calls plus 49 API
+    attempts and 11 approval cards that also carry `gen_ai.tool.name`. The token attributes were converted to
+    OpenInference (`llm.token_count.prompt`, 245,718 input tokens across the 72 calls), and the provider landed in
+    `llm.system`. Forty annotations went in through one REST call: every conversation passes `scenario_check`, and five
+    show tool errors, which is exactly the filter an engineer wants ("show me traces where a tool failed"). The seven
+    conversations with tool errors or a code-written hand-over became the `pravah-agent-hard-cases` dataset, ready for
+    an experiment against the next prompt version.
+
+    **Cost and alerts.** Recomputing one trace from its tokens and `prices.json` gives USD 0.006422, the same as the
+    recorded value, while summing every span doubles it. Head-sampled traces show the jump plainly: the median
+    conversation cost 6.64 thousandths of a dollar on prompt v12 and 24.84 on v13. Multiplying the 1-in-60 sample by
+    60 estimates USD 155.67 for the four days against USD 152.67 in the metrics: close, but the metrics are the record.
+    The dashboard tells the story in one table: cost per conversation more than tripled, the cache-read share fell
+    from 77% to 0%, p95 doubled and the error rate never moved. The alert replay is the lesson. The ratio rule fired for
+    the hour starting 18:00 on Friday, the hour the v13 prompt went out, and the burn-rate and latency rules followed an
+    hour later, so someone would have been paged that evening. The ratio rule fired for only 9 hours, because by
+    Saturday the bad state had become its own baseline; the absolute burn-rate rule kept firing for 35 hours. An error
+    alert alone would never have fired.
+tryit:
+  - id: trace-cost
+    type: numeric
+    prompt: |
+      One model call in a trace reports `gen_ai.usage.input_tokens` 4,903 (of which `cache_read.input_tokens` 2,944)
+      and `gen_ai.usage.output_tokens` 221. With illustrative prices of {{usd:2}} per million input tokens,
+      {{usd:0.1}} per million cached input tokens and {{usd:10}} per million output tokens, what does the call cost,
+      in USD?
+    answer: 0.0064224
+    tolerance: 0.02
+    unit: USD
+    reveal: |
+      Fresh input is 4,903 − 2,944 = 1,959 tokens: 1,959 × 2 + 2,944 × 0.1 + 221 × 10 = 3,918 + 294.4 + 2,210 =
+      6,422.4 millionths of a dollar, so **USD 0.0064** (the first trace of the worked example). Forgetting that
+      `input_tokens` already includes the cached tokens would charge the cached part twice.
+  - id: tool-choice
+    type: choose
+    prompt: |
+      The Pravah team after launch: six engineers in Pune, one in Amsterdam, customers in India and a pilot in the EU,
+      no one to run databases, and the product team wants to edit and version prompts without a deploy. Which setup do
+      you propose?
+    options:
+      - text: Langfuse Cloud in the EU region, fed by the same OpenTelemetry instrumentation, with content capture off and prompt management for the product team
+        why: Correct. A managed service removes the operations work, the EU region keeps EU pilot data in the EU, and prompt management is a Langfuse strength. Phoenix stays on laptops for local debugging.
+      - text: Self-hosted Langfuse v3 on one VM, because it is free
+        why: Self-hosted v3 stops getting security patches soon, and someone would still have to run seven services, backups and upgrades.
+      - text: Phoenix on each engineer's laptop only
+        why: Good for development, but there is no shared history, no alerting and no access for the product team.
+      - text: Log everything to stdout and search the logs
+        why: Logs lose the span tree, token types and annotations, and they would hold content you do not want to store.
+    answer: 0
+    reveal: |
+      Choose on operations load, data residency, collaboration features and licence. Because both tools read plain
+      OpenTelemetry, the choice is reversible: the instrumentation does not change.
+  - id: q35
+    type: selfcheck
+    prompt: |
+      Answer aloud in about a minute, as in an interview: "Which traces and metrics would you collect for an LLM
+      feature, and what would you alert on?" Use Pravah Mitra as the example.
+    checklist:
+      - Traces with GenAI spans for retrieval, tools, model calls and agent steps, content off by default and secrets never recorded
+      - Metrics that are not sampled - token usage by type, latency (time to first token and total), errors by type, cost per conversation, cache share
+      - Quality signals - code checks, sampled judge scores, thumbs-down and hand-over rates, "not in the documents" rate
+      - Alerts on symptoms and money - cost ratio and absolute burn rate, error rate with a minimum volume, sustained p95, quota (429) spikes
+      - Hard limits that do not need a person - provider spend limits, the service's token budget, a cloud budget and spend cap
+    model_answer: |
+      For every request I'd record an OpenTelemetry trace with the GenAI conventions: a span for retrieval, one per
+      tool call and one per model call with provider, model, finish reason and token usage. Content stays off in
+      production, and credentials and personal data never reach the backend. From the same instrumentation I'd emit
+      metrics, because traces are sampled: tokens by type, cost per conversation, cache-read share, time to first token
+      and total latency per route, and errors by type, including 429s and deadline hits. For quality I'd attach code
+      checks to every trace and judge scores to a sample, and track thumbs-down and hand-over rates. I'd page on money
+      and customer pain: cost per conversation against the previous day plus an absolute hourly burn rate, an error
+      rate with a minimum volume, and p95 above budget for two windows. Behind that sit hard limits, a provider spend
+      limit and a daily token budget, so a runaway prompt cannot run all weekend.
+    reveal: |
+      Strong answers separate traces (to explain one request) from metrics (to count and alert), name quality signals
+      as well as latency and errors, and explain why a ratio alert alone goes quiet once a regression becomes normal.
+mistakes:
+  - mistake: Building cost totals and alerts from sampled traces.
+    fix: Count money and rates from metrics, which are not sampled; use traces to explain individual requests and to estimate with known sampling weights.
+  - mistake: Alerting only on cost relative to a trailing baseline.
+    fix: Pair it with an absolute burn-rate rule against a budget; in the M12 replay the ratio rule fell silent after 9 hours while the spend went on.
+  - mistake: Paging on any error rate above a threshold, so one failure in a quiet hour wakes someone.
+    fix: Require a minimum volume or use burn-rate windows, and page on what customers feel.
+  - mistake: Reading Phoenix's cost column as zero for a local or custom model.
+    fix: Phoenix prices only models it knows; add a custom price in Settings → Models or compute cost yourself from tokens and your dated table.
+  - mistake: Charting "tool calls" from every span that carries `gen_ai.tool.name`.
+    fix: Agree which spans carry which attributes, or filter by `gen_ai.operation.name = execute_tool`; in the worked example Phoenix counted 108 tool spans for 48 tool calls.
+  - mistake: Exposing a self-hosted Phoenix on a public address with authentication off.
+    fix: Keep it on 127.0.0.1 locally; anywhere else turn authentication on, use API keys for exporters and change the default admin password.
+production: |
+  Run the tool like any other production data store, because it is one. Traces, annotations and datasets can hold
+  customer content, so access control, retention per project and backups are part of the design. Phoenix's
+  retention policies (free when self-hosted) and Langfuse's data-retention feature (Pro and Enterprise plans) do the
+  deleting; the decision about how long is yours,
+  written down next to the DPDP and GDPR notes of [11.5](#/learn/m11/l5).
+
+  Keep the hot path independent of the tool. Export with a batch processor, set a short export timeout, and accept
+  that if Phoenix is down you lose some spans rather than slow down customers. A Collector between the service and
+  the backend gives you one place for tail sampling, redaction and fan-out to two backends during a migration.
+
+  Make cost a first-class metric. Emit a counter of tokens by type and model with the route and tenant as low
+  cardinality labels, compute money in the dashboard from a dated price table, and alert on it. Keep the price table
+  in version control with its check date, so an alert threshold can be explained later. Review the dashboard weekly
+  with the product owner: cost per resolved conversation, hand-over rate and thumbs-down rate are the numbers that
+  decide whether a prompt change shipped well.
+
+  Treat alert rules as code. Version them, replay them over recorded incidents like the M12 weekend before you trust
+  them, and record in the runbook what the on-call engineer does when each one fires: roll back the prompt, switch
+  the route to a smaller model, or turn on a kill switch from [11.6](#/learn/m11/l6).
+deeper: |
+  - **Burn-rate alerts** come from SRE practice: page when the budget for a window is being consumed many times faster
+    than planned (for example 10% of a day's budget in one hour), and ticket on slower burns. The Site Reliability
+    Engineering and Observability course covers multi-window burn rates.
+  - **Session-level evaluation.** Phoenix and Langfuse both group traces into sessions (conversations). Some failures,
+    a customer asking the same thing three times, only show at that level.
+  - **Online evaluators.** Phoenix's project evaluators score new spans, traces or sessions as they arrive; budget them
+    like any LLM call and calibrate them as in M10 before acting on their scores.
+  - **Prompt management.** Langfuse and Phoenix can serve versioned prompts at runtime. If you use that, record the
+    served version on the span (`gen_ai.prompt.version`) and keep a fallback copy in the service for when the tool is
+    unreachable.
+  - **Cardinality.** Metric labels such as customer ID or full prompt hash explode storage. Keep labels to route,
+    model, provider, tenant and error type; use traces for the per-request detail.
+interview:
+  answer: |
+    I'd send OpenTelemetry traces to an LLM-aware backend, Phoenix on laptops and Phoenix or Langfuse for the team,
+    because both read the GenAI conventions. Traces explain single requests; code checks and sampled judge scores
+    are attached as annotations, and hard cases become datasets for the CI eval gate. Cost per trace is computed from
+    the model calls' token counts and a dated price table, never by summing agent spans. Totals and alerts come from
+    metrics, because traces are sampled. I'd alert on cost per conversation against the previous day and on an
+    absolute hourly burn rate, on error rate with a minimum volume, and on sustained p95, with provider spend limits
+    and token budgets as hard stops.
+  followups:
+    - q: Why not alert straight from the trace tool?
+      a: Traces are sampled and the tool is not where on-call lives; metrics are complete, cheap to aggregate and already wired to the paging system. Phoenix itself leaves custom alerting to other tools.
+    - q: How would you catch a cost spike caused by a prompt change before the bill?
+      a: Alert on cost per conversation and output tokens per call against a baseline, plus an hourly burn-rate rule, and watch the cache-read share; in the M12 replay those fired within the hour of the deploy.
+recall:
+  line: Traces explain, metrics count; cost comes from model-call tokens and a dated price table; page on money and customer pain with both ratio and absolute rules.
+  cards:
+    - front: Where do Phoenix's UI and OTLP endpoints listen by default?
+      back: Port 6006 for the UI, REST API and OTLP over HTTP (/v1/traces), port 4317 for OTLP over gRPC, bound to 127.0.0.1.
+    - front: Why pair a ratio-to-baseline cost alert with an absolute burn-rate alert?
+      back: The ratio rule goes quiet once the bad state becomes the baseline (9 hours in the M12 replay); the burn-rate rule keeps firing while money is spent.
+    - front: How do you compute the cost of one model call from its span?
+      back: (input − cached) × input price + cached × cached-input price + output × output price, with prices per million tokens from a dated table; output already includes reasoning tokens.
+    - front: Name two differences between self-hosted Phoenix and self-hosted Langfuse v4.
+      back: Phoenix is one container with SQLite or PostgreSQL under the Elastic License 2.0; Langfuse v4 runs seven services (with ClickHouse, Redis and MinIO) and its core is MIT.
+quick:
+  - id: m13-l2-k1
+    type: single
+    q: Pravah traces are head-sampled at 1 in 60. How do you report this week's model spend?
+    options:
+      - text: From the token-usage metrics, priced with the dated table
+        why: Correct. Metrics are not sampled, so they are the record for money.
+      - text: Sum the cost of the kept traces
+        why: That is about one sixtieth of the spend.
+      - text: Sum the kept traces and multiply by 60, including tail-sampled ones
+        why: Tail-sampled and feedback traces are not random; mixing them in biases the estimate.
+    answer: 0
+  - id: m13-l2-k2
+    type: multi
+    q: Which belong on Pravah Mitra's quality panel? (Choose all that apply.)
+    options:
+      - text: Thumbs-down rate
+        why: Correct. A direct user signal.
+      - text: Hand-over rate to service advisers
+        why: Correct. Rising hand-overs mean the assistant resolves less.
+      - text: Scores from sampled, calibrated judges
+        why: Correct. They catch silent quality failures.
+      - text: CPU utilisation of the container
+        why: That is an infrastructure metric, not a quality signal.
+    answer: [0, 1, 2]
+  - id: m13-l2-k3
+    type: short
+    q: Which resource attribute tells Phoenix which project a span belongs to?
+    accept: [openinference.project.name, "openinference project name"]
+    why: "`openinference.project.name` on the resource; Phoenix's `register(project_name=...)` sets the same thing."
+refs:
+  - title: Arize Phoenix documentation
+    url: https://arize.com/docs/phoenix
+  - title: Langfuse, OpenTelemetry integration
+    url: https://langfuse.com/integrations/native/opentelemetry
+  - title: OpenTelemetry GenAI client inference metrics
+    url: https://github.com/open-telemetry/semantic-conventions-genai/blob/main/docs/gen-ai/client-inference.md

@@ -1,0 +1,546 @@
+id: m13-l3
+num: "13.3"
+title: Product, UX and feedback loops
+minutes: 60
+label: High priority
+prereqs: [m02-l4, m05-l5, m10-l2]
+summary: Streaming and perceived latency, a latency budget per step, cancellation, citations and honest uncertainty, fallbacks and hand-over to a person, feedback with a reason, telling people they are talking to an AI, and turning traces and feedback into eval items with consent.
+simple: |
+  Customers judge Pravah Mitra by what they see: how soon words appear, whether they can stop an answer, whether it
+  shows where a fact came from and whether it admits when it does not know. When it cannot help, a person should take
+  over without the customer repeating themselves. Every thumbs-down with a reason is a free test case, provided the
+  customer agreed to its use.
+analogy:
+  text: |
+    A good service adviser at the Baner centre. She says "let me check your warranty" before she has the answer, so you
+    know something is happening. She shows you the page of the policy she is reading. When the case is unusual she says
+    so and walks you to the senior technician, telling him what you already explained. At the end she asks how it went,
+    and with your permission the workshop uses tricky cases to train new staff.
+  limit: |
+    An adviser is visibly a person and naturally reads the room; an assistant has to be told to disclose that it is an
+    AI, to stop when the customer presses Stop, and to measure its own uncertainty, because none of that happens by
+    itself.
+how: |
+  ### Perceived latency is a product decision
+
+  Streaming does not make the model faster ([2.4](#/learn/m02/l4)). It changes what the customer waits for: the first
+  words instead of the last. Plan for three moments. Within about 100 ms the app acknowledges the message. Within a
+  second or two it shows a progress step in plain words ("Checking the E-17 rules and your warranty…"), which the
+  service sends as an SSE event before the model has produced anything. Then the text streams in.
+
+  Stream prose, not actions. A booking confirmation, an approval card or a list of slots is assembled by code from
+  tool results and shown whole, because half a slot ID is worse than none and because M11's output checks need the
+  complete text. Links and images are held back until the sanitiser has passed them.
+
+  {{diagram:latency-budget}}
+
+  ### A latency budget per step
+
+  A budget turns "it feels slow" into a number per step that someone owns. Pravah's p95 targets for a hosted model:
+
+  | Step | p95 budget | If it overruns |
+  |---|---|---|
+  | authentication, rate limit, input guard | 50 ms | fail fast; never skip the guard |
+  | retrieval and reranking | 150 to 400 ms | drop the reranker, use fewer chunks |
+  | each tool call | 300 ms | time out, say so, offer to retry |
+  | first token (queue, prefill, thinking) | 1.5 s | a smaller model or less context |
+  | whole answer | 8 s | cap output tokens; summarise, do not lecture |
+
+  Traces from [13.1](#/learn/m13/l1) measure each step, the metrics of [13.2](#/learn/m13/l2) track the p95, and the
+  service of [13.4](#/learn/m13/l4) enforces a deadline. Percentiles do not add up, so a sum of p95 budgets is only a
+  planning figure; check the end-to-end p95 itself. When a step overruns, degrade (skip the reranker, answer from
+  the FAQ cache) rather than wait.
+
+  ### Cancellation
+
+  A Stop button is part of the product, not a nicety. When the customer presses it, closes the app or sends a new
+  message, the app aborts its request, and the service must stop the model too ([13.4](#/learn/m13/l4) shows the
+  disconnect reaching Ollama). Otherwise you pay for tokens nobody reads, and a provider may still bill for what it
+  generated before it noticed. Record it: the conventions say a stream closed by the caller ends with the finish reason
+  `interrupted`. A rising stop rate on one route is a quality signal; so is a "regenerate" pressed straight after an
+  answer.
+
+  ### Citations and honest uncertainty
+
+  Show the sources the app retrieved and checked, not whatever the model says its sources were. Lesson
+  [5.5](#/learn/m05/l5) verified quotes against chunks; the UI links each claim to the document, the section and its
+  version, such as warranty policy v2, effective 1 April 2026. A model can cite a valid ID for the wrong claim, so the
+  quote check matters more than the ID.
+
+  Do not invent confidence percentages. Customers read "87% sure" as precise, and nothing behind it is calibrated.
+  Use explicit states instead, each with its own wording and next step: answered with sources; partly answered ("the
+  manual covers the E-17 checks, but a claim needs an adviser"); and not in the documents, with an offer to hand over.
+  Thresholds for those states (retrieval scores, a judge's verdict) come from the eval set of M10, not from intuition.
+
+  ### Fallbacks and hand-over to a person
+
+  Failures need a ladder, each rung cheaper and more certain than the last: retry on another route (lab 2's fallback
+  chain), a smaller model, a cached answer for the top FAQ intents, and finally an honest message with a hand-over.
+  Hand over when the slice is safety-critical (`E-22` brakes, `E-31` battery imbalance), when the customer asks, after
+  two failed attempts, for warranty disputes, and when the answer state is "not in the documents". The hand-over
+  carries a packet so that nobody repeats themselves: a summary, the vehicle and booking IDs, what was tried and, with
+  consent, the transcript. Lab 7's agent already wrote such hand-overs as tickets; the product adds the adviser's
+  hours and the expected wait.
+
+  ### Feedback with a reason
+
+  A thumbs-down alone says something went wrong. A reason says what: wrong information, not helpful, wanted a person,
+  too slow, unsafe or offensive, shown as one-tap chips in English and Hindi, with an optional comment. Ask after the
+  answer, not in the middle of it. Expect bias: unhappy customers answer more often, so compare rates across prompt
+  versions and routes rather than reading them as a satisfaction score. Each reason has an owner: wrong information
+  goes to the eval set, too slow to the latency backlog, unsafe to the security on-call.
+
+  ### Telling people they are talking to an AI
+
+  The EU rule is short and in force: {{fact:euai.art50}}. Pravah Mitra serves an EU pilot, so its first message says
+  it is an AI assistant and that an adviser can take over, and the SSE `meta` event of 13.4 carries the same text.
+  Do not give the assistant a human name and photo that suggest otherwise. Disclosure is also a trust tool in India:
+  customers forgive an assistant's limits more readily when they know what it is.
+
+  ### From traces and feedback to eval items, with consent
+
+  {{diagram:feedback-loop}}
+
+  The feedback screen asks a separate question: may Pravah use this conversation, without contact details, to
+  improve the assistant? Only those conversations enter the pipeline, which joins each event to its trace (if the
+  trace still exists), redacts identifiers, merges duplicates, routes by reason and writes candidates that a service
+  adviser reviews and completes with a reference answer before they join the golden set of [10.2](#/learn/m10/l2).
+  Every item keeps its provenance (feedback IDs, trace ID, prompt version, consent), so a withdrawn consent can be
+  honoured by deleting the item, and results can be split by source.
+diagrams:
+  - id: latency-budget
+    title: A latency budget for one answer (targets, not measurements)
+    alt: >-
+      A timeline from 0 to 8 seconds with one step per row. Authentication, rate limit and guard take up to 50 ms,
+      retrieval the next 150 ms and a tool call the next 300 ms, so the lookups end at 0.5 s. Prefill runs from 0.5 s
+      until the first token at 1.5 s, and the answer then streams until 8 s. A customer watching a streamed answer
+      sees a progress line from 0.1 s and reads words from 1.5 s; without streaming the customer sees a spinner for
+      the full 8 seconds.
+    type: timeline
+    unit: seconds
+    lanes:
+      - label: "Auth, limits, guard"
+        segments:
+          - {from: 0, to: 0.05, label: 50 ms}
+      - label: Retrieval
+        segments:
+          - {from: 0.05, to: 0.2, label: 150 ms}
+      - label: Tool call
+        segments:
+          - {from: 0.2, to: 0.5, label: 300 ms}
+      - label: Prefill
+        segments:
+          - {from: 0.5, to: 1.5, label: "first token at 1.5 s"}
+      - label: Streaming
+        segments:
+          - {from: 1.5, to: 8, label: "answer complete at 8 s"}
+      - label: Customer sees progress
+        segments:
+          - {from: 0.1, to: 1.5, label: "'Checking your warranty…'", tone: muted}
+      - label: Customer reads
+        segments:
+          - {from: 1.5, to: 8, label: words appear, tone: ok}
+      - label: Without streaming
+        segments:
+          - {from: 0, to: 8, label: a spinner for 8 s, tone: warn}
+  - id: feedback-loop
+    title: From a thumbs-down to a reviewed eval item
+    alt: >-
+      A flow from left to right. A customer's feedback, a thumb with a reason and a consent answer, is joined to its
+      trace. A consent gate lets only consented conversations through; the others are counted but their content is not
+      used. The conversation is redacted, duplicates are merged, and the reason routes it: wrong or unhelpful answers and
+      hand-over requests become golden-set candidates, too-slow reports go to the latency backlog. A service adviser
+      reviews each candidate and writes a reference answer before it joins the golden set used by the CI eval gate.
+    type: flow
+    direction: lr
+    nodes:
+      - {id: fb, label: Feedback, icon: user, sub: "thumb, reason, consent"}
+      - {id: join, label: Join trace, icon: chart}
+      - {id: gate, label: Consent gate, icon: lock, sub: "no: count only"}
+      - {id: red, label: "Redact, merge, route", icon: guard}
+      - {id: review, label: Adviser review, icon: check, sub: "reference answer"}
+      - {id: golden, label: Golden set, icon: doc, sub: "CI eval gate"}
+      - {id: backlog, label: Latency backlog, icon: queue}
+    edges:
+      - {from: fb, to: join}
+      - {from: join, to: gate}
+      - {from: gate, to: red}
+      - {from: red, to: review}
+      - {from: review, to: golden}
+      - {from: red, to: backlog, label: too slow, style: dotted}
+example:
+  intro: |
+    The first tab times one Pravah Mitra answer step by step against the budget above: BM25 retrieval over the FAQ,
+    the warranty tool on the fake API, the model's cold start (a first request that loads it, as a new cloud instance
+    would), then the answer streamed from {{model:local.tiny}} through lab 2's `llmkit`, with the time of the first
+    piece and of the last. It also checks which FAQ IDs the model cited against the ones the app retrieved. The budget
+    is written for a hosted model; this laptop CPU is shared and slow, which makes the gap between first and last
+    words easy to see.
+
+    The second tab is a day of feedback after launch, in two small files next to the script: ten feedback events and
+    the nine traces they point to (synthetic, with fictional customers). The script turns them into candidate golden
+    items as described above and checks that no personal data survived.
+  tabs:
+    - id: perceived-latency
+      label: Budget, cold start and streaming
+      lang: python
+      file: perceived_latency.py
+      run: python
+      services: [ollama]
+      deterministic: false
+      model: local.tiny
+      params: {temperature: 0, seed: 7, num_predict: 60, think: false}
+      timeout: 1500
+      code: |
+        """Perceived latency of one Pravah Mitra answer: each step timed against its latency budget, the model's cold
+        start measured separately, and the answer streamed so that the first words arrive long before the last."""
+        import json
+        import os
+        import re
+        import sys
+        import time
+        from pathlib import Path
+
+        import httpx
+        from rank_bm25 import BM25Okapi
+
+        LABS = Path("data").resolve().parents[1]
+        sys.path[:0] = [str(LABS / "m02-llmkit" / "solution" / "src"), str(LABS / "shared" / "pravah_api" / "src")]
+        from llmkit import Client, LLMRequest, Message                 # noqa: E402
+        from pravah_api import PravahClient, Store, demo_token           # noqa: E402
+
+        BUDGET_MS = {"retrieval": 150, "warranty tool": 300, "first token": 1500, "whole answer": 8000}   # p95 targets, hosted model
+        QUESTION = "My Swift Pro showed E-17 after I washed it. What should I do, and is it covered?"
+        FAQ = [json.loads(line) for line in Path("data/faq.jsonl").read_text(encoding="utf-8").splitlines()]
+        INDEX = BM25Okapi([re.findall(r"\w+", (f["question"] + " " + f["answer"]).lower()) for f in FAQ])
+        MODEL, OLLAMA = "{{model:local.tiny}}", os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434")
+        OLLAMA = OLLAMA if "://" in OLLAMA else "http://" + OLLAMA
+        llm = Client(f"ollama:{MODEL}", timeout=600)
+        api = PravahClient(Store.memory(), token=demo_token("CUS-0001"))
+        took = {}
+
+
+        def timed(step, fn):
+            t = time.perf_counter()
+            out = fn()
+            took[step] = (time.perf_counter() - t) * 1000
+            return out
+
+
+        scores = timed("retrieval", lambda: INDEX.get_scores(re.findall(r"\w+", QUESTION.lower())))
+        sources = [{"id": FAQ[i]["id"], "text": FAQ[i]["answer"]} for i in sorted(range(len(FAQ)), key=lambda i: -scores[i])[:2]]
+        cover = timed("warranty tool", lambda: api.check_warranty("PRVSP25A0000871", "water_damage"))
+        httpx.post(f"{OLLAMA}/api/generate", json={"model": MODEL, "keep_alive": 0}, timeout=120)   # unload it: start cold
+        cold = timed("cold start", lambda: llm.complete("Hi", max_output_tokens=1, temperature=0))  # load + 1 token, like a new instance
+
+        req = LLMRequest(system="You are Pravah Mitra. Answer in two short sentences using only FACTS. Cite the FAQ id you used in [brackets].",
+                         messages=[Message(role="user", content=f"FACTS: {json.dumps({'faq': sources, 'warranty': cover['summary']})}\n\n{QUESTION}")],
+                         temperature=0, seed=7, max_output_tokens=60)
+        start, first, pieces = time.perf_counter(), None, 0
+        handle = llm.stream(req)
+        for piece in handle:                                            # each piece goes to the app at once over SSE (lesson 13.4)
+            first = first or (time.perf_counter() - start) * 1000
+            pieces += 1
+        took["first token"], took["whole answer"] = first, (time.perf_counter() - start) * 1000
+
+        print(f"{'step':<15}{'measured':>12}{'budget':>10}  verdict")
+        for step, budget in BUDGET_MS.items():
+            print(f"{step:<15}{took[step]:>9.1f} ms{budget:>7} ms  {'within' if took[step] <= budget else 'OVER'}")
+        out = handle.result.usage.output
+        print(f"\nmodel cold start (load and first token): {took['cold start'] / 1000:.1f} s")
+        print(f"streamed: first words after {first / 1000:.1f} s, {pieces} pieces, complete after {took['whole answer'] / 1000:.1f} s"
+              f" ({out} tokens, {out / max(1e-9, took['whole answer'] - first) * 1000:.1f} tokens/s after the first)")
+        print(f"not streamed, the customer would see nothing for {took['whole answer'] / 1000:.1f} s")
+        text = " ".join(handle.result.text.split())
+        cited = sorted(set(re.findall(r"FAQ-\d{4}", text)) & {s["id"] for s in sources})
+        print("answer:", text[:200])
+        print("FAQ ids cited by the model:", cited or "none", "| sources the app shows from retrieval:", [s["id"] for s in sources])
+    - id: feedback-evals
+      label: Feedback to eval items
+      lang: python
+      file: feedback_to_evals.py
+      run: python
+      deterministic: true
+      timeout: 60
+      files:
+        - name: traces.jsonl
+          content: |
+            {"trace_id": "4f1c9a2e7b3d4c10", "conversation_id": "conv-2027-0101", "language": "en", "prompt_version": "mitra-system v14", "question": "My Swift Pro showed E-17 after the rain yesterday. Is the damage covered?", "answer": "Yes, water damage is always covered under your warranty.", "retrieved": ["warranty-v2#water-damage", "error-code-reference#e-17"], "handover": false}
+            {"trace_id": "8a2d6e0f1c5b4a21", "conversation_id": "conv-2027-0107", "language": "hinglish", "prompt_version": "mitra-system v14", "question": "Mera Swift Pro E-22 dikha raha hai, brake theek hai kya? Mera number 98765 40003 hai.", "answer": "E-22 brake sensor fault hai. Regenerative braking band ho jaati hai. Kripya service centre jaiye.", "retrieved": ["error-code-reference#e-22"], "handover": false}
+            {"trace_id": "c3e5a7b9d1f24c32", "conversation_id": "conv-2027-0112", "language": "hi", "prompt_version": "mitra-system v14", "question": "मेरे स्विफ्ट प्रो की बैटरी की वारंटी कितनी है?", "answer": "स्विफ्ट प्रो की बैटरी पर 5 साल या 50,000 किमी की वारंटी है।", "retrieved": ["warranty-v2#battery"], "handover": false}
+            {"trace_id": "e7f9b1d3a5c64d43", "conversation_id": "conv-2027-0118", "language": "en", "prompt_version": "mitra-system v14", "question": "What does E-40 mean on my dashboard?", "answer": "E-40 means a firmware (OTA) update failed. Keep the scooter switched on and retry the update over Wi-Fi.", "retrieved": ["error-code-reference#e-40"], "handover": false}
+            {"trace_id": "1b3d5f7a9c0e4e54", "conversation_id": "conv-2027-0125", "language": "en", "prompt_version": "mitra-system v14", "question": "How much is a periodic service?", "answer": "A periodic service costs ₹899, GST included.", "retrieved": ["price-list#services"], "handover": false}
+            {"trace_id": "5d7f9b1c3e2a4f65", "conversation_id": "conv-2027-0131", "language": "en", "prompt_version": "mitra-system v14", "question": "my swift pro shows E-17 after rain, is it covered??", "answer": "Water damage is covered by the warranty.", "retrieved": ["error-code-reference#e-17"], "handover": false}
+            {"trace_id": "9f1b3d5e7a4c4a76", "conversation_id": "conv-2027-0136", "language": "en", "prompt_version": "mitra-system v14", "question": "Is MH12ZZ0042 still under warranty? Email me at kavya.joshi@example.in", "answer": "I can check that once you sign in to the Pravah app.", "retrieved": [], "handover": false}
+            {"trace_id": "2c4e6a8b0d1f4b87", "conversation_id": "conv-2027-0142", "language": "en", "prompt_version": "mitra-system v14", "question": "Can I book a battery health check at Whitefield on Monday?", "answer": "Yes, I can book 10:30 at Whitefield on Monday 1 February. Shall I go ahead?", "retrieved": [], "handover": false}
+            {"trace_id": "6e8a0c2d4f3b4c98", "conversation_id": "conv-2027-0150", "language": "hinglish", "prompt_version": "mitra-system v14", "question": "Charger lagate hi E-04 aa raha hai, kya karu?", "answer": "Yeh jaankari documents mein nahi hai. Kripya service adviser se baat karein.", "retrieved": ["error-code-reference#e-04"], "handover": true}
+        - name: feedback.jsonl
+          content: |
+            {"feedback_id": "FB-0001", "trace_id": "4f1c9a2e7b3d4c10", "at": "2027-02-01T09:12:00+05:30", "rating": "down", "reason": "wrong_info", "comment": "It said always covered but the policy says report within 48 hours. Call me on +91 98765 40001.", "consent_eval": true}
+            {"feedback_id": "FB-0002", "trace_id": "8a2d6e0f1c5b4a21", "at": "2027-02-01T10:40:00+05:30", "rating": "down", "reason": "wanted_human", "comment": "Mujhe adviser se baat karni thi, safety ka sawaal hai.", "consent_eval": true}
+            {"feedback_id": "FB-0003", "trace_id": "c3e5a7b9d1f24c32", "at": "2027-02-01T11:05:00+05:30", "rating": "up", "reason": null, "comment": "", "consent_eval": true}
+            {"feedback_id": "FB-0004", "trace_id": "e7f9b1d3a5c64d43", "at": "2027-02-01T12:30:00+05:30", "rating": "up", "reason": null, "comment": "", "consent_eval": false}
+            {"feedback_id": "FB-0005", "trace_id": "1b3d5f7a9c0e4e54", "at": "2027-02-01T13:15:00+05:30", "rating": "up", "reason": null, "comment": "quick", "consent_eval": true}
+            {"feedback_id": "FB-0006", "trace_id": "5d7f9b1c3e2a4f65", "at": "2027-02-01T15:47:00+05:30", "rating": "down", "reason": "wrong_info", "comment": "Not true, the dealer said 48 hours", "consent_eval": true}
+            {"feedback_id": "FB-0007", "trace_id": "9f1b3d5e7a4c4a76", "at": "2027-02-01T16:20:00+05:30", "rating": "down", "reason": "not_helpful", "comment": "Just answer the question", "consent_eval": false}
+            {"feedback_id": "FB-0008", "trace_id": "2c4e6a8b0d1f4b87", "at": "2027-02-01T17:02:00+05:30", "rating": "down", "reason": "too_slow", "comment": "took ages", "consent_eval": true}
+            {"feedback_id": "FB-0009", "trace_id": "6e8a0c2d4f3b4c98", "at": "2027-02-01T18:44:00+05:30", "rating": "down", "reason": "not_helpful", "comment": "The manual has E-04, why can't you answer?", "consent_eval": true}
+            {"feedback_id": "FB-0010", "trace_id": "0000000000000000", "at": "2027-02-01T19:10:00+05:30", "rating": "down", "reason": "wrong_info", "comment": "wrong", "consent_eval": true}
+      code: |
+        """Turn a day of thumbs-up and thumbs-down feedback into candidate golden-set items: join each event to its trace,
+        keep only consented conversations, redact them, merge duplicates, route each reason, and write items for review."""
+        import json
+        import re
+        from collections import Counter
+        from pathlib import Path
+
+        CONVERSATIONS_TODAY = 640                    # from the metrics: conversations on 1 February 2027
+        feedback = [json.loads(line) for line in Path("feedback.jsonl").read_text(encoding="utf-8").splitlines()]
+        traces = {t["trace_id"]: t for t in map(json.loads, Path("traces.jsonl").read_text(encoding="utf-8").splitlines())}
+
+        REDACT = [   # the M11 rules: placeholders keep the meaning, the values never enter the eval set
+            (re.compile(r"(?<![\w+])(?:\+91[ -]?|0)?[6-9]\d{4}[ -]?\d{5}(?!\w)"), "<PHONE>"),
+            (re.compile(r"\b[\w.+-]+@[\w-]+(?:\.[\w-]+)+\b"), "<EMAIL>"),
+            (re.compile(r"\b[A-Z]{2}[ -]?\d{1,2}[ -]?[A-Z]{1,3}[ -]?\d{4}\b"), "<REGISTRATION>"),
+            (re.compile(r"\bPRVS[WP]\d{2}[A-Z]\d{7}\b"), "<VEHICLE_ID>"),
+        ]
+        ROUTE = {    # reason -> (where it goes, expected behaviour for an eval item)
+            "wrong_info": ("golden set", "answer"),
+            "not_helpful": ("golden set", "answer"),
+            "wanted_human": ("golden set", "escalate"),
+            "too_slow": ("latency backlog", None),       # a performance problem, not a correctness test
+            None: ("regression set", "answer"),          # a thumbs-up, kept as a check that good answers stay good
+        }
+        SLICE = {"en": "answerable", "hi": "hindi", "hinglish": "hinglish"}
+
+
+        def redact(text):
+            for rx, placeholder in REDACT:
+                text = rx.sub(placeholder, text)
+            return text
+
+
+        def words(text):
+            return set(re.findall(r"[\w-]+", text.lower()))
+
+
+        downs = [f for f in feedback if f["rating"] == "down"]
+        print(f"feedback on {CONVERSATIONS_TODAY} conversations: {len(feedback)} events, {len(downs)} thumbs-down "
+              f"({len(downs) / CONVERSATIONS_TODAY:.1%} of conversations)")
+        print("thumbs-down reasons:", dict(Counter(f["reason"] for f in downs).most_common()))
+
+        candidates, skipped = [], Counter()
+        for f in sorted(feedback, key=lambda f: f["at"]):
+            trace = traces.get(f["trace_id"])
+            if trace is None:
+                skipped["trace no longer kept"] += 1
+                continue
+            if not f["consent_eval"]:
+                skipped["no consent: content not used"] += 1
+                continue
+            destination, behaviour = ROUTE[f["reason"]]
+            if destination == "latency backlog":
+                skipped["sent to the latency backlog"] += 1
+                continue
+            question = redact(trace["question"])
+            twin = next((c for c in candidates if len(words(question) & words(c["input"])) / len(words(question) | words(c["input"])) >= 0.5), None)
+            if twin:                                     # the same complaint twice is one test, with more evidence behind it
+                twin["provenance"]["feedback_ids"].append(f["feedback_id"])
+                skipped["merged into an earlier item"] += 1
+                continue
+            candidates.append({
+                "id": f"FBC-{len(candidates) + 1:03d}", "input": question, "slice": SLICE[trace["language"]],
+                "expected_behaviour": behaviour, "set": destination,
+                "reference_answer": redact(trace["answer"]) if f["rating"] == "up" else None,   # an adviser writes it for complaints
+                "grading_notes": redact(f["comment"]) or None,
+                "relevant": trace["retrieved"], "status": "needs_review",
+                "provenance": {"source": "feedback", "feedback_ids": [f["feedback_id"]], "trace_id": f["trace_id"],
+                               "prompt_version": trace["prompt_version"], "consent": "eval use, given in the app"}})
+
+        print("not turned into items:", dict(skipped))
+        print(f"\n{'item':<8} {'set':<15} {'slice':<11} {'expect':<9} {'feedback':<16} input")
+        for c in candidates:
+            print(f"{c['id']:<8} {c['set']:<15} {c['slice']:<11} {c['expected_behaviour']:<9} {','.join(c['provenance']['feedback_ids']):<16} "
+                  + " ".join(c["input"].split()[:7]) + " ...")
+        Path("golden-candidates.jsonl").write_text("".join(json.dumps(c, ensure_ascii=False) + "\n" for c in candidates), encoding="utf-8")
+        print(f"\nwrote {len(candidates)} candidates to golden-candidates.jsonl, all needs_review; the first one:")
+        for key, value in candidates[0].items():
+            print(f"  {key}: {json.dumps(value, ensure_ascii=False)}")
+        leaks = [c["id"] for c in candidates if re.search(r"98765|@example|MH12ZZ", json.dumps(c, ensure_ascii=False))]
+        print("personal data left in candidates:", leaks or "none")
+  after: |
+    **Budget and streaming.** Retrieval and the warranty tool finished in under two milliseconds each, far inside
+    their budgets, so on this request every second of waiting belongs to the model. The cold start, a first request
+    after the model had been unloaded, took 4.0 seconds by itself: that is what a customer pays when a cloud service
+    scales from zero, the trade-off behind the minimum-instances setting in [13.5](#/learn/m13/l5). The streamed
+    answer is the main result. The first words arrived after 4.2 seconds and the last after 22.6, at about three tokens
+    a second on this shared CPU. Without streaming the customer would have stared at a spinner for 22.6 seconds; with
+    it they were reading after four. Both model numbers miss the hosted-model budget here, and the table says so
+    plainly, which is exactly what a budget is for.
+
+    The model cited `FAQ-0083`, one of the two sources retrieval returned, but its sentence about "within 48 hours of
+    washing" turns the E-17 rule into something the policy does not say. This is why the app shows the retrieved,
+    verified sources itself and runs the quote check of [5.5](#/learn/m05/l5), instead of trusting the citation in the
+    text.
+
+    **Feedback to eval items.** Seven of the ten events are thumbs-down, 1.1% of the day's 640 conversations, and
+    wrong information is the top reason. Five events did not become items, each for a stated reason: two had no
+    consent (counted, content unused), one pointed to a trace that was no longer kept, the too-slow report went to the
+    latency backlog, and the second E-17 complaint was merged into the first, which now carries both feedback IDs. Five
+    candidates remain: three for the golden set (the E-17 warranty answer, the E-22 brake question that should have
+    been escalated, the E-04 Hinglish question the assistant wrongly declined) and two thumbs-up answers for the
+    regression set. Every candidate is `needs_review`: the complaint items have no reference answer until an adviser
+    writes one. The phone numbers in the E-22 question and in Kavya's E-17 comment became `<PHONE>`; her email and
+    registration number never entered, because that conversation had no consent. The final check finds no personal
+    data left. The word-overlap merge is a simplification; at volume you would merge by embedding similarity and review
+    the clusters.
+tryit:
+  - id: ttft-estimate
+    type: numeric
+    prompt: |
+      Estimate the time to first token for a Pravah answer on a hosted model: authentication and guard 0.05 s,
+      retrieval 0.15 s, one tool call 0.3 s, queueing at the provider 0.2 s, and a 2,400-token prompt prefilled at
+      4,000 tokens per second. No thinking tokens. How many seconds before the first word?
+    answer: 1.3
+    tolerance: 0.05
+    unit: s
+    reveal: |
+      0.05 + 0.15 + 0.3 + 0.2 + 2,400 ÷ 4,000 (0.6) = **1.3 s**, inside the 1.5 s budget. The prompt is the biggest
+      single term, which is why trimming retrieved chunks or caching a stable prefix moves time to first token more than
+      tuning the tools.
+  - id: no-source
+    type: choose
+    prompt: |
+      Farhan asks whether his warranty covers a battery swap after a fall. Retrieval returns nothing above the
+      relevance threshold and the warranty tool says the claim needs inspection. What should Pravah Mitra show?
+    options:
+      - text: Say the documents do not cover this case, explain that a claim needs an inspection, and offer an adviser hand-over with the case summary attached
+        why: Correct. An honest "not in the documents" state with a next step, and a hand-over packet so Farhan does not repeat himself.
+      - text: Answer from the model's general knowledge with "I am 70% sure"
+        why: The number is not calibrated, and an ungrounded warranty answer is the M6 failure all over again.
+      - text: Show a generic error and ask him to try later
+        why: Nothing will change later; it wastes the customer's time and hides the hand-over path.
+      - text: Book an inspection slot straight away
+        why: A booking is a write action that needs his approval card first (M7).
+    answer: 0
+    reveal: |
+      Uncertainty is a state with wording and a next step, not a percentage. "Not in the documents" plus a hand-over is
+      a good answer when it is the true answer.
+  - id: loop-order
+    type: order
+    prompt: |
+      Put the steps that turn a customer's thumbs-down into a golden-set item in order.
+    items:
+      - Ask for a reason and, separately, for consent to use the conversation
+      - Join the feedback to its trace
+      - Drop conversations without consent (count them, use no content)
+      - Redact identifiers and merge duplicates
+      - Route by reason (eval set, latency backlog, security)
+      - An adviser reviews the candidate and writes the reference answer
+      - Add it to the versioned golden set with its provenance
+    reveal: |
+      Consent comes before any content is read, and a person reviews before anything joins the golden set, so the set
+      stays trustworthy and a withdrawn consent can be traced back to an item.
+mistakes:
+  - mistake: Streaming a booking confirmation or a slot list token by token.
+    fix: Stream prose only; build confirmations and approval cards in code from tool results and show them whole.
+  - mistake: Showing the sources the model claims to have used.
+    fix: Show the sources retrieval returned and the quote check verified; a valid ID can sit next to a wrong claim.
+  - mistake: Displaying a confidence percentage taken from logprobs or a judge score.
+    fix: Use explicit answer states (sourced, partial, not in the documents) with thresholds set from the eval set.
+  - mistake: Handing over to an adviser with nothing but "the customer needs help".
+    fix: "Send a hand-over packet: summary, vehicle and booking IDs, what was tried and the consented transcript."
+  - mistake: Treating every thumbs-down conversation as training or eval data.
+    fix: Ask a separate consent question, redact, review, and keep provenance so a withdrawal can be honoured.
+  - mistake: Giving the assistant a human name and photo and no disclosure.
+    fix: Say it is an AI at the first interaction, as Article 50 requires for EU users, and offer the adviser path.
+production: |
+  The product numbers to watch are few and specific: time to first token and total time at p95 per route, the stop
+  rate, the hand-over rate, the thumbs-down rate by reason, and the share of "not in the documents" answers. Put them on
+  the quality panel of [13.2](#/learn/m13/l2) and review them with the product owner after every prompt or model
+  change. A falling hand-over rate is good news only if thumbs-down and complaints do not rise with it.
+
+  Indian mobile networks shape the UX. Connections drop and resume, so give every SSE event an `id` and support
+  `Last-Event-ID` so the app can resume instead of starting again; send keep-alives so carrier proxies do not close a
+  quiet stream; keep answers short, because tokens are also data. Test the stream on a throttled 3G profile, not just
+  office Wi-Fi.
+
+  Accessibility matters for a customer-facing assistant. A screen reader cannot follow text that changes every 50 ms:
+  announce sentences, not tokens (an `aria-live="polite"` region updated per sentence), and respect reduced-motion
+  settings for typing effects. Offer the feedback chips in Hindi as well as English.
+
+  Feedback and consent are personal data processing in their own right. Record the consent text version with each
+  answer, keep feedback events with the same retention as the traces they point to, and make "delete my
+  conversations" reach the eval candidates too. UI changes need evidence like prompt changes: run them as A/B tests
+  with a fixed sample size ([10.5](#/learn/m10/l5)), with the hand-over and thumbs-down rates as guardrail metrics.
+deeper: |
+  - **Implicit feedback.** Copying an answer, rephrasing the same question, abandoning the chat and pressing
+    regenerate are signals without a click. They are noisy and need care with privacy, but they cover the 98% who never
+    press a thumb.
+  - **Percentiles of a pipeline.** The p95 of a sum is not the sum of p95s; for independent steps it is usually lower,
+    for correlated steps (a busy provider slows every call) it can be close. Measure the end-to-end distribution.
+  - **Speculative work.** Start retrieval while the customer is still typing, or prefetch the warranty status when the
+    chat opens, and throw the work away if unused. It trades cost for latency.
+  - **Consent design.** Separate consent for service (needed to answer), for quality improvement and for model
+    training. Under the DPDP Act and the GDPR each purpose needs its own clear notice; a pre-ticked box is not consent.
+  - **Hand-over in both directions.** An adviser can hand the conversation back to the assistant for the booking step,
+    which keeps the approval-card rules of M7 in one place.
+interview:
+  answer: |
+    I design for perceived latency: acknowledge at once, show progress steps as events, then stream the prose, while
+    confirmations and approval cards are built by code and shown whole. Each step has a p95 budget, traced and
+    enforced with deadlines, and a Stop button that cancels the model call on the server. Answers show the sources
+    retrieval found and the quote check verified, and uncertainty is an explicit state, sourced, partial or not in the
+    documents, with a hand-over that carries a summary. The first message says it is an AI. Feedback is a thumb plus
+    a reason, and only consented, redacted, reviewed conversations become eval items, with provenance.
+  followups:
+    - q: How would you know a UX change helped?
+      a: Run it as an A/B test with a fixed sample size and compare resolution without hand-over, with thumbs-down rate, stop rate and p95 time to first token as guardrails.
+    - q: How do you stop a streamed answer from leaking something a guardrail would block?
+      a: Run output checks on buffered sentences before they are sent, hold back links and images until sanitised, and never stream structured actions; for high-risk routes, check the full answer before showing it.
+recall:
+  line: Show something early and stream prose, budget every step, let customers stop and hand over, show verified sources and honest states, and only consented, reviewed feedback becomes eval data.
+  cards:
+    - front: What three moments does a streamed answer plan for?
+      back: An acknowledgement within about 100 ms, a progress step in plain words, then the streamed text; structured actions are shown whole.
+    - front: Why should the app, not the model, show the sources?
+      back: A model can cite a valid ID next to a wrong claim; the app shows what retrieval returned and the quote check verified.
+    - front: Which feedback becomes an eval item?
+      back: Only consented conversations that still have a trace, after redaction, duplicate merging, routing by reason and an adviser's review with a reference answer.
+quick:
+  - id: m13-l3-k1
+    type: single
+    q: The customer presses Stop halfway through an answer. What must the service do?
+    options:
+      - text: Cancel the upstream model call and record the stream as interrupted
+        why: Correct. Otherwise you pay for unread tokens, and the trace should show the caller ended it.
+      - text: Let the model finish so the answer can be cached
+        why: That spends money on text nobody asked to keep, and caches an answer the customer rejected.
+      - text: Return HTTP 500 to the app
+        why: Nothing failed; the customer chose to stop.
+    answer: 0
+  - id: m13-l3-k2
+    type: multi
+    q: When should Pravah Mitra hand over to a service adviser? (Choose all that apply.)
+    options:
+      - text: The question is about E-22, a brake sensor fault
+        why: Correct. Safety-critical slices go to a person.
+      - text: The customer asks for a person
+        why: Correct. Always honour it.
+      - text: Two attempts have failed to resolve the question
+        why: Correct. Repetition is a clear failure signal.
+      - text: The answer took more than two seconds
+        why: Slowness is a latency problem, not a reason to hand over.
+    answer: [0, 1, 2]
+  - id: m13-l3-k3
+    type: short
+    q: Which article of the EU AI Act requires telling people they are interacting with an AI system?
+    accept: [Article 50, "Art 50", "50", "art. 50", "article 50(1)"]
+    why: Article 50(1), in force since 2 August 2026, unless it is obvious from the context.
+refs:
+  - title: EU AI Act Service Desk, Article 50 (transparency obligations)
+    url: https://ai-act-service-desk.ec.europa.eu/en/ai-act/article-50
+  - title: FastAPI, Server-Sent Events (event IDs and Last-Event-ID resume)
+    url: https://fastapi.tiangolo.com/tutorial/server-sent-events/
+  - title: WHATWG HTML standard, Server-sent events
+    url: https://html.spec.whatwg.org/multipage/server-sent-events.html

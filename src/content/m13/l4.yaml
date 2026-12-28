@@ -1,0 +1,874 @@
+id: m13-l4
+num: "13.4"
+title: A FastAPI service for LLM features
+minutes: 60
+label: Core
+prereqs: [m02-l1, m02-l4, m13-l1]
+summary: "Pravah Mitra behind one FastAPI service: async endpoints, SSE streaming with FastAPI's EventSourceResponse, validation, API keys and a rate limit per client, a cap on concurrent streams, deadlines and cancellation when the client disconnects, health and readiness checks, settings and secrets, JSON logs and offline tests."
+simple: |
+  The Pravah app, the service desk and any future channel should not call model providers themselves. They call one
+  service, which checks who is calling, refuses floods, streams the answer, stops the model when the caller goes away,
+  says whether it is healthy, and writes one clean log line per request without customers' personal data. FastAPI
+  gives you most of that in a few hundred lines, and a fake model lets you test it without any model at all.
+analogy:
+  text: |
+    The service counter at the Hadapsar centre. A token machine at the door decides who may queue and how often (keys
+    and rate limits). The counter has four windows, and when all are busy the guard says "come back in two minutes"
+    instead of letting the queue run into the street (the stream cap). A customer who walks away mid-conversation is
+    not followed to the car park; the adviser stops and serves the next one (cancellation). A board outside says
+    "open" or "technicians unavailable" (health and readiness), and the day book records every visit without copying
+    anyone's phone number (logs).
+  limit: |
+    The counter serves people one at a time at human speed, while one service process interleaves hundreds of slow
+    model streams on a single thread, so one blocking call inside it stalls every customer at once.
+how: |
+  ### One service in front of the model
+
+  Putting every channel behind one service gives you one place for the rules that must never depend on a client:
+  authentication, rate limits and budgets, deadlines, the AI disclosure, guardrails, traces and logs. The contract is
+  versioned (`/v1/answer`), so the Pravah app and the Java service desk of M14 can be upgraded separately. Lesson
+  [2.1](#/learn/m02/l1) introduced the pieces (type hints, Pydantic, `httpx`, `asyncio`, pytest); this lesson puts them
+  together into a service you can deploy in [13.5](#/learn/m13/l5).
+
+  {{diagram:answer-sequence}}
+
+  ### Async all the way down
+
+  Uvicorn runs FastAPI on one event loop per process. An `async def` endpoint gives the loop back at every `await`, so
+  one process can hold hundreds of open streams while each waits for the next token. The price is discipline: a single
+  blocking call (`requests.post`, a synchronous `httpx.Client`, `time.sleep`, heavy CPU work) inside an `async def`
+  freezes every stream in the process. Use `httpx.AsyncClient`, created once in the app's lifespan so that its
+  connection pool is shared, and push unavoidable blocking work to a thread with `run_in_threadpool` (FastAPI does
+  this for you when an endpoint is a plain `def`). Lab 2's `llmkit` is synchronous, so the service streams from Ollama
+  with an async client directly; an async adapter for `llmkit` is a good exercise.
+
+  ### Streaming with server-sent events
+
+  FastAPI has {{fact:m13.fastapi.sse}}. The endpoint is an async generator that yields `ServerSentEvent` objects, and
+  the event names are the contract with the app: `meta` (request ID and the AI disclosure), `token` (a text piece),
+  `done` (usage, finish reason, timings) and `error` (a code, whether a retry may help, and a message the app can
+  show). Once the first byte is sent the HTTP status is already 200, so anything that goes wrong later must be an
+  `error` event, never a status code. The browser's `EventSource` only does GET without headers, so the Pravah app
+  reads the stream with `fetch` and a stream reader, which also lets it send the API key and abort on Stop.
+
+  ### Validation at the edge
+
+  A Pydantic model rejects bad input before it costs a token: a question of 1 to 2,000 characters, a language from a
+  fixed set, an optional caller deadline of at most 60 seconds. FastAPI answers 422 with the failing fields, which the
+  worked example shows. Validation is also a cost control: the length cap bounds input tokens, and the server never
+  lets a caller raise its own output-token or deadline limits.
+
+  ### Authentication, rate limits and a stream cap
+
+  Each calling system (the app's back end, the service desk) gets its own API key, sent as a Bearer token, kept in a
+  secret manager and compared with `hmac.compare_digest`, so the comparison time does not leak how much of a guess was
+  right. Customers are authenticated by the Pravah app; the service trusts the app's key and still enforces the
+  customer's own token on every tool call, as in M7.
+
+  A **token bucket** per client allows a burst and then a steady rate, and answers 429 with `Retry-After` when the
+  bucket is empty. It lives in process memory, which is exact for one instance; with more instances each keeps its own
+  buckets and the effective limit multiplies, so move the counters to Redis or let an API gateway enforce them. A
+  separate **stream cap** protects the model: Ollama serves {{fact:m02.ollama.parallel}}, so the service allows four
+  streams per process and answers 503 with `Retry-After` beyond that, instead of building a queue that misses every
+  deadline. FastAPI also offers {{fact:m13.fastapi.max_concurrency}}, which suits databases better than chat, because
+  waiting is the wrong answer to a customer who expects words in a second.
+
+  ### Deadlines and cancellation
+
+  The deadline is the lower of the caller's and the server's, enforced with `asyncio.timeout()` around the whole
+  stream; `httpx` limits the connect time and the longest silence between chunks. Keep it well below the platform's
+  own limit: {{fact:m13.cloudrun.timeout}}. When the client disconnects, FastAPI cancels the generator, and
+  `asyncio.CancelledError` arrives at whatever it was awaiting, usually the next line from Ollama. Leaving the
+  `async with` block closes the upstream connection, Ollama stops generating, and a dependency with `yield` releases
+  the stream slot. Log the cancellation and re-raise it; swallowing `CancelledError` keeps a dead stream alive.
+
+  ### Health and readiness
+
+  Two endpoints answer two different questions. **Liveness** (`/healthz`) asks whether the process is alive, depends on
+  nothing and should almost never fail, because a failed liveness probe restarts the container. **Readiness**
+  (`/readyz`) asks whether this instance can serve answers now: the model reachable and loaded, the index open. It
+  returns 503 when not, and it names the failed check without hostnames, versions or keys, because probes are
+  ordinary public paths. On Cloud Run there are {{fact:m13.cloudrun.probes}}. Shutdown matters as well:
+  {{fact:m13.cloudrun.lifecycle}}, so stop taking new streams, let short ones finish and flush the trace exporter in the
+  lifespan's exit code.
+
+  ### Settings and secrets
+
+  `pydantic-settings` reads every setting from `PRAVAH_*` environment variables, with a `.env` file for the laptop
+  only. API keys are `SecretStr`, which prints as `**********`, so a stray log of the settings object cannot leak them.
+  Commit a `.env.example` with fake values and keep `.env` in `.gitignore` and `.dockerignore`; in the cloud the
+  values come from the service's environment and the keys from Secret Manager ([13.5](#/learn/m13/l5)).
+
+  ### Structured logs
+
+  Write one JSON line per event to standard output. On Cloud Run {{fact:m13.cloudrun.logging}}. Every line carries the
+  request ID (also returned in the `x-request-id` header, so a customer complaint can be matched to a trace); the
+  answer line adds client, time to first token, total time and token counts. Questions, answers and keys are never
+  logged, and a masking formatter catches phone numbers and email addresses that slip into messages anyway. The
+  request log is a pure ASGI middleware, because it must see the end of a streamed response; Starlette documents that
+  {{fact:m13.starlette.middleware}}.
+
+  ### Tests without a model
+
+  The model is a dependency (`get_model`), so tests replace it with a scripted fake through
+  `app.dependency_overrides`, and `TestClient` drives the real app, middleware, validation and SSE encoding included.
+  Test the contract, not the model: authentication, validation, the event sequence, the deadline, the rate limit, the
+  stream cap and the logs. Keep one live smoke test against Ollama for the release pipeline, and load tests for
+  [13.5](#/learn/m13/l5).
+diagrams:
+  - id: answer-sequence
+    title: One answer through the service, and what happens when the customer presses Stop
+    alt: >-
+      A sequence between the Pravah app, the FastAPI service and the model. The app sends POST /v1/answer with a Bearer
+      key. The service checks the key, the rate limit, the stream cap and the request body, then sends a meta event with
+      the AI disclosure. It opens a streaming request to the model, which streams tokens back, and the service forwards
+      them as token events. The customer presses Stop and the app closes the connection. The service's generator is
+      cancelled, which closes the upstream connection, so the model stops generating, and the service logs the
+      disconnection and frees the stream slot.
+    type: sequence
+    actors:
+      - {id: app, label: Pravah app, icon: browser}
+      - {id: svc, label: FastAPI service, icon: api}
+      - {id: llm, label: Model, icon: model}
+    steps:
+      - {from: app, to: svc, label: "POST /v1/answer, Bearer key", note: "key, rate limit, stream cap, validation"}
+      - {from: svc, to: app, label: "event: meta (AI disclosure)", style: dashed}
+      - {from: svc, to: llm, label: "POST /api/chat, stream"}
+      - {from: llm, to: svc, label: tokens, style: dashed}
+      - {from: svc, to: app, label: "event: token, token, ...", style: dashed}
+      - {from: app, to: svc, label: "Stop: connection closed"}
+      - {from: svc, to: llm, label: "upstream closed, generation stops", note: "log, free the stream slot"}
+example:
+  intro: |
+    The first tab is the whole service, `service.py`, about 240 lines. Run as `python service.py`, it starts itself
+    with Uvicorn on a free port and hands over to `demo_client.py` (in "Files used by this example"), which behaves
+    like the Pravah app over real HTTP: health and readiness, a call without a key, an invalid body, a full streamed
+    answer from {{model:local.tiny}}, a stream the customer stops after three tokens, a request whose own deadline is
+    one second, and seven quick calls from the service desk. The service's JSON log lines are printed as they happen,
+    interleaved with the client's lines. In production you start it with `uvicorn service:app --host 0.0.0.0 --port 8080`.
+
+    The second tab is the offline test suite, `test_service.py`, which imports the same `service.py` and swaps the
+    model for a scripted fake. Both tabs read their settings from the `.env` file shown with them. Packages:
+    `fastapi`, `uvicorn`, `httpx`, `pydantic-settings` and `pytest`, all in the course venv.
+  tabs:
+    - id: service
+      label: service.py with a demo client
+      lang: python
+      file: service.py
+      run: python
+      services: [ollama]
+      deterministic: false
+      model: local.tiny
+      params: {temperature: 0, seed: 7, num_predict: 80, think: false}
+      timeout: 1500
+      files:
+        - name: demo_client.py
+          content: |
+            """Drive service.py the way the Pravah app would, over real HTTP: health, readiness, authentication, validation, a
+            streamed answer, a stream the user stops, a deadline and the rate limit."""
+            import json
+            import socket
+            import threading
+            import time
+
+            import httpx
+            import uvicorn
+
+            APP = {"Authorization": "Bearer demo-app-key"}          # the keys are in .env; real ones come from a secret manager
+            DESK = {"Authorization": "Bearer demo-desk-key"}
+
+
+            def sse(response):
+                """Yield (event, data) pairs from a text/event-stream response."""
+                name = None
+                for line in response.iter_lines():
+                    if line.startswith("event: "):
+                        name = line[7:]
+                    elif line.startswith("data: "):
+                        yield name, json.loads(line[6:])
+
+
+            def free_port():
+                with socket.socket() as s:
+                    s.bind(("127.0.0.1", 0))
+                    return s.getsockname()[1]
+
+
+            def main(app):
+                port = free_port()
+                server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning", access_log=False))
+                threading.Thread(target=server.run, daemon=True).start()
+                while not server.started:
+                    time.sleep(0.05)
+                with httpx.Client(base_url=f"http://127.0.0.1:{port}", timeout=120) as c:
+                    r = c.get("/healthz"), c.get("/readyz")
+                    print(f"client: /healthz {r[0].status_code} {r[0].json()}, /readyz {r[1].status_code} {r[1].json()}")
+                    r = c.post("/v1/answer", json={"question": "Hi"})
+                    print(f"client: no key -> {r.status_code} {r.json()['detail']!r}, WWW-Authenticate: {r.headers['www-authenticate']}")
+                    r = c.post("/v1/answer", headers=APP, json={"question": "", "language": "fr"})
+                    print(f"client: bad body -> {r.status_code}, fields: {[e['loc'][-1] for e in r.json()['detail']]}")
+
+                    question = "My Swift shows E-04 while charging at home. What should I check first?"
+                    with c.stream("POST", "/v1/answer", headers=APP, json={"question": question}) as r:
+                        print(f"client: answer -> {r.status_code} {r.headers['content-type']}, cache-control {r.headers['cache-control']}")
+                        text, tokens = [], 0
+                        for name, data in sse(r):
+                            if name == "meta":
+                                print(f"client: meta disclosure: {data['disclosure']!r}")
+                            elif name == "token":
+                                tokens += 1
+                                text.append(data["text"])
+                            else:
+                                print(f"client: {name} after {tokens} token events: {data}")
+                        print("client: answer text:", " ".join("".join(text).split())[:160])
+
+                    with c.stream("POST", "/v1/answer", headers=APP, json={"question": "Explain every step of a periodic service."}) as r:
+                        got = sum(1 for _, (name, _) in zip(range(4), sse(r)) if name == "token")   # meta + 3 tokens
+                    print(f"client: stopped reading after {got} token events (the user pressed Stop)")
+                    time.sleep(0.5)
+
+                    with c.stream("POST", "/v1/answer", headers=APP,
+                                  json={"question": "List every check in a periodic service, in detail.", "max_seconds": 1.0}) as r:
+                        last = [(n, d) for n, d in sse(r)][-1]
+                    print(f"client: with max_seconds 1.0 the last event is {last[0]!r}: {last[1]['code']}")
+
+                    codes = [c.get("/v1/me", headers=DESK) for _ in range(7)]
+                    print("client: 7 quick calls from service-desk ->", [r.status_code for r in codes],
+                          "Retry-After:", codes[-1].headers.get("retry-after"))
+                server.should_exit = True
+                time.sleep(0.5)
+        - name: .env
+          content: |
+            # Laptop settings for the demo. Commit a .env.example like this one, never a real .env: in the cloud every value
+            # comes from the service's environment and the API keys from Secret Manager.
+            PRAVAH_API_KEYS=pravah-app:demo-app-key,service-desk:demo-desk-key
+            PRAVAH_MODEL={{model:local.tiny}}
+            PRAVAH_BURST=5
+            PRAVAH_RATE_PER_MINUTE=30
+            PRAVAH_MAX_OUTPUT_TOKENS=80
+            # A shared laptop CPU is slow; the production deadline is 30 seconds.
+            PRAVAH_DEADLINE_S=240
+      code: &service_py |
+        """Pravah Mitra's answer service: FastAPI with SSE streaming, validation, API keys, a rate limit per client, a cap on
+        concurrent model streams, a deadline, cancellation when the client disconnects, health and readiness checks, settings
+        from the environment and JSON logs without personal data. Production start: `uvicorn service:app --port 8080`."""
+        import asyncio
+        import hmac
+        import json
+        import logging
+        import re
+        import sys
+        import time
+        import uuid
+        from collections.abc import AsyncIterable, AsyncIterator
+        from contextlib import asynccontextmanager
+        from typing import Annotated, Literal
+
+        import httpx
+        from fastapi import Depends, FastAPI, HTTPException, Request
+        from fastapi.responses import JSONResponse
+        from fastapi.sse import EventSourceResponse, ServerSentEvent
+        from pydantic import BaseModel, Field, SecretStr
+        from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+        class Settings(BaseSettings):
+            """Every value comes from PRAVAH_* environment variables (or .env on a laptop); no secret lives in code."""
+            model_config = SettingsConfigDict(env_prefix="PRAVAH_", env_file=".env", extra="ignore")
+            ollama_url: str = "http://127.0.0.1:11434"
+            model: str = "{{model:local.tiny}}"
+            api_keys: SecretStr = SecretStr("")   # "client:key,client:key"; in the cloud it comes from Secret Manager
+            rate_per_minute: float = 30.0         # steady rate per client
+            burst: int = 5                        # requests a client may send at once
+            max_streams: int = 4                  # concurrent model streams per process
+            deadline_s: float = 30.0              # the longest any answer may take
+            max_output_tokens: int = 300
+
+
+        # ------------------------------------------------------------------ JSON logs: one line per event, personal data masked
+        PHONE = re.compile(r"(?<![\w+])(?:\+91[ -]?|0)?[6-9]\d{4}[ -]?\d{5}(?!\w)")
+        EMAIL = re.compile(r"\b[\w.+-]+@[\w-]+(?:\.[\w-]+)+\b")
+
+
+        def mask(text: str) -> str:
+            return EMAIL.sub("<EMAIL>", PHONE.sub(lambda m: "******" + re.sub(r"\D", "", m.group(0))[-4:], text))
+
+
+        class JsonFormatter(logging.Formatter):
+            def format(self, record: logging.LogRecord) -> str:   # "severity" and "message" are what Cloud Logging reads
+                entry = {"severity": record.levelname, "message": mask(record.getMessage())}
+                entry.update({k: mask(v) if isinstance(v, str) else v for k, v in getattr(record, "fields", {}).items()})
+                return json.dumps(entry, ensure_ascii=False)
+
+
+        log = logging.getLogger("pravah.api")
+        _handler = logging.StreamHandler(sys.stdout)
+        _handler.setFormatter(JsonFormatter())
+        log.addHandler(_handler)
+        log.setLevel(logging.INFO)
+        log.propagate = False
+
+
+        def event(message: str, level: int = logging.INFO, **fields) -> None:
+            log.log(level, message, extra={"fields": fields})
+
+
+        # ------------------------------------------------------------------ the model back end (tests replace it with a fake)
+        class OllamaBackend:
+            def __init__(self, http: httpx.AsyncClient, settings: "Settings"):
+                self.http, self.settings = http, settings
+
+            async def ready(self) -> bool:
+                try:
+                    r = await self.http.get(f"{self.settings.ollama_url}/api/tags", timeout=2.0)
+                    return r.status_code == 200 and any(m["name"] == self.settings.model for m in r.json().get("models", []))
+                except httpx.HTTPError:
+                    return False
+
+            async def stream(self, system: str, question: str, max_tokens: int) -> AsyncIterator[str | dict]:
+                """Yield text pieces, then one dict with usage. Leaving `async with` early closes the upstream connection,
+                and Ollama stops generating."""
+                body = {"model": self.settings.model, "stream": True, "think": False,
+                        "messages": [{"role": "system", "content": system}, {"role": "user", "content": question}],
+                        "options": {"temperature": 0, "seed": 7, "num_predict": max_tokens}}
+                async with self.http.stream("POST", f"{self.settings.ollama_url}/api/chat", json=body) as r:
+                    r.raise_for_status()
+                    async for line in r.aiter_lines():
+                        chunk = json.loads(line) if line.strip() else {}
+                        if piece := chunk.get("message", {}).get("content"):
+                            yield piece
+                        if chunk.get("done"):
+                            yield {"input_tokens": chunk.get("prompt_eval_count", 0),
+                                   "output_tokens": chunk.get("eval_count", 0), "finish_reason": chunk.get("done_reason")}
+
+
+        # ------------------------------------------------------------------ app, lifespan, middleware and dependencies
+        settings = Settings()
+        KEYS = dict(pair.split(":", 1) for pair in settings.api_keys.get_secret_value().split(",") if ":" in pair)
+
+
+        @asynccontextmanager
+        async def lifespan(app: FastAPI):
+            # One pooled HTTP client per process. Read timeout = the longest silence allowed between two chunks.
+            async with httpx.AsyncClient(timeout=httpx.Timeout(10.0, connect=2.0)) as http:
+                app.state.model = OllamaBackend(http, settings)
+                app.state.streams = asyncio.Semaphore(settings.max_streams)
+                app.state.buckets = {}
+                event("service started", model=settings.model, max_streams=settings.max_streams, clients=len(KEYS))
+                yield
+
+
+        class RequestLog:
+            """Pure ASGI middleware: a request id on every request and one log line when the response, streamed or not, ends."""
+
+            def __init__(self, app):
+                self.app = app
+
+            async def __call__(self, scope, receive, send):
+                if scope["type"] != "http":
+                    return await self.app(scope, receive, send)
+                headers = dict(scope["headers"])
+                rid = headers.get(b"x-request-id", b"").decode()[:64] or uuid.uuid4().hex[:12]
+                scope.setdefault("state", {})["rid"] = rid
+                status, t0 = 500, time.perf_counter()
+
+                async def send_with_id(message):
+                    nonlocal status
+                    if message["type"] == "http.response.start":
+                        status = message["status"]
+                        message["headers"] = [*message.get("headers", []), (b"x-request-id", rid.encode())]
+                    await send(message)
+                try:
+                    await self.app(scope, receive, send_with_id)
+                finally:
+                    event("request", rid=rid, method=scope["method"], path=scope["path"], status=status,
+                          ms=round((time.perf_counter() - t0) * 1000))
+
+
+        app = FastAPI(title="Pravah Mitra API", version="2027.01.1", lifespan=lifespan)
+        app.add_middleware(RequestLog)
+
+
+        def get_model(request: Request):
+            return request.app.state.model
+
+
+        def client_name(request: Request) -> str:
+            """Bearer API key -> client name. compare_digest keeps the comparison time independent of the key."""
+            scheme, _, token = request.headers.get("authorization", "").partition(" ")
+            for name, key in KEYS.items():
+                if scheme.lower() == "bearer" and hmac.compare_digest(token.encode(), key.encode()):
+                    return name
+            raise HTTPException(401, "missing or unknown API key", headers={"WWW-Authenticate": "Bearer"})
+
+
+        def rate_limit(request: Request, client: Annotated[str, Depends(client_name)]) -> str:
+            """Token bucket per client: `burst` at once, refilled at `rate_per_minute`. Per process: see the lesson."""
+            now = time.monotonic()
+            tokens, last = request.app.state.buckets.get(client, (settings.burst, now))
+            tokens = min(settings.burst, tokens + (now - last) * settings.rate_per_minute / 60)
+            if tokens < 1:
+                wait = (1 - tokens) * 60 / settings.rate_per_minute
+                raise HTTPException(429, "rate limit exceeded", headers={"Retry-After": str(max(1, round(wait)))})
+            request.app.state.buckets[client] = (tokens - 1, now)
+            return client
+
+
+        async def stream_slot(request: Request):
+            """At most `max_streams` model streams per process. When all are busy, answer 503 at once instead of queueing."""
+            streams: asyncio.Semaphore = request.app.state.streams
+            if streams.locked():
+                raise HTTPException(503, "busy, retry shortly", headers={"Retry-After": "2"})
+            await streams.acquire()
+            try:
+                yield                                # held until the stream has finished or the client has gone
+            finally:
+                streams.release()
+
+
+        Client = Annotated[str, Depends(rate_limit)]
+
+
+        @app.get("/healthz")
+        async def healthz():
+            """Liveness: the process answers. No dependencies, so a slow model never gets the container restarted."""
+            return {"status": "ok"}
+
+
+        @app.get("/readyz")
+        async def readyz(model=Depends(get_model)):
+            """Readiness: can this instance serve answers now? Names the failed check without exposing hosts or keys."""
+            ok = await model.ready()
+            return JSONResponse({"status": "ready" if ok else "not_ready", "checks": {"model": ok}}, status_code=200 if ok else 503)
+
+
+        @app.get("/v1/me")
+        async def me(client: Client):
+            return {"client": client}
+
+
+        class AnswerRequest(BaseModel):
+            question: str = Field(min_length=1, max_length=2000)
+            language: Literal["en", "hi", "hinglish"] = "en"
+            max_seconds: float | None = Field(default=None, gt=0, le=60)   # the caller's own deadline; the lower one wins
+
+
+        SYSTEM = ("You are Pravah Mitra, the AI assistant of Pravah Electric. Answer in at most three short sentences. "
+                  "If you are not sure, say so and offer a service adviser.")
+        DISCLOSURE = "You are chatting with Pravah Mitra, an AI assistant. A service adviser can take over at any time."
+
+
+        @app.post("/v1/answer", response_class=EventSourceResponse)
+        async def answer(body: AnswerRequest, request: Request, client: Client, model=Depends(get_model),
+                         _slot: None = Depends(stream_slot)) -> AsyncIterable[ServerSentEvent]:
+            rid, deadline = request.state.rid, min(body.max_seconds or settings.deadline_s, settings.deadline_s)
+            t0, sent, first = time.perf_counter(), 0, None
+            yield ServerSentEvent(event="meta", data={"request_id": rid, "disclosure": DISCLOSURE})
+            try:
+                async with asyncio.timeout(deadline):
+                    async for item in model.stream(SYSTEM, body.question, settings.max_output_tokens):
+                        if isinstance(item, dict):
+                            total = round(time.perf_counter() - t0, 2)
+                            event("answer done", rid=rid, client=client, ttft_s=first, total_s=total, **item)
+                            yield ServerSentEvent(event="done", data={**item, "ttft_s": first, "total_s": total})
+                            return
+                        first = first or round(time.perf_counter() - t0, 2)
+                        sent += 1
+                        yield ServerSentEvent(event="token", data={"text": item})
+            except TimeoutError:
+                event("deadline exceeded", logging.WARNING, rid=rid, client=client, deadline_s=deadline, tokens_sent=sent)
+                yield ServerSentEvent(event="error", data={"code": "deadline_exceeded", "retryable": True,
+                                                           "message": "That took too long. Please try again."})
+            except httpx.HTTPError as e:
+                event("model error", logging.ERROR, rid=rid, client=client, error_type=type(e).__name__)
+                yield ServerSentEvent(event="error", data={"code": "model_unavailable", "retryable": True,
+                                                           "message": "Pravah Mitra cannot answer right now."})
+            except asyncio.CancelledError:             # the client went away: stop paying for tokens nobody will read
+                event("client disconnected", logging.WARNING, rid=rid, client=client, tokens_sent=sent)
+                raise
+
+
+        if __name__ == "__main__":                     # python service.py: start it on a free port and drive it like the app
+            import demo_client
+            demo_client.main(app)
+    - id: tests
+      label: Offline tests with a fake model
+      lang: python
+      file: test_service.py
+      run: python
+      deterministic: true
+      timeout: 300
+      files:
+        - name: service.py
+          content: *service_py
+        - name: .env
+          content: |
+            # Laptop settings for the demo. Commit a .env.example like this one, never a real .env: in the cloud every value
+            # comes from the service's environment and the API keys from Secret Manager.
+            PRAVAH_API_KEYS=pravah-app:demo-app-key,service-desk:demo-desk-key
+            PRAVAH_MODEL={{model:local.tiny}}
+            PRAVAH_BURST=5
+            PRAVAH_RATE_PER_MINUTE=30
+            PRAVAH_MAX_OUTPUT_TOKENS=80
+            # A shared laptop CPU is slow; the production deadline is 30 seconds.
+            PRAVAH_DEADLINE_S=240
+      code: |
+        """Offline tests for service.py. A scripted model replaces Ollama through FastAPI's dependency overrides, so the tests
+        need no model, no network and no keys, and they run in under a second."""
+        import asyncio
+        import contextlib
+        import io
+        import json
+        import logging
+        import sys
+
+        import pytest
+        from fastapi.testclient import TestClient
+
+        import service
+
+        APP = {"Authorization": "Bearer demo-app-key"}
+        DESK = {"Authorization": "Bearer demo-desk-key"}
+
+
+        class FakeModel:
+            def __init__(self, pieces=("Check ", "the ", "charger ", "cable."), delay=0.0, ready=True):
+                self.pieces, self.delay, self.is_ready = pieces, delay, ready
+
+            async def ready(self):
+                return self.is_ready
+
+            async def stream(self, system, question, max_tokens):
+                for piece in self.pieces:
+                    yield piece
+                    await asyncio.sleep(self.delay)          # a slow model: the first piece at once, then one per `delay`
+                yield {"input_tokens": 42, "output_tokens": len(self.pieces), "finish_reason": "stop"}
+
+
+        @pytest.fixture
+        def client():
+            """A fresh app state (buckets, slots) per test; the fake model can be swapped with client.use(...)."""
+            with TestClient(service.app) as c:
+                c.use = lambda model: service.app.dependency_overrides.__setitem__(service.get_model, lambda: model)
+                c.use(FakeModel())
+                yield c
+            service.app.dependency_overrides.clear()
+
+
+        def events(response):
+            out, name = [], None
+            for line in response.iter_lines():
+                if line.startswith("event: "):
+                    name = line[7:]
+                elif line.startswith("data: "):
+                    out.append((name, json.loads(line[6:])))
+            return out
+
+
+        def test_liveness_does_not_depend_on_the_model(client):
+            client.use(FakeModel(ready=False))
+            assert client.get("/healthz").status_code == 200
+            r = client.get("/readyz")
+            assert r.status_code == 503 and r.json() == {"status": "not_ready", "checks": {"model": False}}
+
+
+        def test_answer_needs_a_known_bearer_key(client):
+            for headers in ({}, {"Authorization": "Bearer wrong"}, {"Authorization": "demo-app-key"}):
+                r = client.post("/v1/answer", json={"question": "Hi"}, headers=headers)
+                assert r.status_code == 401 and r.headers["www-authenticate"] == "Bearer"
+
+
+        def test_body_is_validated(client):
+            r = client.post("/v1/answer", headers=APP, json={"question": "x" * 2001, "language": "fr"})
+            assert r.status_code == 422
+            assert {e["loc"][-1] for e in r.json()["detail"]} == {"question", "language"}
+
+
+        def test_stream_sends_meta_then_tokens_then_done(client):
+            with client.stream("POST", "/v1/answer", headers=APP, json={"question": "E-04?"}) as r:
+                assert r.headers["content-type"].startswith("text/event-stream")
+                evs = events(r)
+            assert evs[0][0] == "meta" and "an AI assistant" in evs[0][1]["disclosure"]
+            assert "".join(d["text"] for name, d in evs if name == "token") == "Check the charger cable."
+            assert evs[-1][0] == "done" and evs[-1][1]["output_tokens"] == 4
+
+
+        def test_deadline_ends_the_stream_with_an_error_event(client):
+            client.use(FakeModel(delay=1.0))
+            with client.stream("POST", "/v1/answer", headers=APP, json={"question": "E-04?", "max_seconds": 0.5}) as r:
+                evs = events(r)
+            assert [name for name, _ in evs] == ["meta", "token", "error"]
+            assert evs[-1][1]["code"] == "deadline_exceeded" and evs[-1][1]["retryable"] is True
+
+
+        def test_rate_limit_answers_429_with_retry_after(client):
+            codes = [client.get("/v1/me", headers=DESK).status_code for _ in range(service.settings.burst + 1)]
+            assert codes == [200] * service.settings.burst + [429]
+            assert int(client.get("/v1/me", headers=DESK).headers["retry-after"]) >= 1
+
+
+        def test_a_busy_process_fails_fast_with_503(client):
+            client.app.state.streams = asyncio.Semaphore(0)          # every stream slot taken
+            r = client.post("/v1/answer", headers=APP, json={"question": "E-04?"})
+            assert r.status_code == 503 and r.headers["retry-after"] == "2"
+
+
+        def test_logs_never_hold_the_question_and_mask_personal_data(client):
+            buf = io.StringIO()
+            handler = logging.StreamHandler(buf)
+            handler.setFormatter(service.JsonFormatter())
+            service.log.addHandler(handler)
+            try:
+                with client.stream("POST", "/v1/answer", headers=APP, json={"question": "Kavya here, +91 98765 40001"}) as r:
+                    events(r)
+                service.event("note", detail="call +91 98765 40001 or mail kavya.joshi@example.in")
+            finally:
+                service.log.removeHandler(handler)
+            text = buf.getvalue()
+            lines = [json.loads(line) for line in text.splitlines()]
+            assert "Kavya" not in text and "98765 40001" not in text
+            assert lines[-1]["detail"] == "call ******0001 or mail <EMAIL>"
+            assert {"answer done", "request"} <= {line["message"] for line in lines}
+
+
+        if __name__ == "__main__":                      # python test_service.py: one line per test (or uv run pytest -q)
+            class Outcomes:
+                def __init__(self):
+                    self.rows = []
+
+                def pytest_runtest_logreport(self, report):
+                    if report.when == "call" or report.failed:
+                        self.rows.append((report.nodeid.split("::")[-1], report.outcome, report.longreprtext[-600:]))
+
+            outcomes, quiet = Outcomes(), io.StringIO()
+            with contextlib.redirect_stdout(quiet):
+                code = pytest.main(["-q", "-p", "no:cacheprovider", "-p", "no:asyncio", __file__], plugins=[outcomes])
+            for name, outcome, detail in outcomes.rows:
+                print(f"{outcome.upper():<7} {name}" + (f"\n{detail}" if outcome != "passed" else ""))
+            print(f"{sum(o == 'passed' for _, o, _ in outcomes.rows)} of {len(outcomes.rows)} tests passed")
+            sys.exit(code)
+  after: |
+    **The demo.** Read the client lines first. Liveness and readiness both answered, readiness only after asking
+    Ollama whether the configured model is present. The call without a key got 401 with `WWW-Authenticate: Bearer`, and
+    the invalid body got 422 naming both bad fields before any model work. The full answer streamed as
+    `text/event-stream` with `Cache-Control: no-cache`, opened with the AI disclosure in the `meta` event and ended
+    with a `done` event carrying usage and timings: the first token after 1.3 seconds and the last after about 23
+    seconds on this shared CPU. The tiny model's answer opens with generic advice about the wall socket rather
+    than Pravah's E-04 steps, a reminder that the service guarantees the contract, not the quality; quality is the
+    eval set's job.
+
+    The stopped stream is the important line. The client read three tokens and closed the connection; the service
+    logged `client disconnected` with `tokens_sent` 4, because the fourth token was already on its way when the
+    disconnect was noticed, and the request ended after 1.5 seconds instead of running to the end of the answer. The
+    request with `max_seconds` 1.0 produced no token before its deadline and ended with an `error` event
+    `deadline_exceeded` after 1,005 ms, while the HTTP status stayed 200, as it must once streaming has begun. The service
+    desk's burst of seven calls got five 200s and then 429 with `Retry-After: 2`: a bucket of five refilling at 30 a
+    minute. Every log line is one JSON object with `severity` and `message`, a request ID and no question text.
+
+    **The tests.** All eight pass in a few seconds, with no model and no network: liveness stays up while
+    readiness reports the fake model as unavailable, three kinds of bad key are refused, the body rules hold, the SSE
+    sequence is `meta`, tokens, `done`, a slow fake model trips the caller's deadline after exactly one token, the sixth
+    call in a burst gets 429, a process with no free stream slot answers 503 at once, and a phone number and an email
+    address in a log field come out masked while the question never reaches the logs at all.
+tryit:
+  - id: blocking-call
+    type: fixbug
+    prompt: |
+      Under load, every open stream in a Pravah service freezes for seconds at a time whenever someone calls this
+      endpoint. Which fix addresses the cause?
+    code: |
+      @app.post("/v1/summary")
+      async def summary(body: SummaryRequest):
+          r = httpx.post(f"{settings.ollama_url}/api/chat", json=make_body(body), timeout=60)   # 1
+          r.raise_for_status()
+          return {"summary": r.json()["message"]["content"]}
+    options:
+      - text: Use the shared `httpx.AsyncClient` from the lifespan and `await` the call
+        why: Correct. The synchronous `httpx.post` blocks the event loop for the whole generation, freezing every other request in the process.
+      - text: Run more Uvicorn workers
+        why: More processes share the damage but each one still freezes during the call; the bug remains.
+      - text: Lower the timeout to 10 seconds
+        why: The loop is still blocked for up to 10 seconds per call, and long summaries now fail.
+      - text: Declare `make_body` as `async def`
+        why: Building the body is not the blocking part; the network call is.
+    answer: 0
+    solution: |
+      @app.post("/v1/summary")
+      async def summary(body: SummaryRequest, request: Request):
+          http: httpx.AsyncClient = request.app.state.http          # created once in the lifespan
+          r = await http.post(f"{settings.ollama_url}/api/chat", json=make_body(body), timeout=60)
+          r.raise_for_status()
+          return {"summary": r.json()["message"]["content"]}
+    reveal: |
+      Inside `async def`, anything that does not `await` runs on the event loop and stops it. Either await an async
+      client, or make the endpoint a plain `def` so FastAPI runs it in its thread pool.
+  - id: token-bucket
+    type: python
+    prompt: |
+      Write the rate limiter as a small class you can test without sleeping. `Bucket(rate_per_minute, burst)` starts
+      full. `take(client, now)` returns `(True, 0)` and spends one token if the client has at least one, otherwise
+      `(False, retry_after)`, where `retry_after` is the whole number of seconds (at least 1) until one token is back.
+      Tokens refill continuously at `rate_per_minute / 60` per second and never exceed `burst`.
+    file: bucket.py
+    starter: |
+      import math
+
+
+      class Bucket:
+          def __init__(self, rate_per_minute, burst):
+              self.rate = rate_per_minute / 60      # tokens per second
+              self.burst = burst
+              self.state = {}                       # client -> (tokens, last time)
+
+          def take(self, client, now):
+              raise NotImplementedError
+    tests: |
+      b = Bucket(rate_per_minute=30, burst=3)
+      assert [b.take("desk", 0.0)[0] for _ in range(3)] == [True, True, True]
+      assert b.take("desk", 0.0) == (False, 2)          # 0.5 tokens a second: 2 s until the next one
+      assert b.take("app", 0.0) == (True, 0)            # each client has its own bucket
+      assert b.take("desk", 1.0) == (False, 1)          # half a token back, one more second needed
+      assert b.take("desk", 2.0) == (True, 0)
+      assert b.take("desk", 100.0) == (True, 0)         # refill stops at the burst size
+      assert [b.take("desk", 100.0)[0] for _ in range(3)] == [True, True, False]
+    solution: |
+      import math
+
+
+      class Bucket:
+          def __init__(self, rate_per_minute, burst):
+              self.rate = rate_per_minute / 60      # tokens per second
+              self.burst = burst
+              self.state = {}                       # client -> (tokens, last time)
+
+          def take(self, client, now):
+              tokens, last = self.state.get(client, (self.burst, now))
+              tokens = min(self.burst, tokens + (now - last) * self.rate)
+              if tokens >= 1:
+                  self.state[client] = (tokens - 1, now)
+                  return True, 0
+              self.state[client] = (tokens, now)
+              return False, max(1, math.ceil((1 - tokens) / self.rate))
+    reveal: |
+      Passing `now` in makes time a parameter, so the tests need no sleeping and no mocking; the service passes
+      `time.monotonic()`. Store the refilled amount even when refusing, or a client that keeps retrying is charged twice
+      for the same interval. Across several instances the same arithmetic needs a shared store such as Redis.
+  - id: curl-sse
+    type: command
+    prompt: |
+      Write the `curl` command that streams an answer from the service on `127.0.0.1:8080` as Pravah's app key
+      (in the shell variable `KEY`), printing events as they arrive. The body is `{"question": "What does E-04 mean?"}`.
+    accept:
+      - 'curl -N -X POST http://127.0.0.1:8080/v1/answer -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" -d ''{"question": "What does E-04 mean?"}'''
+      - 're:^(?=.*\s(-N|--no-buffer)(\s|$))(?=.*Authorization: Bearer \$KEY)(?=.*\s(-d|--data|--data-raw|--json)\s)curl\s.*127\.0\.0\.1:8080/v1/answer'
+    reveal: |
+      ```console
+      $ curl -N -X POST http://127.0.0.1:8080/v1/answer -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" -d '{"question": "What does E-04 mean?"}'
+      ```
+      `-N` (`--no-buffer`) makes curl print each event as it arrives instead of buffering the whole response.
+mistakes:
+  - mistake: Calling a synchronous client (`requests`, `httpx.Client`, `llmkit`) inside an `async def` endpoint.
+    fix: Await an `httpx.AsyncClient` created in the lifespan, or use a plain `def` endpoint so FastAPI runs it in a thread.
+  - mistake: Putting the model or database check into the liveness probe.
+    fix: Liveness depends on nothing; dependencies belong in readiness, or a slow model gets every container restarted.
+  - mistake: Raising an HTTP error after the stream has started.
+    fix: The status is already 200 once bytes are sent; end the stream with an `error` event the app can show.
+  - mistake: Swallowing `asyncio.CancelledError` in the stream, so a disconnected client keeps the model generating.
+    fix: Log it, let cleanup run in `finally` or a yield dependency, and re-raise it.
+  - mistake: Trusting an in-memory rate limiter after scaling to several instances.
+    fix: The limit multiplies by the instance count; share the counters (Redis) or enforce limits at the gateway, and cap max instances.
+  - mistake: Logging request bodies or the settings object while debugging.
+    fix: Log IDs, sizes and timings only; keep keys in `SecretStr` and mask any personal data that slips into messages.
+production: |
+  Size the process for the work it does. One Uvicorn process per container is the norm on Cloud Run, where the
+  platform scales instances and {{fact:m13.cloudrun.concurrency}}. A streaming LLM service spends most of its time
+  waiting, so a high concurrency is fine for the service itself, but the stream cap must match what the model behind
+  it can serve: a hosted provider's rate limits, or the single request at a time a CPU Ollama manages.
+
+  Budgets live in the service. Per client, keep a daily token budget (lab 2's `llmkit` budget, now enforced server-side)
+  alongside the request rate limit, and refuse with a clear error before the provider refuses with a 429. Put the
+  AI disclosure and guardrails here too, so a new channel cannot forget them.
+
+  Security basics for an exposed LLM service: TLS terminates at the platform; CORS allows only the app's origins;
+  request bodies have a size limit; API keys are rotated and scoped per client; error messages never echo the prompt,
+  the stack trace or internal hostnames; the OpenAPI docs page is switched off or protected in production
+  (`docs_url=None`). Model output is untrusted (M11): the app renders it as text, not HTML.
+
+  Operability: every response carries `x-request-id`, which joins the app's error report, the log line and the trace.
+  Version the API (`/v1`) and the event names, because the app in customers' phones updates slowly; add new event
+  types rather than changing old ones. Load-test before launch with realistic stream lengths, and watch the stream
+  cap's 503 rate: if it rises, the model, not the service, is the bottleneck.
+deeper: |
+  - **Backpressure end to end.** FastAPI's SSE layer runs the generator in a producer task with a one-item buffer, so
+    a slow client slows the generator rather than filling memory; the model upstream then waits on the open
+    connection. Check your proxy does not buffer the whole response (`X-Accel-Buffering: no` is set for Nginx).
+  - **Resume after a drop.** Give token events increasing `id`s and keep the last answer per conversation for a short
+    time, so a reconnecting app can send `Last-Event-ID` and receive only what it missed.
+  - **WebSockets or SSE?** SSE is one-way over plain HTTP, works through most proxies and suits answers. WebSockets add
+    two-way traffic for voice or collaborative editing, at the cost of more state and harder load balancing.
+  - **Lifespan dependencies.** Recent FastAPI versions also let a dependency use `scope="lifespan"` to share one
+    client per process; the classic lifespan function in the worked example does the same with `app.state`.
+  - **gRPC and the service desk.** The Java team may prefer typed contracts; an OpenAPI schema generated by FastAPI
+    gives them a client today, and the M14 lab calls this service the same way.
+interview:
+  answer: |
+    I put every channel behind one async FastAPI service. Endpoints are async and use a pooled httpx.AsyncClient, so
+    one process can hold many slow streams. Answers stream as SSE with typed events (meta with the AI disclosure,
+    tokens, done with usage, error), because after the first byte errors can only be events. Pydantic validates the
+    body, each client has an API key and a token-bucket rate limit, and a stream cap answers 503 instead of queueing
+    behind the model. A deadline wraps the stream, and a client disconnect cancels the upstream call. Liveness depends
+    on nothing, readiness checks the model, settings and secrets come from the environment, logs are JSON with request
+    IDs and no prompts, and tests replace the model through dependency overrides.
+  followups:
+    - q: How do you stop paying for tokens after the user closes the app?
+      a: The disconnect cancels the generator at its current await; leaving the async with block closes the upstream connection, the provider or Ollama stops generating, and the cleanup frees the stream slot and logs it.
+    - q: Your in-memory rate limiter worked in testing but not in production. Why?
+      a: Production ran several instances, each with its own buckets, so the real limit was the configured one times the instance count; share the counters in Redis or enforce limits at the gateway.
+recall:
+  line: Async end to end, SSE events as the contract, keys and buckets per client, a stream cap that fails fast, a deadline that cancels upstream, liveness without dependencies, JSON logs without prompts.
+  cards:
+    - front: Why must errors after the first streamed byte be SSE events?
+      back: The HTTP status (200) and headers were sent with the first byte; only an `error` event can tell the app what went wrong.
+    - front: What happens in the service when the client disconnects mid-stream?
+      back: FastAPI cancels the generator; `CancelledError` arrives at the current await, leaving `async with` closes the upstream connection so the model stops, and cleanup frees the stream slot.
+    - front: Liveness or readiness - which one checks the model?
+      back: Readiness (503 stops new traffic to the instance); liveness depends on nothing, because failing it restarts the container.
+    - front: Why does an in-memory rate limiter break when you scale out?
+      back: Each instance keeps its own counters, so the effective limit is the configured limit times the number of instances.
+quick:
+  - id: m13-l4-k1
+    type: single
+    q: Pravah's service has four stream slots per process and all are busy. What should a fifth request get?
+    options:
+      - text: 503 with Retry-After at once
+        why: Correct. Failing fast keeps the app responsive; it can retry or show a message.
+      - text: Wait in an unbounded queue until a slot is free
+        why: The queue grows behind a model that serves one stream at a time, and every request misses its deadline.
+      - text: 429 Too Many Requests
+        why: 429 means this client exceeded its own rate; the process being busy is a server-side condition.
+    answer: 0
+  - id: m13-l4-k2
+    type: multi
+    q: Which belong in Pravah's `/readyz` check? (Choose all that apply.)
+    options:
+      - text: The model server answers and has the configured model
+        why: Correct. Without it the instance cannot serve answers.
+      - text: The retrieval index is open
+        why: Correct. Another dependency the answer needs.
+      - text: The hostname and version of the model server in the response
+        why: Probe paths are public; name the failed check, not internal details.
+      - text: A full test answer from the model on every probe
+        why: Probes run every few seconds; a real generation per probe wastes compute and fails under load.
+    answer: [0, 1]
+  - id: m13-l4-k3
+    type: short
+    q: Which FastAPI response class, imported from `fastapi.sse`, turns a yielding path operation into a server-sent event stream?
+    accept: [EventSourceResponse, "fastapi.sse.EventSourceResponse", "event source response"]
+    why: "`EventSourceResponse`, used as `response_class=EventSourceResponse`; it sets `text/event-stream` and FastAPI's routing encodes each event."
+refs:
+  - title: FastAPI, Server-Sent Events
+    url: https://fastapi.tiangolo.com/tutorial/server-sent-events/
+  - title: FastAPI, Testing (TestClient and dependency overrides)
+    url: https://fastapi.tiangolo.com/advanced/testing-dependencies/
+  - title: Cloud Run, Configure container health checks
+    url: https://docs.cloud.google.com/run/docs/configuring/healthchecks

@@ -1,0 +1,629 @@
+id: m13-l5
+num: "13.5"
+title: Containers and the cloud
+minutes: 60
+label: Core
+prereqs: [m13-l4]
+summary: A multi-stage Docker image built with uv, Compose for the local stack, one managed container service (Google Cloud Run's free allowance, or the AWS free plan), Secret Manager, a USD 1 budget alert and a spend cap, minimum 0 and maximum 1 instance, rollbacks by moving traffic, and a teardown that leaves nothing billable.
+simple: |
+  Docker packs the service and everything it needs into one image that runs the same on a laptop and in the cloud.
+  Compose starts the whole local stack with one command. Cloud Run runs the image for you: it starts an instance when a
+  request arrives and stops it when traffic stops, so a quiet service costs nothing. A few settings, written down and
+  checked before every deploy, keep a course project from turning into a surprise bill.
+analogy:
+  text: |
+    A tiffin packed in your own kitchen. Everything the meal needs goes into one sealed box, so it tastes the same in
+    the office as at home (the image). Your counter holds the whole lunch spread at once (Compose). The office canteen
+    heats and serves your tiffin only when someone orders it, charges per serving, and you have told it never to open
+    more than one counter (Cloud Run with a maximum of one instance). The canteen manager sends you an SMS when the
+    month's bill passes one dollar (the budget alert).
+  limit: |
+    A canteen serves only colleagues who walk in, while a cloud service is reachable from the whole internet and bills
+    for strangers' requests too, which is why the invoker check, the instance cap and the spend cap matter more than
+    the alert.
+how: |
+  ### The image: two stages, one purpose each
+
+  A container image is a stack of read-only layers plus a start command. Docker rebuilds only the layers after the
+  first one that changed, so the order of steps decides how fast every later build is. A **multi-stage build** uses
+  one stage to build and a second, clean stage to run. For a uv project the recipe is to
+  {{fact:m13.uv.docker}}. The runtime stage copies only the virtual environment and `service.py`, creates an ordinary
+  user and runs as that user, so a compromised process cannot rewrite the image's files. Pin every image to a version:
+  {{fact:m13.docker.images}}. A tag like `latest` changes under you and makes yesterday's working build impossible to
+  repeat.
+
+  Three details bite on the first cloud deploy. Build with `--platform linux/amd64`, because an image built on an
+  Apple silicon Mac is arm64 and will not start on Cloud Run. Listen on `0.0.0.0` and the container's port (8080),
+  not `127.0.0.1`. Start with the exec form of `CMD` and give Uvicorn a graceful-shutdown timeout below the
+  platform's: {{fact:m13.cloudrun.lifecycle}}.
+
+  ### Compose for the local stack
+
+  Compose describes the laptop version of production in one file: the API built from the Dockerfile, Phoenix for
+  traces, PostgreSQL with pgvector, and Ollama behind a profile (on a Mac, run Ollama natively, because a container
+  there gets no access to the GPU). Bind every published port to `127.0.0.1`. That matters more than it looks: since
+  version 21, {{fact:m13.phoenix.auth}}, so the compose file turns Phoenix's authentication off only because nothing
+  outside the laptop can reach it. Secrets come from `.env`, which `.dockerignore` keeps out of the image and
+  `.gitignore` keeps out of the repository. `depends_on` with a health condition starts the API after PostgreSQL
+  accepts connections.
+
+  {{diagram:cloud-run-deploy}}
+
+  ### One managed container service: Cloud Run
+
+  Cloud Run takes an image and a few settings and runs it behind HTTPS with a public URL. It scales by requests: each
+  instance takes up to a configured number of concurrent requests, new instances start when that is exceeded, and idle
+  ones stop. Billing follows: {{fact:m13.cloudrun.billing}}. The free allowance is {{fact:cloudrun.free}}. The
+  course deploys to Mumbai, close to Pravah's customers. Hugging Face Spaces would have been the other easy choice
+  until this year: {{changed:hf-docker-spaces}}.
+
+  The AWS route, as taught in the AWS Cloud Architecture course, also works. On AWS, {{fact:m13.aws.free_plan}}.
+  Note that {{fact:m13.aws.apprunner}}. That load balancer bills by the hour against your credits whether or not
+  anyone calls the service, so on AWS the teardown matters even more. This lesson gives exact commands for Cloud Run
+  only.
+
+  ### Secrets in a secret manager
+
+  The API keys of the service's clients and the model provider's key live in Secret Manager, never in the image, the
+  command line, a `--set-env-vars` flag or the shell history of a teammate. The service runs as its own service
+  account, which may read exactly those secrets (`roles/secretmanager.secretAccessor` on each) and nothing else, and
+  Cloud Run injects them as environment variables at start-up with `--set-secrets`. New key versions take effect on
+  the next revision, which makes rotation a deploy, not an edit. The free tier is generous for a course:
+  {{fact:m13.gcp.free_tier}}.
+
+  ### Cost guardrails, exactly
+
+  | Guardrail | Setting | Why |
+  |---|---|---|
+  | Budget alert | USD 1 for the project, alerts at 50%, 90% and 100% | {{fact:m13.gcp.budget_alerts}} |
+  | Spend cap | a spend cap budget for Cloud Run in the console | {{fact:m13.gcp.spend_cap}} |
+  | Minimum instances | `--min=0` | no idle billing; the price is a cold start ([13.3](#/learn/m13/l3) measured one) |
+  | Maximum instances | `--max=1` | {{fact:m13.cloudrun.scaling}} |
+  | Invoker check | `--no-allow-unauthenticated` | {{fact:m13.cloudrun.invoker}}; requests IAM denies are not billed |
+  | No GPU, no load balancer, no managed database | none of the flags | each bills by the hour, used or not |
+  | Model spend | provider hard limit, the service's daily token budget | the cloud budget does not see a provider's bill |
+  | Teardown | `teardown.sh` and an empty listing | storage and secrets bill quietly after the lab |
+
+  The worked example's preflight script turns this table into checks that run before every deploy, so a rushed
+  change ("ten instances for the launch") fails in CI instead of on the invoice.
+
+  ### Release and roll back
+
+  Every deploy creates an immutable **revision**. Deploy the next one with `--no-traffic --tag=next`, test the tag's own
+  URL, then move traffic. If the launch goes wrong, {{fact:m13.cloudrun.rollback}}, which takes seconds because the old
+  image is still in Artifact Registry. Most LLM incidents are prompt or model changes rather than code, so keep the
+  prompt version in configuration, recorded on every span, and roll it back the same way.
+
+  ### Teardown and the soak test
+
+  `teardown.sh` deletes the service, the image repository (stored images are billed), the secrets and the service
+  account, then lists what is left; every list should be empty. Remember that
+  {{fact:m13.gcp.project_delete}}. Before teardown comes lab 13's 30-minute soak test at 2 requests per second. Its
+  Cloud Run usage is a small slice of the free allowance (the worked example computes it), but the model behind it is
+  not: free hosted tiers allow far less (for example {{fact:free.gemini.flashlite}}). Run the soak test against a
+  stub back end that streams recorded answers to measure the service itself, or against a paid key under a hard
+  spend limit.
+diagrams:
+  - id: cloud-run-deploy
+    title: Pravah Mitra's API on Cloud Run, with its guardrails
+    alt: >-
+      On the laptop, docker build for linux/amd64 produces the image, which is pushed to Artifact Registry. Cloud Run
+      runs it in Mumbai as a service with minimum 0 and maximum 1 instance under its own service account, which reads
+      the API keys from Secret Manager. A caller with a Google ID token and a Pravah API key passes the IAM invoker
+      check and reaches the service, which calls a hosted model and exports traces to the observability backend. A budget alert and a spend cap watch the project's spending.
+    type: flow
+    direction: lr
+    nodes:
+      - {id: laptop, label: Laptop, icon: code, sub: "docker build --platform linux/amd64"}
+      - {id: ar, label: Artifact Registry, icon: db, sub: "pinned image tags"}
+      - {id: run, label: Cloud Run service, icon: api, sub: "min 0, max 1, Mumbai"}
+      - {id: sm, label: Secret Manager, icon: lock, sub: "API keys, model key"}
+      - {id: caller, label: Caller, icon: user, sub: "ID token + API key"}
+      - {id: model, label: Hosted model, icon: model}
+      - {id: obs, label: Traces backend, icon: chart}
+      - {id: budget, label: "Budget alert, spend cap", icon: guard, sub: "USD 1"}
+    edges:
+      - {from: laptop, to: ar, label: docker push}
+      - {from: ar, to: run, label: deploy}
+      - {from: sm, to: run, label: "--set-secrets"}
+      - {from: caller, to: run, label: invoker check}
+      - {from: run, to: model}
+      - {from: run, to: obs, label: OTLP, style: dotted}
+      - {from: budget, to: run, label: watches, style: dotted, tone: warn}
+example:
+  intro: |
+    Five tabs. The first four are the files lab 13 deploys with: the multi-stage `Dockerfile`, the `compose.yaml` for
+    the local stack, `deploy.sh` with every `gcloud` command for Cloud Run and its guardrails, and `teardown.sh`. They
+    are complete, but none of them ran here: the build sandbox has no Docker and no cloud account, and a course
+    example must never create billable resources. In the cloud the service calls a hosted model through a route set
+    in configuration (`PRAVAH_MODEL_ROUTE`), because Ollama cannot run inside a 512 MiB CPU instance; the 13.4 file
+    calls Ollama only, and the lab's version adds the hosted route.
+
+    The fifth tab did run. `preflight.py` reads those four files, plus `.dockerignore`, and checks them against the
+    guardrails in this lesson, as a CI job would before every deploy. It then applies a rushed change to `deploy.sh`
+    to show which checks catch it, and computes what lab 13's 30-minute soak test uses of Cloud Run's free allowance.
+  tabs:
+    - id: dockerfile
+      label: Dockerfile
+      lang: dockerfile
+      file: Dockerfile
+      run: none
+      reason: Docker is not available in the build sandbox. The preflight tab checks this file against the image rules, and the service it packages ran natively in lesson 13.4.
+      code: &dockerfile |
+        # syntax=docker/dockerfile:1
+        # Pravah Mitra's API image. Build for Cloud Run's platform even on an Apple silicon Mac:
+        #   docker build --platform linux/amd64 -t pravah-mitra-api:2027.02.1 .
+        #   docker run --rm -p 127.0.0.1:8080:8080 --env-file .env pravah-mitra-api:2027.02.1
+
+        # ---- build stage: uv installs the locked dependencies, then the project
+        FROM python:3.13-slim-trixie AS build
+        COPY --from=ghcr.io/astral-sh/uv:0.14.0 /uv /usr/local/bin/uv
+        ENV UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy UV_PYTHON_DOWNLOADS=0 UV_NO_DEV=1
+        WORKDIR /app
+        # Dependencies first, from the lock file only: this layer is rebuilt only when uv.lock or pyproject.toml change.
+        RUN --mount=type=cache,target=/root/.cache/uv \
+            --mount=type=bind,source=uv.lock,target=uv.lock \
+            --mount=type=bind,source=pyproject.toml,target=pyproject.toml \
+            uv sync --locked --no-install-project
+        COPY . /app
+        RUN --mount=type=cache,target=/root/.cache/uv uv sync --locked --no-editable
+
+        # ---- runtime stage: the virtual environment and the code; no uv, no build tools, not root
+        FROM python:3.13-slim-trixie AS runtime
+        RUN useradd --create-home --uid 10001 mitra
+        WORKDIR /app
+        COPY --from=build --chown=mitra:mitra /app/.venv /app/.venv
+        COPY --from=build --chown=mitra:mitra /app/service.py /app/service.py
+        ENV PATH="/app/.venv/bin:$PATH" PYTHONUNBUFFERED=1
+        USER mitra
+        EXPOSE 8080
+        # Cloud Run sends SIGTERM and kills the container 10 seconds later: finish streams and flush traces in 8.
+        CMD ["uvicorn", "service:app", "--host", "0.0.0.0", "--port", "8080", "--timeout-graceful-shutdown", "8"]
+    - id: compose
+      label: compose.yaml
+      lang: yaml
+      file: compose.yaml
+      run: none
+      reason: Docker Compose is not available in the build sandbox; the preflight tab parses this file and checks its ports, secrets and image tags.
+      code: &compose |
+        # The local stack for lab 13, reachable from this machine only (127.0.0.1):
+        #   docker compose up -d --build            the API, Phoenix and PostgreSQL with pgvector
+        #   docker compose --profile ollama up -d   also Ollama, if you do not run it natively
+        #   docker compose down -v                  stop everything and delete the data
+        # Secrets stay in .env (never committed): compose reads POSTGRES_PASSWORD from it, and the API gets the rest.
+        services:
+          api:
+            build: .
+            image: pravah-mitra-api:dev
+            env_file: .env
+            environment:
+              PRAVAH_OLLAMA_URL: http://host.docker.internal:11434      # a native Ollama; http://ollama:11434 with the profile
+              OTEL_SERVICE_NAME: pravah-mitra
+              OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: http://phoenix:6006/v1/traces
+              OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT: NO_CONTENT
+            extra_hosts:
+              - "host.docker.internal:host-gateway"                       # Docker Engine on Linux and WSL; Desktop has it built in
+            ports:
+              - "127.0.0.1:8080:8080"
+            depends_on:
+              phoenix:
+                condition: service_started
+              postgres:
+                condition: service_healthy
+            healthcheck:
+              test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8080/healthz', timeout=2)"]
+              interval: 10s
+              timeout: 3s
+              retries: 5
+
+          phoenix:
+            image: arizephoenix/phoenix:version-23.3.0
+            environment:
+              PHOENIX_ENABLE_AUTH: "false"          # the image binds to all interfaces; the host port below is loopback only
+              PHOENIX_TELEMETRY_ENABLED: "false"
+              PHOENIX_WORKING_DIR: /mnt/data
+            ports:
+              - "127.0.0.1:6006:6006"
+            volumes:
+              - phoenix:/mnt/data
+
+          postgres:
+            image: pgvector/pgvector:1.0.0-pg17
+            environment:
+              POSTGRES_USER: pravah
+              POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+              POSTGRES_DB: pravah
+            ports:
+              - "127.0.0.1:5432:5432"
+            volumes:
+              - pgdata:/var/lib/postgresql/data
+            healthcheck:
+              test: ["CMD-SHELL", "pg_isready -U pravah -d pravah"]
+              interval: 2s
+              timeout: 3s
+              retries: 30
+
+          ollama:
+            profiles: ["ollama"]
+            image: ollama/ollama:0.40.26
+            ports:
+              - "127.0.0.1:11434:11434"
+            volumes:
+              - ollama:/root/.ollama
+
+        volumes:
+          phoenix:
+          pgdata:
+          ollama:
+    - id: deploy
+      label: deploy.sh (Cloud Run)
+      lang: bash
+      file: deploy.sh
+      run: none
+      reason: Needs a Google Cloud project with billing, the gcloud CLI and Docker, and creates billable resources; nothing is deployed from the build sandbox. The preflight tab checks its flags.
+      code: &deploy |
+        #!/usr/bin/env bash
+        # Deploy Pravah Mitra's API to Cloud Run in Mumbai with the course's cost guardrails: a USD 1 budget alert,
+        # scale to zero, at most one instance, no GPU, secrets in Secret Manager and the IAM invoker check on.
+        # Needs the gcloud CLI, Docker, a project linked to a billing account, and PRAVAH_API_KEYS and GEMINI_API_KEY
+        # exported in this shell (they go straight into Secret Manager and nowhere else).
+        set -euo pipefail
+        PROJECT=${PROJECT:-pravah-mitra-lab13}                 # your own project ID
+        REGION=asia-south1                                     # Mumbai: a Tier 1 price region, close to Pravah's users
+        REPO=pravah
+        SERVICE=pravah-mitra-api
+        TAG=${TAG:-2027.02.1}
+        IMAGE=$REGION-docker.pkg.dev/$PROJECT/$REPO/$SERVICE:$TAG
+        SA=pravah-mitra-run@$PROJECT.iam.gserviceaccount.com
+
+        gcloud config set project "$PROJECT"
+        gcloud services enable run.googleapis.com artifactregistry.googleapis.com secretmanager.googleapis.com \
+          billingbudgets.googleapis.com
+
+        # 1. The guardrail comes first: a USD 1 budget for this project, alerting at 50%, 90% and 100%.
+        #    It only alerts. Also add a spend cap budget for Cloud Run in the console (Billing > Budgets & alerts).
+        BILLING=$(gcloud billing projects describe "$PROJECT" --format='value(billingAccountName)')
+        gcloud billing budgets create --billing-account="${BILLING#billingAccounts/}" --display-name="pravah-lab13 USD 1" \
+          --budget-amount=1USD --filter-projects="projects/$PROJECT" \
+          --threshold-rule=percent=0.5 --threshold-rule=percent=0.9 --threshold-rule=percent=1.0
+
+        # 2. The image: built locally for linux/amd64 and pushed to Artifact Registry (0.5 GB of storage is free).
+        gcloud artifacts repositories create "$REPO" --repository-format=docker --location="$REGION" \
+          --description="Pravah Mitra images for lab 13"
+        gcloud auth configure-docker "$REGION-docker.pkg.dev" --quiet
+        docker build --platform linux/amd64 -t "$IMAGE" .
+        docker push "$IMAGE"
+
+        # 3. Secrets live in Secret Manager; the service's own account may read only these two.
+        printf '%s' "$PRAVAH_API_KEYS" | gcloud secrets create pravah-api-keys --data-file=-
+        printf '%s' "$GEMINI_API_KEY" | gcloud secrets create gemini-api-key --data-file=-
+        gcloud iam service-accounts create pravah-mitra-run --display-name="Pravah Mitra on Cloud Run"
+        for secret in pravah-api-keys gemini-api-key; do
+          gcloud secrets add-iam-policy-binding "$secret" --member="serviceAccount:$SA" --role=roles/secretmanager.secretAccessor
+        done
+
+        # 4. Deploy. --min/--max are service-level limits; a hosted model replaces Ollama, which cannot run in 512 MiB.
+        gcloud run deploy "$SERVICE" --image="$IMAGE" --region="$REGION" --service-account="$SA" \
+          --min=0 --max=1 --concurrency=20 --cpu=1 --memory=512Mi --timeout=60 \
+          --no-allow-unauthenticated \
+          --set-secrets=PRAVAH_API_KEYS=pravah-api-keys:latest,GEMINI_API_KEY=gemini-api-key:latest \
+          --set-env-vars=PRAVAH_MODEL_ROUTE=gemini:{{model:google.low}},PRAVAH_DEADLINE_S=30,PRAVAH_MAX_STREAMS=16,OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT=NO_CONTENT \
+          --startup-probe=httpGet.path=/readyz,periodSeconds=5,failureThreshold=12 \
+          --liveness-probe=httpGet.path=/healthz,periodSeconds=30,failureThreshold=3 \
+          --labels=course=genai,lab=13
+
+        # 5. A smoke test as the deployer: an ID token for Cloud Run's invoker check, the API key for the service itself.
+        URL=$(gcloud run services describe "$SERVICE" --region="$REGION" --format='value(status.url)')
+        curl -fsS "$URL/healthz" -H "X-Serverless-Authorization: Bearer $(gcloud auth print-identity-token)"
+
+        # Roll back by moving all traffic to the previous revision (no new build, no health check re-run):
+        #   gcloud run revisions list --service="$SERVICE" --region="$REGION"
+        #   gcloud run services update-traffic "$SERVICE" --region="$REGION" --to-revisions=REVISION=100
+        # Release the next version safely: deploy with --no-traffic --tag=next, test the tag's URL, then shift traffic.
+    - id: teardown
+      label: teardown.sh
+      lang: bash
+      file: teardown.sh
+      run: none
+      reason: Deletes the cloud resources that deploy.sh creates in your own project, so it cannot run in the build sandbox.
+      code: &teardown |
+        #!/usr/bin/env bash
+        # Remove every billable resource deploy.sh created, then show that nothing is left. Run it when lab 13 is done.
+        set -uo pipefail
+        PROJECT=${PROJECT:-pravah-mitra-lab13}
+        REGION=asia-south1
+        SA=pravah-mitra-run@$PROJECT.iam.gserviceaccount.com
+        gcloud config set project "$PROJECT"
+
+        gcloud run services delete pravah-mitra-api --region="$REGION" --quiet
+        gcloud artifacts repositories delete pravah --location="$REGION" --quiet      # images are billed storage
+        gcloud secrets delete pravah-api-keys --quiet
+        gcloud secrets delete gemini-api-key --quiet
+        gcloud iam service-accounts delete "$SA" --quiet
+
+        echo "--- what is left (each list should be empty):"
+        gcloud run services list --region="$REGION" --format='value(metadata.name)'
+        gcloud artifacts repositories list --location="$REGION" --format='value(name)'
+        gcloud secrets list --format='value(name)'
+        # The budget alert can stay. To stop everything for good: unlink billing first (charges can otherwise run to the end
+        # of the billing cycle), then shut the project down; it can be restored for 30 days.
+        #   gcloud billing projects unlink "$PROJECT" && gcloud projects delete "$PROJECT"
+    - id: preflight
+      label: Preflight guardrail checks
+      lang: python
+      file: preflight.py
+      run: python
+      deterministic: true
+      timeout: 60
+      files:
+        - name: Dockerfile
+          content: *dockerfile
+        - name: .dockerignore
+          content: |
+            .env
+            .venv/
+            __pycache__/
+            *.pyc
+            .git/
+            .pytest_cache/
+            out/
+            phoenix-data/
+        - name: compose.yaml
+          content: *compose
+        - name: deploy.sh
+          content: *deploy
+        - name: teardown.sh
+          content: *teardown
+      code: |
+        """Pre-deploy guardrails as code: check the Dockerfile, .dockerignore, compose.yaml, deploy.sh and teardown.sh
+        against the course's rules before anything reaches the cloud, prove the check catches a bad change, and estimate
+        what the 30-minute soak test uses of Cloud Run's free allowance."""
+        import re
+        import shlex
+        from pathlib import Path
+
+        import yaml
+
+        docker = Path("Dockerfile").read_text()
+        ignore = Path(".dockerignore").read_text().split()
+        compose = yaml.safe_load(Path("compose.yaml").read_text())
+        deploy = Path("deploy.sh").read_text()
+        teardown = Path("teardown.sh").read_text()
+        SECRET_NAME = re.compile(r"(API_?KEYS?|SECRET|PASSWORD|(^|_)TOKEN)$", re.I)       # names that hold credentials
+
+
+        def run_deploy_flags(script):
+            """The flags of the `gcloud run deploy` command, with backslash continuations joined."""
+            joined = re.sub(r"\\\n\s*", " ", script)
+            line = next(l for l in joined.splitlines() if l.strip().startswith("gcloud run deploy"))
+            flags = {}
+            for word in shlex.split(line)[3:]:
+                if word.startswith("--"):
+                    name, _, value = word[2:].partition("=")
+                    flags[name] = value
+            return flags
+
+
+        def checks(docker, ignore, compose, deploy, teardown):
+            stages = re.findall(r"^FROM\s+(\S+)", docker, re.M)
+            final = docker[docker.rfind("\nFROM "):]
+            images = stages + re.findall(r"COPY --from=([^\s/]+[:@]\S+)", docker)
+            flags = run_deploy_flags(deploy)
+            services = compose["services"].values()
+            ports = [p for s in services for p in s.get("ports", [])]
+            env_values = [(k, str(v)) for s in services for k, v in (s.get("environment") or {}).items()]
+            yield "image: multi-stage, runtime stage separate", len(stages) >= 2
+            yield "image: every base image pinned to a version", all(":" in i and not i.endswith(":latest") for i in images)
+            yield "image: runtime stage runs as a non-root user", bool(re.search(r"^USER\s+(?!root\b|0\b)\S+", final, re.M))
+            yield "image: no secrets in ENV or ARG", not re.search(r"^(ENV|ARG)\s.*(KEY|SECRET|TOKEN|PASSWORD)\S*=", docker, re.M | re.I)
+            yield "image: dependencies from the lock file (uv sync --locked)", "uv sync --locked" in docker
+            yield "image: .env and .venv never enter the build context", {".env", ".venv/"} <= set(ignore)
+            yield "compose: every published port on 127.0.0.1", all(str(p).startswith("127.0.0.1:") for p in ports)
+            yield "compose: no credentials written inline", not any(SECRET_NAME.search(k) and not v.startswith("${") for k, v in env_values)
+            yield "compose: images pinned to a version", all(not str(s.get("image", "x:1")).endswith(":latest") for s in services)
+            yield "cloud: scales to zero (--min=0)", flags.get("min") == "0"
+            yield "cloud: at most one instance (--max=1)", flags.get("max") == "1"
+            yield "cloud: no GPU", not any(k.startswith("gpu") for k in flags)
+            yield "cloud: IAM invoker check on", "no-allow-unauthenticated" in flags and "allow-unauthenticated" not in flags
+            plain = [pair.split("=", 1)[0] for pair in flags.get("set-env-vars", "").split(",") if pair]
+            yield "cloud: keys come from Secret Manager", "set-secrets" in flags and not any(SECRET_NAME.search(n) for n in plain)
+            yield "cloud: content capture off", "OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT=NO_CONTENT" in flags.get("set-env-vars", "")
+            yield "cloud: USD 1 budget alert created first", deploy.find("--budget-amount=1USD") != -1 and deploy.find("--budget-amount") < deploy.find("gcloud run deploy")
+            yield "cloud: image built for linux/amd64", "--platform linux/amd64" in deploy
+            yield "teardown: removes the service, images, secrets and account", all(
+                s in teardown for s in ("run services delete", "artifacts repositories delete", "secrets delete", "service-accounts delete"))
+
+
+        results = list(checks(docker, ignore, compose, deploy, teardown))
+        for name, ok in results:
+            print(f"{'PASS' if ok else 'FAIL'}  {name}")
+        print(f"{sum(ok for _, ok in results)} of {len(results)} checks pass")
+
+        # A rushed change: ten instances for "the launch", a public endpoint, and the model key as a plain variable.
+        rushed = (deploy.replace("--max=1", "--max=10").replace("--no-allow-unauthenticated", "--allow-unauthenticated")
+                  .replace("--set-env-vars=", "--set-env-vars=GEMINI_API_KEY=pasted-here,"))
+        failed = [name for name, ok in checks(docker, ignore, compose, rushed, teardown) if not ok]
+        print("\nthe rushed deploy.sh fails:", "; ".join(failed))
+
+        # What the 30-minute soak test at 2 requests per second uses of the monthly free allowance (request-based billing).
+        flags = run_deploy_flags(deploy)
+        seconds, rps = 30 * 60, 2
+        vcpu, gib = float(flags["cpu"]), int(flags["memory"].removesuffix("Mi")) / 1024
+        busy = seconds                                   # with steady traffic the single instance is never idle
+        use = {"vCPU-seconds": (busy * vcpu, {{fact:m13.cloudrun.free_vcpu_s}}),
+               "GiB-seconds": (busy * gib, {{fact:m13.cloudrun.free_gib_s}}),
+               "requests": (seconds * rps, {{fact:m13.cloudrun.free_requests}})}
+        print(f"\nsoak test, {seconds // 60} minutes at {rps} requests/s on {vcpu:g} vCPU and {gib:g} GiB:")
+        for name, (used, free) in use.items():
+            print(f"  {name:<13}{used:>10,.0f} of {free:>11,.0f} free a month ({used / free:.2%})")
+  after: |
+    All 18 checks pass on the files as written: the image has two stages, pinned base images, a non-root runtime user,
+    no secrets in `ENV` or `ARG` and a locked dependency install; `.env` and `.venv` cannot enter the build context;
+    every Compose port is bound to 127.0.0.1, the only credential (PostgreSQL's password) is read from `.env`, and every
+    image is pinned; the Cloud Run deploy scales to zero, stops at one instance, has no GPU, keeps the invoker check on,
+    takes both keys from Secret Manager and turns content capture off; the budget is created before the deploy; and
+    the teardown removes the service, images, secrets and account.
+
+    The rushed variant (ten instances for the launch, a public endpoint, the model key pasted into `--set-env-vars`)
+    fails exactly three checks, which is the point of running them in CI: none of those mistakes would show up in a
+    test of the service itself, and each one costs money or leaks a key.
+
+    The soak-test arithmetic is reassuring for Cloud Run and only for Cloud Run. Thirty minutes at two requests a second
+    keeps the single instance busy for 1,800 seconds, which is 1% of the monthly vCPU-second allowance, a quarter of a
+    per cent of the memory allowance and 0.18% of the free requests. The model is the expensive part, which is why the
+    soak test runs against a stub or a capped paid key.
+tryit:
+  - id: soak-share
+    type: numeric
+    prompt: |
+      Lab 13's soak test is extended to 60 minutes at 2 requests per second, and the service is redeployed with 2 vCPU
+      and 1 GiB so it can stream more answers at once. The single instance is busy the whole time. With
+      {{fact:m13.cloudrun.free_vcpu_s}} free, what percentage of the vCPU allowance does the test use?
+    answer: 4
+    tolerance: 0.02
+    unit: "%"
+    reveal: |
+      60 × 60 s × 2 vCPU = 7,200 vCPU-seconds, and 7,200 ÷ 180,000 = **4%**. Memory is 3,600 GiB-seconds, 1% of its
+      allowance, and 7,200 requests are a rounding error against 2 million. Doubling the CPU doubles the billed
+      vCPU-seconds even if the extra CPU sits idle, so size the instance from measurements, not hope.
+  - id: rollback-choice
+    type: choose
+    prompt: |
+      At 19:05 on launch evening the cost alert of [13.2](#/learn/m13/l2) fires: revision `pravah-mitra-api-00007`,
+      deployed at 18:30 with a new prompt, has tripled cost per conversation. What do you do first?
+    options:
+      - text: Move all traffic back to the previous revision with `gcloud run services update-traffic`, then investigate the trace data
+        why: Correct. It takes seconds, needs no build, and the previous image is still in Artifact Registry. Diagnose after the bleeding stops.
+      - text: Rebuild the previous version from git and deploy it
+        why: It works but takes minutes of build and push while the spend continues, and it creates yet another revision to reason about.
+      - text: Run `gcloud run services update pravah-mitra-api --max 0` to stop it
+        why: On an update, `--max 0` removes the service-level limit and reverts to the default, so it raises the ceiling instead of stopping anything.
+      - text: Wait for the USD 1 budget alert to confirm the problem
+        why: Budget alerts arrive late and only alert; the cost alert already told you what you need to know.
+    answer: 0
+    reveal: |
+      Roll back first, by traffic, then find the cause. Afterwards, add the regression to the eval set and the alert
+      replay of 13.2.
+  - id: rollback-command
+    type: command
+    prompt: |
+      Write the command that sends all traffic of the `pravah-mitra-api` service in `asia-south1` back to revision
+      `pravah-mitra-api-00006-kqz`.
+    accept:
+      - gcloud run services update-traffic pravah-mitra-api --region=asia-south1 --to-revisions=pravah-mitra-api-00006-kqz=100
+      - 're:^gcloud run services update-traffic pravah-mitra-api (?=.*--region[ =]asia-south1)(?=.*--to-revisions[ =]pravah-mitra-api-00006-kqz=100).*$'
+    reveal: |
+      ```console
+      $ gcloud run services update-traffic pravah-mitra-api --region=asia-south1 --to-revisions=pravah-mitra-api-00006-kqz=100
+      ```
+      `gcloud run revisions list --service=pravah-mitra-api --region=asia-south1` shows the revision names. Traffic
+      moves at once and Cloud Run does not re-run deployment health checks, so be sure the old revision is the good one.
+mistakes:
+  - mistake: A single-stage image with compilers, uv and development dependencies, running as root.
+    fix: Build in one stage and copy only the virtual environment and code into a slim runtime stage that runs as an ordinary user.
+  - mistake: Baking a key into the image, passing it with `--set-env-vars`, or copying `.env` into the build context.
+    fix: Keep keys in Secret Manager and inject them with `--set-secrets`; list `.env` in `.dockerignore` and `.gitignore`.
+  - mistake: Publishing Compose ports on all interfaces, with Phoenix's authentication off and a throwaway database password.
+    fix: Bind every port to `127.0.0.1`; anything reachable from a network needs authentication on.
+  - mistake: Leaving the default maximum of instances, or setting minimum instances to 1 "for speed" on a course project.
+    fix: "`--min=0 --max=1` at the first deploy; pay the cold start, and size instances only from measurements."
+  - mistake: Trusting the budget alert to stop spending.
+    fix: Alerts arrive late and only alert; add a spend cap for Cloud Run, provider hard limits and the service's own token budget.
+  - mistake: Deleting the Cloud Run service and forgetting the images, secrets and service account, or deleting the project without unlinking billing.
+    fix: Run `teardown.sh`, check that every listing is empty, and unlink billing before shutting a project down.
+  - mistake: Building on an Apple silicon Mac and getting "exec format error" on Cloud Run.
+    fix: Build with `docker build --platform linux/amd64`.
+production: |
+  A real launch keeps the shape of this lesson and changes the numbers. Minimum instances become 1 or 2 when the cold
+  start you measured in [13.3](#/learn/m13/l3) is not acceptable, at the price of idle billing. Maximum instances are
+  sized from the model provider's rate limits, because a service that can scale to 50 instances in front of a model
+  that serves 20 streams only multiplies 429s. Concurrency per instance follows the load test, and the stream cap of
+  [13.4](#/learn/m13/l4) is set to match.
+
+  Deployments run from CI, not laptops: GitHub Actions authenticates to Google Cloud with Workload Identity Federation
+  (no downloaded service-account keys), runs the tests, the eval gate of M10 and this lesson's preflight, builds once,
+  scans the image, pushes it by digest and deploys with `--no-traffic`, then shifts traffic after a smoke test. The
+  digest, the prompt version and the model route go on every span, so a regression points at exactly one change.
+
+  Security for an internet-facing assistant adds a few layers this lesson leaves out: a custom domain with a load
+  balancer and Cloud Armor in front, an egress allow-list so the service can reach only its model provider and
+  booking API, and separate projects for staging and production. Each of those costs money by the hour, which is why
+  the course stops short of them. The Docker and Kubernetes course goes further into images and orchestration, and the
+  AWS Cloud Architecture course covers the AWS equivalents.
+
+  Write the runbook before launch: how to roll back by traffic, how to roll back a prompt, who receives the budget and
+  cost alerts, and how to tear everything down. Rehearse the rollback once on launch week, while nothing is on fire.
+deeper: |
+  - **Image size and start time.** A smaller image pulls faster on a cold start. Python slim images are usually enough;
+    distroless images remove the shell and package manager too, which shrinks the attack surface but makes debugging
+    harder. Startup CPU boost on Cloud Run gives extra CPU while the container starts.
+  - **Digests over tags.** Deploying `image@sha256:...` guarantees the exact bytes you tested; tags can be moved.
+  - **Sidecars.** Cloud Run services can run several containers; an OpenTelemetry Collector sidecar can do tail sampling
+    and redaction next to the service instead of in a separate deployment.
+  - **Instance-based billing.** For steady traffic, billing for the whole instance lifetime can cost less per request
+    and keeps CPU available between requests (for background work such as flushing spans); for spiky course traffic,
+    request-based billing is cheaper.
+  - **Kubernetes or Cloud Run?** Kubernetes earns its operational cost when you run many services with GPUs, custom
+    networking or strict placement rules. One stateless API with a hosted model is exactly what Cloud Run is for.
+interview:
+  answer: |
+    I package the service as a multi-stage image: uv installs the locked dependencies in a build stage, and a slim
+    runtime stage runs as a non-root user with only the virtual environment and code, built for linux/amd64 and pinned
+    by version or digest. Locally, Compose runs the API, Phoenix and Postgres on loopback ports. In the cloud I use
+    one managed container service, Cloud Run here, with minimum zero and maximum one instance at first, the IAM invoker
+    check on, keys from Secret Manager through a dedicated service account, and a budget alert plus a spend cap,
+    because alerts alone do not stop spend. Releases go out with no traffic and a tag, rollbacks move traffic to the
+    previous revision, and a teardown script proves nothing billable is left.
+  followups:
+    - q: Why maximum one instance, and when would you raise it?
+      a: It bounds the worst-case bill and keeps the in-process rate limiter exact; I raise it only after a load test shows one instance cannot meet the p95 budget, and only as far as the model provider's limits allow.
+    - q: Why is a budget alert not enough?
+      a: It only notifies, and billing data can lag by a day; a spend cap pauses Cloud Run, provider hard limits stop model spend, and max instances bound the rate of spending in the first place.
+recall:
+  line: Two-stage pinned image, Compose on loopback, Cloud Run with min 0 and max 1, keys in Secret Manager, a budget alert plus a spend cap, roll back by traffic, and tear down until the listings are empty.
+  cards:
+    - front: What are the course's exact Cloud Run cost guardrails?
+      back: A USD 1 budget alert (50%, 90%, 100%), a spend cap for Cloud Run, `--min=0`, `--max=1`, no GPU, load balancer or managed database, the invoker check on, and `teardown.sh` at the end.
+    - front: How do you roll back a bad Cloud Run release?
+      back: "`gcloud run services update-traffic SERVICE --to-revisions PREVIOUS=100`; it is immediate and needs no build, but does not re-run health checks."
+    - front: Why does an alerts-only budget not protect you?
+      back: It only sends notifications, and actual costs can take more than a day to appear; spending continues until someone acts or a spend cap pauses the service.
+    - front: Why build with `--platform linux/amd64`?
+      back: Cloud Run runs amd64 images; an image built on an Apple silicon Mac defaults to arm64 and fails with "exec format error".
+quick:
+  - id: m13-l5-k1
+    type: single
+    q: Where should the Gemini API key for the Cloud Run service live?
+    options:
+      - text: In Secret Manager, injected with `--set-secrets` and readable only by the service's account
+        why: Correct. The key never appears in the image, the command line or the service's visible configuration.
+      - text: In a `--set-env-vars` flag in `deploy.sh`
+        why: The value is then in the script, the shell history and the service's plain configuration.
+      - text: In an `ENV` line of the Dockerfile
+        why: Anyone who can pull the image can read it, forever.
+    answer: 0
+  - id: m13-l5-k2
+    type: multi
+    q: Which settings bound what a mistake or an attack can cost on Cloud Run? (Choose all that apply.)
+    options:
+      - text: "`--max=1`"
+        why: Correct. At most one instance can be billed at a time.
+      - text: "`--no-allow-unauthenticated`"
+        why: Correct. Requests that IAM denies never reach the container and are not billed.
+      - text: A spend cap budget for Cloud Run
+        why: Correct. It pauses new usage once estimated spend passes the amount.
+      - text: "`--min=1`"
+        why: A minimum instance adds idle billing; it is a latency setting, not a cost control.
+    answer: [0, 1, 2]
+  - id: m13-l5-k3
+    type: short
+    q: Which Docker build option makes an image built on an Apple silicon Mac run on Cloud Run?
+    accept: ["--platform linux/amd64", "--platform=linux/amd64", "platform linux/amd64", "linux/amd64"]
+    why: "`docker build --platform linux/amd64`; Cloud Run runs amd64 images."
+refs:
+  - title: Cloud Run, Deploying container images to Cloud Run
+    url: https://docs.cloud.google.com/run/docs/deploying
+  - title: uv, Using uv in Docker
+    url: https://docs.astral.sh/uv/guides/integration/docker/
+  - title: Cloud Billing, Create, edit or delete budgets and budget alerts
+    url: https://docs.cloud.google.com/billing/docs/how-to/budgets

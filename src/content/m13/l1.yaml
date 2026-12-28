@@ -1,0 +1,658 @@
+id: m13-l1
+num: "13.1"
+title: Tracing LLM applications
+minutes: 60
+label: Core
+prereqs: [m07-l2, m09-l5, m11-l5]
+summary: Spans for model calls, retrieval, tools and agent steps with the OpenTelemetry GenAI conventions, their required and token-usage attributes, opt-in content capture, their Development status and separate repository, and what must never reach a trace.
+simple: |
+  One answer from Pravah Mitra is a chain of steps: search the documents, call two or three tools, ask the model,
+  perhaps ask it again. A trace records every step as a timed box inside the box of the whole request, with labels
+  that say what happened, so you can see which step was slow, failed or cost money. Everyone uses the same label
+  names, so any tracing tool can read them. The words of the conversation stay out unless you switch them on.
+analogy:
+  text: |
+    A courier's tracking page. Every scan records where the parcel was, when, and what happened there: picked up in
+    Baner, sorted in Chakan, held at a hub because the address was wrong, delivered. When a parcel is late you do not
+    read every warehouse's diary; you open its tracking page and see which hop took two days. All the courier's
+    depots use the same scan codes, so one page can show them all.
+  limit: |
+    A tracking page never shows what is inside the parcel, while an LLM trace can record the whole conversation,
+    which is why content capture in tracing is a separate decision you have to make on purpose.
+how: |
+  ### From log lines to a tree of spans
+
+  A **trace** is the record of one request. It is made of **spans**: each span has a name, a kind, a start and end
+  time, a status, attributes (key-value pairs) and optional events, and it points to its parent span. The span kind
+  says which way work flows: `SERVER` for a request coming in, `CLIENT` for a call going out (a model API, the booking
+  API), `INTERNAL` for work inside the process (a retrieval pipeline, a tool, an agent step). Status stays `UNSET`
+  unless something failed, then it is `ERROR`. Every span of a request shares one trace ID, and context propagation
+  (the W3C `traceparent` header) carries that ID across services, so the Java service desk of M14, the FastAPI
+  service of [13.4](#/learn/m13/l4) and the booking API can add spans to the same trace.
+
+  Logs tell you that things happened; a trace tells you what caused what and where the time and tokens went. For an
+  LLM feature that matters more than usual: one answer is several model calls, retrieval and tools, each with its own
+  latency, cost and failure modes, and the slow or wrong step is rarely the one you would guess.
+
+  {{diagram:pravah-trace}}
+
+  ### The GenAI semantic conventions
+
+  A **semantic convention** is an agreed set of span names and attribute names, so that any backend (Phoenix,
+  Langfuse, a vendor's APM) can read your spans without a custom parser. The GenAI conventions define the shapes you
+  need: {{fact:m13.otel.span_shapes}}. The operation name says what a span is, and the list of
+  well-known values is long: {{fact:m13.otel.operations}}.
+
+  | Span | Required | Usually recorded |
+  |---|---|---|
+  | inference (`chat`) | `gen_ai.operation.name`, `gen_ai.provider.name`; `gen_ai.request.model` if available | request settings (`temperature`, `max_tokens`, `seed`), `gen_ai.response.model`, `gen_ai.response.finish_reasons`, token usage, `server.address`, `error.type` on failure, `gen_ai.prompt.name` and `gen_ai.prompt.version` for a named prompt |
+  | tool (`execute_tool`) | `gen_ai.operation.name`, `gen_ai.tool.name` | `gen_ai.tool.call.id` (the model's call ID), `gen_ai.tool.type`, `error.type` |
+  | retrieval | `gen_ai.operation.name` | `gen_ai.retrieval.top_k` |
+  | agent (`invoke_agent`) | `gen_ai.operation.name` | `gen_ai.agent.name`, `gen_ai.conversation.id`, the summed usage of its model calls, `gen_ai.response.finish_reasons` |
+
+  Token usage is {{fact:m13.otel.usage_attrs}}. Lab 2's `llmkit` already normalises exactly these counts, so a
+  wrapper only copies them onto the span. Two rules keep the numbers honest. One inference span covers the whole
+  logical call, retries included; if you want each attempt, add child spans for them, as Lab 7 does with its
+  `pravah.api` attempt spans. For a stream, the span ends when the stream completes, fails or is closed by the
+  caller, and `gen_ai.response.time_to_first_chunk` records the time to the first chunk.
+
+  ### Development status and a separate repository
+
+  The conventions moved house in 2026: {{changed:otel-genai-repo}}. They are {{fact:otel.genai.status}}.
+  Development status means names can change without a deprecation period. The repository's main branch keeps
+  changing as well, while {{fact:m13.otel.repo_releases}}: pin that release, not the main branch. Three habits
+  follow. Pin the release you implement and keep every attribute name in one module of your code, so a rename is one
+  change. Do not trust generated constants blindly: {{fact:m13.otel.python_semconv}}. And check your backend, because
+  {{fact:otel.genai.ingest}}.
+
+  ### Content capture is opt-in
+
+  Prompts, completions, tool arguments and retrieved text are the most useful things to see when debugging and the
+  most dangerous things to store. The conventions resolve this with a switch: {{fact:m13.otel.content_capture}}.
+  When capture is on, the content goes into structured attributes such as `gen_ai.input.messages`,
+  `gen_ai.output.messages`, `gen_ai.system_instructions`, `gen_ai.tool.call.arguments`, `gen_ai.tool.call.result`,
+  `gen_ai.retrieval.query.text` and `gen_ai.retrieval.documents`, recorded as maps and lists rather than JSON strings
+  ({{fact:m13.otel.sdk_anyvalue}}).
+
+  Treat the switch as an environment decision. In development and pre-production, capture redacted content with a
+  short retention period. In production, leave it off, and keep content for the few traces that need it (consented
+  feedback, sampled quality reviews) in a store with its own access control, recording only a `_ref` URI on the span.
+
+  ### What never to log
+
+  {{diagram:telemetry-path}}
+
+  | Never record | Where it hides | Instead |
+  |---|---|---|
+  | credentials: API keys, bearer tokens, cookies, signed URLs | HTTP header attributes, exception messages, URLs | drop the key; mask matching values everywhere, events included |
+  | personal data: names, phones, email, registrations, vehicle IDs, UPI IDs | prompts, tool results, error text | content off by default; mask in what you keep ([11.5](#/learn/m11/l5)) |
+  | a raw customer ID used to join traces | span attributes | a keyed hash (HMAC), so it joins without being reversible |
+  | Aadhaar or card numbers | anywhere a customer types | never collected; removed on sight |
+  | whole documents and system prompts | retrieval documents, system instructions | IDs, versions and hashes, not text |
+  | free text in `error.type` or in span names | error handling | a short class such as `timeout`; text, masked, in the status description |
+
+  Apply this in layers: instrument with an allow-list of attribute keys, scrub again in the exporter (the second worked
+  example), and run a Collector before anything leaves your network: {{fact:m13.otel.redaction_processor}}.
+
+  ### Count tokens once
+
+  An agent span reports the summed usage of its model calls, so the same tokens appear twice in a trace. The rule is
+  to {{fact:m13.otel.token_aggregation}}. Cost per trace, the subject of [13.2](#/learn/m13/l2), is therefore computed
+  from inference spans only.
+
+  ### Sampling
+
+  Storing every span of every request gets expensive quickly. In the SDK, {{fact:m13.otel.sdk_defaults}}. **Head
+  sampling** decides at the root span (for example 10% of traces) and is cheap but blind; **tail sampling** in a
+  Collector decides after the trace ends, so it can keep every error, every slow trace and every expensive one. For
+  an LLM feature, keep all errors, budget breaches and traces with user feedback, and sample the rest. Totals for
+  dashboards come from metrics, which are not sampled.
+diagrams:
+  - id: pravah-trace
+    title: The spans of one Pravah Mitra answer
+    alt: >-
+      A tree of six spans for one request. The root is the INTERNAL span invoke_agent Pravah Mitra, which carries the
+      agent name, the conversation ID and the summed token usage. Its children, in time order, are an INTERNAL
+      retrieval span with top_k 3, three INTERNAL execute_tool spans for check_warranty, find_slots and lookup_vehicle,
+      the last one marked ERROR with error.type forbidden, and a CLIENT span chat with the model, which carries the
+      provider, the model, the request settings, the finish reason and the input and output token counts.
+    type: flow
+    direction: tb
+    nodes:
+      - {id: root, label: "invoke_agent Pravah Mitra", icon: agent, sub: "INTERNAL · agent name, conversation ID, summed usage"}
+      - {id: ret, label: retrieval, icon: db, sub: "INTERNAL · top_k 3"}
+      - {id: t1, label: "execute_tool check_warranty", icon: tool, sub: INTERNAL}
+      - {id: t2, label: "execute_tool find_slots", icon: tool, sub: INTERNAL}
+      - {id: t3, label: "execute_tool lookup_vehicle", icon: tool, sub: "ERROR · error.type forbidden"}
+      - {id: llm, label: "chat (model)", icon: model, sub: "CLIENT · provider, model, finish reason, tokens in and out"}
+    edges:
+      - {from: root, to: ret}
+      - {from: root, to: t1}
+      - {from: root, to: t2}
+      - {from: root, to: t3, tone: warn}
+      - {from: root, to: llm}
+  - id: telemetry-path
+    title: Where content and secrets are stopped on the way to a trace backend
+    alt: >-
+      A flow from left to right. Application code creates spans through the OpenTelemetry SDK, where the content
+      switch decides whether prompts and outputs are recorded. A scrubbing exporter keeps only allow-listed keys and
+      masks personal data and secrets. Spans travel over OTLP to a Collector whose redaction processor applies the
+      same rules again and whose tail sampler keeps errors, slow and expensive traces. The trace backend, such as
+      Phoenix or Langfuse, receives the result. A dotted path shows content for selected traces going to a restricted
+      store, with only a reference URI on the span.
+    type: flow
+    direction: lr
+    nodes:
+      - {id: app, label: App code, icon: code, sub: "allow-listed attributes"}
+      - {id: sdk, label: OTel SDK, icon: chart, sub: "content switch: NO_CONTENT"}
+      - {id: scrub, label: Scrubbing exporter, icon: guard, sub: "drop keys, mask values"}
+      - {id: col, label: Collector, icon: guard, sub: "redaction processor, tail sampling"}
+      - {id: be, label: Trace backend, icon: db, sub: "Phoenix or Langfuse"}
+      - {id: vault, label: Restricted store, icon: lock, sub: "content for consented traces"}
+    edges:
+      - {from: app, to: sdk}
+      - {from: sdk, to: scrub}
+      - {from: scrub, to: col, label: OTLP}
+      - {from: col, to: be}
+      - {from: sdk, to: vault, label: "_ref only on the span", style: dotted}
+example:
+  intro: |
+    The first tab traces one real Pravah Mitra request with the OpenTelemetry SDK. Kavya asks whether E-17 water
+    damage is covered and whether Baner has a slot on Saturday. The code retrieves three FAQ entries with BM25, calls
+    `check_warranty` and `find_slots` on the fake booking API (and, to show an error span, `lookup_vehicle` for
+    Arjun's scooter, which her token may not see), then asks {{model:local.tiny}} through lab 2's `llmkit`. Each step
+    is a span with the GenAI attributes from the table above. The whole request runs twice: first with the default
+    capture setting, then with `SPAN_ONLY`, as a pre-production environment might. Spans go to an in-memory exporter
+    so the script can print them; a console or OTLP exporter plugs into the same line.
+
+    The second tab is the last line of defence: an exporter wrapper that keeps only allow-listed keys and masks
+    personal data and secrets in what it keeps, applied to a span a hurried developer might write. Both tabs use only
+    the course venv (`opentelemetry-sdk`, `rank-bm25`) and the course's lab code.
+  tabs:
+    - id: trace-request
+      label: GenAI spans for one request
+      lang: python
+      file: trace_request.py
+      run: python
+      services: [ollama]
+      deterministic: false
+      model: local.tiny
+      params: {temperature: 0, seed: 7, num_predict: 80, think: false}
+      timeout: 1500
+      code: |
+        """One Pravah Mitra request traced with OpenTelemetry GenAI spans: retrieval, three tool calls and one real model
+        call, run twice: with the default capture setting (no content), then with content capture on, as in pre-production."""
+        import json
+        import os
+        import re
+        import sys
+        from pathlib import Path
+
+        from opentelemetry.sdk.resources import Resource
+        from opentelemetry.sdk.trace import TracerProvider
+        from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+        from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+        from opentelemetry.trace import SpanKind, Status, StatusCode
+        from rank_bm25 import BM25Okapi
+
+        LABS = Path("data").resolve().parents[1]                       # labs/, next to data/pravah
+        sys.path[:0] = [str(LABS / "m02-llmkit" / "solution" / "src"), str(LABS / "shared" / "pravah_api" / "src")]
+        from llmkit import Client, LLMError, LLMRequest, Message      # noqa: E402  lab 2's provider-neutral client
+        from pravah_api import ApiError, PravahClient, Store, demo_token  # noqa: E402  the fake booking API, in-process
+
+        MODEL = "{{model:local.tiny}}"
+        PHONE = re.compile(r"(?<![\w+])(?:\+91[ -]?|0)?[6-9]\d{4}[ -]?\d{5}(?!\w)")    # the M11 rules
+        EMAIL = re.compile(r"\b[\w.+-]+@[\w-]+(?:\.[\w-]+)+\b")
+        FINISH = {"complete": "stop", "truncated": "length", "tool_call": "tool_calls", "refused": "content_filter"}
+
+
+        def redact(text):
+            return EMAIL.sub("<EMAIL>", PHONE.sub(lambda m: "******" + re.sub(r"\D", "", m.group(0))[-4:], text))
+
+
+        def capture():
+            """The conventions' switch: content goes on spans only when someone has opted in."""
+            return os.environ.get("OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT", "NO_CONTENT").upper() in ("SPAN_ONLY", "SPAN_AND_EVENT")
+
+
+        def shrink(value, n=3):
+            """Keep the JSON structure but cut long lists and strings, so one big tool result cannot bloat a span."""
+            if isinstance(value, dict):
+                return {k: shrink(v, n) for k, v in value.items()}
+            if isinstance(value, list):
+                return [shrink(v, n) for v in value[:n]]
+            return redact(value)[:120] if isinstance(value, str) else value
+
+
+        FAQ = [json.loads(line) for line in Path("data/faq.jsonl").read_text(encoding="utf-8").splitlines()]
+        INDEX = BM25Okapi([re.findall(r"\w+", (f["question"] + " " + f["answer"]).lower()) for f in FAQ])
+
+
+        def retrieve(tracer, query, k=3):
+            with tracer.start_as_current_span("retrieval") as span:     # INTERNAL; the name is the operation
+                span.set_attributes({"gen_ai.operation.name": "retrieval", "gen_ai.retrieval.top_k": k})
+                scores = INDEX.get_scores(re.findall(r"\w+", query.lower()))
+                top = sorted(range(len(FAQ)), key=lambda i: -scores[i])[:k]
+                if capture():
+                    span.set_attribute("gen_ai.retrieval.query.text", redact(query))
+                    span.set_attribute("gen_ai.retrieval.documents", [{"id": FAQ[i]["id"], "score": round(float(scores[i]), 2)} for i in top])
+                return [FAQ[i] for i in top]
+
+
+        def run_tool(tracer, api, name, args, call_id):
+            with tracer.start_as_current_span(f"execute_tool {name}") as span:
+                span.set_attributes({"gen_ai.operation.name": "execute_tool", "gen_ai.tool.name": name,
+                                     "gen_ai.tool.type": "function", "gen_ai.tool.call.id": call_id})
+                if capture():
+                    span.set_attribute("gen_ai.tool.call.arguments", args)
+                try:
+                    result = api.call(name, args)
+                except ApiError as e:
+                    span.set_attribute("error.type", e.code)                  # a short class of error, not the message
+                    span.set_status(Status(StatusCode.ERROR, e.code))
+                    result = {"ok": False, "error": e.code}
+                if capture():
+                    span.set_attribute("gen_ai.tool.call.result", shrink(result))
+                return result
+
+
+        def chat(tracer, llm, req):
+            with tracer.start_as_current_span(f"chat {MODEL}", kind=SpanKind.CLIENT) as span:
+                span.set_attributes({
+                    "gen_ai.operation.name": "chat", "gen_ai.provider.name": "ollama", "gen_ai.request.model": MODEL,
+                    "gen_ai.request.temperature": req.temperature, "gen_ai.request.seed": req.seed,
+                    "gen_ai.request.max_tokens": req.max_output_tokens, "server.address": "127.0.0.1", "server.port": 11434})
+                if capture():
+                    span.set_attribute("gen_ai.system_instructions", [{"type": "text", "content": req.system}])
+                    span.set_attribute("gen_ai.input.messages",
+                                       [{"role": m.role, "parts": [{"type": "text", "content": redact(m.content)}]} for m in req.messages])
+                try:
+                    res = llm.complete(req)                              # llmkit retries inside: one span per logical call
+                except LLMError as e:
+                    span.set_attribute("error.type", type(e).__name__)
+                    span.set_status(Status(StatusCode.ERROR, type(e).__name__))
+                    raise
+                span.set_attributes({"gen_ai.response.model": res.model, "gen_ai.response.finish_reasons": [FINISH.get(res.stop, res.stop)],
+                                     "gen_ai.usage.input_tokens": res.usage.input, "gen_ai.usage.output_tokens": res.usage.output})
+                if capture():
+                    span.set_attribute("gen_ai.output.messages", [{"role": "assistant", "parts": [{"type": "text", "content": redact(res.text)}]}])
+                return res
+
+
+        QUESTION = ("Kavya here (+91 98765 40001). My Swift Pro showed E-17 after the rain yesterday. Is water damage "
+                    "covered, and is there a periodic service slot at Baner on Saturday 16 January?")
+
+
+        def handle(tracer, llm, api):
+            with tracer.start_as_current_span("invoke_agent Pravah Mitra") as root:
+                root.set_attributes({"gen_ai.operation.name": "invoke_agent", "gen_ai.agent.name": "Pravah Mitra",
+                                     "gen_ai.conversation.id": "conv-2027-0001"})
+                docs = retrieve(tracer, QUESTION)
+                cover = run_tool(tracer, api, "check_warranty", {"vehicle_id": "PRVSP25A0000871", "component": "water_damage"}, "call_1")
+                slots = run_tool(tracer, api, "find_slots", {"centre": "PNQ-BNR", "date_from": "2027-01-16", "date_to": "2027-01-16"}, "call_2")
+                run_tool(tracer, api, "lookup_vehicle", {"vehicle_id": "PRVSW25A0001234"}, "call_3")   # Arjun's scooter: refused
+                facts = {"faq": [d["answer"] for d in docs[:2]], "warranty": cover.get("summary"),
+                         "baner_free_slots": slots.get("total_free_slots"), "nearest_alternative": (slots.get("alternatives") or [{}])[0].get("slot_id")}
+                req = LLMRequest(system="You are Pravah Mitra. Answer in two short sentences using only FACTS.",
+                                 messages=[Message(role="user", content=f"FACTS: {json.dumps(facts, ensure_ascii=False)}\n\nQUESTION: {QUESTION}")],
+                                 temperature=0, seed=7, max_output_tokens=80)
+                res = chat(tracer, llm, req)
+                root.set_attributes({"gen_ai.usage.input_tokens": res.usage.input, "gen_ai.usage.output_tokens": res.usage.output})
+                return res.text
+
+
+        def tree(spans):
+            children = {}
+            for s in spans:
+                children.setdefault(s.parent.span_id if s.parent else None, []).append(s)
+            lines = []
+
+            def walk(parent, depth):
+                for s in sorted(children.get(parent, []), key=lambda s: s.start_time):
+                    a = s.attributes
+                    notes = [f"in={a['gen_ai.usage.input_tokens']} out={a['gen_ai.usage.output_tokens']}"] if "gen_ai.usage.input_tokens" in a else []
+                    notes += [f"top_k={a['gen_ai.retrieval.top_k']}"] if "gen_ai.retrieval.top_k" in a else []
+                    notes += [f"error.type={a['error.type']}"] if "error.type" in a else []
+                    ms = (s.end_time - s.start_time) / 1e6
+                    lines.append(f"{'  ' * depth}{s.name:<{34 - 2 * depth}} {s.kind.name:<8} {s.status.status_code.name:<5} {ms:>8.1f} ms  {' '.join(notes)}")
+                    walk(s.context.span_id, depth + 1)
+            walk(None, 0)
+            return "\n".join(lines)
+
+
+        CONTENT = ("gen_ai.system_instructions", "gen_ai.input.messages", "gen_ai.output.messages", "gen_ai.tool.call.arguments",
+                   "gen_ai.tool.call.result", "gen_ai.retrieval.query.text", "gen_ai.retrieval.documents")
+        llm = Client(f"ollama:{MODEL}", timeout=600)
+        for setting in ("NO_CONTENT", "SPAN_ONLY"):
+            os.environ["OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT"] = setting
+            exporter = InMemorySpanExporter()                          # a console or OTLP exporter plugs in the same way
+            provider = TracerProvider(resource=Resource.create({"service.name": "pravah-mitra", "service.version": "2027.01.1"}))
+            provider.add_span_processor(SimpleSpanProcessor(exporter))
+            answer = handle(provider.get_tracer("pravah.mitra"), llm, PravahClient(Store.memory(), token=demo_token("CUS-0001")))
+            spans = exporter.get_finished_spans()
+            print(f"== OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT={setting}: {len(spans)} spans, one trace")
+            print(tree(spans))
+            found = sorted({k for s in spans for k in s.attributes if k in CONTENT})
+            print("content attributes:", ", ".join(found) or "none")
+            chat_span = next(s for s in spans if s.name.startswith("chat"))
+            if setting == "NO_CONTENT":
+                print("chat span attributes:")
+                for k, v in chat_span.attributes.items():
+                    print(f"  {k} = {v!r}")
+            else:
+                text = chat_span.attributes["gen_ai.input.messages"][0]["parts"][0]["content"]
+                print("captured question, redacted:", text[text.index("QUESTION") + 10:][:60] + "...")
+                slots = next(s for s in spans if s.name == "execute_tool find_slots").attributes["gen_ai.tool.call.result"]
+                print("captured find_slots result: free at Baner", slots["total_free_slots"], "| first alternative",
+                      slots["alternatives"][0]["slot_id"])
+                print("answer:", " ".join(answer.split())[:240])
+    - id: scrub-export
+      label: What never leaves the process
+      lang: python
+      file: scrub_spans.py
+      run: python
+      deterministic: true
+      timeout: 60
+      code: |
+        """The last line of defence before spans leave the process: an exporter wrapper that keeps only allow-listed
+        attribute keys (it fails closed), masks personal data and secrets in what it keeps, and checks span events too."""
+        import hashlib
+        import hmac
+        import re
+        from collections import Counter
+
+        from opentelemetry.sdk.trace import Event, ReadableSpan, TracerProvider
+        from opentelemetry.sdk.trace.export import SimpleSpanProcessor, SpanExporter
+        from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+        ALLOW = re.compile(r"^(gen_ai\.(operation|provider|request|response|usage|tool\.(name|type|call\.id)|agent|conversation)\."
+                           r"?|error\.type$|server\.(address|port)$|http\.(request\.method|response\.status_code|route)$"
+                           r"|pravah\.(customer_ref|route|prompt\.version)$|exception\.(type|message)$)")
+        MASKS = [
+            (re.compile(r"(?<![\w+])(?:\+91[ -]?|0)?[6-9]\d{4}[ -]?\d{5}(?!\w)"), lambda m: "******" + re.sub(r"\D", "", m.group(0))[-4:]),
+            (re.compile(r"\b[\w.+-]+@[\w-]+(?:\.[\w-]+)+\b"), lambda m: "<EMAIL>"),
+            (re.compile(r"\b[\w.-]+@paysetu\b"), lambda m: "<UPI_ID>"),                      # PaySetu UPI handles
+            (re.compile(r"\b[A-Z]{2}[ -]?\d{1,2}[ -]?[A-Z]{1,3}[ -]?\d{4}\b"), lambda m: "<REGISTRATION>"),
+            (re.compile(r"\b(?:sk|pk)-[\w-]{8,}|\bBearer\s+[\w.~+/-]+=*|\beyJ[\w-]+\.[\w-]+\.[\w-]+"), lambda m: "<SECRET>"),
+        ]
+
+
+        def clean(value):
+            if isinstance(value, str):
+                for rx, repl in MASKS:
+                    value = rx.sub(repl, value)
+                return value
+            if isinstance(value, (list, tuple)):
+                return [clean(v) for v in value]
+            if isinstance(value, dict):
+                return {k: clean(v) for k, v in value.items()}
+            return value
+
+
+        class ScrubbingExporter(SpanExporter):
+            def __init__(self, inner):
+                self.inner, self.dropped = inner, Counter()
+
+            def keep(self, attributes):
+                out = {}
+                for key, value in (attributes or {}).items():
+                    if ALLOW.match(key):
+                        out[key] = clean(value)
+                    else:
+                        self.dropped[key] += 1
+                return out
+
+            def export(self, spans):
+                return self.inner.export([ReadableSpan(
+                    name=s.name, context=s.context, parent=s.parent, resource=s.resource, attributes=self.keep(s.attributes),
+                    events=[Event(e.name, self.keep(e.attributes), e.timestamp) for e in s.events], links=s.links, kind=s.kind,
+                    status=s.status, start_time=s.start_time, end_time=s.end_time, instrumentation_scope=s.instrumentation_scope)
+                    for s in spans])
+
+            def shutdown(self):
+                self.inner.shutdown()
+
+
+        def customer_ref(customer_id, key=b"from-secret-manager-rotated-yearly"):
+            """A keyed hash: the same customer joins across traces, and nobody without the key can reverse it."""
+            return hmac.new(key, customer_id.encode(), hashlib.sha256).hexdigest()[:16]
+
+
+        memory = InMemorySpanExporter()
+        scrubber = ScrubbingExporter(memory)
+        provider = TracerProvider()
+        provider.add_span_processor(SimpleSpanProcessor(scrubber))
+        tracer = provider.get_tracer("pravah.mitra")
+
+        # What a hurried developer writes on a span (every value is fictional course data).
+        with tracer.start_as_current_span("POST /v1/answer") as span:
+            span.set_attributes({
+                "http.request.method": "POST", "http.route": "/v1/answer", "http.response.status_code": 200,
+                "http.request.header.authorization": "Bearer pk-live-7f3a9c2e1b",        # a credential
+                "pravah.customer.phone": "+91 98765 40001",                               # personal data, its own attribute
+                "pravah.customer_ref": customer_ref("CUS-0001"),                          # joinable, not reversible
+                "pravah.route": "warranty", "pravah.prompt.version": "mitra-system v14",
+                "user.prompt": "Kavya, MH12ZZ0042, pay me back on kavya.j@paysetu",       # content outside the opt-in switch
+                "gen_ai.conversation.id": "conv-2027-0001",
+                "error.type": "timeout",
+            })
+            span.add_event("exception", {"exception.type": "ApiTimeout",
+                                         "exception.message": "find_slots timed out for +91 98765 40001 (Bearer pk-live-7f3a9c2e1b)"})
+
+        out = memory.get_finished_spans()[0]
+        print("kept on the span:")
+        for k, v in out.attributes.items():
+            print(f"  {k} = {v!r}")
+        print("dropped (not on the allow-list):", ", ".join(sorted(scrubber.dropped)))
+        print("event", out.events[0].name, "->", dict(out.events[0].attributes))
+  after: |
+    Read the first tree from the bottom up. Each run produced six spans in one trace: the `invoke_agent` root, a
+    `retrieval` span, three `execute_tool` spans and one `chat` CLIENT span. Almost all of the time sits in the
+    `chat` span: the tools answered in about a millisecond and retrieval in a few, while the model call took about 57
+    seconds in the first run, which also loaded the model, and 11 seconds in the second, on a busy shared CPU (a hosted
+    model takes a second or two; the shape, not the number, is the point). The refused `lookup_vehicle` call is the only span with status `ERROR`, and its `error.type` is the API's
+    short code `forbidden`, not a sentence. The root and the `chat` span both show the same input and output counts,
+    which is exactly why tokens are summed over inference spans only.
+
+    With the default `NO_CONTENT` setting the trace holds no content attribute at all, and the `chat` span's twelve
+    attributes are what a production dashboard needs: provider, model, request settings, finish reason and usage.
+    With `SPAN_ONLY` the same request records seven content attributes. The captured question shows Kavya's phone
+    masked to `******0001` before it was written. The captured `find_slots` result is the debugging payoff: Baner had
+    no free slot, but the tool returned Hadapsar's `PNQ-HDP-20270116-0930` as the first alternative, and the tiny
+    model's answer simply says there is no slot. Without content you would know the answer was poor; with it you can
+    see the model ignored a fact it was given.
+
+    The second tab shows the exporter wrapper failing closed. The authorisation header, the phone number in its own
+    attribute and the raw prompt were dropped because they are not on the allow-list, not because a pattern happened
+    to match. Inside the exception event, which is kept, the phone and the bearer token were masked by value. The
+    customer survives only as a keyed hash, so an engineer can follow one customer's traces without seeing who they
+    are.
+tryit:
+  - id: fill-span
+    type: fill
+    prompt: |
+      Complete the wrapper so that the span follows the GenAI conventions for a model call.
+    code: |
+      with tracer.start_as_current_span(f"chat {model}", kind=SpanKind.____) as span:
+          span.set_attribute("gen_ai.____.name", "chat")
+          span.set_attribute("gen_ai.provider.name", "ollama")
+          span.set_attribute("gen_ai.request.model", model)
+          res = llm.complete(req)
+          span.set_attribute("gen_ai.usage.____", res.usage.input)
+          span.set_attribute("gen_ai.usage.output_tokens", res.usage.output)
+    blanks:
+      - [CLIENT]
+      - [operation]
+      - [input_tokens]
+    reveal: |
+      A model call goes out of the process, so the span is `CLIENT`. `gen_ai.operation.name` and
+      `gen_ai.provider.name` are the two required attributes; the usage counts are `gen_ai.usage.input_tokens` and
+      `gen_ai.usage.output_tokens`, as the provider reported them.
+  - id: tokens-once
+    type: python
+    prompt: |
+      Write `tokens_once(spans)`, which returns `(input_tokens, output_tokens)` for one trace by summing
+      `gen_ai.usage.*` over inference spans only (operation `chat`, `generate_content`, `text_completion` or
+      `realtime_inference`). Each span is a dict with an `attributes` dict. Agent and tool spans must not add to the
+      total, and a span without usage counts as zero.
+    file: tokens_once.py
+    starter: |
+      INFERENCE = {"chat", "generate_content", "text_completion", "realtime_inference"}
+
+
+      def tokens_once(spans):
+          """Total (input, output) tokens of one trace, counting every model call once."""
+          raise NotImplementedError
+    tests: |
+      coordinator = [
+          {"attributes": {"gen_ai.operation.name": "invoke_agent", "gen_ai.usage.input_tokens": 150, "gen_ai.usage.output_tokens": 30}},
+          {"attributes": {"gen_ai.operation.name": "chat", "gen_ai.usage.input_tokens": 70, "gen_ai.usage.output_tokens": 10}},
+          {"attributes": {"gen_ai.operation.name": "invoke_agent", "gen_ai.usage.input_tokens": 50, "gen_ai.usage.output_tokens": 5}},
+          {"attributes": {"gen_ai.operation.name": "chat", "gen_ai.usage.input_tokens": 50, "gen_ai.usage.output_tokens": 5}},
+          {"attributes": {"gen_ai.operation.name": "chat", "gen_ai.usage.input_tokens": 80, "gen_ai.usage.output_tokens": 20}},
+          {"attributes": {"gen_ai.operation.name": "execute_tool", "gen_ai.tool.name": "find_slots"}},
+      ]
+      assert tokens_once(coordinator) == (200, 35)
+      assert tokens_once([{"attributes": {"gen_ai.operation.name": "chat"}}]) == (0, 0)
+      assert tokens_once([{"attributes": {"gen_ai.operation.name": "generate_content", "gen_ai.usage.input_tokens": 9,
+                                          "gen_ai.usage.output_tokens": 1}}]) == (9, 1)
+      assert tokens_once([]) == (0, 0)
+    solution: |
+      INFERENCE = {"chat", "generate_content", "text_completion", "realtime_inference"}
+
+
+      def tokens_once(spans):
+          """Total (input, output) tokens of one trace, counting every model call once."""
+          calls = [s["attributes"] for s in spans if s["attributes"].get("gen_ai.operation.name") in INFERENCE]
+          return (sum(a.get("gen_ai.usage.input_tokens", 0) for a in calls),
+                  sum(a.get("gen_ai.usage.output_tokens", 0) for a in calls))
+    reveal: |
+      This is the conventions' own example: summing every span gives 350 input tokens instead of 200, because the
+      coordinator's `invoke_agent` span already includes the specialist's and its own model calls. Filter by operation
+      name first, then add.
+  - id: capture-choice
+    type: choose
+    prompt: |
+      Pravah Mitra goes live next week. A teammate wants `OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT=SPAN_ONLY` in
+      production "so we can debug bad answers". What do you set up instead?
+    options:
+      - text: "`NO_CONTENT` in production; content only for consented-feedback and sampled review traces, written to an access-controlled store with short retention and linked from the span by a `_ref` URI"
+        why: Correct. You keep the debugging path for the traces that need it without putting every customer's words into a store that the whole team can read.
+      - text: "`SPAN_ONLY` everywhere, because the redactor masks phone numbers"
+        why: Pattern redaction misses names, addresses and free text, and every trace then holds customer content with the backend's broad access and retention.
+      - text: "`NO_CONTENT`, and log the full prompt to the application log instead"
+        why: That moves the same personal data to a place with even weaker controls and no link to the trace.
+      - text: "Capture only the system instructions"
+        why: The system prompt is versioned in the repository already; record `gen_ai.prompt.version` and keep the text out.
+    answer: 0
+    reveal: |
+      The conventions name this pattern: content off by default, and in production external storage with references
+      on the spans and separate access control.
+mistakes:
+  - mistake: Summing `gen_ai.usage.*` over every span of a trace to get its tokens or cost.
+    fix: Sum over inference spans only (`chat`, `generate_content`, ...); agent spans repeat their children's tokens. Use the token metrics for totals.
+  - mistake: Putting the error message, which often quotes the customer's text, into `error.type` or the span name.
+    fix: "`error.type` gets a short, low-cardinality class (`timeout`, `forbidden`, `429`); the masked message goes in the status description or an exception event."
+  - mistake: Switching on content capture in production to chase one bug and forgetting to switch it off.
+    fix: Make capture a per-environment setting with an owner and an expiry, and alert when content attributes appear in production traces.
+  - mistake: Recording only one span per retry attempt, so a call retried three times looks like three model calls.
+    fix: One logical inference span covers the call including retries; put attempts in child spans if you need them.
+  - mistake: Writing attribute names from memory or an old blog post, such as `gen_ai.system` or `gen_ai.usage.cache_creation.input_tokens`.
+    fix: Pin the conventions release (v0.1.0), keep the names in one module, and test that your backend reads one real trace.
+  - mistake: Losing the last spans when a container or script exits, because the batch processor never flushed.
+    fix: Call `provider.shutdown()` on exit, for example in the FastAPI lifespan or the SIGTERM handler.
+production: |
+  Instrument at the boundaries you own: the request handler, each model call, each tool, each retrieval. That is a
+  few wrappers like the ones in the worked example, or an instrumentation library for your SDK if one follows the
+  current conventions; check before you rely on it. Add the attributes your team will filter on, and nothing else:
+  `gen_ai.prompt.name` and `gen_ai.prompt.version` (so a regression points at a prompt change, lesson
+  [3.6](#/learn/m03/l6)), `service.version` on the resource (so it points at a deploy), the route, a keyed customer
+  reference and the conversation ID.
+
+  Tracing overhead is small next to a model call, but storage is not. A Pravah Mitra turn with three tools and two
+  model calls is about seven spans, and with content capture each `chat` span can hold several kilobytes. Use a batch
+  span processor, sample healthy traffic, keep every error and budget breach (tail sampling in a Collector), and set
+  a retention period per environment.
+
+  Security is the hard part. A trace backend is a database of everything your service did, so it gets the same access
+  control as production data, and credentials never reach it. Enforce that in code with an allow-list, again in the
+  Collector, and again in the backend's retention settings. Never put personal data in W3C baggage: it travels in
+  headers to every downstream service. When the Java team joins in M14, the same `traceparent` header links their
+  spans to yours, so agree on the conventions release and attribute names across both stacks.
+deeper: |
+  - **Events instead of attributes.** The conventions also define events (for example
+    `gen_ai.client.inference.operation.details`) that can carry content separately from the span. `EVENT_ONLY` sends
+    content there, which lets a pipeline route events and spans to different stores.
+  - **Content hooks.** Instrumentation may offer an upload hook (`OTEL_INSTRUMENTATION_GENAI_CONTENT_HOOK`, with
+    `OTEL_INSTRUMENTATION_GENAI_UPLOAD_BASE_PATH` for a file or bucket path), so content goes to storage you control and
+    the span keeps `gen_ai.input.messages_ref`.
+  - **OpenInference.** Arize's OpenInference conventions came first (`llm.token_count.prompt`, span kinds such as LLM,
+    TOOL and AGENT). Phoenix converts GenAI attributes into them on ingest, which you will see in [13.2](#/learn/m13/l2).
+  - **MCP and A2A.** The same repository defines `mcp.*` spans and A2A client and server spans, so an agent that calls
+    the M8 MCP server can show the protocol hop as its own span.
+  - **Span links.** A booking confirmation sent later by a queue worker belongs to a different trace; a span link
+    connects it to the conversation that caused it without making one huge trace.
+interview:
+  answer: |
+    I trace every request as a tree of spans using the OpenTelemetry GenAI conventions: an invoke_agent root, a
+    retrieval span, an execute_tool span per tool call and a CLIENT chat span per model call carrying provider, model,
+    request settings, finish reason and token usage. That shows which step was slow, failed or cost money. The
+    conventions are still in Development and have their own repository, so I pin the release, keep the names in one
+    module and test the backend with a real trace. Content capture stays off in production; I keep content only for
+    consented or sampled traces in a restricted store. Credentials and personal data never reach the backend: an
+    allow-list in code, scrubbing at export and the Collector's redaction processor.
+  followups:
+    - q: How do you compute the cost of one trace?
+      a: Sum the token counts of the inference spans only, because agent spans repeat them, split into fresh input, cached input and output, and multiply by a dated price table keyed by provider and model. For totals I use the token metrics, which are not sampled.
+    - q: What would you sample?
+      a: Head-sample healthy traffic at a few per cent and tail-sample in a Collector to keep every error, every slow or expensive trace and every trace with user feedback.
+recall:
+  line: One span per step with GenAI attributes, content off by default, tokens summed over model calls only, and no secrets or personal data ever exported.
+  cards:
+    - front: Which two attributes are required on a GenAI inference span, and what is its kind?
+      back: "`gen_ai.operation.name` and `gen_ai.provider.name` (with `gen_ai.request.model` conditionally required); the span kind is CLIENT and its name is `{operation} {model}`."
+    - front: How does the GenAI content capture switch work?
+      back: "`OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT` takes NO_CONTENT (the default), SPAN_ONLY, EVENT_ONLY or SPAN_AND_EVENT; unknown values mean NO_CONTENT."
+    - front: Why must you not sum token usage over every span of a trace?
+      back: An invoke_agent span reports the summed usage of its model calls, so the same tokens appear twice; sum inference spans only.
+    - front: What status and maturity do the GenAI semantic conventions have?
+      back: Development status, in their own repository since v0.1.0 (21 November 2026), with breaking renames, so pin the release you implement.
+quick:
+  - id: m13-l1-k1
+    type: single
+    q: Which span records a call from Pravah Mitra's service to a model provider?
+    options:
+      - text: A CLIENT span named after the operation and the model, such as `chat` plus the model ID
+        why: Correct. Outbound calls are CLIENT spans, and the inference span name is `{gen_ai.operation.name} {gen_ai.request.model}`.
+      - text: An INTERNAL span named `llm`
+        why: In-process steps are INTERNAL; a provider call leaves the process, and the name follows the convention.
+      - text: A SERVER span on the model's side
+        why: The provider may record its own server span, but your service records the client side.
+    answer: 0
+  - id: m13-l1-k2
+    type: multi
+    q: Which attributes are opt-in content under the GenAI conventions? (Choose all that apply.)
+    options:
+      - text: "`gen_ai.input.messages`"
+        why: Correct. The chat history sent to the model.
+      - text: "`gen_ai.tool.call.arguments`"
+        why: Correct. Tool arguments often contain personal data.
+      - text: "`gen_ai.usage.output_tokens`"
+        why: Token counts are Recommended metadata, recorded by default.
+      - text: "`gen_ai.retrieval.query.text`"
+        why: Correct. The query is the customer's text.
+      - text: "`gen_ai.request.model`"
+        why: The model ID is metadata, not content.
+    answer: [0, 1, 3]
+  - id: m13-l1-k3
+    type: short
+    q: Name the environment variable that switches GenAI content capture on.
+    accept: [OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT, "otel instrumentation genai capture content"]
+    why: "`OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT`, with NO_CONTENT as the default."
+refs:
+  - title: OpenTelemetry GenAI semantic conventions (overview, content capture, token aggregation)
+    url: https://github.com/open-telemetry/semantic-conventions-genai/blob/main/docs/README.md
+  - title: GenAI client inference span (attribute registry)
+    url: https://github.com/open-telemetry/semantic-conventions-genai/blob/main/docs/gen-ai/registry/spans/gen_ai.client.inference.md
+  - title: OpenTelemetry Python documentation
+    url: https://opentelemetry.io/docs/languages/python/
