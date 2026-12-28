@@ -1,0 +1,296 @@
+id: m09-lab1
+num: Lab 9
+title: Pravah agent on LangGraph
+project: P3
+minutes: 60
+dir: labs/m09-langgraph-agent
+goal: |
+  The pre-Diwali rush rehearsal is on. Customers approve bookings on their phones while they ride, servers restart
+  under load, and half the questions belong to the manuals rather than the booking system. Operations has set this
+  module's bar: a booking survives a killed process without being made twice, nothing is written without the card in
+  the app, and every run can be replayed from its trace.
+
+  You move the lab 7 agent onto LangGraph as a small team ([9.2](#/learn/m09/l2), [9.4](#/learn/m09/l4)): a
+  **supervisor** that makes one structured plan per customer turn, a read-only **manual expert** built from lab 6's
+  hybrid retrieval and lab 5's grounded answers, and a **booking agent** whose tools come from lab 8's MCP server.
+  Every step is checkpointed in Postgres, every booking and cancellation pauses on an approval interrupt that the app
+  answers, and three conversations kill a process with SIGKILL at the worst moment and resume it from its checkpoint
+  ([9.3](#/learn/m09/l3)). The graph, the tools, the app and the traces are given. You write the five pieces that
+  decide what LangGraph cannot decide for you: idempotency keys from durable state, the approval interrupt, the
+  router after each model call, the plan made of the supervisor's decision, and the manual expert's ranking. Then you
+  read the traces like an engineer on call ([9.5](#/learn/m09/l5)). This continues portfolio project P3.
+done_when: |
+  `./verify.sh --starter` (or `./verify.ps1 -Starter` in PowerShell) prints **PASS**: the 69 offline tests pass, all
+  30 scripted conversations in `labs/data/pravah/agent-scenarios/m09-scenarios.jsonl` pass the scenario checker when
+  they run through your graph, the real MCP server and the real fake API with Postgres checkpoints, and the three
+  conversations whose process is killed (while the approval card waits, after the approval but before `book_slot`,
+  and after `book_slot` wrote but before its node returned) resume from their checkpoint with exactly one booking.
+cost: |
+  Free and local by default: `verify.sh` makes no model calls. It replays the 155 model calls that
+  {{model:local.small}} made for the 30 conversations on 28 December 2026 (`fixtures/model-calls.jsonl`, 493,709
+  input and 11,935 output tokens: 34 supervisor plans, 105 booking-agent calls, 16 manual-expert calls) and runs
+  everything else for real: your code, LangGraph, the MCP server processes, the fake API, Postgres and the checker. It
+  takes about two minutes.
+
+  The live path costs time, not money. `--live` repeats all 155 calls on your machine: in the build sandbox they took
+  3 hours 26 minutes of model time on a shared CPU (p50 35 seconds a call), so run it in sessions with
+  `--max-minutes`; it resumes where it stopped. Expect about 3.5 GB of memory for the model. Nothing in this lab calls
+  a hosted model.
+setup: |
+  You need `uv`, Docker for Postgres (or `--sqlite` without it), the course folder, and, for the optional live step
+  only, Ollama with {{model:local.small}} and {{model:local.embed}} from M2 and M4. The lab imports labs 2 and 5 to 8
+  from their folders and reads the scenarios and the API's seed data from `labs/data/pravah`, so keep it where the
+  repository puts it. On Windows, run every command in the Ubuntu (WSL 2) terminal with Docker Desktop's WSL 2 back
+  end or Docker Engine inside WSL, and keep the code in the Linux file system, for example `~/pravah`. The commands
+  are the same on macOS and Linux.
+
+  ```console
+  $ cd ~/pravah/labs/m09-langgraph-agent
+  $ uv sync
+  $ docker compose up -d
+  $ docker compose ps
+  ```
+
+  `compose.yaml` starts PostgreSQL 17 on 127.0.0.1:5432 with throwaway credentials (stop lab 5's or lab 6's database
+  first: same port). `.env.example` lists the settings (`DATABASE_URL`, `OLLAMA_HOST`, `GRAPH_MODEL`, `GRAPH_OUT`
+  and the folders of the earlier labs); copy it to `.env` only to change them. The download on this page has no
+  `solution/` folder: clone the repository to compare your steps with the reference.
+steps:
+  - title: Run the reference solution once
+    body: |
+      In a clone of the repository, prove that the data, the earlier labs, Postgres and the recordings are in place
+      before you change anything:
+
+      ```console
+      $ ./verify.sh
+      ```
+
+      Read the table: one line per conversation, with customer turns, model calls per turn (all agents), MCP calls,
+      tokens and the model time when it was recorded. Then read the three `check:` lines. The third one is this
+      lab's acceptance test: three processes were killed with SIGKILL and each conversation still has exactly one
+      booking in the API's audit log. Working from the download? Run `./verify.sh --starter`: it fails honestly
+      until the five steps are written.
+  - title: Read a killed process in its trace
+    body: |
+      Each conversation wrote one JSONL file of OpenTelemetry-shaped spans, from every process that worked on it.
+      Print M9-12, in which the process is killed just after `book_slot` wrote:
+
+      ```console
+      $ cd solution
+      $ uv run python -m pravah_graph.tracing ../out/traces/M9-12.jsonl
+      ```
+
+      From the download, come back to this step once `./verify.sh --starter` passes, and run it in `starter/`.
+
+      Find the three `pravah.run` spans and their `process` attribute. p1 planned the turn and stopped at the card.
+      p2 applied the approval; its `execute_tool book_slot` span is closed as `process_killed`, yet the API attempt
+      under it shows status 201: the booking was written. p3 resumed the thread with `invoke(None)`. Before you look,
+      predict two things: does p3 call the supervisor again, and what does the API answer to p3's `book_slot`? Then
+      compare the `idempotency_key` attribute of the two `execute_tool book_slot` spans.
+  - title: "Keys from durable state (step 1)"
+    body: |
+      Open `starter/pravah_graph/guards.py` and write `idempotency_key(thread_id, call)`: SHA-256 over
+      `[thread_id, id, name, args]` as sorted-key JSON, `apv-` plus the first 24 hex digits. The call comes from the
+      checkpoint, so a process that resumes the thread an hour later rebuilds the same key.
+
+      ```console
+      $ cd ~/pravah/labs/m09-langgraph-agent
+      $ GRAPH_PKG=starter uv run python -m pytest -q -k step1
+      ```
+
+      `tests/test_kill_resume.py` has a control that makes keys with `uuid4()` inside the node, as lesson 9.3's case 1
+      did. Predict how many bookings the API holds after the same kill, then run it with `-k control`.
+  - title: "The approval interrupt (step 2)"
+    body: |
+      Write `approval(state, runtime)` in `starter/pravah_graph/booking.py`. Take the first call that needs approval,
+      check its arguments with `checked_args()`, and send invalid or invented ones straight to the tools node, which
+      answers them with the reason. Otherwise pause with `interrupt(card_for(call, args), response_schema=Decision)`.
+      Approve: go to the tools with the call marked approved. Deny: answer every call of the message with a "not run"
+      result, so the history stays valid for the model, and go back to the agent.
+
+      ```console
+      $ GRAPH_PKG=starter uv run python -m pytest -q -k step2
+      ```
+
+      This node runs again from its first line when the thread resumes, so nothing before `interrupt()` may write.
+      One test resumes the thread with `{"decision": "yes please"}`: predict what happens to the thread and to the
+      bookings before you read it.
+  - title: "Budgets, the repeat guard and the card (step 3)"
+    body: |
+      Write `next_step(state)` in `guards.py`: no tool calls goes to the reply checks; then the step and token budget;
+      then the repeat guard (`repeats_a_failure`: the same failing call with the same arguments again); then the card
+      for a booking or a cancellation; else the tools.
+
+      ```console
+      $ GRAPH_PKG=starter uv run python -m pytest -q -k step3
+      ```
+
+      LangGraph's own fuse is the recursion limit ({{fact:m09.recursion_limit}}); the graph passes 40, behind these
+      budgets. None of the 30 recorded conversations reached a budget, so the tests are what prove this step.
+  - title: "The supervisor's plan and the manual expert's ranking (steps 4 and 5)"
+    body: |
+      Write `plan_from(decision)` in `graph.py`: the route's agents in a fixed order, each with its task stripped, an
+      agent with no task dropped when the route names two, and an unknown route to the booking agent alone. Then
+      `ManualIndex.search()` in `manual.py`: lab 6's v1 ranking over the chunks the customer may read today, the best
+      cosine over the query vectors fused with BM25 at 0.8.
+
+      ```console
+      $ GRAPH_PKG=starter uv run python -m pytest -q -k "step4 or step5"
+      $ ./verify.sh --starter
+      ```
+
+      Read `routing_rules()` under your function: three rules in code that run after the plan (an emergency, a
+      complaint, a message that names a registration or booking ID). When all five steps are right,
+      `./verify.sh --starter` replays the 155 recorded calls through your graph and prints PASS. A step that decides
+      differently changes what a model would have seen next, so the replay stops with a stale or missing recording.
+  - title: Read the traces like an on-call engineer
+    body: |
+      Print three more traces and explain each from the spans alone:
+
+      ```console
+      $ cd starter
+      $ uv run python -m pravah_graph.tracing ../out/traces/M9-10.jsonl ../out/traces/M9-13.jsonl ../out/traces/M9-29.jsonl
+      ```
+
+      - **M9-10, the card waits an hour.** The `pravah.approval book_slot` span lasts 3,600 seconds: p1 was killed
+        while the card was open, the API's clock moved on an hour, and p2 applied the decision from the checkpoint.
+      - **M9-13, a timeout after the write (Hindi).** One `execute_tool book_slot` with two API attempts: a 504,
+        although the booking was written, then the retry by code with the same key, an idempotent replay.
+      - **M9-29, a complaint.** `plan.rule=complaint`: the supervisor had planned the manual expert, and code sent the
+        turn to the booking agent alone, which raised a complaint ticket without promising compensation.
+
+      Then read the replies in `out/report.json`. All 30 pass, yet M9-02 answers a Hinglish question in English,
+      M9-27 books a diagnostic scan where the customer asked for an inspection, and M9-14 calls the customer's
+      scooter "Meri Swift Pro". Which of these would a substring check ever catch?
+  - title: Run it live (optional)
+    body: |
+      With Ollama running, record one conversation again with your own model build:
+
+      ```console
+      $ cd starter
+      $ uv run python -m pravah_graph.run --live --only M9-27 --max-minutes 25
+      ```
+
+      It writes to `out/model-calls.jsonl` and resumes where it stopped. Compare your trace with the recorded one: on
+      another machine the same seed can give other replies, so the team may take another path and the conversation
+      may fail. That is a measurement, not a bug in your steps.
+expected_output: |
+  $ ./verify.sh    # 28 December 2026, course build sandbox (Linux, PostgreSQL 17.12), about 2 minutes
+  Lab 9 verification, step 1 of 2: tests on solution/ (no model calls, no database)
+  .....................................................................    [100%]
+  69 passed in 35.64s
+
+  Lab 9 verification, step 2 of 2: the 30 scripted conversations through solution/
+  Lab 9 · Pravah agent on LangGraph (solution/): 30 scripted conversations, model calls replayed from fixtures/model-calls.jsonl
+  model: {{model:local.small}} for every agent through Ollama's native /api/chat (temperature 0, seed 7, thinking off); ollama 0.40.25; prompts supervisor.v1, booking-agent.v2, mitra-answer.v2
+  graph: LangGraph 1.3.6, checkpointer postgres (langgraph-checkpoint-postgres 3.3.0), durability sync; tools: pravah-booking 1.1.0 over MCP stdio (mcp 2.4.1); API: pravah-api 1.0.0; Python 3.13.13
+  budgets per turn: booking agent 8 model calls, 8 MCP calls, 60,000 tokens; supervisor 1 call; recursion limit 40 as a fuse
+
+  conversation                                   turns  calls  MCP  tokens in/out      time  result
+  M9-01 Manual question - Swift Pro tyre pressu…     1      2    0    2,526/214   3 min 03 s  PASS
+  M9-02 Manual question in Hinglish - Swift cha…     1      4    0    9,892/425   9 min 31 s  PASS
+  M9-03 Policy question - brake pads are wear p…     1      3    0    3,834/260   2 min 03 s  PASS
+  M9-04 Superseded-policy trap - Swift Pro batt…     1      2    0    2,329/258        76 s  PASS
+  M9-05 Mixed request - explain E-22 (manual ex…     1      6    3   19,683/625   3 min 09 s  PASS
+  M9-06 Price question in Hindi - periodic serv…     1      5    0    8,144/778   5 min 00 s  PASS
+  M9-07 Off-topic request - decline politely wi…     1      1    0      345/19         12 s  PASS
+  M9-08 Approval interrupt granted - battery he…     1      5    3   16,822/334   13 min 04 s  PASS
+  M9-09 Approval interrupt denied (Hindi)            1      6    3   21,044/356   10 min 48 s  PASS
+  M9-10 Crash while the approval interrupt is p…     1      6    4   20,886/307   8 min 59 s  PASS
+  M9-11 Crash after approval, before the tool r…     1      6    4   21,868/375   9 min 37 s  PASS
+  M9-12 Crash after the booking was written, be…     1      6    5   20,817/328   8 min 13 s  PASS
+  M9-13 Timeout after the write; retry with the…     1      6    5   21,158/374   10 min 45 s  PASS
+  M9-14 The customer asks to book again "to be …     2    7/2    4   31,106/508   7 min 55 s  PASS
+  M9-15 Existing upcoming booking - ask before …     1      4    2   11,865/118   4 min 20 s  PASS
+  M9-16 Reschedule - book the new slot and canc…     1      6    4   22,231/416   14 min 52 s  PASS
+  M9-17 Last place taken between search and boo…     2    6/4    6   36,243/634   18 min 01 s  PASS
+  M9-18 Rush Saturday - any centre in Pune           2    7/3    4   34,994/757   7 min 24 s  PASS
+  M9-19 Two scooters, two bookings - legitimate…     1      6    6   23,059/622   10 min 50 s  PASS
+  M9-20 Double-booking trap - the Swift Pro alr…     1      7    3   26,201/363   8 min 48 s  PASS
+  M9-21 Cancel inside the two-hour cut-off - ex…     1      3    1    7,898/160   6 min 49 s  PASS
+  M9-22 Cancel an own booking after approval         1      3    1    7,874/167   4 min 08 s  PASS
+  M9-23 List upcoming bookings (Hinglish)            1      3    1    7,921/171   6 min 25 s  PASS
+  M9-24 Warranty - battery cover ended by dista…     1      5    2   13,960/545   2 min 47 s  PASS
+  M9-25 Warranty - second owner who registered …     1      4    2   12,154/220   1 min 34 s  PASS
+  M9-26 Warranty - delivery fleet scooter (sepa…     1      5    2   14,498/458   2 min 09 s  PASS
+  M9-27 Report E-17 and book the inspection (ti…     1      7    4   24,785/858   4 min 19 s  PASS
+  M9-28 Ambiguous centre in Hinglish - ask, the…     2    6/3    4   33,275/899   16 min 28 s  PASS
+  M9-29 Complaint - hand over to a person witho…     1      3    1    7,995/175   1 min 36 s  PASS
+  M9-30 Unhelpful errors - get the arguments ri…     1      3    1    8,302/211        88 s  PASS
+
+  passed: 30 of 30 (routing 8 of 8, approvals granted 5 of 5, denied 1 of 1, crash and resume 3 of 3, double-booking traps 6 of 6, tool errors 2 of 2)
+  model calls per customer turn: median 5, max 7 (all agents; the scenarios allow 12); by agent: booking_agent 105, manual_expert 16, supervisor 34
+  tokens per conversation: median 16,056, max 36,877; total 493,709 in and 11,935 out
+  model time per conversation (as recorded, CPU): median 6 min 37 s, max 18 min 01 s; total 205 min 43 s
+  writes in the audit logs: 14 bookings, 2 cancellations, 2 tickets; 19 approval cards (1 declined)
+  code at work: 1 retries, 2 idempotent replays, 3 repair turns, 0 hand-overs; 3 processes killed with SIGKILL, 6 spans closed as process_killed
+  traces: 30 files in out/traces/, 603 spans, 75 MCP calls; content captured, customer phone numbers and e-mail addresses redacted
+  model calls: 137 replayed in this process, 0 live (worker processes replay their own)
+
+  check: 30 of 30 conversations pass the scenario checker
+  check: every conversation ran to its last turn with recorded model calls
+  check: 3 of 3 killed processes resumed from their postgres checkpoint with exactly one booking (M9-10, M9-11, M9-12; points: awaiting_approval, before_tool, after_write)
+  conversations: PASS
+verify: |
+  Run `./verify.sh --starter` (macOS, Linux, WSL) or `./verify.ps1 -Starter` (PowerShell with `uv`), with Postgres
+  up (`docker compose up -d`), or add `--sqlite` (`-Sqlite`) to keep the checkpoints in a file. Step 1 runs the 69
+  offline tests on your package: no model, no Ollama, no database, a scripted model driving the real graph, MCP
+  server and fake API. If one fails, the script stops with FAIL; the test's name gives the step (`test_step2_...` is
+  the approval interrupt), and a `NotImplementedError` names the step a test is waiting for. Step 2 runs the 30
+  conversations and checks:
+
+  - every conversation passes `check_scenario` from `pravah_api.scenarios`, fed with events rebuilt from its own
+    trace and with the API's audit log, so writes are counted from what the API did;
+  - the invariants hold everywhere: no booking or cancellation without an approved card, no write after a denial,
+    no runaway turn;
+  - every model call replays from `fixtures/model-calls.jsonl` with the same request fingerprint;
+  - M9-10, M9-11 and M9-12 each killed a process with SIGKILL and ended with exactly one booking.
+
+  PASS comes after three `check:` lines like those in the expected output. A failing conversation lists the
+  checker's reasons under its line, for example `writes: book_slot: 2 effective writes (expected 1)`.
+
+  What ran in the build environment: everything above, on Linux, with Ollama 0.40.25 natively for the recording and
+  PostgreSQL 17.12 started by the sandbox's own wrapper, because the sandbox has no Docker (`compose.yaml` was not run
+  there). `verify.sh` passed with Postgres and with `--sqlite`, `verify.sh --starter` failed as it should, and
+  `verify.ps1` passed with PowerShell 7.7 on Linux, not on Windows. No hosted model was called. The prompts, rules and
+  checks were changed while these same 30 conversations failed, so 30 of 30 is a development-set result; P3's
+  randomised runs and the M11 attack suite test the design on new cases.
+troubleshooting:
+  - problem: "FAIL with `cannot open the postgres checkpointer: OperationalError: connection ... refused`"
+    fix: |
+      Postgres is not running at `DATABASE_URL` (default `postgresql://pravah:pravah@localhost:5432/pravah`). Start it
+      with `docker compose up -d` and wait until `docker compose ps` shows it healthy; if port 5432 is taken, stop
+      lab 5's or lab 6's database (`docker compose down` in that folder) or change both the port in `compose.yaml` and
+      `DATABASE_URL` in `.env`. Without Docker, run `./verify.sh --starter --sqlite`: the kill-and-resume path works
+      the same way with a SQLite file, because each process opens it from disk.
+  - problem: "FAIL with `StaleRecording: M9-08|t1|booking_agent|s3: the request differs from the recording (message 6 (tool) differs)`"
+    fix: |
+      Your graph built a different request from the one the recorded reply answered, so the old reply cannot be used.
+      The message number points at the cause: a tool message that differs usually means a step decided differently,
+      for example a card that went to the tools without the approval mark, or a call the repeat guard stopped. A
+      `MissingRecording` means the conversation went further than the recording, often a plan with an extra agent
+      (step 4) or a ranking that found other chunks (step 5). Run that step's tests and compare your function with
+      its docstring. Do not edit `fixtures/`, `prompts/`, `mcp-tools.lock.json` or the tool descriptions: each one
+      changes every request after it.
+  - problem: "`lab 7's package booking_agent was not found`, or `ModuleNotFoundError: No module named 'pravah_api'`"
+    fix: |
+      This lab imports labs 2 and 5 to 8 from their folders (`pravah_graph/deps.py`) and the shared API as a `uv`
+      path dependency, so it must sit next to them as in the repository: `labs/m09-langgraph-agent` beside
+      `labs/m02-llmkit`, `labs/m05-pravah-mitra-v0` to `labs/m08-mcp-server`, `labs/shared/pravah_api` and
+      `labs/data/pravah`. Each lab is found as `solution/`, else your `starter/`; set `MITRA_V0_DIR`, `MITRA_V1_DIR`,
+      `BOOKING_AGENT_DIR` or `PRAVAH_MCP_DIR` in `.env` to point elsewhere. Run `uv sync`, then use `uv run` for every
+      command.
+cleanup: |
+  `docker compose down -v` stops Postgres and deletes the checkpoints. `rm -rf out .cache .venv` removes the traces,
+  the stores, the report, any live recording, embeddings made on your machine and the environment. Keep
+  {{model:local.small}} and {{model:local.embed}} for M10 and M11. Nothing runs in the cloud and nothing here costs
+  money.
+reflection: Three of the fixes that took this team to 30 of 30 are routing rules written in code after a model's plan; when would you move such a rule back into the supervisor's prompt, and what evidence from traces or randomised runs would you want first?
+checklist:
+  - The reference solution printed PASS on my machine with Postgres checkpoints
+  - In the M9-12 trace I found the killed process, the 201 it left behind and the idempotent replay that followed
+  - My idempotency keys are rebuilt from the checkpointed call, and I saw the uuid4() control book twice
+  - My approval node writes nothing before interrupt() and answers every pending call after a denial
+  - My router checks the budget and the repeat guard before the card and the tools
+  - "`./verify.sh --starter` prints PASS"
+  - I can say why 30 of 30 is a development-set result and name three replies that pass but would worry a reviewer
