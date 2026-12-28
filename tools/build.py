@@ -64,7 +64,7 @@ TEXT_EXT = {".py", ".md", ".txt", ".toml", ".yaml", ".yml", ".json", ".jsonl", "
             ".js", ".mjs", ".ts", ".html", ".css", ".ipynb", ".http", ".gradle", ".kts"}
 TEXT_NAMES = {"Dockerfile", "Makefile", ".env.example", ".gitignore", "compose.yaml", "verify.sh", "verify.ps1",
               "mvnw", "README"}
-SKIP_DIRS = {"solution", ".venv", "venv", "__pycache__", "node_modules", "target", ".pytest_cache", ".ruff_cache",
+SKIP_DIRS = {"solution", ".cache", ".venv", "venv", "__pycache__", "node_modules", "target", ".pytest_cache", ".ruff_cache",
              "build", "dist", ".mypy_cache", ".git", ".idea", "out"}
 CALLOUTS = {"TIP": "Tip", "WATCH": "Watch out", "INTERVIEW": "Interview", "PROD": "In production", "NOTE": "Note",
             "SIMPLIFIED": "Simplified"}
