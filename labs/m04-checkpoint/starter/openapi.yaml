@@ -1,0 +1,293 @@
+openapi: 3.1.0
+info:
+  title: Rasoi Rush delivery slots API
+  version: "1.0"
+  description: >-
+    Scheduled evening deliveries from the dark stores, for meal kits and large baskets.
+    order-service implements this specification; the acceptance tests in src/test hold it to
+    every status code, problem type and message below. Errors are RFC 9457 problem details,
+    served as application/problem+json.
+  contact:
+    name: Delivery team
+    email: delivery@rasoirush.in
+servers:
+  - url: https://api.rasoirush.in
+    description: Production
+tags:
+  - name: delivery-slots
+    description: Today's delivery slots and their reservations
+paths:
+  /stores/{storeCode}/delivery-slots:
+    get:
+      operationId: listDeliverySlots
+      tags: [delivery-slots]
+      summary: List today's delivery slots for a PIN code
+      description: >-
+        Returns today's slots of the store, in time order, with the number of reservations each
+        can still take. The store must deliver to the PIN code. A slot with available 0 is listed.
+      parameters:
+        - $ref: "#/components/parameters/StoreCode"
+        - name: pinCode
+          in: query
+          required: true
+          description: The PIN code to deliver to; six digits, not starting with 0.
+          schema:
+            type: string
+            pattern: "^[1-9][0-9]{5}$"
+          example: "411045"
+        - $ref: "#/components/parameters/CorrelationId"
+      responses:
+        "200":
+          description: Today's slots
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SlotList"
+              example:
+                storeCode: PNQ-BANER
+                pinCode: "411045"
+                slots:
+                  - { slotId: PNQ-BANER-1800, start: "18:00", end: "18:30", available: 3 }
+                  - { slotId: PNQ-BANER-1830, start: "18:30", end: "19:00", available: 3 }
+        "400":
+          $ref: "#/components/responses/ValidationFailed"
+        "404":
+          $ref: "#/components/responses/StoreNotFound"
+        "422":
+          $ref: "#/components/responses/DeliveryNotAvailable"
+  /stores/{storeCode}/slot-reservations:
+    post:
+      operationId: reserveDeliverySlot
+      tags: [delivery-slots]
+      summary: Reserve a delivery slot for an order
+      description: >-
+        Takes one place in a slot of today for the order. The store must deliver to the address.
+        The response carries the reservation and its location.
+      parameters:
+        - $ref: "#/components/parameters/StoreCode"
+        - $ref: "#/components/parameters/CorrelationId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SlotReservationRequest"
+            example:
+              slotId: PNQ-BANER-1800
+              orderId: RR-PNQ-2027-000123
+              deliverTo: { line1: "Flat 4, Sus Road, Baner", pinCode: "411045" }
+      responses:
+        "201":
+          description: Reserved
+          headers:
+            Location:
+              description: The new reservation, /stores/{storeCode}/slot-reservations/{reservationId}
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SlotReservation"
+              example:
+                reservationId: SR-000001
+                storeCode: PNQ-BANER
+                slotId: PNQ-BANER-1800
+                orderId: RR-PNQ-2027-000123
+                start: "18:00"
+                end: "18:30"
+        "400":
+          $ref: "#/components/responses/ValidationFailed"
+        "404":
+          $ref: "#/components/responses/StoreOrSlotNotFound"
+        "409":
+          $ref: "#/components/responses/SlotFull"
+        "422":
+          $ref: "#/components/responses/DeliveryNotAvailable"
+components:
+  parameters:
+    StoreCode:
+      name: storeCode
+      in: path
+      required: true
+      description: The dark store, such as PNQ-BANER.
+      schema:
+        type: string
+        pattern: "^[A-Z]{3}-[A-Z]{2,10}$"
+    CorrelationId:
+      name: X-Correlation-Id
+      in: header
+      required: false
+      description: >-
+        Sent by the gateway. When it is 8 to 64 letters, digits or dashes, every problem detail
+        carries it as instance, urn:rasoirush:correlation:{id}.
+      schema:
+        type: string
+  schemas:
+    Slot:
+      type: object
+      required: [slotId, start, end, available]
+      properties:
+        slotId: { type: string, examples: [PNQ-BANER-1800] }
+        start: { type: string, description: Local time in the store's city, HH:mm, examples: ["18:00"] }
+        end: { type: string, description: Local time in the store's city, HH:mm, examples: ["18:30"] }
+        available: { type: integer, minimum: 0, description: Reservations the slot can still take }
+    SlotList:
+      type: object
+      required: [storeCode, pinCode, slots]
+      properties:
+        storeCode: { type: string }
+        pinCode: { type: string }
+        slots:
+          type: array
+          items:
+            $ref: "#/components/schemas/Slot"
+    Address:
+      type: object
+      required: [line1, pinCode]
+      properties:
+        line1: { type: string, minLength: 1, maxLength: 100 }
+        pinCode: { type: string, pattern: "^[1-9][0-9]{5}$" }
+    SlotReservationRequest:
+      type: object
+      required: [slotId, orderId, deliverTo]
+      properties:
+        slotId: { type: string, minLength: 1 }
+        orderId:
+          type: string
+          pattern: "^RR-(PNQ|BLR|HYD)-[0-9]{4}-[0-9]{6}$"
+          examples: [RR-PNQ-2027-000123]
+        deliverTo:
+          $ref: "#/components/schemas/Address"
+    SlotReservation:
+      type: object
+      required: [reservationId, storeCode, slotId, orderId, start, end]
+      properties:
+        reservationId: { type: string, examples: [SR-000001] }
+        storeCode: { type: string }
+        slotId: { type: string }
+        orderId: { type: string }
+        start: { type: string }
+        end: { type: string }
+    Problem:
+      type: object
+      description: An RFC 9457 problem detail. type is a URI from the catalogue below.
+      required: [type, title, status, detail]
+      properties:
+        type: { type: string, format: uri }
+        title: { type: string }
+        status: { type: integer }
+        detail: { type: string }
+        instance: { type: string, format: uri }
+    ValidationProblem:
+      description: >-
+        type https://api.rasoirush.in/problems/validation-failed, title "Request validation failed",
+        status 400, detail "{n} field(s) are invalid" for the body or "{n} parameter(s) are invalid"
+        for the path and query, and one entry per problem in errors, sorted by pointer or parameter.
+        A body that is not JSON gets type .../malformed-body, title "Malformed request body", and no errors.
+      allOf:
+        - $ref: "#/components/schemas/Problem"
+        - type: object
+          properties:
+            errors:
+              type: array
+              items:
+                oneOf:
+                  - $ref: "#/components/schemas/InvalidField"
+                  - $ref: "#/components/schemas/InvalidParameter"
+    InvalidField:
+      type: object
+      required: [pointer, detail]
+      properties:
+        pointer: { type: string, description: JSON Pointer into the body, examples: ["#/deliverTo/pinCode"] }
+        detail: { type: string }
+    InvalidParameter:
+      type: object
+      required: [parameter, detail]
+      properties:
+        parameter: { type: string, examples: [pinCode] }
+        detail: { type: string }
+  responses:
+    ValidationFailed:
+      description: >-
+        The request is malformed. Messages: "must be a 6-digit PIN code" for a PIN code,
+        "must be a store code such as PNQ-BANER" for storeCode, "must be an order ID such as
+        RR-PNQ-2027-000123" for orderId, "must not be blank" for line1 and slotId,
+        "must not be null" for a missing member, "size must be between 0 and 100" for a long line1,
+        and "is required" for a missing query parameter.
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/ValidationProblem"
+          examples:
+            body:
+              value:
+                type: https://api.rasoirush.in/problems/validation-failed
+                title: Request validation failed
+                status: 400
+                detail: 2 field(s) are invalid
+                errors:
+                  - { pointer: "#/deliverTo/pinCode", detail: must be a 6-digit PIN code }
+                  - { pointer: "#/orderId", detail: "must be an order ID such as RR-PNQ-2027-000123" }
+            parameter:
+              value:
+                type: https://api.rasoirush.in/problems/validation-failed
+                title: Request validation failed
+                status: 400
+                detail: 1 parameter(s) are invalid
+                errors:
+                  - { parameter: pinCode, detail: must be a 6-digit PIN code }
+    StoreNotFound:
+      description: No store with this code. Extension storeCode.
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+          example:
+            type: https://api.rasoirush.in/problems/store-not-found
+            title: Store not found
+            status: 404
+            detail: No store with code PNQ-AUNDH
+            storeCode: PNQ-AUNDH
+    StoreOrSlotNotFound:
+      description: >-
+        No store with this code (store-not-found, as for the list), or the store has no slot
+        with this ID today: type .../slot-not-found, title "Slot not found", extensions storeCode
+        and slotId.
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+          example:
+            type: https://api.rasoirush.in/problems/slot-not-found
+            title: Slot not found
+            status: 404
+            detail: Store PNQ-BANER has no slot PNQ-BANER-2300 today
+            storeCode: PNQ-BANER
+            slotId: PNQ-BANER-2300
+    SlotFull:
+      description: The slot has no place left. Extension slotId.
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+          example:
+            type: https://api.rasoirush.in/problems/slot-full
+            title: Slot full
+            status: 409
+            detail: Slot PNQ-BANER-1800 has no place left
+            slotId: PNQ-BANER-1800
+    DeliveryNotAvailable:
+      description: >-
+        The request is well formed, but the store does not deliver to the PIN code (a business
+        rule, so 422 and not 400). Extensions storeCode and pinCode.
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+          example:
+            type: https://api.rasoirush.in/problems/delivery-not-available
+            title: Delivery not available
+            status: 422
+            detail: Store PNQ-BANER does not deliver to PIN code 560102
+            storeCode: PNQ-BANER
+            pinCode: "560102"
