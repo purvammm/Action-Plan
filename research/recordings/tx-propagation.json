@@ -1,0 +1,263 @@
+{
+  "meta": {
+    "what": "Spring transaction propagation scenarios of lesson 6.5 on PostgreSQL: the transaction managers' DEBUG decisions, the call stack at each service method, the SQL Hibernate sent and the rows left",
+    "ran": "java -jar target/app.jar --out=... <scenarios>, then again with --demo.nested-allowed=true nested-jpa (research/recorders/tx-propagation)",
+    "normalised": "object identities (SessionImpl, connection handles, Hikari and PgConnection hashes) and PostgreSQL backend PIDs are numbered by first appearance within each scenario",
+    "versions": {
+      "springBoot": "4.2.1",
+      "springFramework": "7.1.1",
+      "hibernate": "7.4.18.Final",
+      "postgresql": "19.0",
+      "java": "Corretto-25.0.5.1.2"
+    },
+    "recordedAt": "2026-12-29"
+  },
+  "snippets": {
+    "required-joins": "@Transactional\npublic void placeWithLoyalty(String orderNumber) {\n    em.persist(new Order(orderNumber));\n    loyalty.awardPoints(orderNumber, 30);\n}",
+    "loyalty": "@Transactional   // REQUIRED, the default: joins the caller's transaction\npublic void awardPoints(String orderNumber, int points) {\n    if (points > 500) throw new IllegalStateException(\"loyalty service rejected \" + points + \" points\");\n    em.persist(new LoyaltyEntry(orderNumber, points));\n}",
+    "required-inner-fails": "@Transactional\npublic void placeIgnoringLoyaltyFailure(String orderNumber) {\n    em.persist(new Order(orderNumber));\n    try {\n        loyalty.awardPoints(orderNumber, 600);   // a misconfigured Diwali bonus\n    } catch (RuntimeException e) {\n        // caught and ignored\n    }\n}",
+    "requires-new-inner-fails": "@Transactional\npublic void placeWithFailingAudit(String orderNumber) {\n    em.persist(new Order(orderNumber));\n    try {\n        audit.recordThenFail(orderNumber, \"ORDER_PLACED\");\n    } catch (RuntimeException e) {\n        // caught and ignored\n    }\n}",
+    "audit": "@Transactional(propagation = Propagation.REQUIRES_NEW)   // its own physical transaction\npublic void record(String orderNumber, String event) {\n    em.persist(new AuditEntry(orderNumber, event));\n}\n\n@Transactional(propagation = Propagation.REQUIRES_NEW)\npublic void recordThenFail(String orderNumber, String event) {\n    em.persist(new AuditEntry(orderNumber, event));\n    throw new IllegalStateException(\"audit store unavailable\");\n}",
+    "requires-new-outer-fails": "@Transactional\npublic void placeThenPaymentTimesOut(String orderNumber) {\n    em.persist(new Order(orderNumber));\n    audit.record(orderNumber, \"PAYMENT_ATTEMPTED\");\n    throw new IllegalStateException(\"PaySetu timed out\");\n}",
+    "self-invocation": "@Transactional\npublic void placeWithSelfInvokedAudit(String orderNumber) {\n    em.persist(new Order(orderNumber));\n    try {\n        recordOwnAudit(orderNumber);   // a call on \"this\": the proxy never sees it\n    } catch (RuntimeException e) {\n        // caught and ignored\n    }\n}\n\n@Transactional(propagation = Propagation.REQUIRES_NEW)   // ignored for self-invocation\npublic void recordOwnAudit(String orderNumber) {\n    em.persist(new AuditEntry(orderNumber, \"ORDER_PLACED\"));\n    throw new IllegalStateException(\"audit store unavailable\");\n}",
+    "checked-default": "@Transactional\npublic void placeWithDefaultRules(String orderNumber) throws PaymentDeclinedException {\n    em.persist(new Order(orderNumber));\n    throw new PaymentDeclinedException(\"PaySetu declined the UPI collect request\");\n}",
+    "checked-rollback-for": "@Transactional(rollbackFor = PaymentDeclinedException.class)\npublic void placeWithRollbackFor(String orderNumber) throws PaymentDeclinedException {\n    em.persist(new Order(orderNumber));\n    throw new PaymentDeclinedException(\"PaySetu declined the UPI collect request\");\n}",
+    "nested-jpa": "@Transactional\npublic void placeWithCoupon(String orderNumber) {\n    em.persist(new Order(orderNumber));\n    try {\n        coupons.redeem(orderNumber, \"DIWALI50\");\n    } catch (RuntimeException e) {\n        // caught and ignored\n    }\n}",
+    "coupon": "@Transactional(propagation = Propagation.NESTED)   // a savepoint inside the caller's transaction\npublic void redeem(String orderNumber, String code) {\n    jdbc.sql(\"insert into coupon_redemption (order_number, code) values (?, ?)\").params(orderNumber, code).update();\n    throw new IllegalStateException(\"coupon \" + code + \" already used by this customer\");\n}",
+    "tx-config": "@Bean\n@Primary\nJpaTransactionManager transactionManager(EntityManagerFactory emf, ObjectProvider<TransactionManagerCustomizers> customizers,\n        @Value(\"${demo.nested-allowed:false}\") boolean nestedAllowed) {\n    JpaTransactionManager tm = new JpaTransactionManager(emf);\n    customizers.ifAvailable((c) -> c.customize(tm));\n    tm.setNestedTransactionAllowed(nestedAllowed);   // JpaTransactionManager's default is false\n    return tm;\n}",
+    "nested-jdbc": "@Transactional(transactionManager = \"jdbcTransactionManager\")\npublic void placeWithCoupon(String orderNumber) {\n    jdbc.sql(\"insert into orders (id, order_number, status) values (nextval('orders_seq'), ?, 'PLACED')\").param(orderNumber).update();\n    try {\n        coupons.redeem(orderNumber, \"DIWALI50\");\n    } catch (RuntimeException e) {\n        // caught and ignored\n    }\n}",
+    "nested-jdbc-coupon": "@Transactional(transactionManager = \"jdbcTransactionManager\", propagation = Propagation.NESTED)\npublic void redeem(String orderNumber, String code) {\n    jdbc.sql(\"insert into coupon_redemption (order_number, code) values (?, ?)\").params(orderNumber, code).update();\n    throw new IllegalStateException(\"coupon \" + code + \" already used by this customer\");\n}"
+  },
+  "scenarios": [
+    {
+      "id": "required-joins", "nestedTransactionAllowed": false, "snippets": ["required-joins","loyalty"],
+      "outcome": "returned normally",
+      "events": [
+        {"k":"call","text":"caller -> CheckoutService.placeWithLoyalty"},
+        {"k":"tx","text":"Creating new transaction with name [in.rasoirush.order.CheckoutService.placeWithLoyalty]: PROPAGATION_REQUIRED,ISOLATION_DEFAULT"},
+        {"k":"tx","text":"Opened new EntityManager [SessionImpl(#1<open>)] for JPA transaction"},
+        {"k":"tx","text":"Exposing JPA transaction as JDBC [org.springframework.orm.jpa.vendor.HibernateJpaDialect$HibernateConnectionHandle@#1]"},
+        {"k":"enter","text":"CheckoutService.placeWithLoyalty","stack":["CheckoutService.placeWithLoyalty","o.s.transaction.interceptor.TransactionInterceptor.invoke","CheckoutService$$SpringCGLIB$$0.placeWithLoyalty"],"tx":"CheckoutService.placeWithLoyalty","conn":1},
+        {"k":"do","text":"em.persist(new Order(RR-PNQ-2027-000123))"},
+        {"k":"tx","text":"Found thread-bound EntityManager [SessionImpl(#1<open>)] for JPA transaction"},
+        {"k":"tx","text":"Participating in existing transaction"},
+        {"k":"enter","text":"LoyaltyService.awardPoints","stack":["LoyaltyService.awardPoints","o.s.transaction.interceptor.TransactionInterceptor.invoke","LoyaltyService$$SpringCGLIB$$0.awardPoints","CheckoutService.placeWithLoyalty","o.s.transaction.interceptor.TransactionInterceptor.invoke","CheckoutService$$SpringCGLIB$$0.placeWithLoyalty"],"tx":"CheckoutService.placeWithLoyalty","conn":1},
+        {"k":"do","text":"em.persist(new LoyaltyEntry(RR-PNQ-2027-000123, 30))"},
+        {"k":"tx","text":"Initiating transaction commit"},
+        {"k":"tx","text":"Committing JPA transaction on EntityManager [SessionImpl(#1<open>)]"},
+        {"k":"sql","text":"insert into orders (order_number,status,id) values (?,?,?)"},
+        {"k":"sql","text":"insert into loyalty_points (order_number,points,id) values (?,?,?)"},
+        {"k":"tx","text":"Closing JPA EntityManager after transaction"},
+        {"k":"result","text":"caller got: returned normally"}
+      ],
+      "rows": {"orders":["RR-PNQ-2027-000123 PLACED"],"audit_log":[],"loyalty_points":["RR-PNQ-2027-000123 30"],"coupon_redemption":[]}
+    },
+    {
+      "id": "required-inner-fails", "nestedTransactionAllowed": false, "snippets": ["required-inner-fails","loyalty"],
+      "outcome": "UnexpectedRollbackException: Transaction silently rolled back because it has been marked as rollback-only",
+      "events": [
+        {"k":"call","text":"caller -> CheckoutService.placeIgnoringLoyaltyFailure"},
+        {"k":"tx","text":"Creating new transaction with name [in.rasoirush.order.CheckoutService.placeIgnoringLoyaltyFailure]: PROPAGATION_REQUIRED,ISOLATION_DEFAULT"},
+        {"k":"tx","text":"Opened new EntityManager [SessionImpl(#1<open>)] for JPA transaction"},
+        {"k":"tx","text":"Exposing JPA transaction as JDBC [org.springframework.orm.jpa.vendor.HibernateJpaDialect$HibernateConnectionHandle@#1]"},
+        {"k":"enter","text":"CheckoutService.placeIgnoringLoyaltyFailure","stack":["CheckoutService.placeIgnoringLoyaltyFailure","o.s.transaction.interceptor.TransactionInterceptor.invoke","CheckoutService$$SpringCGLIB$$0.placeIgnoringLoyaltyFailure"],"tx":"CheckoutService.placeIgnoringLoyaltyFailure","conn":1},
+        {"k":"do","text":"em.persist(new Order(RR-PNQ-2027-000123))"},
+        {"k":"tx","text":"Found thread-bound EntityManager [SessionImpl(#1<open>)] for JPA transaction"},
+        {"k":"tx","text":"Participating in existing transaction"},
+        {"k":"enter","text":"LoyaltyService.awardPoints","stack":["LoyaltyService.awardPoints","o.s.transaction.interceptor.TransactionInterceptor.invoke","LoyaltyService$$SpringCGLIB$$0.awardPoints","CheckoutService.placeIgnoringLoyaltyFailure","o.s.transaction.interceptor.TransactionInterceptor.invoke","CheckoutService$$SpringCGLIB$$0.placeIgnoringLoyaltyFailure"],"tx":"CheckoutService.placeIgnoringLoyaltyFailure","conn":1},
+        {"k":"throw","text":"IllegalStateException: loyalty service rejected 600 points"},
+        {"k":"tx","text":"Participating transaction failed - marking existing transaction as rollback-only"},
+        {"k":"tx","text":"Setting JPA transaction on EntityManager [SessionImpl(#1<open>)] rollback-only"},
+        {"k":"catch","text":"caught IllegalStateException: loyalty service rejected 600 points"},
+        {"k":"tx","text":"Initiating transaction commit"},
+        {"k":"tx","text":"Committing JPA transaction on EntityManager [SessionImpl(#1<open>)]"},
+        {"k":"tx","text":"Closing JPA EntityManager after transaction"},
+        {"k":"result","text":"caller got: UnexpectedRollbackException: Transaction silently rolled back because it has been marked as rollback-only"}
+      ],
+      "rows": {"orders":[],"audit_log":[],"loyalty_points":[],"coupon_redemption":[]}
+    },
+    {
+      "id": "requires-new-inner-fails", "nestedTransactionAllowed": false, "snippets": ["requires-new-inner-fails","audit"],
+      "outcome": "returned normally",
+      "events": [
+        {"k":"call","text":"caller -> CheckoutService.placeWithFailingAudit"},
+        {"k":"tx","text":"Creating new transaction with name [in.rasoirush.order.CheckoutService.placeWithFailingAudit]: PROPAGATION_REQUIRED,ISOLATION_DEFAULT"},
+        {"k":"tx","text":"Opened new EntityManager [SessionImpl(#1<open>)] for JPA transaction"},
+        {"k":"tx","text":"Exposing JPA transaction as JDBC [org.springframework.orm.jpa.vendor.HibernateJpaDialect$HibernateConnectionHandle@#1]"},
+        {"k":"enter","text":"CheckoutService.placeWithFailingAudit","stack":["CheckoutService.placeWithFailingAudit","o.s.transaction.interceptor.TransactionInterceptor.invoke","CheckoutService$$SpringCGLIB$$0.placeWithFailingAudit"],"tx":"CheckoutService.placeWithFailingAudit","conn":1},
+        {"k":"do","text":"em.persist(new Order(RR-PNQ-2027-000123))"},
+        {"k":"tx","text":"Found thread-bound EntityManager [SessionImpl(#1<open>)] for JPA transaction"},
+        {"k":"tx","text":"Suspending current transaction, creating new transaction with name [in.rasoirush.order.AuditService.recordThenFail]"},
+        {"k":"tx","text":"Opened new EntityManager [SessionImpl(#2<open>)] for JPA transaction"},
+        {"k":"tx","text":"Exposing JPA transaction as JDBC [org.springframework.orm.jpa.vendor.HibernateJpaDialect$HibernateConnectionHandle@#2]"},
+        {"k":"enter","text":"AuditService.recordThenFail","stack":["AuditService.recordThenFail","o.s.transaction.interceptor.TransactionInterceptor.invoke","AuditService$$SpringCGLIB$$0.recordThenFail","CheckoutService.placeWithFailingAudit","o.s.transaction.interceptor.TransactionInterceptor.invoke","CheckoutService$$SpringCGLIB$$0.placeWithFailingAudit"],"tx":"AuditService.recordThenFail","conn":2},
+        {"k":"do","text":"em.persist(new AuditEntry(RR-PNQ-2027-000123, ORDER_PLACED))"},
+        {"k":"throw","text":"IllegalStateException: audit store unavailable"},
+        {"k":"tx","text":"Initiating transaction rollback"},
+        {"k":"tx","text":"Rolling back JPA transaction on EntityManager [SessionImpl(#2<open>)]"},
+        {"k":"tx","text":"Closing JPA EntityManager after transaction"},
+        {"k":"tx","text":"Resuming suspended transaction after completion of inner transaction"},
+        {"k":"catch","text":"caught IllegalStateException: audit store unavailable"},
+        {"k":"tx","text":"Initiating transaction commit"},
+        {"k":"tx","text":"Committing JPA transaction on EntityManager [SessionImpl(#1<open>)]"},
+        {"k":"sql","text":"insert into orders (order_number,status,id) values (?,?,?)"},
+        {"k":"tx","text":"Closing JPA EntityManager after transaction"},
+        {"k":"result","text":"caller got: returned normally"}
+      ],
+      "rows": {"orders":["RR-PNQ-2027-000123 PLACED"],"audit_log":[],"loyalty_points":[],"coupon_redemption":[]}
+    },
+    {
+      "id": "requires-new-outer-fails", "nestedTransactionAllowed": false, "snippets": ["requires-new-outer-fails","audit"],
+      "outcome": "IllegalStateException: PaySetu timed out",
+      "events": [
+        {"k":"call","text":"caller -> CheckoutService.placeThenPaymentTimesOut"},
+        {"k":"tx","text":"Creating new transaction with name [in.rasoirush.order.CheckoutService.placeThenPaymentTimesOut]: PROPAGATION_REQUIRED,ISOLATION_DEFAULT"},
+        {"k":"tx","text":"Opened new EntityManager [SessionImpl(#1<open>)] for JPA transaction"},
+        {"k":"tx","text":"Exposing JPA transaction as JDBC [org.springframework.orm.jpa.vendor.HibernateJpaDialect$HibernateConnectionHandle@#1]"},
+        {"k":"enter","text":"CheckoutService.placeThenPaymentTimesOut","stack":["CheckoutService.placeThenPaymentTimesOut","o.s.transaction.interceptor.TransactionInterceptor.invoke","CheckoutService$$SpringCGLIB$$0.placeThenPaymentTimesOut"],"tx":"CheckoutService.placeThenPaymentTimesOut","conn":1},
+        {"k":"do","text":"em.persist(new Order(RR-PNQ-2027-000123))"},
+        {"k":"tx","text":"Found thread-bound EntityManager [SessionImpl(#1<open>)] for JPA transaction"},
+        {"k":"tx","text":"Suspending current transaction, creating new transaction with name [in.rasoirush.order.AuditService.record]"},
+        {"k":"tx","text":"Opened new EntityManager [SessionImpl(#2<open>)] for JPA transaction"},
+        {"k":"tx","text":"Exposing JPA transaction as JDBC [org.springframework.orm.jpa.vendor.HibernateJpaDialect$HibernateConnectionHandle@#2]"},
+        {"k":"enter","text":"AuditService.record","stack":["AuditService.record","o.s.transaction.interceptor.TransactionInterceptor.invoke","AuditService$$SpringCGLIB$$0.record","CheckoutService.placeThenPaymentTimesOut","o.s.transaction.interceptor.TransactionInterceptor.invoke","CheckoutService$$SpringCGLIB$$0.placeThenPaymentTimesOut"],"tx":"AuditService.record","conn":2},
+        {"k":"do","text":"em.persist(new AuditEntry(RR-PNQ-2027-000123, PAYMENT_ATTEMPTED))"},
+        {"k":"tx","text":"Initiating transaction commit"},
+        {"k":"tx","text":"Committing JPA transaction on EntityManager [SessionImpl(#2<open>)]"},
+        {"k":"sql","text":"insert into audit_log (event,order_number,id) values (?,?,?)"},
+        {"k":"tx","text":"Closing JPA EntityManager after transaction"},
+        {"k":"tx","text":"Resuming suspended transaction after completion of inner transaction"},
+        {"k":"throw","text":"IllegalStateException: PaySetu timed out"},
+        {"k":"tx","text":"Initiating transaction rollback"},
+        {"k":"tx","text":"Rolling back JPA transaction on EntityManager [SessionImpl(#1<open>)]"},
+        {"k":"tx","text":"Closing JPA EntityManager after transaction"},
+        {"k":"result","text":"caller got: IllegalStateException: PaySetu timed out"}
+      ],
+      "rows": {"orders":[],"audit_log":["RR-PNQ-2027-000123 PAYMENT_ATTEMPTED"],"loyalty_points":[],"coupon_redemption":[]}
+    },
+    {
+      "id": "self-invocation", "nestedTransactionAllowed": false, "snippets": ["self-invocation"],
+      "outcome": "returned normally",
+      "events": [
+        {"k":"call","text":"caller -> CheckoutService.placeWithSelfInvokedAudit"},
+        {"k":"tx","text":"Creating new transaction with name [in.rasoirush.order.CheckoutService.placeWithSelfInvokedAudit]: PROPAGATION_REQUIRED,ISOLATION_DEFAULT"},
+        {"k":"tx","text":"Opened new EntityManager [SessionImpl(#1<open>)] for JPA transaction"},
+        {"k":"tx","text":"Exposing JPA transaction as JDBC [org.springframework.orm.jpa.vendor.HibernateJpaDialect$HibernateConnectionHandle@#1]"},
+        {"k":"enter","text":"CheckoutService.placeWithSelfInvokedAudit","stack":["CheckoutService.placeWithSelfInvokedAudit","o.s.transaction.interceptor.TransactionInterceptor.invoke","CheckoutService$$SpringCGLIB$$0.placeWithSelfInvokedAudit"],"tx":"CheckoutService.placeWithSelfInvokedAudit","conn":1},
+        {"k":"do","text":"em.persist(new Order(RR-PNQ-2027-000123))"},
+        {"k":"enter","text":"CheckoutService.recordOwnAudit","stack":["CheckoutService.recordOwnAudit","CheckoutService.placeWithSelfInvokedAudit","o.s.transaction.interceptor.TransactionInterceptor.invoke","CheckoutService$$SpringCGLIB$$0.placeWithSelfInvokedAudit"],"tx":"CheckoutService.placeWithSelfInvokedAudit","conn":1},
+        {"k":"do","text":"em.persist(new AuditEntry(RR-PNQ-2027-000123, ORDER_PLACED))"},
+        {"k":"throw","text":"IllegalStateException: audit store unavailable"},
+        {"k":"catch","text":"caught IllegalStateException: audit store unavailable"},
+        {"k":"tx","text":"Initiating transaction commit"},
+        {"k":"tx","text":"Committing JPA transaction on EntityManager [SessionImpl(#1<open>)]"},
+        {"k":"sql","text":"insert into orders (order_number,status,id) values (?,?,?)"},
+        {"k":"sql","text":"insert into audit_log (event,order_number,id) values (?,?,?)"},
+        {"k":"tx","text":"Closing JPA EntityManager after transaction"},
+        {"k":"result","text":"caller got: returned normally"}
+      ],
+      "rows": {"orders":["RR-PNQ-2027-000123 PLACED"],"audit_log":["RR-PNQ-2027-000123 ORDER_PLACED"],"loyalty_points":[],"coupon_redemption":[]}
+    },
+    {
+      "id": "checked-default", "nestedTransactionAllowed": false, "snippets": ["checked-default"],
+      "outcome": "PaymentDeclinedException: PaySetu declined the UPI collect request",
+      "events": [
+        {"k":"call","text":"caller -> CheckoutService.placeWithDefaultRules"},
+        {"k":"tx","text":"Creating new transaction with name [in.rasoirush.order.CheckoutService.placeWithDefaultRules]: PROPAGATION_REQUIRED,ISOLATION_DEFAULT"},
+        {"k":"tx","text":"Opened new EntityManager [SessionImpl(#1<open>)] for JPA transaction"},
+        {"k":"tx","text":"Exposing JPA transaction as JDBC [org.springframework.orm.jpa.vendor.HibernateJpaDialect$HibernateConnectionHandle@#1]"},
+        {"k":"enter","text":"CheckoutService.placeWithDefaultRules","stack":["CheckoutService.placeWithDefaultRules","o.s.transaction.interceptor.TransactionInterceptor.invoke","CheckoutService$$SpringCGLIB$$0.placeWithDefaultRules"],"tx":"CheckoutService.placeWithDefaultRules","conn":1},
+        {"k":"do","text":"em.persist(new Order(RR-PNQ-2027-000123))"},
+        {"k":"throw","text":"PaymentDeclinedException: PaySetu declined the UPI collect request"},
+        {"k":"tx","text":"Initiating transaction commit"},
+        {"k":"tx","text":"Committing JPA transaction on EntityManager [SessionImpl(#1<open>)]"},
+        {"k":"sql","text":"insert into orders (order_number,status,id) values (?,?,?)"},
+        {"k":"tx","text":"Closing JPA EntityManager after transaction"},
+        {"k":"result","text":"caller got: PaymentDeclinedException: PaySetu declined the UPI collect request"}
+      ],
+      "rows": {"orders":["RR-PNQ-2027-000123 PLACED"],"audit_log":[],"loyalty_points":[],"coupon_redemption":[]}
+    },
+    {
+      "id": "checked-rollback-for", "nestedTransactionAllowed": false, "snippets": ["checked-rollback-for"],
+      "outcome": "PaymentDeclinedException: PaySetu declined the UPI collect request",
+      "events": [
+        {"k":"call","text":"caller -> CheckoutService.placeWithRollbackFor"},
+        {"k":"tx","text":"Creating new transaction with name [in.rasoirush.order.CheckoutService.placeWithRollbackFor]: PROPAGATION_REQUIRED,ISOLATION_DEFAULT,-in.rasoirush.order.PaymentDeclinedException"},
+        {"k":"tx","text":"Opened new EntityManager [SessionImpl(#1<open>)] for JPA transaction"},
+        {"k":"tx","text":"Exposing JPA transaction as JDBC [org.springframework.orm.jpa.vendor.HibernateJpaDialect$HibernateConnectionHandle@#1]"},
+        {"k":"enter","text":"CheckoutService.placeWithRollbackFor","stack":["CheckoutService.placeWithRollbackFor","o.s.transaction.interceptor.TransactionInterceptor.invoke","CheckoutService$$SpringCGLIB$$0.placeWithRollbackFor"],"tx":"CheckoutService.placeWithRollbackFor","conn":1},
+        {"k":"do","text":"em.persist(new Order(RR-PNQ-2027-000123))"},
+        {"k":"throw","text":"PaymentDeclinedException: PaySetu declined the UPI collect request"},
+        {"k":"tx","text":"Initiating transaction rollback"},
+        {"k":"tx","text":"Rolling back JPA transaction on EntityManager [SessionImpl(#1<open>)]"},
+        {"k":"tx","text":"Closing JPA EntityManager after transaction"},
+        {"k":"result","text":"caller got: PaymentDeclinedException: PaySetu declined the UPI collect request"}
+      ],
+      "rows": {"orders":[],"audit_log":[],"loyalty_points":[],"coupon_redemption":[]}
+    },
+    {
+      "id": "nested-jpa", "nestedTransactionAllowed": false, "snippets": ["nested-jpa","coupon"],
+      "outcome": "returned normally",
+      "events": [
+        {"k":"call","text":"caller -> CheckoutService.placeWithCoupon"},
+        {"k":"tx","text":"Creating new transaction with name [in.rasoirush.order.CheckoutService.placeWithCoupon]: PROPAGATION_REQUIRED,ISOLATION_DEFAULT"},
+        {"k":"tx","text":"Opened new EntityManager [SessionImpl(#1<open>)] for JPA transaction"},
+        {"k":"tx","text":"Exposing JPA transaction as JDBC [org.springframework.orm.jpa.vendor.HibernateJpaDialect$HibernateConnectionHandle@#1]"},
+        {"k":"enter","text":"CheckoutService.placeWithCoupon","stack":["CheckoutService.placeWithCoupon","o.s.transaction.interceptor.TransactionInterceptor.invoke","CheckoutService$$SpringCGLIB$$0.placeWithCoupon"],"tx":"CheckoutService.placeWithCoupon","conn":1},
+        {"k":"do","text":"em.persist(new Order(RR-PNQ-2027-000123))"},
+        {"k":"tx","text":"Found thread-bound EntityManager [SessionImpl(#1<open>)] for JPA transaction"},
+        {"k":"catch","text":"caught NestedTransactionNotSupportedException: Transaction manager does not allow nested transactions by default - specify 'nestedTransactionAllowed' property with value 'true'"},
+        {"k":"tx","text":"Initiating transaction commit"},
+        {"k":"tx","text":"Committing JPA transaction on EntityManager [SessionImpl(#1<open>)]"},
+        {"k":"sql","text":"insert into orders (order_number,status,id) values (?,?,?)"},
+        {"k":"tx","text":"Closing JPA EntityManager after transaction"},
+        {"k":"result","text":"caller got: returned normally"}
+      ],
+      "rows": {"orders":["RR-PNQ-2027-000123 PLACED"],"audit_log":[],"loyalty_points":[],"coupon_redemption":[]}
+    },
+    {
+      "id": "nested-jpa-allowed", "nestedTransactionAllowed": true, "snippets": ["nested-jpa","coupon","tx-config"],
+      "outcome": "returned normally",
+      "events": [
+        {"k":"call","text":"caller -> CheckoutService.placeWithCoupon"},
+        {"k":"tx","text":"Creating new transaction with name [in.rasoirush.order.CheckoutService.placeWithCoupon]: PROPAGATION_REQUIRED,ISOLATION_DEFAULT"},
+        {"k":"tx","text":"Opened new EntityManager [SessionImpl(#1<open>)] for JPA transaction"},
+        {"k":"tx","text":"Exposing JPA transaction as JDBC [org.springframework.orm.jpa.vendor.HibernateJpaDialect$HibernateConnectionHandle@#1]"},
+        {"k":"enter","text":"CheckoutService.placeWithCoupon","stack":["CheckoutService.placeWithCoupon","o.s.transaction.interceptor.TransactionInterceptor.invoke","CheckoutService$$SpringCGLIB$$0.placeWithCoupon"],"tx":"CheckoutService.placeWithCoupon","conn":1},
+        {"k":"do","text":"em.persist(new Order(RR-PNQ-2027-000123))"},
+        {"k":"tx","text":"Found thread-bound EntityManager [SessionImpl(#1<open>)] for JPA transaction"},
+        {"k":"tx","text":"Creating nested transaction with name [in.rasoirush.order.CouponService.redeem]"},
+        {"k":"catch","text":"caught NestedTransactionNotSupportedException: JpaDialect does not support savepoints - check your JPA provider's capabilities"},
+        {"k":"tx","text":"Initiating transaction commit"},
+        {"k":"tx","text":"Committing JPA transaction on EntityManager [SessionImpl(#1<open>)]"},
+        {"k":"sql","text":"insert into orders (order_number,status,id) values (?,?,?)"},
+        {"k":"tx","text":"Closing JPA EntityManager after transaction"},
+        {"k":"result","text":"caller got: returned normally"}
+      ],
+      "rows": {"orders":["RR-PNQ-2027-000123 PLACED"],"audit_log":[],"loyalty_points":[],"coupon_redemption":[]}
+    },
+    {
+      "id": "nested-jdbc", "nestedTransactionAllowed": false, "snippets": ["nested-jdbc","nested-jdbc-coupon"],
+      "outcome": "returned normally",
+      "events": [
+        {"k":"call","text":"caller -> JdbcCheckoutService.placeWithCoupon"},
+        {"k":"tx","text":"Creating new transaction with name [in.rasoirush.order.JdbcCheckoutService.placeWithCoupon]: PROPAGATION_REQUIRED,ISOLATION_DEFAULT; 'jdbcTransactionManager'"},
+        {"k":"tx","text":"Acquired Connection [HikariProxyConnection@#1 wrapping org.postgresql.jdbc.PgConnection@#1] for JDBC transaction"},
+        {"k":"tx","text":"Switching JDBC Connection [HikariProxyConnection@#1 wrapping org.postgresql.jdbc.PgConnection@#1] to manual commit"},
+        {"k":"enter","text":"JdbcCheckoutService.placeWithCoupon","stack":["JdbcCheckoutService.placeWithCoupon","o.s.transaction.interceptor.TransactionInterceptor.invoke","JdbcCheckoutService$$SpringCGLIB$$0.placeWithCoupon"],"tx":"JdbcCheckoutService.placeWithCoupon","conn":1},
+        {"k":"do","text":"insert into orders (RR-PNQ-2027-000123, PLACED) with JdbcClient"},
+        {"k":"tx","text":"Creating nested transaction with name [in.rasoirush.order.JdbcCouponService.redeem]"},
+        {"k":"enter","text":"JdbcCouponService.redeem","stack":["JdbcCouponService.redeem","o.s.transaction.interceptor.TransactionInterceptor.invoke","JdbcCouponService$$SpringCGLIB$$0.redeem","JdbcCheckoutService.placeWithCoupon","o.s.transaction.interceptor.TransactionInterceptor.invoke","JdbcCheckoutService$$SpringCGLIB$$0.placeWithCoupon"],"tx":"JdbcCheckoutService.placeWithCoupon","conn":1},
+        {"k":"do","text":"insert into coupon_redemption (RR-PNQ-2027-000123, DIWALI50) with JdbcClient"},
+        {"k":"throw","text":"IllegalStateException: coupon DIWALI50 already used by this customer"},
+        {"k":"tx","text":"Rolling back transaction to savepoint"},
+        {"k":"catch","text":"caught IllegalStateException: coupon DIWALI50 already used by this customer"},
+        {"k":"tx","text":"Initiating transaction commit"},
+        {"k":"tx","text":"Committing JDBC transaction on Connection [HikariProxyConnection@#1 wrapping org.postgresql.jdbc.PgConnection@#1]"},
+        {"k":"tx","text":"Releasing JDBC Connection [HikariProxyConnection@#1 wrapping org.postgresql.jdbc.PgConnection@#1] after transaction"},
+        {"k":"result","text":"caller got: returned normally"}
+      ],
+      "rows": {"orders":["RR-PNQ-2027-000123 PLACED"],"audit_log":[],"loyalty_points":[],"coupon_redemption":[]}
+    }
+  ]
+}
