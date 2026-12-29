@@ -6,6 +6,7 @@
 //   node tools/build.mjs --partial  validate only what exists (for authors)
 //   node tools/build.mjs --only m06 validate one module file (+ its labs file)
 //   node tools/build.mjs --dev      write the HTML from whatever exists (errors reported, not fatal)
+//   node tools/build.mjs --dev --out /path/x.html   write somewhere else (plus x.html.json)
 //
 // Content lives in src/content as ES modules exporting plain data. Block
 // Markdown fields are rendered to HTML here; short inline strings (titles,
@@ -27,7 +28,10 @@ const DEV = args.includes('--dev');
 const PARTIAL = args.includes('--partial') || args.includes('--only') || DEV;
 const ONLY = args.includes('--only') ? args[args.indexOf('--only') + 1] : null;
 const QUIET = args.includes('--quiet');
-const OUT = path.join(ROOT, 'spring-boot-microservices-course.html');
+// --out <file>: write the HTML (and <file>.json, the pretty-printed data) somewhere else,
+// so several people can build at once without overwriting the committed file.
+const OUT_ARG = args.includes('--out') ? path.resolve(args[args.indexOf('--out') + 1]) : null;
+const OUT = OUT_ARG || path.join(ROOT, 'spring-boot-microservices-course.html');
 
 const rep = new S.Report();
 const ctx = { ids: new Set(), qids: new Set(), diagramIds: new Set(), examples: [] };
@@ -397,10 +401,14 @@ async function main() {
   fill('/*{{CSS}}*/', css);
   fill('<!--{{DATA}}-->', dataTag);
   fill('/*{{APP}}*/', scriptText);
+  fs.mkdirSync(path.dirname(OUT), { recursive: true });
   fs.writeFileSync(OUT, html);
   const size = fs.statSync(OUT).size;
-  fs.mkdirSync(path.join(ROOT, 'dist'), { recursive: true });
-  fs.writeFileSync(path.join(ROOT, 'dist/course-data.json'), JSON.stringify(data, null, 1));
+  if (OUT_ARG) fs.writeFileSync(`${OUT}.json`, JSON.stringify(data, null, 1));
+  else {
+    fs.mkdirSync(path.join(ROOT, 'dist'), { recursive: true });
+    fs.writeFileSync(path.join(ROOT, 'dist/course-data.json'), JSON.stringify(data, null, 1));
+  }
   console.log(`Wrote ${path.relative(ROOT, OUT)}: ${(size / 1024 / 1024).toFixed(2)} MB (data ${(json.length / 1024 / 1024).toFixed(2)} MB raw, ${(gz.length / 1024 / 1024).toFixed(2)} MB gzip).`);
   if (size > 8 * 1024 * 1024) {
     console.log('ERROR file exceeds 8 MB');
