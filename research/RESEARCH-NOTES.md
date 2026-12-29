@@ -91,6 +91,20 @@ The course follows the syllabus module by module. The plan is **100 sessions and
 | The capstone's memory is published: 7,232 MB of `mem_limit`s over 14 containers, 3,296 MB peak in the recorded run | `labs/m13-capstone/README.md` | The course plan asks for the capstone stack's measured memory. |
 | The migration page also covers Spring Retry, probes on by default and the HTTP client property renames | `reference/pages-migration.mjs` | They are Boot 4 changes the lessons rely on (11.4, 3.5, 10.1). |
 
+## 6. Corrections after the final review (29 December 2026)
+
+The review that closed the build compared the finished lessons with the checks above and with what the labs, simulators and interview bank found. Each correction was validated with `node tools/build.mjs --check`; where an example changed, it was run again and re-recorded.
+
+| Correction | Where | Evidence |
+|---|---|---|
+| Structured concurrency "becomes final in JDK 28" (JEP 543 is integrated), no longer "proposed" | lesson 1.7, the M1 Java 25 cheat sheet | [JEP 543](https://openjdk.org/jeps/543), [JDK 28](https://openjdk.org/projects/jdk/28/) |
+| A caution not to ban `commons-logging` in a Spring project, as the non-Spring enforcer example does | lesson 1.8, In production | `spring-core-7.1.1.pom` declares `commons-logging` 1.3.5 at compile scope; the Boot 4.2.1 BOM manages 1.4.0 |
+| springdoc-openapi 3.3.1 instead of 3.3.0, with a sentence on advisory GHSA-x95v-pjqx-w86x | lesson 4.7, its `openapi-lint` example, `labs/m04-catalogue-api` | [springdoc v3.3.1](https://github.com/springdoc/springdoc-openapi/releases/tag/v3.3.1); the example's output and the lab's verify run were unchanged apart from timings |
+| `FixedBackOff(0, 9)` described as "no back-off between attempts (each one only waits for the next poll)" instead of "without delay" | lesson 10.4 | the M10 lab recorded ten attempts taking about 4.5 s |
+| The collector's Tempo exporter is `otlp_grpc/tempo` | lesson 11.7, tail-sampling configuration | `otelcol-contrib` 0.167.0 lists the OTLP exporters as `otlp_grpc` and `otlp_http`; `otelcol-contrib validate` accepts the corrected file |
+| Spring Cloud Bindings: buildpack 5.41.0 and later skip it for Boot 4.2; the environment variable stays as a safe default | lesson 12.2, its quick question, M12 quiz question 4 | [Paketo Spring Boot buildpack releases](https://github.com/paketo-buildpacks/spring-boot/releases) |
+| Canonical SKUs in two worked examples (brown bread `RR-SKU-0230`, meal kit `RR-SKU-0725`) | lesson 6.3 examples `order-history` and `pagination-trap` | re-run on PostgreSQL 19; the output is unchanged |
+
 ## Appendix: every source
 
 Generated from `src/content/reference/sources.mjs` on 29 December 2026. "Page date" is the date shown on the page (`n.d.` when none); "Checked" is the day the course checked it. The 388 sources come first, then the 79 rows of the version matrix with the source of each.
