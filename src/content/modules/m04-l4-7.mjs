@@ -18,7 +18,7 @@ export default {
 
 An OpenAPI 3.1 document describes every path and operation, its parameters, request body, responses and schemas, which in 3.1 are full JSON Schema. Clients generate code from it, tests check against it, and reviewers read it. There are two ways to keep it true.
 
-*Code first* with springdoc-openapi 3.3.0 (\`springdoc-openapi-starter-webmvc-api\`, or \`-webmvc-ui\` to add Swagger UI) scans the MVC mappings at start-up and serves the document at \`/v3/api-docs\`. The recorded document is OpenAPI \`3.1.0\`. springdoc reads Bean Validation constraints into the schema (\`CreateProduct\` came out with \`pattern\`, \`maxLength\`, \`minimum\` and \`required\`), declares \`application/problem+json\` for handlers that return \`ProblemDetail\`, and takes descriptions from \`@Operation\`, \`@ApiResponse\`, \`@Tag\` and \`@OpenAPIDefinition\`. \`GroupedOpenApi\` beans split one service into several documents, \`/v3/api-docs/{group}\`; the recorded run produced a bare and a documented one. Without \`produces\`, springdoc declares success responses as \`*/*\`.
+*Code first* with springdoc-openapi 3.3.1 (\`springdoc-openapi-starter-webmvc-api\`, or \`-webmvc-ui\` to add Swagger UI) scans the MVC mappings at start-up and serves the document at \`/v3/api-docs\`. Use 3.3.1 or later: it fixes advisory GHSA-x95v-pjqx-w86x, in which concurrent requests could put the server URL built from one request's \`Host\` header into the document another client received. The recorded document is OpenAPI \`3.1.0\`. springdoc reads Bean Validation constraints into the schema (\`CreateProduct\` came out with \`pattern\`, \`maxLength\`, \`minimum\` and \`required\`), declares \`application/problem+json\` for handlers that return \`ProblemDetail\`, and takes descriptions from \`@Operation\`, \`@ApiResponse\`, \`@Tag\` and \`@OpenAPIDefinition\`. \`GroupedOpenApi\` beans split one service into several documents, \`/v3/api-docs/{group}\`; the recorded run produced a bare and a documented one. Without \`produces\`, springdoc declares success responses as \`*/*\`.
 
 *API first* reverses the order: write \`openapi.yaml\`, review it like code, then generate server interfaces with OpenAPI Generator's \`spring\` generator (options such as \`interfaceOnly=true\`, \`useSpringBoot4=true\`, \`useJackson3=true\`, \`useRecords=true\`, and \`springApiVersion\` for Framework 7's \`version\` attribute), and implement them. The checkpoint at the end of this module works this way: two endpoints from a given specification.
 
@@ -195,7 +195,7 @@ ResponseEntity<Product> update(@PathVariable String sku, @RequestBody ProductUpd
     {
       id: 'l4-7-q2',
       type: 'multi',
-      prompt: 'Which statements about springdoc-openapi 3.3.0 on Boot 4.2 are true? Select all that apply.',
+      prompt: 'Which statements about springdoc-openapi 3.3.1 on Boot 4.2 are true? Select all that apply.',
       options: [
         { text: 'It serves an OpenAPI 3.1.0 document at `/v3/api-docs`.', correct: true, why: 'Recorded: `jq -r .openapi` printed 3.1.0.' },
         { text: 'It turns `@Size(max = 80)` into `maxLength: 80`.', correct: true, why: 'Bean Validation constraints become JSON Schema keywords, as the recorded `CreateProduct` schema shows.' },

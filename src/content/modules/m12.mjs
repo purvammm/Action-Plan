@@ -44,7 +44,7 @@ const quiz = [
     type: 'single',
     prompt: 'catalogue-service on Boot 4.2, built with `./mvnw spring-boot:build-image` and default settings, fails at start-up because `org.springframework.boot.env.EnvironmentPostProcessor` cannot be found. What fixes it?',
     options: [
-      { text: 'Rebuild with `BP_SPRING_CLOUD_BINDINGS_DISABLED=true`', correct: true, why: 'The Paketo Spring Boot buildpack adds Spring Cloud Bindings, which is incompatible with Boot 4.2; the 4.2 release notes recommend disabling it until the bindings or the buildpack are fixed.' },
+      { text: 'Rebuild with `BP_SPRING_CLOUD_BINDINGS_DISABLED=true`', correct: true, why: 'Spring Boot buildpack releases before 5.41.0 add Spring Cloud Bindings, which is incompatible with Boot 4.2; the 4.2 release notes recommend disabling it. Buildpack 5.41.0 (20 November 2026) and later skip Bindings for Boot 4.2, so a build that fails this way resolved an older buildpack.' },
       { text: 'Go back to the `builder-noble-java-tiny` builder', correct: false, why: 'The bindings come from the Spring Boot buildpack, not from the builder\'s operating system; the older builder injects them too.' },
       { text: 'Add `spring-boot-properties-migrator`', correct: false, why: 'The migrator reports renamed properties; it cannot supply a class that Boot 4 removed.' },
       { text: 'Switch from Buildpacks to `java -jar` in the container', correct: false, why: 'It would avoid the buildpack but is not a fix for the build you have; the documented fix is the environment variable.' },

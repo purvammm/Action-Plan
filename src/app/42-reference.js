@@ -99,7 +99,9 @@ Router.route('#/reference/annotations', (p, main) => {
   const items = [...(pg.items || [])].sort((a, b) => a.name.localeCompare(b.name));
   const draw = () => {
     const q = input.value.toLowerCase().trim();
-    tbody.replaceChildren(...items.filter((it) => !q || it.name.toLowerCase().includes(q) || (it.pkg || '').toLowerCase().includes(q) || U.plain(it.what).toLowerCase().includes(q)).map((it) => {
+    // Name matches first, then package matches, then matches in the description.
+    const rank = (it) => (!q || it.name.toLowerCase().includes(q) ? 0 : (it.pkg || '').toLowerCase().includes(q) ? 1 : 2);
+    tbody.replaceChildren(...items.filter((it) => !q || it.name.toLowerCase().includes(q) || (it.pkg || '').toLowerCase().includes(q) || U.plain(it.what).toLowerCase().includes(q)).sort((a, b) => rank(a) - rank(b) || a.name.localeCompare(b.name)).map((it) => {
       const l = it.lesson ? Data.lesson(it.lesson) : null;
       return h('tr', null, h('td', null, h('code', { text: it.name })), h('td', { class: 'small', html: it.what }), h('td', { class: 'small' }, h('code', { text: it.pkg || '' })), h('td', { class: 'small' }, l ? h('a', { href: `#/learn/${l.module.id}/${l.lesson.id}`, text: l.lesson.num }) : ''));
     }));

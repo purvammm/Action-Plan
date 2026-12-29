@@ -17,7 +17,7 @@ Router.route('#/practice', (p, main) => {
         tile('practice', `Weekly mixed quiz (week ${week})`, started.length ? `12 questions interleaved from ${started.map((m) => 'M' + m.num).join(', ')}, weighted to past misses.` : 'Interleaves the modules you have started. Start a lesson first.', `#/practice/mixed/week-${week}`, 'Start'),
         tile('reset', 'Retry missed questions', `${wrong} questions you got wrong and have not answered correctly since.`, '#/practice/retry', wrong ? 'Retry' : null),
         tile('flask', 'Labs', `${D.totals.labs} hands-on labs that build the four portfolio projects.`, '#/practice/labs'),
-        tile('interview', 'Scenario drills', `${(D.drills?.drills || []).length} timed production incidents. The root cause is revealed afterwards.`, '#/practice/drills'),
+        tile('interview', 'Scenario drills and exercises', `${(D.drills?.drills || []).length} timed production incidents, with the root cause revealed afterwards, and ${(D.drills?.exercises || []).length} design and coding exercises with model answers.`, '#/practice/drills'),
         tile('sim', 'Simulators', `${Widgets.list().length} interactive simulators: bean lifecycle, auto-configuration, transactions, N+1, isolation, resilience, saga, JWT rules and JVM memory.`, '#/practice/sims'),
       ),
       h('section', { class: 'section' }, h('h2', { text: 'Module quizzes' }), h('div', { class: 'grid grid-3' }, D.modules.map((m) => {
@@ -217,10 +217,53 @@ Router.route('#/practice/cards', (p, main) => {
 });
 
 // ---------------- scenario drills ----------------
+const modNums = (list) => (list || []).map((x) => 'M' + (Data.module(x)?.num ?? '')).join(', ');
 Router.route('#/practice/drills', (p, main) => {
   Layout.setCrumbs([{ label: 'Practice', href: '#/practice' }, { label: 'Scenario drills' }]);
   const drills = Data.get().drills?.drills || [];
-  main.append(h('div', { class: 'page' }, UI.pageHead('Practice', 'Scenario drills', 'Timed production incidents, 10 to 15 minutes each. Think aloud, decide what to check first, and commit to a root cause before you reveal it.'), drills.length ? h('div', { class: 'grid grid-2' }, drills.map((d) => h('a', { class: 'card card-link', href: `#/practice/drills/${d.id}` }, h('p', { class: 'eyebrow', text: `${d.minutes} min · ${(d.modules || []).map((x) => 'M' + (Data.module(x)?.num ?? '')).join(', ')}` }), h('h3', { style: 'margin:.1em 0', html: U.inline(d.title) })))) : UI.empty('The scenario drills are not in this build.')));
+  const exercises = Data.get().drills?.exercises || [];
+  main.append(
+    h('div', { class: 'page' },
+      UI.pageHead('Practice', 'Scenario drills', 'Timed production incidents, 10 to 15 minutes each. Think aloud, decide what to check first, and commit to a root cause before you reveal it.'),
+      drills.length ? h('div', { class: 'grid grid-2' }, drills.map((d) => h('a', { class: 'card card-link', href: `#/practice/drills/${d.id}` }, h('p', { class: 'eyebrow', text: `${d.minutes} min · ${modNums(d.modules)}` }), h('h3', { style: 'margin:.1em 0', html: U.inline(d.title) })))) : UI.empty('The scenario drills are not in this build.'),
+      exercises.length
+        ? h('section', { class: 'section', id: 'exercises', 'aria-labelledby': 'exercises-h' }, h('h2', { id: 'exercises-h', text: 'Design and coding exercises' }), h('p', { class: 'small muted', text: 'Longer tasks of the kind a design round or a take-home sets. Sketch your answer first, then compare it with the checklist and the model answer.' }), h('div', { class: 'grid grid-2' }, exercises.map((e) => h('a', { class: 'card card-link', href: `#/practice/exercises/${e.id}` }, h('p', { class: 'eyebrow', text: `${e.minutes} min · ${modNums(e.modules)}` }), h('h3', { style: 'margin:.1em 0', html: U.inline(e.title) })))))
+        : null,
+    ),
+  );
+});
+Router.route('#/practice/exercises/:id', ({ id }, main) => {
+  const e = (Data.get().drills?.exercises || []).find((x) => x.id === id);
+  if (!e) return Router.go('#/notfound');
+  Layout.setCrumbs([{ label: 'Practice', href: '#/practice' }, { label: 'Drills', href: '#/practice/drills' }, { label: e.title }]);
+  const tm = UI.timer({ minutes: e.minutes || 30, onLog: (n) => Store.logMinutes(n) });
+  const noteKey = `exercise:${id}`;
+  const tid = U.uid('ex');
+  const ta = h('textarea', { id: tid, rows: 8, placeholder: 'Sketch your answer: resources, schema, flow, failure cases and trade-offs.' });
+  ta.value = Store.note(noteKey);
+  ta.addEventListener('input', U.debounce(() => Store.setNote(noteKey, ta.value), 400));
+  const ck = () => Store.state.checklists[noteKey] || {};
+  const checklist = h('div', null, (e.checklist || []).map((item, k) => {
+    const cid = U.uid('exc');
+    const cb = h('input', { type: 'checkbox', id: cid, checked: !!ck()[k], on: { change: () => Store.update((s) => ((s.checklists[noteKey] ||= {})[k] = cb.checked), 'checklists') } });
+    return h('div', { class: 'check' }, cb, h('label', { for: cid, html: U.inline(item) }));
+  }));
+  const reveal = h('div', { hidden: true },
+    sectionEl('checklist', null, 'What a complete answer has', h('p', { class: 'small muted' }, UI.badge('Self-checked', 'muted'), ' Tick each item your answer covers; the ticks are saved.'), checklist),
+    sectionEl('model', null, 'Model answer', h('div', { class: 'prose', html: e.model || '' })),
+  );
+  main.append(
+    h('div', { class: 'page' },
+      UI.pageHead(`Design exercise · ${e.minutes} min · ${modNums(e.modules)}`, e.title, ''),
+      h('div', { class: 'card' }, tm),
+      sectionEl('brief', null, 'The brief', h('div', { class: 'prose', html: e.brief || '' })),
+      (e.asks || []).length ? sectionEl('asks', null, 'Your answer should cover', h('ol', null, e.asks.map((a) => U.il(a, 'li')))) : null,
+      h('div', { class: 'field section' }, h('label', { for: tid, text: 'Your answer (saved with your notes)' }), ta),
+      h('button', { type: 'button', class: 'btn btn-primary', text: 'Reveal the checklist and the model answer', on: { click: (ev) => { reveal.hidden = false; ev.target.remove(); UI.enhance(reveal); reveal.querySelector('h2')?.focus?.(); } } }),
+      reveal,
+    ),
+  );
+  return () => tm.destroy();
 });
 Router.route('#/practice/drills/:id', ({ id }, main) => {
   const d = (Data.get().drills?.drills || []).find((x) => x.id === id);

@@ -172,7 +172,9 @@ const UI = (() => {
     wrap.select = select;
     return wrap;
   }
-  const acc = (summary, body, { open = false, cls = '' } = {}) => h('details', { class: `acc ${cls}`, open }, h('summary', { html: typeof summary === 'string' ? U.inline(summary) : '' }, typeof summary === 'string' ? null : summary), h('div', { class: 'acc-body' }, body));
+  // The summary text sits in one span, so inline code inside it wraps as text
+  // instead of each fragment becoming its own flex column on a phone.
+  const acc = (summary, body, { open = false, cls = '' } = {}) => h('details', { class: `acc ${cls}`, open }, h('summary', null, typeof summary === 'string' ? h('span', { class: 'acc-title', html: U.inline(summary) }) : summary), h('div', { class: 'acc-body' }, body));
 
   function progress(pct, label) {
     return h('div', null, label ? h('div', { class: 'progress-label' }, h('span', { text: label }), h('span', { class: 'num', text: `${pct}%` })) : null, h('div', { class: 'progress', role: 'progressbar', 'aria-valuemin': 0, 'aria-valuemax': 100, 'aria-valuenow': pct, 'aria-label': label || 'Progress' }, h('span', { style: `width:${pct}%` })));

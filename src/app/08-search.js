@@ -3,7 +3,7 @@
 const Search = (() => {
   let index = null;
   let dlg = null;
-  const KIND = { lesson: 'Lessons', lab: 'Labs', question: 'Interview questions', term: 'Glossary', sheet: 'Cheat sheets', command: 'Commands', page: 'Pages', project: 'Projects', drill: 'Scenario drills' };
+  const KIND = { lesson: 'Lessons', lab: 'Labs', question: 'Interview questions', term: 'Glossary', sheet: 'Cheat sheets', command: 'Commands', page: 'Pages', project: 'Projects', drill: 'Drills and exercises' };
   const ORDER = ['lesson', 'lab', 'term', 'question', 'command', 'sheet', 'drill', 'project', 'page'];
 
   function build() {
@@ -31,6 +31,7 @@ const Search = (() => {
     for (const g of D.pages?.commands?.groups || []) for (const it of g.items || []) add('command', it.cmd, `${g.title} · ${U.plain(it.what).slice(0, 90)}`, '#/reference/commands', U.plain(it.what));
     for (const p of D.projects || []) add('project', `${p.id} · ${p.title}`, 'Portfolio project', `#/projects/${p.id}`, U.plain(p.problem));
     for (const d of D.drills?.drills || []) add('drill', d.title, `Scenario drill · ${d.minutes} min`, `#/practice/drills/${d.id}`, U.plain(d.situation).slice(0, 400));
+    for (const e of D.drills?.exercises || []) add('drill', e.title, `Design exercise · ${e.minutes} min`, `#/practice/exercises/${e.id}`, U.plain(e.brief).slice(0, 400));
     const pages = [
       ['Today', '#/today'], ['Plan and calendar', '#/plan'], ['Progress', '#/progress'], ['Notes', '#/notes'], ['Settings', '#/settings'], ['Versions and sources', '#/settings/sources'],
       ['Flashcard review', '#/practice/cards'], ['Mock interview', '#/interview/mock'], ['Glossary', '#/reference/glossary'], ['Spring Boot 3 to 4 migration', '#/reference/migration'],

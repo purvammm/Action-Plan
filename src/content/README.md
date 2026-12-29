@@ -8,7 +8,8 @@ recorded example output, and inlines everything into
 Read this whole file before writing. Then read the calibration lesson, **1.3
 Collections and generics** in `modules/m01.mjs`, and match its depth, tone and
 structure. The full course brief is the prompt
-(`/root/.cache/course/prompt-01.md`, sections A1 to A13 and B4 to B8).
+`prompts/01-java-spring-boot-microservices.md` on this repository's
+`skill-course-prompts` branch (sections A1 to A13 and B4 to B8).
 
 ## 1. Files and ownership
 
@@ -87,7 +88,7 @@ and say so in your report.
 
 | Item | Version | Notes |
 |---|---|---|
-| Java | 25 LTS (25.0.5 in the build sandbox) | JDK 27 is the latest release; JDK 28 due March 2027; next LTS 29 (Sept 2027) |
+| Java | 25 LTS (Corretto 25.0.5.1 in the build sandbox) | JDK 27 is the latest release; JDK 28 due March 2027; next LTS 29 (Sept 2027) |
 | Spring Boot | 4.2.1 (18 Dec 2026) | requires Java 17 to 27 |
 | Spring Framework | 7.1.1 | `RestTemplate` deprecated for removal in 7.1 (removal planned for 8.0) |
 | Spring Security | 7.2.1 | Authorization Server is now part of Spring Security |
@@ -109,9 +110,9 @@ and say so in your report.
 | Spring Cloud | 2026.0.1 ("Paddington", Boot 4.2.1), Gateway 5.1.1 | Spring Cloud Contract is **not** in the 2026.0 train (latest 5.0.3); use Pact JVM 4.7.7 for contract labs |
 | Spring Modulith | 2.2.0 | |
 | Spring AI | 2.1.1 (2.0 GA was 12 June 2026) | |
-| springdoc-openapi | 3.3.0 (`springdoc-openapi-starter-webmvc-ui`) | |
+| springdoc-openapi | 3.3.1 (`springdoc-openapi-starter-webmvc-ui`) | 3.3.1 (23 Dec 2026) fixes advisory GHSA-x95v-pjqx-w86x; checked 29 Dec 2026 |
 | Resilience4j | 2.4.0 (`resilience4j-spring-boot4`) | |
-| WireMock | `org.wiremock.integrations:wiremock-spring-boot` 4.4.5 | |
+| WireMock | `org.wiremock.integrations:wiremock-spring-boot` 4.4.5 | 4.4.7 is on Maven Central (checked 29 Dec 2026); the labs keep 4.4.5 |
 | PIT | `pitest-maven` 1.31.1 with `pitest-junit5-plugin` 1.2.3 | |
 | JaCoCo / CycloneDX Maven plugin / Enforcer | 0.8.16 (not managed by Boot: declare the version) / 2.9.3 / 3.6.3 (Boot-managed) | |
 | ArchUnit | 1.5.1 | |

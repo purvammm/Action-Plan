@@ -26,9 +26,13 @@ for a in "$@"; do
   esac
 done
 out_dir="$root/research/recordings"
+# Scratch space: the course cache in the build sandbox, otherwise the system temp folder.
+scratch="${COURSE_CACHE:-}/tmp"
+mkdir -p "$scratch" 2>/dev/null || scratch="${TMPDIR:-/tmp}"
 if [ "$check" = "true" ]; then
-  out_dir="$COURSE_CACHE/tmp/recordings-check"
-  rm -rf "$out_dir"
+  # A private folder per run, so two checks at once never delete each other's files.
+  out_dir="$(mktemp -d "$scratch/recordings-check.XXXXXX")"
+  trap 'rm -rf "$out_dir"' EXIT
 fi
 mkdir -p "$out_dir"
 status=0
@@ -40,7 +44,7 @@ for dir in "$root"/research/recorders/*/; do
     continue
   fi
   started="$(date +%s)"
-  if (cd "$dir" && ./record.sh "$out_dir/$id.json") >"$COURSE_CACHE/tmp/record-$id.log" 2>&1; then
+  if (cd "$dir" && ./record.sh "$out_dir/$id.json") >"$scratch/record-$id.$$.log" 2>&1; then
     secs=$(( $(date +%s) - started ))
     if [ "$check" = "true" ]; then
       if cmp -s "$out_dir/$id.json" "$root/research/recordings/$id.json"; then
@@ -55,7 +59,7 @@ for dir in "$root"/research/recorders/*/; do
     fi
   else
     echo "[FAIL] $id: recorder failed; last lines of the log:"
-    tail -n 15 "$COURSE_CACHE/tmp/record-$id.log" | sed 's/^/        /'
+    tail -n 15 "$scratch/record-$id.$$.log" | sed 's/^/        /'
     status=1
   fi
 done

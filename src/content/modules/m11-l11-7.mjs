@@ -144,7 +144,7 @@ processors:
           sampling_percentage: 5
   batch: {}
 exporters:
-  otlp/tempo:
+  otlp_grpc/tempo:                      # OTLP over gRPC; older collector releases call this exporter otlp
     endpoint: tempo:4317
     tls:
       insecure: true
@@ -153,7 +153,7 @@ service:
     traces:
       receivers: [otlp]
       processors: [tail_sampling, batch]
-      exporters: [otlp/tempo]
+      exporters: [otlp_grpc/tempo]
 # Services send 100 % of spans (management.tracing.sampling.probability=1.0);
 # with several Collectors, a load-balancing layer routes each trace ID to one instance.`,
         },

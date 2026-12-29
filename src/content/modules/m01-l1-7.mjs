@@ -44,7 +44,7 @@ A \`ThreadLocal\` is a mutable, per-thread slot that lives as long as the thread
 
 #### Structured concurrency (Preview in JDK 27)
 
-\`StructuredTaskScope\` treats a group of subtasks as one unit of work: you \`fork\` subtasks, \`join\` them, and the scope closes only when all of them have finished. If one fails, the default joiner cancels the others and \`join()\` throws; if the parent is interrupted, the children are cancelled. Thread dumps show the parent-child tree. It is the seventh preview in JDK 27 (JEP 533) and is proposed to become final in JDK 28 (JEP 543, due March 2027). The API changed between previews, so check the release you run: in JDK 27 \`join()\` on a scope from \`StructuredTaskScope.open()\` throws \`ExecutionException\` when a subtask fails. Run the example with **Preview in JDK 27**:
+\`StructuredTaskScope\` treats a group of subtasks as one unit of work: you \`fork\` subtasks, \`join\` them, and the scope closes only when all of them have finished. If one fails, the default joiner cancels the others and \`join()\` throws; if the parent is interrupted, the children are cancelled. Thread dumps show the parent-child tree. It is the seventh preview in JDK 27 (JEP 533) and becomes final in JDK 28: JEP 543 is integrated for that release, due in March 2027. The API changed between previews, so check the release you run: in JDK 27 \`join()\` on a scope from \`StructuredTaskScope.open()\` throws \`ExecutionException\` when a subtask fails. Run the example with **Preview in JDK 27**:
 
 \`\`\`terminal
 $ java --enable-preview --source 27 Fanout.java

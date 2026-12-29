@@ -446,7 +446,7 @@ JDK 27 changes two defaults: G1 is the default collector in every environment (J
         title: 'Preview in JDK 27 (never in production)',
         md: `| Feature | Status |
 |---|---|
-| \`StructuredTaskScope\` (structured concurrency) | seventh preview, JEP 533; proposed final in JDK 28 (JEP 543) |
+| \`StructuredTaskScope\` (structured concurrency) | seventh preview, JEP 533; final in JDK 28 (JEP 543, integrated) |
 | Primitive types in patterns, \`instanceof\` and \`switch\` | fifth preview, JEP 532 |
 | Lazy constants | third preview, JEP 531 |
 

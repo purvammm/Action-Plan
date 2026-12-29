@@ -45,8 +45,8 @@ The facts the authoring guide listed as "being re-checked" all held: no `synchro
 These are the places where a fact in the course plan, the authoring guide or the labs differs from what the primary sources say on 29 December 2026. None of them breaks a build; the first four are worth acting on.
 
 1. **`TestRestTemplate` is removed earlier than `RestTemplate`.** The plan says both are deprecated "for removal in 8.0". The Boot 4.2.1 jar and Javadoc say `TestRestTemplate` is "for removal in 4.4.0". The version matrix and the migration page say so.
-2. **springdoc-openapi 3.3.0 has a security fix in 3.3.1.** The authoring guide's table and the M4 lab pin 3.3.0 (`springdoc.version` in `labs/m04-catalogue-api`). 3.3.1 fixes GHSA-x95v-pjqx-w86x; the version matrix recommends 3.3.1. Changing the lab pin is for the lab's owner.
-3. **The Spring Cloud Bindings problem is fixed in the buildpack**, although the Boot 4.2 release notes still recommend disabling Bindings. The version matrix says so; lesson 12.2 could add "fixed in Paketo's Spring Boot buildpack 5.41.0; the environment variable is now optional".
+2. **springdoc-openapi 3.3.0 has a security fix in 3.3.1.** 3.3.1 fixes GHSA-x95v-pjqx-w86x. **Resolved on 29 December 2026:** the M4 lab (starter and solution), the lesson 4.7 example and the lesson text moved to 3.3.1; the example's recorded output and the lab's verify run were unchanged apart from timings.
+3. **The Spring Cloud Bindings problem is fixed in the buildpack**, although the Boot 4.2 release notes still recommend disabling Bindings. **Resolved:** lesson 12.2 and the M12 quiz now say that Spring Boot buildpack 5.41.0 and later skip Bindings for Boot 4.2, and keep the environment variable as a safe default.
 4. **Newer releases than the labs pin**: `wiremock-spring-boot` 4.4.7 (labs: 4.4.5), Bucket4j 8.24.0 (capstone gateway: 8.22.0), Maven Wrapper 3.4.0 (labs: 3.3.4). All are newer releases, not fixes the labs need.
 5. **Boot's documentation pages lag the release.** The system-requirements and managed-coordinates pages still showed 4.2.0 on 29 Dec 2026, so their versions differ from the 4.2.1 BOM (Hibernate 7.4.15.Final against 7.4.18.Final, Jackson 3.1.8 against 3.1.9, Security 7.2.0 against 7.2.1). The course uses the BOM.
 6. **Spring Cloud's compatibility table has no 2026.0.x row**; only the release announcement ties 2026.0.1 to Boot 4.2.1.
@@ -546,7 +546,7 @@ Generated from `src/content/reference/sources.mjs` on 29 December 2026. "Page da
 | Spring Cloud Contract | 5.0.3, not in the 2026.0.1 train | 2026-12-29 | [link](https://repo.maven.apache.org/maven2/org/springframework/cloud/spring-cloud-dependencies/2026.0.1/spring-cloud-dependencies-2026.0.1.pom) |
 | Spring Modulith | 2.2.0 (19 Nov 2026) | 2026-12-29 | [link](https://spring.io/blog/2026/11/19/spring-modulith-2-2-ga-2-1-3-and-2-0-10-released/) |
 | Spring AI | 2.1.1 (18 Dec 2026), on Boot 4.2.1 | 2026-12-29 | [link](https://spring.io/blog/2026/12/18/spring-ai-2-1-1-and-2-0-4-available-now/) |
-| springdoc-openapi | 3.3.0 in the labs; 3.3.1 is current | 2026-12-29 | [link](https://github.com/springdoc/springdoc-openapi/releases/tag/v3.3.1) |
+| springdoc-openapi | 3.3.1 (M4 lab, lesson 4.7 example and text) | 2026-12-29 | [link](https://github.com/springdoc/springdoc-openapi/releases/tag/v3.3.1) |
 | Resilience4j | 2.4.0 (`resilience4j-spring-boot4`) | 2026-12-29 | [link](https://github.com/resilience4j/resilience4j/releases) |
 | Bucket4j | 8.22.0 in the capstone gateway; 8.24.0 is current | 2026-12-29 | [link](https://github.com/bucket4j/bucket4j/releases) |
 | Maven | 3.10.3 (7 Dec 2026), run through wrapper 3.3.4 | 2026-12-29 | [link](https://maven.apache.org/docs/history.html) |

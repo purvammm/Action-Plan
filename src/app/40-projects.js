@@ -136,7 +136,7 @@ Router.route('#/interview/mock/:id', ({ id }, main) => {
     part.qs.forEach((q) => sec.append(UI.acc(q.q, iqView(q))));
     part.drills.forEach((d) => sec.append(h('p', null, h('a', { href: `#/practice/drills/${d.id}`, html: `Drill: ${U.inline(d.title)}` }))));
     part.stars.forEach((s) => sec.append(UI.acc(`STAR: ${s.title}`, h('div', { html: s.prompt }))));
-    if (!part.qs.length && !part.drills.length && !part.stars.length && part.pick?.capstone) sec.append(h('p', { text: 'Walk through your capstone: the architecture, the three decisions you would defend, and one failure story. Use your README and ADRs.' }));
+    if (!part.qs.length && !part.drills.length && !part.stars.length && part.pick?.capstone && !part.note) sec.append(h('p', { text: 'Walk through your capstone: the architecture, the three decisions you would defend, and one failure story. Use your README and ADRs.' }));
     page.append(sec);
   });
   const dims = D.drills?.rubric?.dimensions || [];

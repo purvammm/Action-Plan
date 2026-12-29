@@ -46,7 +46,7 @@ In the recorded run, \`dependencies\` held 22 MB, \`spring-boot-loader\` 648 KB 
 
 A **Dockerfile** gives full control. Use two stages: the first extracts the layers with \`jarmode=tools\`; the second copies them, one \`COPY\` per layer from the most stable to the least, onto a JRE base such as \`eclipse-temurin:25-jre\`, switches to a numeric non-root user, and starts the JVM with an exec-form \`ENTRYPOINT\` so that \`java\` is PID 1 and receives \`SIGTERM\`.
 
-**Buildpacks** turn your jar into an image without a Dockerfile. Boot 4.2 changed the default builder to \`paketobuildpacks/ubuntu-resolute-builder\` (Ubuntu 26.04; before, \`builder-noble-java-tiny\` on 24.04), and the default run image is \`paketobuildpacks/ubuntu-resolute-run-tiny\`, which has no shell. The builder no longer pins the run image, so set both \`builder\` and \`runImage\` to fixed versions for reproducible images. One known problem: the Paketo Spring Boot buildpack adds Spring Cloud Bindings, which is incompatible with Boot 4.2 and fails at start-up because \`org.springframework.boot.env.EnvironmentPostProcessor\` no longer exists; build with \`BP_SPRING_CLOUD_BINDINGS_DISABLED=true\` until that is fixed.
+**Buildpacks** turn your jar into an image without a Dockerfile. Boot 4.2 changed the default builder to \`paketobuildpacks/ubuntu-resolute-builder\` (Ubuntu 26.04; before, \`builder-noble-java-tiny\` on 24.04), and the default run image is \`paketobuildpacks/ubuntu-resolute-run-tiny\`, which has no shell. The builder no longer pins the run image, so set both \`builder\` and \`runImage\` to fixed versions for reproducible images. One known problem: releases of the Paketo Spring Boot buildpack before 5.41.0 add Spring Cloud Bindings, which is incompatible with Boot 4.2 and fails at start-up because \`org.springframework.boot.env.EnvironmentPostProcessor\` no longer exists. Buildpack 5.41.0 (20 November 2026) and later skip Bindings for Boot 4.2 applications; the Boot 4.2 release notes still recommend \`BP_SPRING_CLOUD_BINDINGS_DISABLED=true\`, which costs nothing and protects a build that resolves an older buildpack.
 
 **Jib** (3.5.4) builds an OCI image directly from the compiled classes and the dependency jars, with no daemon, which suits CI runners that cannot run Docker. It does not use the Boot loader at all: the recorded entrypoint is \`java -XX:MaxRAMPercentage=75 -cp @/app/jib-classpath-file in.rasoirush.catalogue.CatalogueApplication\`. It sets the creation time to the epoch (1970-01-01), so the same input yields the same digest, which the run proved by building twice.
 
@@ -124,7 +124,7 @@ ENTRYPOINT ["java", "-XX:MaxRAMPercentage=75", "org.springframework.boot.loader.
       <runImage>paketobuildpacks/ubuntu-resolute-run-tiny:latest</runImage>
       <env>
         <BP_JVM_VERSION>25</BP_JVM_VERSION>
-        <!-- Spring Cloud Bindings fails on Boot 4.2 (4.2 release notes) -->
+        <!-- Spring Cloud Bindings fails on Boot 4.2 with Spring Boot buildpack releases before 5.41.0 (4.2 release notes) -->
         <BP_SPRING_CLOUD_BINDINGS_DISABLED>true</BP_SPRING_CLOUD_BINDINGS_DISABLED>
       </env>
     </image>
@@ -333,10 +333,10 @@ When the pod is told to stop, Boot's graceful shutdown stops accepting new conne
     {
       id: 'l12-2-q3',
       type: 'short',
-      prompt: 'Which build-time environment variable disables Spring Cloud Bindings in a Paketo Buildpacks build, as Boot 4.2 requires?',
+      prompt: 'Which build-time environment variable disables Spring Cloud Bindings in a Paketo Buildpacks build, as the Boot 4.2 release notes recommend?',
       accept: ['BP_SPRING_CLOUD_BINDINGS_DISABLED', 'BP_SPRING_CLOUD_BINDINGS_DISABLED=true', '/^BP_SPRING_CLOUD_BINDINGS_DISABLED(\\s*=\\s*true)?$/i'],
       answer: '`BP_SPRING_CLOUD_BINDINGS_DISABLED=true`.',
-      why: 'The Paketo Spring Boot buildpack adds Spring Cloud Bindings, which fails on Boot 4.2 because a class it extends no longer exists; the 4.2 release notes recommend disabling it.',
+      why: 'Spring Boot buildpack releases before 5.41.0 add Spring Cloud Bindings, which fails on Boot 4.2 because a class it extends no longer exists; 5.41.0 and later skip it, and the 4.2 release notes recommend disabling it either way.',
     },
   ],
   refs: [

@@ -68,8 +68,18 @@ Router.route('#/notes', (p, main) => {
     const at = typeof v === 'string' ? '' : v.at;
     const l = Data.lesson(id);
     const lab = Data.lab(id);
-    const title = l ? `${l.lesson.num} ${l.lesson.title}` : lab ? `Lab: ${lab.lab.title}` : id.startsWith('drill:') ? `Drill: ${(Data.get().drills?.drills || []).find((d) => 'drill:' + d.id === id)?.title || id}` : id.startsWith('iq:') ? `Interview: ${Data.iq(id.slice(3))?.q || id}` : id;
-    const route = l ? `#/learn/${l.module.id}/${id}` : lab ? `#/learn/${lab.module.id}/lab/${id}` : id.startsWith('drill:') ? `#/practice/drills/${id.slice(6)}` : id.startsWith('iq:') ? `#/interview/q/${id.slice(3)}` : '#/notes';
+    const D = Data.get();
+    const find = (list, key) => (list || []).find((x) => x.id === key);
+    const [prefix, key] = id.includes(':') ? [id.slice(0, id.indexOf(':')), id.slice(id.indexOf(':') + 1)] : ['', id];
+    const other = {
+      drill: () => [`Drill: ${find(D.drills?.drills, key)?.title || key}`, `#/practice/drills/${key}`],
+      exercise: () => [`Exercise: ${find(D.drills?.exercises, key)?.title || key}`, `#/practice/exercises/${key}`],
+      star: () => [`STAR story: ${find(D.drills?.star, key)?.title || key}`, '#/interview/star'],
+      iq: () => [`Interview: ${Data.iq(key)?.q || key}`, `#/interview/q/${key}`],
+    }[prefix];
+    const [otherTitle, otherRoute] = other ? other() : [id, '#/notes'];
+    const title = l ? `${l.lesson.num} ${l.lesson.title}` : lab ? `Lab: ${lab.lab.title}` : otherTitle;
+    const route = l ? `#/learn/${l.module.id}/${id}` : lab ? `#/learn/${lab.module.id}/lab/${id}` : otherRoute;
     const order = l ? Data.get().sessions.findIndex((s) => s.ref === id) : lab ? Data.get().sessions.findIndex((s) => s.ref === id) : 999;
     return { id, text, at, title, route, order };
   }).sort((a, b) => a.order - b.order);

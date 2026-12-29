@@ -115,7 +115,7 @@ first_problems() {
     block { gsub(/^[ \t]+|[ \t]+$/, ""); if ($0 != "") entry = entry " " $0; next }
     /^\[ERROR\] .*\.java:\[[0-9]+,[0-9]+\]/ { print substr($0, 9) }
     END { if (entry != "") print entry }
-  ' "$log" | awk '!seen[$0]++' | head -n 3 | cut -c1-200 | sed 's/^/        /'
+  ' "$log" | awk '!seen[$0]++' | head -n 3 | cut -c1-200 | sed 's/^/        /' || true
 }
 tests="$(count tests '*')"
 failed=$(( $(count failures '*') + $(count errors '*') ))

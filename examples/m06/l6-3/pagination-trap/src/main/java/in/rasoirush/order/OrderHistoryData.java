@@ -14,8 +14,8 @@ final class OrderHistoryData {
         em.persist(ananya);
         List<Product> products = List.of(
                 new Product("RR-SKU-0042", "Toned milk 500 ml"),
-                new Product("RR-SKU-0107", "Brown bread 400 g"),
-                new Product("RR-SKU-0311", "Paneer tikka meal kit"));
+                new Product("RR-SKU-0230", "Brown bread 400 g"),
+                new Product("RR-SKU-0725", "Paneer tikka meal kit"));
         products.forEach(em::persist);
         Instant start = Instant.parse("2027-10-25T04:30:00Z");
         for (int i = 0; i < 10; i++) {
