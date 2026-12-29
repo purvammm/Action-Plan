@@ -128,7 +128,7 @@
       const rub = IV.rubric || {};
       const dims = rub.dimensions || [];
       const vals = {};
-      const form = h('div', { class: 'card' }, h('h2', { style: 'margin-top:0' }, 'Score yourself'), h('p', { class: 'muted', html: rub.pass_rule_html || 'Pass: an average of 3 or more with no 1s.' }));
+      const form = h('div', { class: 'card' }, h('h2', { style: 'margin-top:0' }, 'Score yourself'), h('p', { class: 'muted', html: rub.pass_rule_html || GA.esc(rub.pass_rule || 'Pass: an average of 3 or more with no 1s.') }), rub.notes_html ? h('div', { class: 'prose small muted', html: rub.notes_html }) : null);
       for (const d of dims) {
         const name = GA.ui.id('rb');
         const row = h('fieldset', { class: 'rubric-dim' }, h('legend', null, h('strong', { html: d.label_html || GA.esc(d.label || d.id) })));
