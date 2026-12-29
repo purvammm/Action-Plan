@@ -237,7 +237,7 @@ else
     rohan="$(login rohan rohan-local-only)" || true
     admin_token="$(curl -s -u catalogue-admin:catalogue-admin-local-only -d grant_type=client_credentials "$oidc/token" | json_field access_token)" || true
     if [ -z "$ananya" ] || [ -z "$rohan" ] || [ -z "$admin_token" ]; then
-      fail "live check: could not get tokens from $realm (ananya: ${#ananya} chars, rohan: ${#rohan}, catalogue-admin: ${#admin_token})"
+      fail "live check: could not get tokens from $realm (ananya: ${#ananya} chars, rohan: ${#rohan}, catalogue-admin: ${#admin_token}); if an older realm rasoi-rush without the lab's clients exists, remove it (docker compose down -v) and run again"
     else
       pass "Keycloak at $kc_url: tokens for ananya and rohan (authorisation code with PKCE) and catalogue-admin (client credentials)"
       start_service order-service

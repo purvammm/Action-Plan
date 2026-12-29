@@ -19,7 +19,9 @@
 #           User rasoi / password rasoi (superuser, local only).
 #   valkey: RR_REDIS_HOST RR_REDIS_PORT SPRING_DATA_REDIS_HOST/PORT
 #   kafka:  RR_KAFKA_BOOTSTRAP SPRING_KAFKA_BOOTSTRAP_SERVERS (KRaft, 1 node)
-#   keycloak: RR_KEYCLOAK_URL (needs WITH_KEYCLOAK=1 tools/sandbox/setup.sh)
+#   keycloak: RR_KEYCLOAK_URL (needs WITH_KEYCLOAK=1 tools/sandbox/setup.sh). Starts with an
+#           in-memory database (--db=dev-mem), so every run begins without realms;
+#           set RR_KEYCLOAK_ARGS to override.
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 source "$here/env.sh"
@@ -124,7 +126,7 @@ fi
 if [[ ",$services," == *",keycloak,"* ]]; then
   KCP="$(pick 8180)"
   KC_BOOTSTRAP_ADMIN_USERNAME=admin KC_BOOTSTRAP_ADMIN_PASSWORD=admin \
-    "$KEYCLOAK_HOME/bin/kc.sh" start-dev --http-port "$KCP" ${RR_KEYCLOAK_ARGS:-} > "$run_dir/keycloak.out" 2>&1 &
+    "$KEYCLOAK_HOME/bin/kc.sh" start-dev --http-port "$KCP" ${RR_KEYCLOAK_ARGS:---db=dev-mem} > "$run_dir/keycloak.out" 2>&1 &
   pids+=($!)
   wait_port 127.0.0.1 "$KCP" 240
   export RR_KEYCLOAK_URL="http://localhost:$KCP"

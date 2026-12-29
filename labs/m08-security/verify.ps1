@@ -309,7 +309,7 @@ try {
             }
             catch { }
             if (-not $ananya -or -not $rohan -or -not $adminToken) {
-                Fail "live check: could not get tokens from $realm (ananya: $($ananya.Length) chars, rohan: $($rohan.Length), catalogue-admin: $($adminToken.Length))"
+                Fail "live check: could not get tokens from $realm (ananya: $($ananya.Length) chars, rohan: $($rohan.Length), catalogue-admin: $($adminToken.Length)); if an older realm rasoi-rush without the labs clients exists, remove it (docker compose down -v) and run again"
             }
             else {
                 Pass "Keycloak at ${kcUrl}: tokens for ananya and rohan (authorisation code with PKCE) and catalogue-admin (client credentials)"
