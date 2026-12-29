@@ -39,7 +39,7 @@
     if (q.type === 'single' || q.type === 'multi') {
       const multi = q.type === 'multi';
       if (multi) box.appendChild(h('p', { class: 'muted small', style: 'margin:.2em 0' }, 'Choose all that apply.'));
-      const order = q.options.map((o, i) => i);
+      const order = GA.seededOrder ? GA.seededOrder(q.options.length, q.id || q.q_html || '') : q.options.map((o, i) => i);   // stable shuffle; answers stay authored indices
       const rows = order.map((i) => {
         const id = GA.ui.id('qo');
         const input = h('input', { type: multi ? 'checkbox' : 'radio', name, id, value: String(i) });

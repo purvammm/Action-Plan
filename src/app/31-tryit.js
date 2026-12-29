@@ -86,16 +86,29 @@
   const key = (L, t) => `${L.id}/${t.id}`;
   function save(L, t, answer, correct) { store.update((s) => { const k = key(L, t); const prev = s.tryit[k]; s.tryit[k] = { answer, correct, at: new Date().toISOString(), first: prev ? prev.first : correct }; }); }
 
-  function optionList(t, name) {
+  // Options are authored with the correct answer first; show them in a stable shuffled order (seeded by the task's
+  // id, so the order survives reloads). Values and stored answers stay the authored indices.
+  function seededOrder(n, seedText) {
+    let h32 = 2166136261;
+    for (const c of String(seedText)) { h32 ^= c.charCodeAt(0); h32 = Math.imul(h32, 16777619); }
+    const rand = () => { h32 = (h32 + 0x6d2b79f5) | 0; let x = Math.imul(h32 ^ (h32 >>> 15), 1 | h32); x = (x + Math.imul(x ^ (x >>> 7), 61 | x)) ^ x; return ((x ^ (x >>> 14)) >>> 0) / 4294967296; };
+    const a = Array.from({ length: n }, (_, i) => i);
+    for (let i = n - 1; i > 0; i--) { const j = Math.floor(rand() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; }
+    return a;
+  }
+  GA.seededOrder = seededOrder;
+  function optionList(t, name, seed) {
     const box = h('div', { class: 'opts', role: 'radiogroup' });
-    t.options.forEach((o, i) => {
+    for (const i of seededOrder(t.options.length, seed || t.id)) {
+      const o = t.options[i];
       const id = GA.ui.id('o');
-      box.appendChild(h('label', { class: 'check-row opt', for: id }, h('input', { type: 'radio', name, id, value: String(i) }), h('span', { html: o.text_html })));
-    });
+      box.appendChild(h('label', { class: 'check-row opt', for: id, 'data-i': String(i) }, h('input', { type: 'radio', name, id, value: String(i) }), h('span', { html: o.text_html })));
+    }
     return box;
   }
   function showWhy(box, t, chosen) {
-    box.querySelectorAll('.opt').forEach((row, i) => {
+    box.querySelectorAll('.opt').forEach((row) => {
+      const i = Number(row.getAttribute('data-i'));
       row.classList.add(i === t.answer ? 'right' : (i === chosen ? 'wrong' : 'other'));
       row.querySelector('input').disabled = true;
       const why = t.options[i].why_html || '';
@@ -131,7 +144,7 @@
     const name = GA.ui.id('t');
 
     if (t.type === 'choose' || ((t.type === 'predict' || t.type === 'fixbug') && t.options)) {
-      const opts = optionList(t, name);
+      const opts = optionList(t, name, `${L.id}/${t.id}`);
       area.appendChild(opts);
       commitBtn.addEventListener('click', () => {
         const sel = opts.querySelector('input:checked');
