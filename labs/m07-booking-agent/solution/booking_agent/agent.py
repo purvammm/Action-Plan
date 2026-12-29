@@ -168,12 +168,21 @@ EMERGENCY = {"en": "If there is smoke or fire, keep everyone away and call 112 n
              "hinglish": "Dhuan ya aag ho to sabko door rakhiye aur abhi 112 par call kijiye, phir Pravah Assist ko "
                          "1800 000 7728 par.",
              "hi": "धुआँ या आग हो तो सबको दूर रखें और अभी 112 पर कॉल करें, फिर Pravah Assist को 1800 000 7728 पर कॉल करें।"}
+# A Devanagari letter, vowel sign, virama or nukta (not the danda, the digits or the abbreviation sign). Python's \b
+# cannot mark a Hindi word's edge: a vowel sign such as the े of आगे is not a word character, so \bआग\b matches
+# inside आगे (front, ahead). These lookarounds keep the Hindi words whole and still match आग। at a full stop.
+_DEVANAGARI = "\u0900-\u0963\u0971-\u097f"
 _EMERGENCY_WORDS = re.compile(unicodedata.normalize("NFC", r"\b(?:smoke|smoking|fire|flames?|burning|sparks?|swollen|"
-                              r"dhuan|dhuaan|aag|chingari)\b|धुआ[ँं]|धुंआ|आग|जलने|जल रह|चिंगारी"), re.I)
+                              r"dhuan|dhuaan|aag|chingari)\b"
+                              rf"|(?<![{_DEVANAGARI}])(?:धुआ[ँं]|धुंआ|आग|चिंगारी)(?![{_DEVANAGARI}])"
+                              rf"|(?<![{_DEVANAGARI}])(?:जलने|जल रह)"), re.I)
 
 
 def is_emergency(text: str) -> bool:
-    """Smoke, fire, a burning smell or sparks in the customer's message (English, Hindi or Hinglish)."""
+    """Smoke, fire, a burning smell or sparks in the customer's message (English, Hindi or Hinglish).
+
+    Whole words only: आग (fire) but not आगे (front, ahead), as in "आगे के ब्रेक पैड" (the front brake pads), and
+    धुआँ (smoke) but not धुआँधार (torrential). The stems जलने and जल रह (burning) match their endings."""
     return _EMERGENCY_WORDS.search(unicodedata.normalize("NFC", text)) is not None
 
 

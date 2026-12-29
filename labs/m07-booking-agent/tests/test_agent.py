@@ -71,6 +71,14 @@ def test_language_of_code_written_messages():
     assert language_of("Please book a periodic service at Hadapsar") == "en"
 
 
+def test_emergency_words_are_whole_hindi_words():
+    # आगे (front, ahead) starts with आग (fire): lab 9's M9-06 asks about the front brake pads, which is no fire
+    assert not is_emergency("Swift Pro की पीरियोडिक सर्विस और आगे के ब्रेक पैड बदलवाने का कुल खर्च कितना होगा?")
+    assert not is_emergency("चार्जिंग 40% के आगे नहीं बढ़ती।") and not is_emergency("धुआँधार बारिश में स्कूटर बंद हो गया")
+    assert is_emergency("चार्जर में आग लग गई!") and is_emergency("स्कूटर में आग।") and is_emergency("सीट के नीचे से धुआं")
+    assert is_emergency("बैटरी से जलने की गंध आ रही है") and is_emergency("Charger se aag nikli")
+
+
 def test_emergencies_get_the_safety_line_from_the_app(store):
     assert is_emergency("चार्ज करते समय बैटरी के पास से धुआँ निकल रहा है") and is_emergency("my charger caught fire")
     assert not is_emergency("The firmware update failed")

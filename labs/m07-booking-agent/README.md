@@ -20,7 +20,7 @@ and denied, tool errors (429, 500, a timeout after the write) and a loop-prone t
 | `solution/booking_agent/` | The reference package: `agent.py` (the loop, the reply checks, hand-overs written by code), `guards.py` (the five code steps), `tools.py` (validation, what code fills in, summaries, errors with hints, retries), `model.py` (the raw `/api/chat` client), `recording.py` (recorded model calls), `trace.py` (spans, redaction, checker events), `run.py` (the 20 conversations), `chat.py` (talk to it yourself), `config.py` |
 | `starter/booking_agent/` | The same package with the six functions of `guards.py` left for you (`raise NotImplementedError("Step N: ...")`); `tools/make_starter.py` builds it from the solution |
 | `prompts/` | `booking-agent.v1.md` (system prompt), `booking-tools.v1.yaml` (tool definitions: names and descriptions are prompts too), `booking-repair.v1.md` (the app's note when a reply fails a check); the course's prompt library shows the same text |
-| `tests/` | 81 offline tests, step tests first; no model calls (a scripted model drives the loop) |
+| `tests/` | 83 offline tests, step tests first; no model calls (a scripted model drives the loop) |
 | `fixtures/` | `model-calls.jsonl` (72 recorded model calls for the 20 conversations) and `README.md`, which says how, when and where they were recorded |
 | `verify.sh`, `verify.ps1` | The tests, then the 20 conversations; end with `PASS` or `FAIL` |
 | `expected-output.txt` | A real passing run from the build sandbox |
@@ -95,7 +95,7 @@ as a stale or missing recording, or as a failed check.
    shows a slot ID, or gives a booking or ticket ID that no tool returned is not shown; the model gets one repair turn
    (`booking-repair.v1`), then code hands over. After a declined card the app itself states "Nothing has been
    booked."; when the customer mentions smoke or fire and the reply has no emergency number, the app adds the line
-   with 112 and Pravah Assist.
+   with 112 and Pravah Assist. Hindi words count only as whole words: आग (fire) matches, आगे (front, ahead) does not.
 5. **Traces.** One JSONL file per conversation in `out/traces/`, one span per line, in start order:
 
    ```text
@@ -114,9 +114,9 @@ as a stale or missing recording, or as a failed check.
    `duration_ms`, `status` and `attributes`. Message content (customer messages, replies, tool arguments and results,
    the system prompt on the first turn) is opt-in and lives only in a separate `content` field that a viewer can
    hide; `--no-content` leaves it out. Customer phone numbers and e-mail addresses are redacted from every trace; the
-   centres' published contacts stay. `trace.events_from_spans()` rebuilds the event list that the scenario checker
-   reads, so the checks run on the trace itself. Replays use a virtual clock, so a replayed trace has the recorded
-   run's timing.
+   centres' published contacts stay, and so do the digits inside a hexadecimal hash such as a request fingerprint.
+   `trace.events_from_spans()` rebuilds the event list that the scenario checker reads, so the checks run on the
+   trace itself. Replays use a virtual clock, so a replayed trace has the recorded run's timing.
 
 ## Results in the build sandbox (27 December 2026)
 
@@ -157,6 +157,12 @@ What the numbers do and do not show:
   Read the replies in `out/report.json` before trusting a score, and add a judge for tone and correctness (M10).
 - **Latency is the shared build machine's.** The first call of every conversation re-read about 3,000 prompt tokens
   (51 to 296 seconds); later calls in a conversation reused the server's cache. Expect different numbers on a laptop.
+- **Two guard bugs were fixed on 29 December, and no replay changed.** Lab 9's builder found them: the emergency
+  words matched आग (fire) inside आगे (front, ahead), so "आगे के ब्रेक पैड" looked like a fire, and the phone pattern
+  masked ten digits inside a hexadecimal request hash ("29287f6816336416"). Both patterns now need the word to stand
+  alone, with two new tests. The 20 conversations still pass, and all 20 traces are identical to the earlier ones
+  apart from the random span IDs and microseconds of code time on the virtual clock: both patterns give the same
+  verdict on all 24 customer messages (one emergency, M7-19), and no trace held a hash that the old pattern masked.
 
 ## Cost
 

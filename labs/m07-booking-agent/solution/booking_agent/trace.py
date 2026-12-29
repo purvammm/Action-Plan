@@ -72,7 +72,10 @@ def iso(t: float) -> str:
 
 
 # ================================================================================================ redaction
-_PHONE = re.compile(r"(?<![\d+])(?:\+?91[\s-]?)?[6-9]\d{4}[\s-]?\d{5}(?!\d)")
+# Ten digits from 6 to 9 first, optionally +91 or 91, standing on their own: no ASCII letter, digit or underscore
+# directly before or after, so the digits inside a hexadecimal hash (a request_sha such as 29287f6816336416) are
+# not a phone number. A number written straight after Hindi text is still masked.
+_PHONE = re.compile(r"(?<![0-9A-Za-z_+])(?:\+?91[\s-]?)?[6-9]\d{4}[\s-]?\d{5}(?![0-9A-Za-z_])")
 _EMAIL = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
 
 

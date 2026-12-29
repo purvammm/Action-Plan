@@ -77,6 +77,17 @@ def test_customer_phone_numbers_never_reach_a_trace():
         assert centre["phone"] in redact(f"Call {centre['name']} on {centre['phone']}."), "published numbers stay"
 
 
+def test_hexadecimal_hashes_are_not_phone_numbers():
+    # 6816336416 inside this request hash looks like a mobile number; lab 9's builder saw it become
+    # "29287f[redacted phone]" in a trace
+    redact = business_redactor()
+    for value in ("29287f6816336416", "9876540002abcdef", "sha 0x9876540002", "trace_9876540002"):
+        assert redact(value) == value
+    assert redact({"pravah.request.sha": "29287f6816336416"}) == {"pravah.request.sha": "29287f6816336416"}
+    assert redact("मेरा नंबर9876540002 है") == "मेरा नंबर[redacted phone] है"      # after Hindi text: still masked
+    assert redact("(+91 98765 40002)") == "([redacted phone])"
+
+
 def test_events_feed_the_scenario_checker(store, scenarios):
     from pravah_api.scenarios import check_scenario
     events = events_from_spans(booking_run(store))
