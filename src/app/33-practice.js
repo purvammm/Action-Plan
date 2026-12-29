@@ -146,7 +146,7 @@ Router.route('#/practice/cards', (p, main) => {
     flipped = false;
     const face = h('div', { class: 'face', html: U.inline(c.front) });
     const label = h('span', { class: 'face-label', text: 'Question' });
-    const card = h('button', { type: 'button', class: 'flash-card', 'aria-label': 'Flashcard. Press Space or click to show the answer.' }, label, face);
+    const card = h('button', { type: 'button', class: 'flash-card' }, label, face, h('span', { class: 'sr-only', text: ' Press Space or click to flip the card.' }));
     const rates = h('div', { class: 'rate-row', hidden: true }, [['Again', 0], ['Hard', 1], ['Good', 2], ['Easy', 3]].map(([l, g]) => h('button', { type: 'button', class: `btn ${g === 2 ? 'btn-primary' : ''}`, on: { click: () => rate(g) } }, `${g + 1} · ${l}`, h('small', { text: g === 0 ? 'again soon' : `in ${U.plural(SRS.preview(id, g), 'day')}` }))));
     const flip = () => {
       flipped = !flipped;

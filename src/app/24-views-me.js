@@ -123,7 +123,9 @@ async function importProgress() {
     Layout.applySettings();
     Layout.refreshNav();
     UI.toast(mode === 'merge' ? 'Progress merged. You can undo this once in Settings.' : 'Progress replaced. You can undo this once in Settings.', { action: 'Undo', onAction: () => { Store.undo(); Router.refresh(); } });
-    Router.refresh();
+    // Restoring from the welcome screen: the imported profile is already set up, so go to Today.
+    if (Store.state.profile.onboarded && location.hash.startsWith('#/welcome')) Router.go('#/today');
+    else Router.refresh();
   });
   input.click();
 }

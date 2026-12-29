@@ -7,6 +7,8 @@
 //   node tools/run-examples.mjs --update m01/l1-3/hashmap   (re)record outputs
 //   node tools/run-examples.mjs --list          list examples
 //   node tools/run-examples.mjs --jobs 3        run up to 3 examples at once
+//   node tools/run-examples.mjs --online m02    let Maven download (first run on a fresh machine):
+//                                               drops -o from Maven commands and from $MVNW
 //
 // examples/<id>/example.json:
 // {
@@ -33,6 +35,7 @@ const EX = path.join(ROOT, 'examples');
 const args = process.argv.slice(2);
 const UPDATE = args.includes('--update');
 const LIST = args.includes('--list');
+const ONLINE = args.includes('--online');
 const jobsIdx = args.indexOf('--jobs');
 const JOBS = jobsIdx > -1 ? parseInt(args[jobsIdx + 1], 10) : 1;
 const filters = args.filter((a, i) => !a.startsWith('--') && !(jobsIdx > -1 && i === jobsIdx + 1));
@@ -72,14 +75,34 @@ function envString(services) {
   return parts.join(', ');
 }
 
+// --online: Maven may download what the shared local repository lacks. Recorded commands
+// use -o (offline) for speed; this drops it from Maven calls in the command and, through a
+// small shim, from every $MVNW call inside the example's scripts.
+function onlineShim() {
+  const dir = path.join(process.env.COURSE_CACHE || '/root/.cache/course', 'tmp');
+  fs.mkdirSync(dir, { recursive: true });
+  const shim = path.join(dir, 'mvnw-online');
+  fs.writeFileSync(shim, `#!/usr/bin/env bash\nargs=()\nfor a in "$@"; do case "$a" in -o|--offline) ;; *) args+=("$a") ;; esac; done\nexec ${JSON.stringify(path.join(EX, 'mvnw'))} "\${args[@]}"\n`, { mode: 0o755 });
+  return shim;
+}
+const SHIM = ONLINE ? onlineShim() : null;
+const dropOffline = (cmd) => {
+  let prev;
+  do {
+    prev = cmd;
+    cmd = cmd.replace(/((?:\.\/mvnw|\$MVNW|\bmvn)\b[^|;&]*?)\s(?:-o|--offline)(?=\s)/g, '$1');
+  } while (cmd !== prev);
+  return cmd;
+};
+
 function run(dir, meta) {
   return new Promise((resolve) => {
     const services = meta.services || [];
-    const inner = meta.cmd;
+    const inner = ONLINE ? dropOffline(meta.cmd) : meta.cmd;
     const wrapped = services.length
       ? `${JSON.stringify(path.join(ROOT, 'tools/sandbox/with-services.sh'))} ${services.join(',')} -- bash -c ${JSON.stringify(inner)}`
       : inner;
-    const script = `source ${JSON.stringify(path.join(ROOT, 'tools/sandbox/env.sh'))}; export MVNW=${JSON.stringify(path.join(EX, 'mvnw'))} EXAMPLES=${JSON.stringify(EX)}; ${meta.setup ? meta.setup + ' >/dev/null 2>&1; ' : ''}${wrapped}`;
+    const script = `source ${JSON.stringify(path.join(ROOT, 'tools/sandbox/env.sh'))}; export MVNW=${JSON.stringify(SHIM || path.join(EX, 'mvnw'))} EXAMPLES=${JSON.stringify(EX)}; ${meta.setup ? meta.setup + ' >/dev/null 2>&1; ' : ''}${wrapped}`;
     const child = spawn('bash', ['-c', script], { cwd: dir, env: { ...process.env, TZ: 'UTC', LANG: 'C.UTF-8' } });
     let out = '';
     child.stdout.on('data', (d) => (out += d));

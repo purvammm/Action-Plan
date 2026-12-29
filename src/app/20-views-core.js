@@ -90,6 +90,7 @@ Router.route('#/welcome', (p, main) => {
         h('details', { class: 'acc' }, h('summary', { text: 'Optional: placement checks' }), h('div', { class: 'acc-body' }, placement)),
         h('div', { class: 'btn-row', style: 'margin-top:16px' }, h('button', { type: 'submit', class: 'btn btn-primary btn-lg' }, 'Start the course', UI.icon('arrow')), h('span', { class: 'small muted', text: 'Everything can be changed later in Settings. Progress stays in this browser.' })),
       ),
+      h('p', { class: 'small muted', style: 'margin-top:14px' }, 'Moving from another device or browser? ', h('button', { type: 'button', class: 'btn btn-sm btn-ghost', text: 'Restore from a backup file', on: { click: () => importProgress() } })),
     ),
   );
   drawFinish();
@@ -136,7 +137,7 @@ Router.route('#/today', (p, main) => {
         'section',
         { class: 'card accent', 'aria-labelledby': 'wb-t' },
         h('h2', { id: 'wb-t', style: 'margin-top:0', text: 'Welcome back' }),
-        h('p', { text: `You missed ${U.plural(wb.missed.length, 'planned day')}. Nothing is lost: the plan is a queue, so you simply continue from the next session. Pick how to restart.` }),
+        h('p', { text: `You missed ${U.plural(wb.missed.length, 'planned day')}. Nothing is lost: the plan is a queue, so you continue from the next session. Pick how to restart.` }),
         h(
           'div',
           { class: 'btn-row' },
@@ -326,12 +327,14 @@ Router.route('#/plan', (p, main) => {
     if (wide) {
       const cells = Plan.month(ym.y, ym.m);
       const head = h('div', { class: 'spread' }, h('h2', { id: 'cal-t', style: 'margin:0', text: `${U.MONTHS[ym.m]} ${ym.y}` }), h('div', { class: 'btn-row' }, h('button', { type: 'button', class: 'btn btn-sm', 'aria-label': 'Previous month', text: '← Previous', on: { click: () => { ym = ym.m === 0 ? { y: ym.y - 1, m: 11 } : { y: ym.y, m: ym.m - 1 }; drawCal(); } } }), h('button', { type: 'button', class: 'btn btn-sm', text: 'This month', on: { click: () => { ym = { y: new Date().getFullYear(), m: new Date().getMonth() }; drawCal(); } } }), h('button', { type: 'button', class: 'btn btn-sm', 'aria-label': 'Next month', text: 'Next →', on: { click: () => { ym = ym.m === 11 ? { y: ym.y + 1, m: 0 } : { y: ym.y, m: ym.m + 1 }; drawCal(); } } })));
-      const grid = h('div', { class: 'cal', role: 'grid', 'aria-labelledby': 'cal-t' }, ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'].map((d) => h('div', { class: 'cal-dow', role: 'columnheader', text: d })));
-      for (const c of cells) {
+      const grid = h('div', { class: 'cal', role: 'grid', 'aria-labelledby': 'cal-t' }, h('div', { class: 'cal-row', role: 'row' }, ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'].map((d) => h('div', { class: 'cal-dow', role: 'columnheader', text: d }))));
+      let row = null;
+      cells.forEach((c, k) => {
+        if (k % 7 === 0) grid.append((row = h('div', { class: 'cal-row', role: 'row' })));
         const dnum = U.parseISO(c.iso).getDate();
-        const label = `${U.fmtDate(c.iso, 'long')}${LABEL[c.status] ? ', ' + LABEL[c.status] : ''}${c.sessions.length ? ', ' + c.sessions.map((s) => `session ${s.n} ${U.plainInline(s.title)}`).join('; ') : ''}`;
-        grid.append(h('div', { class: `cal-day ${c.status} ${c.inMonth ? '' : 'out'} ${c.today ? 'today' : ''}`, role: 'gridcell', 'aria-label': label, title: label }, h('span', { class: 'cd-n' }, h('span', { text: String(dnum) }), h('span', { class: 'cd-icon', 'aria-hidden': 'true', text: ICON[c.status] })), c.sessions.slice(0, 2).map((s) => h('a', { class: 'cd-s', href: `#/session/${s.id}`, tabindex: '-1', text: `S${s.n} ${U.plainInline(s.title)}` })), c.sessions.length > 2 ? h('span', { class: 'cd-s', text: `+${c.sessions.length - 2} more` }) : null));
-      }
+        const label = `${U.fmtDate(c.iso, 'long')}${c.today ? ', today' : ''}${LABEL[c.status] ? ', ' + LABEL[c.status] : ''}${c.sessions.length ? ', ' + c.sessions.map((s) => `session ${s.n} ${U.plainInline(s.title)}`).join('; ') : ''}`;
+        row.append(h('div', { class: `cal-day ${c.status} ${c.inMonth ? '' : 'out'} ${c.today ? 'today' : ''}`, role: 'gridcell', title: label }, h('span', { class: 'sr-only', text: `${U.fmtDate(c.iso, 'long')}${c.today ? ', today' : ''}${LABEL[c.status] ? ', ' + LABEL[c.status] : ''}.` }), h('span', { class: 'cd-n', 'aria-hidden': 'true' }, h('span', { text: String(dnum) }), h('span', { class: 'cd-icon', text: ICON[c.status] })), c.sessions.slice(0, 2).map((s) => h('a', { class: 'cd-s', href: `#/session/${s.id}`, tabindex: '-1', text: `S${s.n} ${U.plainInline(s.title)}` })), c.sessions.length > 2 ? h('span', { class: 'cd-s', text: `+${c.sessions.length - 2} more` }) : null));
+      });
       calSec.append(head, legend(), grid);
     } else {
       const t = U.todayISO();

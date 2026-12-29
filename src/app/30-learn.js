@@ -215,7 +215,7 @@ function flipCard(c) {
   let back = false;
   const face = h('div', { class: 'face', html: U.inline(c.front) });
   const label = h('span', { class: 'face-label', text: 'Question' });
-  const card = h('button', { type: 'button', class: 'flash-card', style: 'min-height:150px;width:100%', 'aria-label': 'Flashcard: press to flip', on: { click: () => { back = !back; label.textContent = back ? 'Answer' : 'Question'; face.className = `face ${back ? 'back' : ''}`; face.innerHTML = U.inline(back ? c.back : c.front); } } }, label, face);
+  const card = h('button', { type: 'button', class: 'flash-card', style: 'min-height:150px;width:100%', on: { click: () => { back = !back; label.textContent = back ? 'Answer' : 'Question'; face.className = `face ${back ? 'back' : ''}`; face.innerHTML = U.inline(back ? c.back : c.front); } } }, label, face, h('span', { class: 'sr-only', text: ' Press to flip the card.' }));
   return h('div', { class: 'flash' }, card);
 }
 

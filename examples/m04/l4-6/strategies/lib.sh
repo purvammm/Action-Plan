@@ -1,6 +1,7 @@
 # Helpers for the request scripts: start the jar on a free port, show requests, stop it.
 start() {   # start [application arguments]: runs target/app.jar and sets BASE
-  java -jar target/app.jar --server.port=0 "$@" > target/app.log 2>&1 &
+  : > target/app.log   # create the log first, so the polling below never races the redirect
+  java -jar target/app.jar --server.port=0 "$@" >> target/app.log 2>&1 &
   APP=$!
   PORT=
   for _ in $(seq 1 300); do

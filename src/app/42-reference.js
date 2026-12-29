@@ -29,20 +29,22 @@ Router.route('#/reference/glossary', (p, main) => {
   const terms = [...Data.get().glossary].sort((a, b) => a.term.localeCompare(b.term, 'en', { sensitivity: 'base' }));
   const sId = U.uid('g');
   const input = h('input', { type: 'search', id: sId, placeholder: 'Search terms (US spellings work too)' });
-  const list = h('dl', { class: 'gloss-list' });
+  const list = h('div', { class: 'gloss-list' });
   const draw = () => {
     const q = input.value.toLowerCase().trim();
     const shown = terms.filter((t) => !q || t.term.toLowerCase().includes(q) || (t.aliases || []).some((a) => a.toLowerCase().includes(q)) || U.plain(t.def).toLowerCase().includes(q));
     let letter = '';
+    let group = null; // one <dl> per letter, so the headings sit outside the definition lists
     list.replaceChildren();
     for (const t of shown) {
       const L = t.term[0].toUpperCase().replace(/[^A-Z]/, '#');
       if (L !== letter) {
         letter = L;
         list.append(h('h2', { style: 'margin:1.2em 0 .3em', text: L }));
+        list.append((group = h('dl', { class: 'gloss-group', style: 'margin:0' })));
       }
       const m = t.module ? Data.module(t.module) : null;
-      list.append(h('div', { class: 'card', id: `g-${U.slug(t.term)}`, style: 'margin:8px 0;padding:12px 16px' }, h('dt', null, h('a', { href: `#/reference/glossary/${U.slug(t.term)}`, html: `<strong>${U.inline(t.term)}</strong>` }), (t.aliases || []).length ? h('span', { class: 'small muted', text: ` · also ${t.aliases.join(', ')}` }) : null), h('dd', { style: 'margin:.3em 0 0', html: t.def }), m ? h('dd', { class: 'small', style: 'margin:.2em 0 0' }, h('a', { href: `#/learn/${m.id}`, text: `Module ${m.num}` })) : null));
+      group.append(h('div', { class: 'card', id: `g-${U.slug(t.term)}`, style: 'margin:8px 0;padding:12px 16px' }, h('dt', null, h('a', { href: `#/reference/glossary/${U.slug(t.term)}`, html: `<strong>${U.inline(t.term)}</strong>` }), (t.aliases || []).length ? h('span', { class: 'small muted', text: ` · also ${t.aliases.join(', ')}` }) : null), h('dd', { style: 'margin:.3em 0 0', html: t.def }), m ? h('dd', { class: 'small', style: 'margin:.2em 0 0' }, h('a', { href: `#/learn/${m.id}`, text: `Module ${m.num}` })) : null));
     }
     if (!shown.length) list.append(UI.empty('No terms match.'));
     UI.enhance(list);

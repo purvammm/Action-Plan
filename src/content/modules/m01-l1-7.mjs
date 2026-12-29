@@ -96,7 +96,7 @@ Until it is final, production code uses an \`ExecutorService\` from \`Executors.
       options: [
         { text: 'About 50 ms: all 800 run at once', correct: false, why: 'Virtual threads need a carrier to run Java code; only about 8 compute at a time.' },
         { text: 'About 5 seconds, the same as before', correct: true, why: 'Right. 800 × 50 ms / 8 cores ≈ 5 s. Virtual threads remove waiting, not computing.' },
-        { text: 'About 40 seconds: virtual threads are slower', correct: false, why: 'Scheduling overhead is small; the work is simply CPU-bound.' },
+        { text: 'About 40 seconds: virtual threads are slower', correct: false, why: 'Scheduling overhead is small; the work is CPU-bound.' },
         { text: 'It fails: virtual threads cannot run CPU-bound code', correct: false, why: 'They can; they just bring no speed-up for it.' },
       ],
     },

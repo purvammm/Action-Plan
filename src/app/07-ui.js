@@ -299,6 +299,11 @@ const UI = (() => {
   // ---- enhance a freshly rendered subtree: highlighting, glossary titles, external links
   function enhance(root) {
     Highlight.apply(root);
+    for (const t of root.querySelectorAll('.table-wrap:not([tabindex])')) {
+      t.tabIndex = 0;
+      t.setAttribute('role', 'region');
+      if (!t.hasAttribute('aria-label')) t.setAttribute('aria-label', 'Table (scrolls sideways on narrow screens)');
+    }
     for (const a of root.querySelectorAll('a.gloss[data-term]')) {
       if (a.title) continue;
       const g = Data.term(a.dataset.term);

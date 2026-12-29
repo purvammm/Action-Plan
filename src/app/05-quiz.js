@@ -57,7 +57,7 @@ const Quiz = (() => {
         const o = q.options[i];
         const inp = h('input', { type: multi ? 'checkbox' : 'radio', name, value: String(i), on: { change: onInput } });
         inputs.push(inp);
-        const li = h('li', null, h('label', { class: 'q-opt', 'data-i': i }, inp, h('span', { class: 'q-opt-text' }, U.il(o.text, 'span'), h('span', { class: 'q-why', hidden: true, html: o.why || '' })), h('span', { class: 'q-mark', 'aria-hidden': 'true' })));
+        const li = h('li', { role: 'none' }, h('label', { class: 'q-opt', 'data-i': i }, inp, h('span', { class: 'q-opt-text' }, U.il(o.text, 'span'), h('span', { class: 'q-why', hidden: true, html: o.why || '' })), h('span', { class: 'q-mark', 'aria-hidden': 'true' })));
         list.append(li);
       }
       body.append(list);
