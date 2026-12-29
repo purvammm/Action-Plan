@@ -1,0 +1,136 @@
+# lab-m12-observability: what this lab needs, by profile.
+#   docker compose --profile db up -d --wait                        PostgreSQL 19 (catalogue, orders)
+#   docker compose --profile obs up -d --wait                       Prometheus, Tempo, OTel Collector, Grafana
+#   docker compose --profile db --profile obs --profile apps up -d --wait
+#                                                                   ... and both services from their Jib images
+#   docker compose --profile "*" down -v                            stop everything and delete the data
+# Images are pinned as in labs/infra/compose.yaml (checked 23 December 2026); the observability
+# configuration is the shared one in ../infra/obs. Load the service images first:
+#   docker load -i starter/catalogue-service/target/jib-image.tar (and order-service)
+name: rr-m12-observability
+
+services:
+  postgres:
+    image: postgres:19
+    profiles: [db]
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-rasoi}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-rasoi}
+      POSTGRES_DB: rasoi
+    ports: ["${POSTGRES_PORT:-5432}:5432"]
+    volumes:
+      - ../infra/postgres/init.sql:/docker-entrypoint-initdb.d/00-init.sql:ro   # catalogue, orders, ...
+    healthcheck:
+      # Over TCP: the server that runs init.sql listens on the socket only, so this waits for the databases.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U ${POSTGRES_USER:-rasoi} -d orders"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    mem_limit: 512m
+
+  prometheus:
+    image: prom/prometheus:v3.17.0
+    profiles: [obs]
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --web.enable-otlp-receiver
+      - --enable-feature=exemplar-storage
+    ports: ["${PROMETHEUS_PORT:-9090}:9090"]
+    volumes:
+      - ../infra/obs/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ../infra/obs/rules:/etc/prometheus/rules:ro
+    extra_hosts: ["host.docker.internal:host-gateway"]       # scrapes your services on 8081 and 8083
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://localhost:9090/-/ready"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+    mem_limit: 384m
+
+  tempo:
+    image: grafana/tempo:3.1.2
+    profiles: [obs]
+    command: ["-target=all", "-config.file=/etc/tempo.yaml"]
+    volumes:
+      - ../infra/obs/tempo.yaml:/etc/tempo.yaml:ro
+    ports: ["${TEMPO_PORT:-3200}:3200"]
+    mem_limit: 384m
+
+  otel-collector:
+    image: otel/opentelemetry-collector-contrib:0.167.0
+    profiles: [obs]
+    command: ["--config=/etc/otelcol/config.yaml"]
+    volumes:
+      - ../infra/obs/otel-collector.yaml:/etc/otelcol/config.yaml:ro
+    ports: ["${OTLP_GRPC_PORT:-4317}:4317", "${OTLP_HTTP_PORT:-4318}:4318"]
+    depends_on: [tempo, prometheus]
+    mem_limit: 256m
+
+  grafana:
+    image: grafana/grafana:13.4.1
+    profiles: [obs]
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"                          # local only: no login
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Admin
+      GF_AUTH_DISABLE_LOGIN_FORM: "true"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+    ports: ["${GRAFANA_PORT:-3000}:3000"]
+    volumes:
+      - ../infra/obs/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ../infra/obs/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    depends_on: [prometheus, tempo]
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://localhost:3000/api/health"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+    mem_limit: 384m
+
+  # The PaySetu sandbox stub: the JDK image runs the single source file as it is.
+  paysetu-stub:
+    image: eclipse-temurin:25-jdk
+    profiles: [apps]
+    command: ["java", "/stub/PaySetuStub.java", "8089", "50"]
+    environment:
+      PAYSETU_SIGNING_KEY: ${PAYSETU_SIGNING_KEY:-local-stub-key-not-a-secret}
+    volumes:
+      - ./paysetu-stub:/stub:ro
+    ports: ["${PAYSETU_PORT:-8089}:8089"]
+    mem_limit: 256m
+
+  # The Jib images of step 3: non-root, -XX:MaxRAMPercentage=60 of the 768 MiB limit below.
+  catalogue-service:
+    image: rasoirush/catalogue-service:0.1.0-SNAPSHOT
+    profiles: [apps]
+    environment:
+      SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/catalogue
+      SPRING_DATASOURCE_USERNAME: ${POSTGRES_USER:-rasoi}
+      SPRING_DATASOURCE_PASSWORD: ${POSTGRES_PASSWORD:-rasoi}
+      OTLP_ENDPOINT: http://otel-collector:4318
+    ports: ["8081:8081"]                                          # Prometheus scrapes host.docker.internal:8081
+    depends_on:
+      postgres:
+        condition: service_healthy
+    mem_limit: 768m
+
+  order-service:
+    image: rasoirush/order-service:0.1.0-SNAPSHOT
+    profiles: [apps]
+    environment:
+      SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/orders
+      SPRING_DATASOURCE_USERNAME: ${POSTGRES_USER:-rasoi}
+      SPRING_DATASOURCE_PASSWORD: ${POSTGRES_PASSWORD:-rasoi}
+      CATALOGUE_URL: http://catalogue-service:8081
+      PAYSETU_URL: http://paysetu-stub:8089
+      PAYSETU_SIGNING_KEY: ${PAYSETU_SIGNING_KEY:-local-stub-key-not-a-secret}
+      OTLP_ENDPOINT: http://otel-collector:4318
+    ports: ["8083:8083"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      catalogue-service:
+        condition: service_started
+      paysetu-stub:
+        condition: service_started
+    mem_limit: 768m

@@ -70,6 +70,12 @@ services:
       retries: 30
     mem_limit: 768m
 
+  # Imports ./keycloak/rasoi-rush-realm.json at start-up (realm rasoi-rush): clients rasoi-web (PKCE),
+  # catalogue-admin (client credentials), order-service and catalogue-service (audiences); scopes
+  # orders:read, orders:write and catalogue:write; users ananya, rohan and meera with local-only
+  # passwords. Development mode (HTTP, in-container H2 database): local labs only, never production.
+  # The realm answers 30 to 90 seconds after start:
+  #   curl -s localhost:8180/realms/rasoi-rush/.well-known/openid-configuration
   keycloak:
     image: quay.io/keycloak/keycloak:26.8.4
     profiles: [auth]
@@ -83,20 +89,31 @@ services:
       - ./keycloak:/opt/keycloak/data/import:ro
     mem_limit: 1g
 
+  # Observability (profile obs): services export OTLP to the collector on localhost:4317/4318,
+  # Prometheus scrapes them on host.docker.internal, Grafana on localhost:3000 shows both.
   prometheus:
     image: prom/prometheus:v3.17.0
     profiles: [obs]
-    command: ["--config.file=/etc/prometheus/prometheus.yml", "--web.enable-otlp-receiver"]
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --web.enable-otlp-receiver              # the collector forwards OTLP metrics here
+      - --enable-feature=exemplar-storage       # trace IDs on histogram buckets, for Grafana
     ports: ["${PROMETHEUS_PORT:-9090}:9090"]
     volumes:
       - ./obs/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./obs/rules:/etc/prometheus/rules:ro
     extra_hosts: ["host.docker.internal:host-gateway"]
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://localhost:9090/-/ready"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
     mem_limit: 384m
 
   tempo:
     image: grafana/tempo:3.1.2
     profiles: [obs]
-    command: ["-config.file=/etc/tempo.yaml"]
+    command: ["-target=all", "-config.file=/etc/tempo.yaml"]
     volumes:
       - ./obs/tempo.yaml:/etc/tempo.yaml:ro
     ports: ["${TEMPO_PORT:-3200}:3200"]
@@ -108,20 +125,29 @@ services:
     command: ["--config=/etc/otelcol/config.yaml"]
     volumes:
       - ./obs/otel-collector.yaml:/etc/otelcol/config.yaml:ro
-    ports: ["4317:4317", "4318:4318"]
+    ports: ["${OTLP_GRPC_PORT:-4317}:4317", "${OTLP_HTTP_PORT:-4318}:4318"]
+    depends_on: [tempo, prometheus]
     mem_limit: 256m
 
   grafana:
     image: grafana/grafana:13.4.1
     profiles: [obs]
     environment:
-      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ENABLED: "true"         # local only: no login, everyone is Admin
       GF_AUTH_ANONYMOUS_ORG_ROLE: Admin
       GF_AUTH_DISABLE_LOGIN_FORM: "true"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
     ports: ["${GRAFANA_PORT:-3000}:3000"]
     volumes:
       - ./obs/grafana/provisioning:/etc/grafana/provisioning:ro
       - ./obs/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    depends_on: [prometheus, tempo]
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://localhost:3000/api/health"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
     mem_limit: 384m
 
 volumes:
