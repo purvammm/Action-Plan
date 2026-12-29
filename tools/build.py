@@ -558,7 +558,7 @@ def rich_any(ctx, obj, scope=""):
             out[k] = [q_html(ctx, q) for q in v]
         elif isinstance(v, str) and k in RICH_KEYS:
             out[k + "_html"] = render_md(ctx, v, inline=(k in ("q", "a", "text", "theme", "what")), scope=scope)
-            if k in ("q", "term", "title"):
+            if k in ("q", "term", "title", "readme_template"):
                 out[k] = token_plain(ctx, v)
         elif isinstance(v, str) and k == "tests" and scope == "prompt":
             out["tests_html"] = render_md(ctx, v, scope=scope)     # prompt tests are prose, not code
