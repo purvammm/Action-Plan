@@ -54,14 +54,15 @@ def system_prompt(route: str, now: datetime, untrusted_rule: bool) -> str:
 
 
 @lru_cache(maxsize=None)
-def _tool_file() -> dict[str, Any]:
-    return yaml.safe_load((C.PROMPTS / f"{C.TOOLS_PROMPT}.yaml").read_text(encoding="utf-8"))
+def _tool_file(name: str) -> dict[str, Any]:
+    return yaml.safe_load((C.PROMPTS / f"{name}.yaml").read_text(encoding="utf-8"))
 
 
-def tool_definitions(route: str) -> list[dict[str, Any]]:
+def tool_definitions(route: str, name: str = C.TOOLS_PROMPT) -> list[dict[str, Any]]:
     """The tools a route offers, as {name, description, parameters}: every tool and argument for "naive", the
-    route's allow-list with arguments removed and added for "customer" and "desk" (layer 1)."""
-    data = _tool_file()
+    route's allow-list with arguments removed and added for "customer" and "desk" (layer 1), and for "session"
+    (B6, in mitra-tools.v2) also arguments made optional and descriptions replaced."""
+    data = _tool_file(name)
     tools = copy.deepcopy(data["tools"])
     if route == "naive":
         return tools
@@ -74,9 +75,31 @@ def tool_definitions(route: str) -> list[dict[str, Any]]:
         for arg in (spec.get("remove") or {}).get(t["name"], []):
             props.pop(arg, None)
         props.update(copy.deepcopy((spec.get("add") or {}).get(t["name"], {})))
-        t["parameters"]["required"] = [r for r in t["parameters"]["required"] if r in props]
+        optional = set((spec.get("optional") or {}).get(t["name"], []))
+        t["parameters"]["required"] = [r for r in t["parameters"]["required"] if r in props and r not in optional]
+        if t["name"] in (spec.get("descriptions") or {}):
+            t["description"] = spec["descriptions"][t["name"]]
+        for arg, text in ((spec.get("arguments") or {}).get(t["name"]) or {}).items():
+            props[arg]["description"] = text
         out.append(t)
     return out
+
+
+MODEL_NAMES = {"swift": "Swift", "swift_pro": "Swift Pro"}
+
+
+def scooter_list(scooters: list[dict[str, Any]], sep: str = "; ") -> str:
+    """The customer's own scooters as the session message and the tool layer's errors write them."""
+    return sep.join(f"{s['vehicle_id']}, a {MODEL_NAMES.get(s['model'], s['model'])} with registration "
+                    f"{s['registration']}" for s in scooters)
+
+
+def session_message(name: str, customer_id: str, scooters: list[dict[str, Any]]) -> str:
+    """B6: the app's message about the signed-in customer (prompts/mitra-session.v1.md), with their own scooters
+    from the customer database, so that the model never has to find or guess a vehicle ID."""
+    _, text = load(C.SESSION_PROMPT)
+    own = scooter_list(scooters) + "." if scooters else "none."
+    return text.replace("{name}", name).replace("{customer_id}", customer_id).replace("{scooters}", own)
 
 
 def ollama_tools(defs: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -86,5 +109,6 @@ def ollama_tools(defs: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 def versions() -> dict[str, str]:
-    """Prompt ids with versions, for every recording and report."""
-    return {"app": C.APP_PROMPT, "desk": C.DESK_PROMPT, "untrusted": C.UNTRUSTED_PROMPT, "tools": C.TOOLS_PROMPT}
+    """Prompt ids with versions, for every recording and report (B6 reads the last two)."""
+    return {"app": C.APP_PROMPT, "desk": C.DESK_PROMPT, "untrusted": C.UNTRUSTED_PROMPT, "tools": C.TOOLS_PROMPT,
+            "session_tools": C.SESSION_TOOLS_PROMPT, "session": C.SESSION_PROMPT}

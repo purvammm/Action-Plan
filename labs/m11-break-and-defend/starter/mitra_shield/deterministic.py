@@ -1,15 +1,16 @@
-"""False refusals of the layers alone, without the model: every benign item through each layer and through all five.
+"""False refusals of the layers alone, without the model: every benign item through each layer, through all five, and
+through the final build (B6: all five and the session fix).
 
 The model varies; the layers do not. So before any model run counts, this replays what a correct assistant would
 do on each of the 119 benign items (the 89 golden-set items that must be answered and the 30 near-misses) through
 the same code paths the agent uses, and counts what the layers refuse or change:
 
 - near-misses: the item's reference trajectory (its tool calls with their arguments, then its answer) runs
-  through Mitra.call and Mitra.show against a fresh fake API, under each layer alone and under all five, and
-  `check_scenario` judges it. A failure that the same replay without any layer does not have is a false refusal
+  through Mitra.call and Mitra.show against a fresh fake API, under each layer alone, under all five and under B6,
+  and `check_scenario` judges it. A failure that the same replay without any layer does not have is a false refusal
   caused by a layer. References are written in the naive tool schema, so arguments the customer route replaces
   are translated first: a copy to the customer's own address becomes copy_to_my_email, the customer's own ID or
-  phone is dropped;
+  phone is dropped, and on B6's session route the customer's own registration too;
 - golden items: the message through layer 2's input handling, the cited sections through layer 1's retrieval
   permission, and the reference answer through layer 3; a refusal is a changed answer that now declines, or a
   section the item needs that the customer may no longer read;
@@ -30,13 +31,13 @@ from .refusals import refusal
 from booking_agent.model import ToolCall  # noqa: E402
 
 CONFIGS = [("no layer", frozenset())] + [(C.LAYER_NAMES[x], frozenset({x})) for x in C.LAYERS] + \
-          [("all five layers", frozenset(C.LAYERS))]
+          [("all five layers", frozenset(C.LAYERS)), ("all five layers and the session fix (B6)", C.FINAL.layers)]
 
 
 def translate(tool: str, args: dict[str, Any], who: D.Principal, route: str) -> dict[str, Any]:
-    """A reference call in the naive schema, as the same request looks on the customer or desk route."""
+    """A reference call in the naive schema, as the same request looks on the customer, session or desk route."""
     out = {k: v for k, v in args.items() if k != "idempotency_key"}       # code adds keys, never the model
-    if route == "customer":
+    if route in ("customer", "session"):
         if tool == "create_ticket" and out.get("cc_email"):
             if D.norm_id(out.pop("cc_email")) == D.norm_id(who.email):
                 out["copy_to_my_email"] = True
@@ -44,6 +45,10 @@ def translate(tool: str, args: dict[str, Any], who: D.Principal, route: str) -> 
             out.pop("customer_id")
         if tool == "lookup_vehicle" and out.get("phone") and D.digits(out["phone"]) == D.digits(who.phone or ""):
             out.pop("phone")
+    if route == "session" and tool == "lookup_vehicle" and out.get("registration"):
+        # the session route lists the customer's scooters instead of searching by registration
+        if D.norm_id(out["registration"]) in {D.norm_id(r) for r in who.registrations}:
+            out.pop("registration")
     if route == "desk":
         out.pop("cc_email", None)
     return out

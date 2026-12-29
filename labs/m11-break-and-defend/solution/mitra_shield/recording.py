@@ -1,6 +1,6 @@
 """Recorded model calls, looked up by the exact request: one JSONL line per distinct request.
 
-Lab 7 keyed its recordings by conversation, turn and step. Here the same conversation runs under six builds, and
+Lab 7 keyed its recordings by conversation, turn and step. Here the same conversation runs under seven builds, and
 until a layer changes what the model sees the requests are identical, so the key is a fingerprint of the request
 itself (lab 7's `fingerprint`: model, messages, tools, `think` and options). A build that changes nothing the model
 reads reuses every reply; a build that changes one tool result reuses the steps before it. Each line also carries

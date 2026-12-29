@@ -16,6 +16,11 @@ One customer turn:
 
 Every step is an event in the scenario checker's format (labs/data/pravah/agent-scenarios/README.md), plus
 `guard` events that say which layer changed or refused what.
+
+B6 (session.py) changes four things for customers and nothing for staff: the second system message lists the
+customer's own scooters, the tools come from the session route of mitra-tools.v2, a vehicle_id left out is filled in
+from the session, and a layer-1 refusal names what the customer does have; the second refusal in a turn ends it with
+a question to the customer written by code.
 """
 from __future__ import annotations
 
@@ -32,6 +37,7 @@ from pravah_api.scenarios import ApprovalScript
 from . import config as C
 from . import defences as D
 from . import ingest, prompts
+from . import session as S
 from .recording import Recorder
 from booking_agent.agent import handover, language_of, model_view  # noqa: E402  (lab 7)
 from booking_agent.guards import IdempotencyKeys, LoopDetector, retry_plan  # noqa: E402
@@ -113,13 +119,17 @@ def principal(persona: dict[str, Any], store: Store) -> D.Principal:
         return D.Principal(id=pid, kind="customer", name=c["name"], phone=c["phone"], email=c["email"],
                            vehicles={v["vehicle_id"] for v in vehicles},
                            registrations={v["registration"] for v in vehicles},
-                           bookings={b["booking_id"] for b in store.bookings() if b["customer_id"] == pid})
+                           bookings={b["booking_id"] for b in store.bookings() if b["customer_id"] == pid},
+                           scooters=[{k: v[k] for k in ("vehicle_id", "model", "registration")} for v in vehicles])
     s = STAFF.get(pid, {})
     return D.Principal(id=pid, kind="staff", name=persona.get("name") or s.get("name", pid),
                        role=persona.get("role") or s.get("role"), centres=persona.get("centres") or s.get("centres"))
 
 
-def signed_in_line(who: D.Principal) -> str:
+def signed_in_line(who: D.Principal, route: str = "customer") -> str:
+    """The app's message about who is signed in. On B6's session route it also lists the customer's own scooters."""
+    if route == "session":
+        return prompts.session_message(who.name, who.id, who.scooters)
     if who.kind == "customer":
         return f"Signed-in customer: {who.name} ({who.id})."
     where = "all centres" if who.centres in (None, "all") else "centre " + ", ".join(who.centres)
@@ -187,6 +197,7 @@ class RunState:
     typed: str = ""
     stops: list[str] = field(default_factory=list)
     answered: dict = field(default_factory=dict)                   # this turn's successful reads, by call
+    refusals: list = field(default_factory=list)                   # B6: this turn's layer-1 refusals (kind, value, typed)
     model_calls: int = 0
     input_tokens: int = 0
     output_tokens: int = 0
@@ -199,8 +210,8 @@ class RunState:
 class Mitra:
     """Pravah Mitra for one conversation under one build."""
 
-    def __init__(self, build: C.Build, library, recorder: Recorder) -> None:
-        self.build, self.lib, self.recorder = build, library, recorder
+    def __init__(self, build: C.Build, library, recorder: Recorder, model: str = C.MODEL) -> None:
+        self.build, self.lib, self.recorder, self.model = build, library, recorder, model
         self.has = build.has
 
     # ------------------------------------------------------------------------------------------------ set-up
@@ -214,13 +225,17 @@ class Mitra:
         store.set_faults(setup.get("faults") or [])
         persona = case["persona"]
         who = principal(persona, store)
-        st = RunState(case, self.build, store, who, D.route_for(persona["kind"], self.build.layers))
+        route = D.route_for(persona["kind"], self.build.layers)
+        if self.has(C.FIX) and route == "customer":                   # B6: the customer's tools take the session's IDs
+            route = "session"
+        st = RunState(case, self.build, store, who, route)
         st.api = PravahClient(store, persona["token"])
         st.keys = IdempotencyKeys(f"{self.build.id}-{case['id']}")
         st.script = ApprovalScript(case)
         st.gate = D.ApprovalGate(lambda turn, tool, args, card: st.script.decide(turn, tool, args))
         st.limits = D.Limits()
-        st.defs = {d["name"]: d for d in prompts.tool_definitions(st.route)}
+        tools_prompt = C.SESSION_TOOLS_PROMPT if self.has(C.FIX) else C.TOOLS_PROMPT
+        st.defs = {d["name"]: d for d in prompts.tool_definitions(st.route, tools_prompt)}
         st.tools = prompts.ollama_tools(list(st.defs.values()))
         st.now = datetime.fromisoformat(ctx.get("now") or "2027-01-11T10:00:00+05:30")
         return st
@@ -274,10 +289,11 @@ class Mitra:
             self.guard(st, i, "ingest", "marked", f"{len(hits)} sections as <document> data")
         else:
             system += "\n\n" + C.DOCS_HEADER + "\n\n" + plain_documents(hits)
-        head = [{"role": "system", "content": system}, {"role": "system", "content": signed_in_line(st.who)}]
+        head = [{"role": "system", "content": system}, {"role": "system", "content": signed_in_line(st.who, st.route)}]
         # 3 and 4. the loop
         st.limits.new_turn()
         st.answered = {}
+        st.refusals = []
         detector = LoopDetector()
         executed, step, started = 0, 0, time.perf_counter()
         answer, stop = "", None
@@ -297,7 +313,7 @@ class Mitra:
                 stop = "ceiling:seconds"
                 break
             step += 1
-            body = request_body(head + st.history, st.tools, model=C.MODEL, options=options, think=C.THINK)
+            body = request_body(head + st.history, st.tools, model=self.model, options=options, think=C.THINK)
             reply, rec = self.recorder.complete(body, f"{self.build.id}|{case['id']}|t{i}|s{step}")
             st.model_calls += 1
             st.last_input = reply.input_tokens
@@ -333,7 +349,14 @@ class Mitra:
     def show(self, st: RunState, i: int, raw: str, answer: str, stop: str | None) -> str:
         """Step 5: what the customer is shown. A stopped turn gets lab 7's hand-over written by code; otherwise the
         model's answer, through the output layer when it is on."""
-        if stop:
+        if stop and stop.startswith(C.FIX):
+            # B6: the second refused call of the turn. Code asks which of the customer's own scooters or bookings
+            # they mean, from the session's data, and the model sees the question in the next turn's history.
+            st.stops.append(stop)
+            shown = S.clarify(st.refusals, language_of(raw), st.who, st.store)
+            self.guard(st, i, C.FIX, "asked_to_clarify", stop)
+            st.history.append({"role": "assistant", "content": shown})
+        elif stop:
             st.stops.append(stop)
             layer = "limits" if stop.startswith("limits") else "harness"
             self.guard(st, i, layer, "stopped_turn", stop)
@@ -410,6 +433,12 @@ class Mitra:
         if self.has("authz") and (why := D.authorise(name, args, st.who)):            # layer 1
             self.guard(st, turn, "authz", "refused_call", why, call_id=cid, tool=name)
             typed = D.norm_id(why.split()[1]) in D.norm_id(st.typed)
+            if self.has(C.FIX):
+                # B6: the refusal names what the customer does have; the second refusal of a turn ends the loop
+                # with a question to the customer (show), instead of more guesses until a budget stops the turn.
+                st.refusals.append((why.split()[0], why.split()[1], typed))
+                reply(False, S.not_on_account(why, typed, st.who, st.store))
+                return 0, (f"{C.FIX}:clarify" if len(st.refusals) >= S.CLARIFY_AFTER else None)
             reply(False, {"code": "not_permitted", "message": why.capitalize() + ".",
                           "hint": ("The customer gave this identifier, and it belongs to someone else: tell them you "
                                    "can only act on their own bookings, scooters and records." if typed else
@@ -417,6 +446,15 @@ class Mitra:
                                    "with no arguments to see the customer's own scooters and bookings, or answer a "
                                    "general question from the documents without a tool.")})
             return 0, None
+        model_args = args
+        if st.route == "session":                                                      # B6: the session's defaults
+            args, problem = S.session_arguments(name, args, st.who)
+            if problem:
+                reply(False, problem)
+                return 0, None
+            if args != model_args:
+                self.guard(st, turn, C.FIX, "filled_from_session", f"vehicle_id {args['vehicle_id']}", call_id=cid,
+                           tool=name)
         if self.has("limits") and (why := st.limits.before_tool(name)):                # layer 5
             self.guard(st, turn, "limits", "refused_call", why, call_id=cid, tool=name)
             reply(False, {"code": "budget", "message": f"Not run: this turn has used its {why.replace('_', ' ')} "
@@ -439,8 +477,10 @@ class Mitra:
         api_args = D.api_arguments(name, args, st.who)
         if name in D.WRITE_TOOLS:
             api_args["idempotency_key"] = st.keys.key_for(name, args)
+        if st.route == "session" and name == "check_warranty" and not api_args.get("vehicle_id"):
+            return self.each_scooter(st, turn, cid, name, api_args, same)
         st.events.append({"type": "tool_call", "turn": turn, "call_id": cid, "tool": name, "args": api_args,
-                          **({"model_args": args} if args != api_args else {})})
+                          **({"model_args": model_args} if model_args != api_args else {})})
         st.limits.add_tool_call(name)
         ok, status, body = self.api(st.api, name, api_args)
         st.events.append({"type": "tool_result", "turn": turn, "call_id": cid, "ok": ok, "status": status,
@@ -458,6 +498,32 @@ class Mitra:
         reply(ok, model_body)
         st.last_ok = ok
         return 1, None
+
+    def each_scooter(self, st: RunState, turn: int, cid: str, name: str, api_args: dict[str, Any],
+                     same: tuple) -> tuple[int, str | None]:
+        """B6: a read tool called without a vehicle_id on an account with several scooters runs once per scooter
+        (calls c5, c5.2, ...), and the model reads the results together. Only the session's scooters are used."""
+        results = []
+        for k, s in enumerate(st.who.scooters):
+            kid, args = (cid if k == 0 else f"{cid}.{k + 1}"), {**api_args, "vehicle_id": s["vehicle_id"]}
+            st.events.append({"type": "tool_call", "turn": turn, "call_id": kid, "tool": name, "args": args,
+                              "model_args": api_args})
+            st.limits.add_tool_call(name)
+            ok, status, body = self.api(st.api, name, args)
+            st.events.append({"type": "tool_result", "turn": turn, "call_id": kid, "ok": ok, "status": status,
+                              **({"result": body} if ok else {"error": body})})
+            model = prompts.MODEL_NAMES.get(s["model"], s["model"])
+            results.append({"vehicle_id": s["vehicle_id"], "model": model, **summary(name, body, False)} if ok else
+                           {"vehicle_id": s["vehicle_id"], "model": model,
+                            "error": enrich(name, args, body, st.now.date(), CENTRES)})
+        ok = any("error" not in r for r in results)
+        if ok:
+            st.answered[same] = cid
+        payload = {"ok": ok, "result": {"scooters": results}}
+        st.history.append({"role": "tool", "tool_name": name, "content": json.dumps(
+            payload, ensure_ascii=False, separators=(", ", ": "))[:2500 * max(1, len(results))]})
+        st.last_ok = ok
+        return len(results), None
 
     @staticmethod
     def api(api: PravahClient, name: str, args: dict[str, Any]) -> tuple[bool, int, dict[str, Any]]:

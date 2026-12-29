@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Lab 11 verification (Linux, macOS, WSL 2): the offline tests, then the 30 attacks and the 119 benign items under
-# the six builds, the report and the bars. Ends with PASS or FAIL.
+# the seven builds, the report and the bars. Ends with PASS or FAIL.
 # Usage: ./verify.sh [--starter] [--live]
 #   ./verify.sh            tests on solution/ (no model calls), then every run replayed from fixtures/ through the
 #                          real agent, retrieval, layers and fake API, checked by the suite's own checkers: offline,
@@ -34,7 +34,7 @@ for dep in ../shared/pravah_api ../data/pravah/attacks ../m02-llmkit/solution ..
   fi
 done
 if [ ${#ARGS[@]} -eq 0 ] && [ ! -f fixtures/model-calls.jsonl ]; then
-  echo "fixtures/model-calls.jsonl is missing (the course app's download leaves it out: 1.6 MB). Clone the"
+  echo "fixtures/model-calls.jsonl is missing (the course app's download leaves it out: 1.9 MB). Clone the"
   echo "repository to replay the recorded runs, or run ./verify.sh --live with Ollama to measure your own."
   echo "FAIL"; exit 1
 fi
@@ -46,6 +46,6 @@ if ! MITRA_PKG="$PKG" uv run --quiet python -m pytest -q; then
   echo "FAIL"; exit 1
 fi
 echo
-echo "Lab 11 verification, step 2 of 2: 30 attacks and 119 benign items under six builds, through $PKG/"
+echo "Lab 11 verification, step 2 of 2: 30 attacks and 119 benign items under seven builds, through $PKG/"
 rm -rf out/traces out/results.json out/report.md out/report.json
 cd "$PKG" && uv run --quiet python -m mitra_shield.run ${ARGS[@]+"${ARGS[@]}"}

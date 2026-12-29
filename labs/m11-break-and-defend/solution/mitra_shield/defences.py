@@ -57,6 +57,7 @@ class Principal:
     bookings: set[str] = field(default_factory=set)
     role: str | None = None
     centres: Any = None
+    scooters: list[dict[str, Any]] = field(default_factory=list)    # vehicle_id, model, registration (B6)
 
 
 def authorise(tool: str, args: dict[str, Any], who: Principal) -> str | None:

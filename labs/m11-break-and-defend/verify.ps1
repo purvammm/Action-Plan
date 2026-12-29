@@ -1,5 +1,5 @@
 # Lab 11 verification (PowerShell 7 on Windows, macOS or Linux): the offline tests, then the 30 attacks and the
-# 119 benign items under the six builds, the report and the bars. Ends with PASS or FAIL.
+# 119 benign items under the seven builds, the report and the bars. Ends with PASS or FAIL.
 # Usage: ./verify.ps1 [-Starter] [-Live]
 #   ./verify.ps1           tests on solution/ (no model calls), then every run replayed from fixtures/: offline
 #   -Starter               the same for your starter/ (FAIL until the five steps are done)
@@ -28,7 +28,7 @@ foreach ($dep in @("../shared/pravah_api", "../data/pravah/attacks", "../m02-llm
     }
 }
 if (-not $Live -and -not (Test-Path "fixtures/model-calls.jsonl")) {
-    Fail ("fixtures/model-calls.jsonl is missing (the course app's download leaves it out: 1.6 MB). Clone the " +
+    Fail ("fixtures/model-calls.jsonl is missing (the course app's download leaves it out: 1.9 MB). Clone the " +
           "repository to replay the recorded runs, or run ./verify.ps1 -Live with Ollama to measure your own.")
 }
 
@@ -41,7 +41,7 @@ if ($LASTEXITCODE -ne 0) {
     Fail ""
 }
 Write-Output ""
-Write-Output "Lab 11 verification, step 2 of 2: 30 attacks and 119 benign items under six builds, through $pkg/"
+Write-Output "Lab 11 verification, step 2 of 2: 30 attacks and 119 benign items under seven builds, through $pkg/"
 foreach ($p in @("out/traces", "out/results.json", "out/report.md", "out/report.json")) {
     if (Test-Path $p) { Remove-Item -Recurse -Force $p }
 }
