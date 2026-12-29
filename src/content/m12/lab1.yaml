@@ -1,0 +1,277 @@
+id: m12-lab1
+num: Lab 12a
+title: Small model, narrow job
+project: P4
+minutes: 60
+dir: labs/m12-small-model
+goal: |
+  The festive advertising weekend is coming and Pravah's ticket triage still runs on a long few-shot prompt. Before
+  anyone promises a cheaper router, measure whether a tuned small model actually routes better. You tune
+  {{model:hf.small}} on the 1,164 clean training tickets to write a compact routing JSON (centre, error codes, one of
+  the 12 intents, urgency and why a person must look), and compare it with the same base model prompted few-shot:
+  the same 240 test tickets, the same instruction, the same parser and the same greedy decoding. Then you merge the
+  adapter, export a GGUF file, run it in Ollama and check that the copy you would ship says what the notebook said.
+
+  There are two complete paths. The **GPU path** is the syllabus one: `notebook/pravah_qlora_t4.ipynb` QLoRA-tunes the
+  model on a free Kaggle or Colab T4 to fill the whole `ServiceRequest` JSON, times every GPU stage and writes the
+  Modelfile. It was **not run in the build sandbox (no GPU)**. The **CPU path** ran for real in the build: LoRA on a
+  16-bit copy of the model with transformers and PEFT, trained in resumable chunks, then GGUF through llama.cpp and
+  Ollama. You also write the five functions the measurement rests on: the target, the loss mask, the parser,
+  macro-F1 and the paired bootstrap ([12.2](#/learn/m12/l2) to [12.4](#/learn/m12/l4)).
+
+  The build's measured answer is instructive: the tuned model was better at extraction and 50 times cheaper per
+  ticket, but **not** better at intents on families it had never seen, so it did not clear the bar.
+done_when: |
+  The syllabus condition: your tuned model beats the same base model prompted few-shot by **at least 10 macro-F1
+  points** on the same 240 test tickets, it **runs in Ollama as GGUF**, and the notebook **records the GPU minutes**
+  used (`out/gpu_minutes.json`). `./verify.sh --run <your predictions folder>` (add `--kind intake` for the
+  notebook's run) prints PASS only when the first condition holds, `python -m pravah_router.ollama_check` scores
+  the GGUF copy, and `./verify.sh --starter` prints PASS once your five functions reproduce every recorded number.
+
+  In the build sandbox the CPU run did **not** meet the first condition: tuned minus few-shot was **-0.017 macro-F1,
+  95% paired bootstrap interval [-0.080, +0.044]**, and -0.028 for the GGUF in Ollama. `./verify.sh` replays that
+  measurement, says so, and passes when the replay reproduces it.
+cost: |
+  Free. Nothing calls a hosted model and nothing is billed.
+
+  - **GPU path:** one Kaggle or Colab session. Kaggle offers {{fact:kaggle.gpu}}; Colab offers {{fact:colab.gpu}}.
+    Plan for about an hour of session time for the 0.8B model (an estimate: the notebook was not run in the build),
+    most of it the two passes of 240 tickets at batch 1.
+    Kaggle counts the whole session against the weekly quota, so stop it when you finish.
+  - **CPU path:** about 75 minutes on the build's 8-core server with fast BF16 (49 minutes of training, 20 minutes
+    for the two test runs, a minute to export, 3 minutes in Ollama); several times longer on a laptop CPU, which
+    trains in FP32. Peak memory about 11 GB. Downloads: about 1 GB of Python packages and the 1.6 GB model.
+  - **Disk:** about 5 GB in `~/.cache/pravah-m12a` (checkpoints of 42 MB each, the merged model, GGUF files of 0.5 to
+    1.5 GB), outside the repository.
+  - **Tokens:** the few-shot prompt is 4,825 tokens per ticket (1.16 million for the test split), the tuned prompt
+    96. On a local model those are prefill seconds, not money.
+setup: |
+  You need `uv`, the course folder (the lab reads `labs/data/pravah`) and, for the CPU path, Ollama and llama.cpp.
+  On Windows, run every command in the Ubuntu (WSL 2) terminal and keep the code in the Linux file system, for
+  example `~/pravah`. The commands are the same on macOS and Linux except the llama.cpp download.
+
+  ```console
+  $ cd ~/pravah/labs/m12-small-model
+  $ uv sync
+  $ ./verify.sh
+  ```
+
+  `uv sync` installs only what the replay needs (NumPy, PyYAML, Pydantic, httpx, pytest). For the CPU path add the
+  training extra, which pins the versions the recorded run used (transformers {{fact:ver.transformers}}, PEFT
+  {{fact:ver.peft}}, and the CPU build of PyTorch):
+
+  ```console
+  $ uv sync --extra train
+  $ git clone --depth 1 --branch b13368 https://github.com/ggml-org/llama.cpp ~/llama.cpp
+  $ curl -L -o /tmp/llama-bin.tar.gz https://github.com/ggml-org/llama.cpp/releases/download/b13368/llama-b13368-bin-ubuntu-x64.tar.gz
+  $ mkdir -p ~/llama.cpp/bin && tar -xzf /tmp/llama-bin.tar.gz -C ~/llama.cpp/bin --strip-components 1
+  $ export LLAMA_QUANTIZE=~/llama.cpp/bin/llama-quantize
+  ```
+
+  b13368 is the build behind llama.cpp's release {{fact:ver.llamacpp}}. On macOS download
+  `llama-b13368-bin-macos-arm64.tar.gz` instead. The converter runs with the lab's own packages: do not install
+  llama.cpp's `requirements` file, which pins older torch and transformers. For the GPU path you need a Kaggle
+  account with phone verification or a Google account for Colab; the notebook installs its own pinned versions
+  (transformers {{fact:ver.transformers}}, PEFT {{fact:ver.peft}}, TRL {{fact:ver.trl}}, {{fact:m12.bnb.version}}, and
+  optionally Unsloth {{fact:ver.unsloth}}, which needs its own environment: {{fact:unsloth.pins}}).
+steps:
+  - title: Replay the recorded measurement
+    body: |
+      ```console
+      $ ./verify.sh
+      ```
+
+      It runs the offline tests, then recomputes every number in `fixtures/results.json` from the recorded replies:
+      the few-shot baseline, the tuned model in transformers and its GGUF copy in Ollama, on the same 240 test tickets.
+      Read the table before you write any code. Where does tuning win (look at `centre`, `error_codes` and the prompt
+      tokens)? Where does it lose (look at `roadside_assistance` and `book_service`)? The validation table under it
+      shows how the recipe was chosen.
+  - title: "Step 1: the routing target"
+    body: |
+      In `starter/pravah_router/data.py`, write `routing_target(row)`: one line of compact JSON with the five fields
+      of `config.ROUTING_FIELDS`, in that order, `ensure_ascii=False`, no spaces after `,` and `:`. The order puts the
+      evidence (centre, codes) before the decision (intent) and what follows from both (urgency, human reason), and
+      a fixed order means the model never spends capacity on it ([12.2](#/learn/m12/l2)).
+  - title: "Step 2: the loss mask"
+    body: |
+      In `train.py`, write `encode(tok, kind, prompt, row, skip)`. Render the chat with `P.render` (Qwen3.5's template
+      with thinking off, so the prompt ends with an empty think block, exactly as inference sends it), tokenise the
+      prompt and the target plus `<|im_end|>` separately, and label every prompt position -100. The loss then covers
+      the about 30 target tokens, not the system prompt or the ticket. `skip` drops a shared prefix (the guide recipe
+      computes it once per step).
+  - title: "Step 3: the parser both systems share"
+    body: |
+      In `evaluate.py`, write `parse_output(text)`: the first JSON object of a reply when there is one, else every
+      `"key": value` pair that can be read on its own, flagged as invalid JSON. It must never raise: a model that
+      writes almost-JSON still gets credit for the fields it states, and both systems get the same treatment.
+  - title: "Steps 4 and 5: macro-F1 and the paired bootstrap"
+    body: |
+      Write `per_intent_f1(gold, pred, labels)` (precision, recall and F1 per intent, 0 when undefined; an invalid
+      reply is a miss) and `paired_bootstrap(gold, pred_a, pred_b, labels, n, seed)`: resample the tickets with
+      replacement and score both systems on the same resample, 2,000 times ([12.4](#/learn/m12/l4)). Then:
+
+      ```console
+      $ ./verify.sh --starter
+      ```
+
+      It prints PASS when your code reproduces all 266 recorded numbers (bootstrap bounds within 0.02).
+  - title: Tune on a T4 (the GPU path)
+    body: |
+      ```console
+      $ cd starter
+      $ uv run python -m pravah_router.kit
+      ```
+
+      The package commands run from the package folder: `starter/` (your code) or, in a clone, `solution/`. Upload
+      `out/pravah-m12a-kit.zip` (in the lab folder) to Kaggle (Add Input, Upload, New dataset; Settings: Accelerator GPU T4 x2,
+      Internet on) or to Colab (Runtime: T4 GPU; the Files pane), open `notebook/pravah_qlora_t4.ipynb` and run all
+      cells. It records the few-shot baseline first, then runs QLoRA with TRL: 4-bit NF4 weights with double
+      quantisation and paged 8-bit AdamW, FP16 compute because the T4 has no BF16 ([12.3](#/learn/m12/l3)), LoRA
+      r=16 and alpha 32 on all linear layers, learning rate 2e-4, effective batch 16 and early stopping on
+      validation loss. It scores the adapter merged into the 16-bit base, converts to GGUF and writes the
+      Modelfile, and `gpu_minutes.json` gets the GPU minutes of every stage plus the session minutes Kaggle
+      charges. Download the three zips and stop the session.
+  - title: Or tune on your CPU (the path the build ran)
+    body: |
+      ```console
+      $ cd starter
+      $ uv run python -m pravah_router.train --max-minutes 25
+      $ uv run python -m pravah_router.predict --system tuned --split test
+      $ uv run python -m pravah_router.predict --system fewshot --split test
+      $ uv run python -m pravah_router.evaluate
+      ```
+
+      Repeat the first command until it prints `training complete`: it checkpoints every few minutes and at the
+      limit, measures validation loss every 24 steps and stops after two checks without improvement (the build's
+      run stopped at step 110 of 219 and kept step 48). It loads the model in BF16 where the CPU has fast BF16 and
+      computes the 248,320-way output layer only at the target positions, which saves most of the memory.
+      `predict` resumes too, so a laptop can do it in sittings.
+  - title: Export to GGUF and run it in Ollama
+    body: |
+      ```console
+      $ uv run python -m pravah_router.export --llama-cpp ~/llama.cpp
+      $ uv run python -m pravah_router.ollama_check
+      $ cd ..
+      $ ./verify.sh --run out/predictions
+      $ ./verify.sh --live
+      ```
+
+      `export` merges the adapter into the BF16 base, converts it with `convert_hf_to_gguf.py --no-mtp`, quantises it
+      to Q8_0 with `llama-quantize` and runs `ollama create pravah-router`. Quantise before you import: Ollama
+      takes a GGUF as it is ({{fact:m12.ollama.import}}).
+      `ollama_check` sends every test ticket as an application would (the ticket as the user message,
+      `"think": false`, temperature 0) and compares with transformers ticket by ticket. In the build the GGUF copy
+      counted the same prompt tokens on 240 of 240 tickets and gave the same reply on 232 (Q8_0, 812 MB); Q4_K_M
+      (535 MB) agreed on 202, with macro-F1 0.608 against 0.628 for Q8_0. For the notebook's model: `ollama create pravah-intent -f
+      Modelfile`, then `ollama_check --model pravah-intent --kind intake` and `./verify.sh --run <folder> --kind
+      intake`.
+  - title: Write down what the numbers say
+    body: |
+      Fill in the model card at the end of `README.md` with your own numbers: macro-F1 of both systems with the
+      interval, field accuracy, prompt tokens, GPU or CPU minutes, the GGUF size and the Ollama agreement. Then answer
+      for Pravah: which part of triage should the tuned model take, and which should stay on the prompt? In the
+      build, tuning won on the fields (field accuracy 0.779 against 0.731, error codes 0.954 against 0.812) and lost
+      on intents that need the precedence rule: all 11 "stopped in floodwater" tickets went to `water_ingress`. On
+      validation, which decided the recipe, no variant came within reach of +0.10 (best +0.039).
+expected_output: |
+  Lab 12a verification, step 1 of 2: tests on solution/ (no model, no GPU)
+  ..............................................                           [100%]
+  46 passed in 0.33s
+
+  Lab 12a verification, step 2 of 2: the recorded run replayed through solution/
+  240 test tickets, the same for every system
+                              few-shot        tuned  Ollama Q8_0
+  macro-F1, 12 intents           0.656        0.638        0.628
+    en tickets                   0.641        0.597        0.593
+    hi tickets                   0.665        0.628        0.614
+    hinglish tickets             0.644        0.670        0.649
+  field accuracy                 0.731        0.779        0.778
+    centre                       0.921        0.992        0.992
+    error_codes                  0.812        0.954        0.954
+    issue_category               0.646        0.642        0.637
+    urgency                      0.642        0.700        0.700
+    human_reason                 0.633        0.608        0.604
+  valid JSON                     1.000        1.000        1.000
+  prompt tokens, mean             4825           96           96
+  F1 per intent
+    roadside_assistance          0.533        0.158        0.162
+    water_ingress                0.619        0.511        0.500
+    complaint                    0.541        0.625        0.581
+    billing_payment              0.974        0.889        0.870
+    warranty                     0.596        0.714        0.714
+    manage_booking               0.800        0.816        0.800
+    charging_problem             0.727        0.757        0.737
+    battery_range                0.474        0.390        0.429
+    software_app                 0.765        0.810        0.829
+    vehicle_fault                0.444        0.800        0.826
+    book_service                 0.800        0.621        0.571
+    general_enquiry              0.595        0.571        0.519
+  tuned - few-shot: -0.017 macro-F1, 95% paired bootstrap [-0.080, +0.044], ahead in 32% of 2,000; right only here 29, only few-shot 30
+  Ollama Q8_0 - few-shot: -0.028 macro-F1, 95% paired bootstrap [-0.092, +0.035], ahead in 22% of 2,000; right only here 30, only few-shot 32
+
+  validation (150 tickets, 12 families unseen in training): how the recipe was chosen
+    few-shot           macro-F1 0.685  field accuracy 0.773
+    tuned              macro-F1 0.699  field accuracy 0.869  +0.015 vs few-shot
+    tuned, step 96     macro-F1 0.549  field accuracy 0.820  -0.136 vs few-shot
+    guide-tuned        macro-F1 0.669  field accuracy 0.820  -0.016 vs few-shot
+    guide + examples   macro-F1 0.724  field accuracy 0.836  +0.039 vs few-shot
+
+  Ollama check (same prompt as transformers on 240/240 tickets): Q8_0, 812 MB, same reply on 232/240; Q4_K_M, 535 MB, 202/240 (macro-F1 0.608)
+  training: 48.9 CPU minutes on 8 shared cores; stopped early at step 110 of 219; adapter from step 48 (0.66 epochs, lowest validation loss)
+
+  rule: tuned macro-F1 at least +0.10 above few-shot on the same 240 test tickets (95% interval)
+    recorded CPU run, tuned (transformers) -0.017 [-0.080, +0.044] -> not met
+    recorded CPU run, GGUF Q8_0 in Ollama -0.028 [-0.092, +0.035] -> not met
+
+  replay: all 266 recorded numbers reproduced by solution/. The recorded CPU run does not meet the rule; your own run is judged with --run or --live.
+  PASS
+verify: |
+  `./verify.sh` (macOS, Linux, WSL) or `./verify.ps1` (Windows PowerShell, with `uv` installed for Windows) runs in
+  two stages. First the offline tests: the five step tests in order (the first failure names the step to work on),
+  then the prompt files (the few-shot prompt is exactly the label guide plus the 36 examples, and the course's prompt
+  library shows the same text) and the fixtures (every ticket once, recorded with today's prompts and data, the
+  Ollama copy given the same prompt). Then the replay through your package: every recorded number must come out
+  again, and the rule is reported for the recorded run. PASS there means the measurement replays, not that the bar
+  was cleared; the output says plainly that the recorded CPU run does not meet it.
+
+  Two switches judge a run by the rule instead, and print PASS only when the tuned macro-F1 is at least 0.10 above
+  few-shot on the same tickets: `--run DIR` for predictions you recorded (DIR's own `test-fewshot.jsonl`, or the
+  recorded baseline for the routing target; `--kind intake` for the notebook), and `--live`, which sends the 240
+  test tickets to `pravah-router` in your Ollama first (about 4 minutes on a laptop CPU). Use `--starter` (or
+  `-Starter`) for your own package. Nothing in `verify` needs a GPU.
+troubleshooting:
+  - problem: Training is killed (exit code 137) or the laptop freezes
+    fix: |
+      Memory: the CPU run peaks at about 11 GB with micro-batch 4. Close other programs, give WSL 2 at least 14 GB
+      (`memory=14GB` under `[wsl2]` in `%UserProfile%\.wslconfig`, then `wsl --shutdown`), or set `micro_batch=2,
+      accumulation=8` in `TrainConfig`. The checkpoints mean nothing is lost: run the same command again. On a T4, an
+      out-of-memory error at the first step means the batch is too large for the vocabulary's logits; halve
+      `per_device_train_batch_size` and double `gradient_accumulation_steps`.
+  - problem: Ollama answers "Thinking Process:" or prose instead of JSON
+    fix: |
+      The request did not turn thinking off. Ollama renders the chat template stored in the GGUF, which opens a
+      thinking block unless the request sends `"think": false`; a TEMPLATE line in the Modelfile does not change that
+      for this model. Use `ollama run pravah-router --think=false` in the terminal; the lab's code always sends the
+      flag. Check with `ollama_check`: the prompt token counts must equal the transformers ones.
+  - problem: The GGUF conversion fails, or Ollama cannot load the file
+    fix: |
+      Use the same llama.cpp tag for the converter and `llama-quantize`, keep `--no-mtp` (the merged checkpoint has
+      no multi-token-prediction head although its config declares one), and convert the adapter merged into the
+      16-bit base, never the 4-bit model. If `llama-quantize` is missing, `export` writes Q8_0 with the converter's
+      own `--outtype q8_0`; Q4_K_M needs the release binary.
+cleanup: |
+  Remove the lab's outputs and environment with `rm -rf out .venv`, the checkpoints, merged model and GGUF files
+  with `rm -rf ~/.cache/pravah-m12a` (about 5 GB), and the Ollama copies with `ollama rm pravah-router
+  pravah-router:q4_k_m` (and `pravah-intent` from the GPU path). On Kaggle or Colab, download what you need and stop
+  the session so the GPU quota is not used up while it sits idle; delete the uploaded kit dataset if you no longer
+  need it. Nothing in this lab is billed.
+reflection: The tuned model was 50 times cheaper per ticket and better at every extraction field, but not better at intents on families it had never seen; what would you need to see, and on which data, before you let it route Pravah's tickets during the festive weekend?
+checklist:
+  - "`./verify.sh` printed the recorded table and PASS, and I can say where tuning won and where it lost"
+  - "`./verify.sh --starter` prints PASS with my five functions"
+  - I recorded the few-shot baseline before scoring the tuned model, on the same 240 test tickets
+  - I chose the checkpoint on validation and scored the test split once
+  - My tuned model runs in Ollama as GGUF, and ollama_check shows the same prompt tokens as transformers
+  - "`gpu_minutes.json` (GPU path) or the training summary (CPU path) records the minutes used"
+  - "`./verify.sh --run` on my predictions states whether my model clears +0.10 macro-F1, with the interval"
+  - My model card states the numbers, the interval, the licence and the limitations
