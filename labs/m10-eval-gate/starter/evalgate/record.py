@@ -2,13 +2,15 @@
 
   uv run python -m evalgate.record --prompt mitra-answer.v1 --set smoke --max-minutes 25
   uv run python -m evalgate.record --prompt mitra-answer-hotfix.v1 --set smoke --max-minutes 25
+  uv run python -m evalgate.record --prompt mitra-answer.v2 --set smoke --max-minutes 25       # lab 13's prompt
   uv run python -m evalgate.record --prompt mitra-answer.v1,mitra-answer-hotfix.v1 --set smoke --judge-only
 
 Each call is appended as soon as it returns and skipped when it is already there, so a session stopped by its time
 limit (or killed) resumes where it stopped. Answers come first, then the judge's verdicts on the shown answers; with
 several prompts the verdicts are interleaved by item, so that two answers citing the same chunks share the judge's
 prompt prefix in Ollama's cache. Learners never need this: `make gate` replays fixtures/ and sends only unrecorded
-calls to Ollama, into .cache/.
+calls to Ollama, into .cache/. fixtures/judge.json, the judge's pin, is rewritten only when the pin or the weights'
+digest changes, so a later session keeps the date the pin was first recorded.
 """
 from __future__ import annotations
 
@@ -74,7 +76,10 @@ def main() -> None:
         _, digest = E.ollama_info(C.JUDGE_MODEL)
         meta = {**J.pin(), "digest": digest, "pin_id": J.pin_id(), "runtime": jc.runtime,
                 "recorded": time.strftime("%Y-%m-%d")}
-        (C.FIXTURES / "judge.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+        path = C.FIXTURES / "judge.json"
+        old = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+        if {k: v for k, v in old.items() if k != "recorded"} != {k: v for k, v in meta.items() if k != "recorded"}:
+            path.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")   # a new pin; the same one stays
         print(f"judge: {jc.live.calls} live calls, {jc.live.seconds / 60:.1f} min of model time", flush=True)
     print(f"session: {(time.monotonic() - start) / 60:.1f} min in all", flush=True)
 

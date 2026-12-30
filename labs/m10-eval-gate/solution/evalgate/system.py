@@ -42,8 +42,10 @@ MODES = ("replay", "auto", "record")
 # ----------------------------------------------------------------------------------------------- prompts
 
 def load_answer_prompt(name: str) -> A.Prompt:
-    """prompts/<name>.md in this lab, else lab 5's prompts/<name>.md, in lab 5's format (front matter, template)."""
-    for folder in (C.PROMPTS, C.V0_PROMPTS):
+    """prompts/<name>.md in this lab, else in lab 9's prompts/ (mitra-answer.v2), else in lab 5's (mitra-answer.v1),
+    in lab 5's format (front matter, template). A pull request that ships another prompt names it in release.toml,
+    and adds it under this lab's prompts/ when no earlier lab has it."""
+    for folder in C.PROMPT_DIRS:
         path = folder / f"{name}.md"
         if path.exists():
             text = path.read_text(encoding="utf-8").replace("\r\n", "\n")
@@ -54,7 +56,7 @@ def load_answer_prompt(name: str) -> A.Prompt:
             if meta.get("id") != name:
                 raise SystemExit(f"{path.name} declares id {meta.get('id')!r}, not {name!r}")
             return A.Prompt(id=name, version=int(meta["version"]), date=str(meta["date"]), template=m.group(2))
-    raise SystemExit(f"no prompt {name!r} in {C.PROMPTS} or {C.V0_PROMPTS}")
+    raise SystemExit(f"no prompt {name!r} in {', '.join(str(d) for d in C.PROMPT_DIRS)}")
 
 
 @contextlib.contextmanager

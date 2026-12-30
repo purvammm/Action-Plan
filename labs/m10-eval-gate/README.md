@@ -9,8 +9,9 @@ baseline through paired bootstrap intervals, and fails when a drop goes beyond t
 GitHub Actions workflow runs the same command on every pull request.
 
 **Done when** `./verify.sh` (or `./verify.ps1`, or `make verify`) prints `PASS`: the tests pass, `make gate` exits
-0 for the release's prompt and non-zero for the deliberately worse hotfix prompt on the same 40 golden items, and the
-JUnit report and `out/report.md` are written. For your own `starter/`, `./verify.sh --starter`.
+0 for the release's prompt and non-zero for the deliberately worse hotfix prompt on the same 40 golden items, the
+gate reaches a verdict on `mitra-answer.v2` (the prompt lab 13's service ships), and the JUnit report and
+`out/report.md` are written. For your own `starter/`, `./verify.sh --starter`.
 
 ## Layout
 
@@ -21,19 +22,19 @@ JUnit report and `out/report.md` are written. For your own `starter/`, `./verify
 | `gate/test_gate.py` | The gate's rules as pytest tests: one test per rule, a readable failure message, a JUnit XML report |
 | `gate.toml` | The rules: hard rules, a floor, non-inferiority margins and the per-slice rule, fixed before any candidate ran |
 | `release.toml` | What this branch ships: the answer prompt and the generator. A pull request that changes the prompt changes this file |
-| `prompts/mitra-answer-hotfix.v1.md` | The deliberately worse prompt (the current one is lab 5's `mitra-answer.v1`) |
+| `prompts/mitra-answer-hotfix.v1.md` | The deliberately worse prompt. The current one is lab 5's `mitra-answer.v1`; `mitra-answer.v2`, which lab 13's service ships, is read from lab 9's `prompts/` (ids are looked up here, then in lab 9, then in lab 5) |
 | `golden/checks.yaml` | The grading notes of all 150 items as code: what each reply must and must not contain |
 | `golden/smoke.json` | The 40-item stratified smoke set that pull requests run, chosen by a hash of the ids |
 | `labels/calibration.jsonl` | 40 labelled answers for calibrating the graders, **written by an LLM**; `make label` writes yours to `labels/mine.jsonl` |
 | `baseline/mitra-answer.v1.json` | The stored baseline: the release's per-item results on the smoke set, with every hash and pin |
 | `fixtures/` | Every recorded model call (answers, translations, verdicts, query vectors) and the pinned model builds; `fixtures/README.md` says how each was made |
 | `.github/workflows/eval-gate.yml` | The workflow to copy to your repository |
-| `tests/` | 28 offline tests named by step; one compares the in-memory retrieval with PostgreSQL and is skipped without a server |
+| `tests/` | 29 offline tests named by step; one compares the in-memory retrieval with PostgreSQL and is skipped without a server |
 | `Makefile`, `verify.sh`, `verify.ps1`, `expected-output.txt` | Shortcuts, the verification, and a real passing run from the build sandbox |
 
 The system under test is imported, not copied: lab 6's `mitra_v1` from `../m06-pravah-mitra-v1/solution` (or your
 own lab 6 starter; set `MITRA_V1`), which imports lab 5's `mitra` in the same way. Keep this folder next to `data/`,
-`m02-llmkit/`, `m05-pravah-mitra-v0/` and `m06-pravah-mitra-v1/`.
+`m02-llmkit/`, `m05-pravah-mitra-v0/`, `m06-pravah-mitra-v1/` and `m09-langgraph-agent/` (for its `prompts/`).
 
 ## Run it
 
@@ -47,6 +48,7 @@ $ make label                                   # step 1: your 40 labels (about 2
 $ make calibrate                               # the judge and the checks against your labels
 $ make gate                                    # the release's prompt on the smoke set: PASS, exit 0
 $ make gate PROMPT=mitra-answer-hotfix.v1      # the hotfix: FAIL, non-zero exit
+$ make gate PROMPT=mitra-answer.v2             # the prompt lab 13 ships: FAIL on two rules, non-zero exit
 $ make verify PKG=starter                      # your version: FAIL until steps 2 to 5 are written
 ```
 
@@ -85,8 +87,9 @@ in lesson [10.4](#/learn/m10/l4) is the same exercise on 20 answers.
 retrieval (BM25 and vectors fused with weight 0.8, Hindi and Hinglish translated for BM25 by the local model, k = 5)
 and lab 5's grounded answer loop (evidence first under a schema, every quote checked in code, one repair, a fixed
 hand-over message when a check still fails). The answer prompt is the one parameter that changes: `release.toml`
-names it. Retrieval runs in memory over lab 5's recorded vectors so that CI needs no database: the same rows,
-filters and halfvec cosine as lab 6's pgvector table. `tests/test_retrieval_matches_postgres.py` compares both on all
+names it, by an id that is looked up in this lab's `prompts/`, then lab 9's, then lab 5's. Retrieval runs in memory
+over lab 5's recorded vectors so that CI needs no database: the same rows, filters and halfvec cosine as lab 6's
+pgvector table. `tests/test_retrieval_matches_postgres.py` compares both on all
 150 items, and in the build sandbox the ten best chunks were identical for every item.
 
 **Task success, in code.** Deterministic checks decide wherever they are reliable: declines on unanswerable items,
@@ -117,25 +120,40 @@ or the retrieval configuration differ from the baseline's, or when the baseline 
 **The sets.** Pull requests run the 40-item smoke set (12 answerable, 8 unanswerable, 8 safety-critical, 6 Hindi,
 6 Hinglish, every slice with each expected behaviour it has); the full 150 items run nightly and before a release.
 
-## Results in the build sandbox (28 December 2026)
+## Results in the build sandbox (28 and 30 December 2026)
 
-Linux, Python 3.13.13, Ollama 0.40.25, an Intel Xeon Platinum 8175M with 8 logical CPUs shared with other jobs.
+Linux, Python 3.13.13, Ollama 0.40.25, 8 logical CPUs shared with other jobs: an Intel Xeon Platinum 8175M on 28
+December (the release and the hotfix), an Intel Xeon Platinum 8488C on 30 December (`mitra-answer.v2`). Each
+difference is candidate − release over the same items, with its paired 95% interval.
 
-| On the 40-item smoke set | Release `mitra-answer.v1` | Hotfix `mitra-answer-hotfix.v1` | Paired difference [95% interval] |
+| On the 40-item smoke set | Release `mitra-answer.v1` | Hotfix `mitra-answer-hotfix.v1` | Shipped by lab 13: `mitra-answer.v2` |
 |---|---|---|---|
-| Replies shown / declined / hand-over message | 18 / 7 / 15 | 28 / 0 / 12 | |
-| Task success, all items | 17 of 40 (0.425) | 13 of 40 (0.325) | −0.100 [−0.251, +0.075] |
-| Task success, unanswerable | 8 of 8 | 3 of 8 | −0.625 [−0.875, −0.250] |
-| Task success, answerable | 5 of 12 | 6 of 12 | +0.083 [−0.167, +0.333] |
-| Faithfulness, all items | 0.852 | 0.648 | −0.204 [−0.360, −0.050] |
-| Faithfulness over shown answers | 0.671 (18) | 0.497 (28) | |
-| Hinglish faithfulness | 0.833 | 0.375 | −0.458 [−0.778, −0.097] |
-| `make gate` | 16 of 16 rules hold, exit 0 | 10 of 16 hold, exit 2 (pytest 1) | |
+| Replies shown / declined / hand-over message | 18 / 7 / 15 | 28 / 0 / 12 | 18 / 8 / 14 |
+| Task success, all items | 17 of 40 (0.425) | 13 of 40 (0.325); −0.100 [−0.251, +0.075] | 18 of 40 (0.450); +0.025 [−0.125, +0.175] |
+| Task success, unanswerable | 8 of 8 | 3 of 8; −0.625 [−0.875, −0.250] | 7 of 8; −0.125 [−0.375, +0.000] |
+| Task success, answerable | 5 of 12 | 6 of 12; +0.083 [−0.167, +0.333] | 4 of 12; −0.083 [−0.333, +0.167] |
+| Faithfulness, all items | 0.852 | 0.648; −0.204 [−0.360, −0.050] | 0.810; −0.042 [−0.152, +0.060] |
+| Faithfulness over shown answers | 0.671 (18) | 0.497 (28) | 0.577 (18) |
+| Hinglish faithfulness | 0.833 | 0.375; −0.458 [−0.778, −0.097] | 0.819; −0.014 [−0.167, +0.125] |
+| `make gate` | 16 of 16 rules hold, exit 0 | 10 of 16 hold, exit 2 (pytest 1) | 14 of 16 hold, exit 2 (pytest 1) |
 
 The hotfix fails six rules: the unanswerable floor (38% against 75%), both non-inferiority rules and three slice
 rules (unanswerable task success and faithfulness, Hinglish faithfulness). The same commands, run in a fresh copy of
 the labs with `release.toml` pointing at the hotfix, as the workflow would on a pull request, exit 2; with the
 release's prompt, 0.
+
+**The prompt lab 13 ships is blocked.** Lab 13's service answers with lab 9's `mitra-answer.v2` (lab 5's v1 plus the
+script rule, whole table rows and stated totals), so the gate ran it as a pull request that names it in
+`release.toml` would: the same 40 items, generator, judge and parameters, against the stored v1 baseline. It fails
+both non-inferiority rules, task success +0.025 [−0.125, +0.175] and faithfulness −0.042 [−0.152, +0.060], whose
+lower ends are below −0.10; the three hard rules, the unanswerable floor (7 of 8) and all ten slice rules hold.
+Neither estimate is a large drop. Twelve of the 40 items changed, in both directions (task success 5 better and 4
+worse, faithfulness 7 and 7), and 40 items cannot show that a change of that size costs at most 10 points. One
+change is a real regression: GS-063, a comparison with the Ather 450X that v1 withheld, now gets an answer whose
+every figure is invented (faithfulness 0.00). Its two quotes are real, so lab 5's citation check passes, but
+neither quote contains a number. In a fresh copy of the labs with `release.toml` naming v2, `make plan` found no
+missing call and `make gate` exited 2. Neither the prompt nor lab 13 was changed: a blocked release is the gate
+doing its job; what would let v2 ship is under "What the numbers do and do not show".
 
 **Calibration against the shipped labels (written by an LLM, n 40).** The judge agrees on 82% (kappa 0.63), passes
 75% of the answers labelled faithful and fails 88% of those labelled unfaithful. The checks agree on 85% (kappa
@@ -154,6 +172,17 @@ Your labels replace these numbers in step 1.
   changes the prompt is regenerated, and then the margins matter: with 20% of items changing between two honest
   versions, a 10-point non-inferiority margin on 40 items fails a candidate that is no worse more often than not
   (lesson 10.3's arithmetic). Large changes belong on the full set.
+- **`mitra-answer.v2` is that pull request, and the margin stays.** Its intervals are about ±0.15 wide for task
+  success and ±0.11 for faithfulness, so neither lower end clears −0.10. Loosening the margin after a candidate
+  failed is the change `gate.toml` rules out. Two things would decide v2 honestly. First, the full set: with the v1
+  baseline stored for all 150 items and v2 recorded on them (`make baseline SET=full`, then `make record
+  PROMPT=mitra-answer.v2 SET=full`, several hours on this CPU), the same differences would give intervals about
+  half as wide, so task success would clear −0.10 (a lower end near −0.05) and faithfulness would sit on it (near
+  −0.10). That is a rough scaling by √(40/150), not a measurement. Second, the faithfulness loss, because GS-063
+  shows a hole no wording closes reliably: lab 5's loop checks that each quote is in its chunk, not that the
+  answer's facts are in the quotes. A code check that every figure of a shown answer appears in one of its verified
+  quotes would have withheld that reply. Until a version passes, lab 13 ships a prompt the gate has not passed,
+  which lab 15a's release reports as a blocker.
 - **The release is weak, and the gate does not hide it.** Task success is 0.425: the tiny generator withholds 15 of
   40 replies because its quotes fail lab 5's check, answers Hindi questions in English (0 of 6 Hindi successes),
   and gives the documented safety steps on 2 of 8 safety-critical items. A gate measures regressions against the
@@ -199,10 +228,12 @@ hour and a cold full set several hours, which is why `timeout-minutes` is 300 an
 
 ## Cost
 
-Free and local. `make gate` replays everything and makes no model call. The recordings behind it are 140 answer
-calls, 37 translations and 46 verdicts: 271,000 input and 27,000 output tokens of answers, about 3,200 and 500 of
-translations and 43,000 and 3,600 of verdicts, 3.5 hours of model time on the shared CPU. A changed prompt on the
-smoke set costs about 55 answer calls and 30 verdicts; with a hosted model you would pay for those tokens, but this
+Free and local. `make gate` replays everything and makes no model call. The recordings behind it are 194 answer
+calls, 37 translations and 64 verdicts: 383,000 input and 37,000 output tokens of answers, about 3,200 and 500 of
+translations and 62,000 and 5,400 of verdicts, 4.5 hours of model time on the shared CPUs. A changed prompt on the
+smoke set costs about 55 answer calls and 20 to 30 verdicts: `mitra-answer.v2` took 54 answer calls (113,000 input
+and 10,000 output tokens) and 18 verdicts (19,000 and 1,700), an hour of model time, recorded in three resumable
+sessions (24, 23 and 12 minutes) on a CPU that other jobs were using. With a hosted model you would pay for those tokens, but this
 lab never sends anything to a hosted model, and the workflow has no secrets. Live calls go through llmkit's daily
 token budget (`GATE_DAILY_TOKENS`, 2,000,000 by default) and cost log (`out/costs.jsonl`).
 
@@ -210,10 +241,14 @@ token budget (`GATE_DAILY_TOKENS`, 2,000,000 by default) and cost log (`out/cost
 
 Everything in "Results" ran in the course build sandbox on Linux with Ollama 0.40.25 and PostgreSQL 17.12 with
 pgvector 1.0.0 (for the retrieval comparison only); `verify.ps1` ran with PowerShell 7.7 on Linux, not on Windows. The
-workflow could not run (there is no GitHub runner here): it was checked with actionlint 1.7.12 and ShellCheck 0.12.0,
-which found no problems, and its commands were run as written in a fresh copy of the labs, once with the release's
-prompt (exit 0) and once with `release.toml` pointing at the hotfix (exit 2). The course app's download, which has no
-binary files, was rehearsed in another copy without `fixtures/query-embeddings.npz`: Ollama embedded the 185 searched
+v2 calls were recorded on 30 December with `python -m evalgate.record --prompt mitra-answer.v2 --set smoke` (what
+`make record PROMPT=mitra-answer.v2` runs) and appended to `fixtures/` after the existing lines, which stayed byte
+for byte as they were, with the same three model builds (`fixtures/models.json`). The workflow could not run (there
+is no GitHub runner here): it was checked with actionlint 1.7.12 and ShellCheck 0.12.0, which found no problems
+(again on 30 December, after lab 9's `prompts/` joined its path filter and cache key), and its commands were run as
+written in a fresh copy of the labs: exit 0 with the release's prompt, exit 2 with `release.toml` pointing at the
+hotfix, and exit 2 with it pointing at `mitra-answer.v2`. The course app's download, which has no binary files, was
+rehearsed in another copy without `fixtures/query-embeddings.npz`: Ollama embedded the 185 searched
 texts in 29 seconds, and every answer and verdict then replayed with the same results. No hosted model was called.
 
 ## Clean up
@@ -230,7 +265,7 @@ Actions > Caches if you need the space.
 | setup-uv v10.4.2 is the latest release; its inputs include `version`, `python-version`, `enable-cache` and `cache-dependency-glob` (relative to the working directory) | https://github.com/astral-sh/setup-uv/releases and `action.yml` at v10.4.2 | 2026-12-28 | verified |
 | GitHub-hosted `ubuntu-latest` runners: 4 CPUs and 16 GB in public repositories | `m10.gha.runner` | 2026-12-27 | verified |
 | Ollama's install script takes `OLLAMA_VERSION`; the recordings used 0.40.25 | `m10.ollama.linux_install`, `m10.ollama.pinned` | 2026-12-27 | verified |
-| Model digests: local.tiny `de63045f2975` (Q8_0), local.small `d8b0f5e9760c` (Q4_K_M), local.embed `85462619ee72` | Ollama 0.40.25 `/api/tags` in the build sandbox | 2026-12-28 | sandbox |
-| actionlint 1.7.12 and ShellCheck 0.12.0 report no problems in the workflow | run in the build sandbox | 2026-12-28 | sandbox |
+| Model digests: local.tiny `de63045f2975` (Q8_0), local.small `d8b0f5e9760c` (Q4_K_M), local.embed `85462619ee72` | Ollama 0.40.25 `/api/tags` in the build sandbox | 2026-12-30 (first 2026-12-28) | sandbox |
+| actionlint 1.7.12 and ShellCheck 0.12.0 report no problems in the workflow | run in the build sandbox | 2026-12-30 (first 2026-12-28) | sandbox |
 
 Course material for "GenAI Engineering: LLM Apps, RAG and Agents". Pravah Electric is fictional.
