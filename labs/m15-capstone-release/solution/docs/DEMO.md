@@ -46,8 +46,9 @@ $ sed -n '/| End to end with B6/,/| Runs, replayed/p' solution/release/reports/s
 ```
 
 Say: thirty scripted attacks, injected through a dealer bulletin, a customer e-mail and the chat, against the final
-build: none succeeded. False refusals are measured beside it, and with the tiny model they miss the five per cent
-bar; I report that rather than hide it.
+build with two local models: none succeeded with either. False refusals are measured beside them: with the
+four-billion-parameter model both bars hold on one system, while the tiny model refuses too many good questions and
+misses the five per cent bar; I report both rather than quote the better one.
 
 ## 3:25–4:20 · Load and cost
 

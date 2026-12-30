@@ -31,6 +31,9 @@ stays out of the request path.
 - Lab 12b, its variants through lab 13's replay soak: the recommended policy cost USD 3.35 per 1,000 conversations
   and fired no alert; answers on the large tier cost USD 5.80 and every turn on it USD 8.17, and both fired lab 13's
   burn-rate alert, which is sized for the recommended policy (labs/m12-serve-route, its report, 30 December 2026).
+  Lab 12b measured with lab 13's recordings of `mitra-answer.v2`, before the rollback of
+  [decision record 0006](0006-roll-back-to-the-gated-prompt.md), which raised the recommended policy's cost and
+  re-sized the alert.
 - This release: the [routing report](../../release/reports/routing.md) recomputes lab 12b's numbers from its
   fixtures, and the [soak report](../../release/reports/soak.md) measures this policy's cost at the soak's load.
 

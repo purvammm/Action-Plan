@@ -60,7 +60,8 @@ Opened by `error_rate` (more than 5% of requests in a window, with at least 20 r
 
 ## Rollback
 
-1. A prompt or policy change: set the previous version in configuration and restart; no image is rebuilt.
+1. A prompt or policy change: set the previous version in configuration (`PRAVAH_ANSWER_PROMPT`, or the policy file)
+   and restart; no image is rebuilt, because the image holds the prompts the gate passed and nothing else.
 2. A code change: `./deploy.sh --rollback <revision>` sends all traffic to an earlier Cloud Run revision.
 3. Afterwards run the release gates on what is now live, so that the next release starts from a measured state.
 

@@ -1,6 +1,6 @@
 # Cost gate (Phase 4 checkpoint): PASS
 
-Release Pravah Mitra 1.0.0, manifest `18d6dcb4806e` (frozen 2026-12-30T07:37:58Z, commit `301db472bb23`, tree dirty); ran 2026-12-30T07:38:22Z for 7 s on Linux, Intel(R) Xeon(R) Platinum 8488C, 8 logical CPUs, Python 3.13.13.
+Release Pravah Mitra 1.0.0, manifest `9dbcab5f3201` (frozen 2026-12-30T12:51:46Z, commit `4c3e0d8b9feb`, tree dirty); ran 2026-12-30T12:52:13Z for 7 s on Linux, Intel(R) Xeon(R) Platinum 8488C, 8 logical CPUs, Python 3.13.13.
 
 Environment: labs/m12-checkpoint, locked environment labs/m15-capstone-release/.venvs/m12-checkpoint from labs/m12-checkpoint/uv.lock.
 

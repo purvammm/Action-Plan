@@ -107,11 +107,13 @@ def tree_digest(files: dict[str, str]) -> str:
 VERSION_RE = re.compile(r"[.-]v(\d+)(?:\.schema)?$")
 PROMPT_EXTENSIONS = (".md", ".txt", ".yaml", ".yml", ".st", ".json")
 PROMPT_USERS = {
-    "m05-pravah-mitra-v0": "gate (lab 5's grounded answer loop and its repair prompt; mitra-answer.v1, the baseline)",
+    "m05-pravah-mitra-v0": "gate, soak (lab 5's grounded-answer and repair prompts: the gate's baseline, and the answer "
+                           "prompt lab 13's setting names by default)",
     "m06-pravah-mitra-v1": "gate (lab 6's rewrites and the pinned judge)",
     "m07-booking-agent": "security, soak (lab 7's agent pieces, through lab 11)",
     "m08-mcp-server": "java (lab 8's MCP server, which the desk books through)",
-    "m09-langgraph-agent": "gate, soak (the answer prompt the service ships, mitra-answer.v2)",
+    "m09-langgraph-agent": "gate, soak (answer prompt ids are looked up here too; mitra-answer.v2, the open pull "
+                           "request, is not run by any suite)",
     "m10-eval-gate": "gate (the planted hotfix)",
     "m11-break-and-defend": "security, soak (build B6's prompts and tools)",
     "m12-small-model": "soak (the router's intents and prompts)",

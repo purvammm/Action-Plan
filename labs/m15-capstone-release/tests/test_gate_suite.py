@@ -10,8 +10,10 @@ import pytest
 from capstone_release import suites as S
 from capstone_release.paths import LAB, Capstone
 
-SHIPPED = {"id": "mitra-answer.v7", "version": 7, "date": "2027-01-20", "constant": "mitra-answer.v7",
-           "file": "/labs/m09-langgraph-agent/prompts/mitra-answer.v7.md", "text_sha256": "ab" * 32}
+SHIPPED = {"id": "mitra-answer.v7", "version": 7, "date": "2027-01-20", "setting": "PRAVAH_ANSWER_PROMPT",
+           "value": "mitra-answer.v7", "from": "the setting's default in lab 13's settings.py",
+           "default": "mitra-answer.v7", "file": "/labs/m09-langgraph-agent/prompts/mitra-answer.v7.md",
+           "text_sha256": "ab" * 32}
 
 
 def lab10_outputs(out: Path, prompt: str, failed: tuple[str, ...], sha: str) -> None:
@@ -70,6 +72,7 @@ def test_the_gate_runs_the_prompt_lab_13_ships_and_the_hotfix(ctx, monkeypatch) 
     assert res["status"] == "pass", res["summary"]
     f = res["fields"]
     assert (f["prompt"], f["baseline"], f["verdict"]) == ("mitra-answer.v7", "mitra-answer.v1", "passes all 2 rules")
+    assert f["prompt_source"] == "lab 13's setting PRAVAH_ANSWER_PROMPT, from the setting's default in lab 13's settings.py"
     assert [b["id"] for b in res["bars"] if b["decides"]] == ["shipped-passes", "hotfix-blocked"]
     assert "## The shipped prompt" in res["markdown"] and "## The planted hotfix" in res["markdown"]
 

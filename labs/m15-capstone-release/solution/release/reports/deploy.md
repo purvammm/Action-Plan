@@ -1,6 +1,6 @@
 # Preflight and simulated deploy (lab 13): PASS
 
-Release Pravah Mitra 1.0.0, manifest `18d6dcb4806e` (frozen 2026-12-30T07:37:58Z, commit `301db472bb23`, tree dirty); ran 2026-12-30T07:38:38Z for 13 s on Linux, Intel(R) Xeon(R) Platinum 8488C, 8 logical CPUs, Python 3.13.13.
+Release Pravah Mitra 1.0.0, manifest `9dbcab5f3201` (frozen 2026-12-30T12:51:46Z, commit `4c3e0d8b9feb`, tree dirty); ran 2026-12-30T12:52:29Z for 13 s on Linux, Intel(R) Xeon(R) Platinum 8488C, 8 logical CPUs, Python 3.13.13.
 
 Environment: labs/m13-ship-it, locked environment labs/m15-capstone-release/.venvs/m13-ship-it from labs/m13-ship-it/uv.lock.
 
@@ -46,7 +46,7 @@ PASS  cloud: USD 1 spend cap on Cloud Run before the deploy
 PASS  cloud: image built for linux/amd64
 PASS  cloud: a rollback without a rebuild
 PASS  teardown: removes the service, images, secrets, account and budgets
-PASS  image: the build context alone builds the service (212 files, 4.3 MB; 187 chunks, lab13-default-2026-12-29)
+PASS  image: the build context alone builds the service (211 files, 4.3 MB; 187 chunks, lab13-default-2026-12-29, answer prompt mitra-answer.v1)
 23 of 23 checks pass
 a rushed deploy.sh (ten instances, public, a pasted key) fails: cloud: at most one instance (--max=1); cloud: IAM invoker check on; cloud: keys come from Secret Manager
 

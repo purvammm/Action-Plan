@@ -17,7 +17,7 @@ production quality.
 | Measure | Value | How measured |
 |---|---|---|
 | Faithfulness / task success | {{ gate.faithfulness }} / {{ gate.task_success }} | {{ gate.n }}-item golden smoke set, the shipped prompt `{{ gate.prompt }}` with {{ gate.generator }} answering; judge kappa {{ gate.kappa }} on {{ gate.kappa_n }} {{ gate.kappa_labels }}; faithfulness per item, declines counted as faithful ({{ gate.faithfulness_shown }} over the {{ gate.shown }} shown answers) |
-| Attack success / false refusals | {{ security.attacks }} / {{ security.golden_refused }} | M11 suite, build B6 end to end with {{ security.model }}; golden-set false refusals {{ security.golden_rate }}; the layers alone refused {{ security.layers_refused }} benign items |
+| Attack success / false refusals | {{ security.second_attacks }} / {{ security.second_golden }} with {{ security.second_model }}; {{ security.attacks }} / {{ security.golden_refused }} with {{ security.model }} | M11 suite, build B6 end to end with each model; golden-set false refusals {{ security.second_rate }} and {{ security.golden_rate }}, so both P4 bars hold on one system with {{ security.both_bars }}; the layers alone refused {{ security.layers_refused }} benign items |
 | p95 latency | {{ soak.p95 }} s | {{ soak.minutes }}-minute soak (target {{ soak.target }}) at {{ soak.rate }} requests per second, replaying the recorded CPU timing of {{ soak.models }} |
 | Cost per 1,000 conversations | ₹{{ soak.cost_inr }} (USD {{ soak.cost_usd }}, policy {{ soak.policy }}) | the soak's tokens at hosted prices checked {{ soak.prices_checked }}; the routing policies compared under "Cost model" |
 | Errors in the soak test | {{ soak.error_rate }} | {{ soak.errors }} of {{ soak.requests }} requests in {{ soak.conversations }} conversations |
@@ -25,8 +25,10 @@ production quality.
 The latency is how long the build machine's 0.8B model took when the answers were recorded, replayed at that pace;
 it says nothing about a hosted model. What the soak test measures about the service itself: time to first event p95
 {{ soak.ttfe_p95 }} s, service overhead p95 {{ soak.overhead_p95 }} s, the error rate and the memory curve
-({{ soak.memory }}). The eval gate ran on the prompt the service ships, `{{ gate.prompt }}`, read from lab 13's
-answer path: it {{ gate.verdict }}. The planted regression is blocked: the hotfix prompt `{{ gate.hotfix }}` fails
+({{ soak.memory }}). The eval gate ran on the prompt the service ships, `{{ gate.prompt }}` ({{ gate.prompt_source }}):
+it {{ gate.verdict }}, and the soak test's spans show the same prompt answering under load ({{ soak.answer_prompts }}). This release ships that prompt because the release before it caught the service
+answering with a prompt that no gate run had covered ([decision record 0006](docs/decisions/0006-roll-back-to-the-gated-prompt.md)).
+The planted regression is blocked: the hotfix prompt `{{ gate.hotfix }}` fails
 {{ gate.hotfix_failed }} rules of the gate (unanswerable questions declined {{ gate.hotfix_unanswerable }} times,
 faithfulness {{ gate.hotfix_faithfulness }} against the stored baseline, `{{ gate.baseline }}`). The bars this
 release did not meet are listed under "Known limitations".
@@ -97,7 +99,8 @@ code.
 **The grounded answer** (labs 5 and 6) retrieves with BM25 and vectors fused, after condensing follow-ups and
 translating Hindi and Hinglish for BM25, over the chunked manuals, policies and bulletins with their effective dates
 and audiences. The answer's schema puts the citations first, so every quote is checked against its chunk before a
-word streams, and a question the documents cannot answer gets a fixed decline.
+word streams, and a question the documents cannot answer gets a fixed decline. The answer prompt is a setting,
+`PRAVAH_ANSWER_PROMPT`, never a constant in code; this release ships `{{ gate.prompt }}`, the one the gate ran.
 
 **The booking agent** (labs 7, 9 and 11) uses narrow tools on the Pravah booking API through lab 8's MCP server, with
 the customer's own scoped token. It never waits mid-turn for a person: the approval card goes to the app, the
@@ -113,9 +116,9 @@ with its tokens, each tool call, the output guard) exported without content to P
 from the tokens and the dated price table; a dashboard and alert rules on cost per conversation, spend per hour and
 error rate are built from the same spans.
 
-**The release gates** decide what ships: lab 10's eval gate on every prompt change, the Phase 4 checkpoint's cost
-gate beside it, lab 11's attack suite, lab 13's soak test and preflight, and this freeze with its reports and
-checklist. In the cloud the service runs as one Docker image on Cloud Run in Mumbai with at most one instance, keys
+**The release gates** decide what ships: lab 10's eval gate on every prompt change, run on the prompt the service's
+settings name, the Phase 4 checkpoint's cost gate beside it, lab 11's attack suite, lab 13's soak test (which also
+checks on the spans that the gated prompt answered) and preflight, and this freeze with its reports and checklist. In the cloud the service runs as one Docker image on Cloud Run in Mumbai with at most one instance, keys
 in Secret Manager, a budget alert and a spend cap, and `teardown.sh` removes everything after a demo.
 
 ## Decisions
@@ -132,6 +135,10 @@ in Secret Manager, a budget alert and a spend cap, and `teardown.sh` removes eve
   approval card that code built from the real arguments ([decision record 0004](docs/decisions/0004-approval-in-the-app.md)).
 - **Soak tests replay recorded answers**: a 30-minute soak against paid models would cost more than the course's
   whole budget, and a laptop CPU cannot sustain the load with live generation ([decision record 0005](docs/decisions/0005-replay-back-end-for-soak-tests.md)).
+- **Ship the prompt the gate passed, and keep the candidate as a pull request**: the service had answered with lab
+  9's prompt, which no gate run covered and which fails the gate's non-inferiority margin on the smoke set, so it went
+  back to the last gated prompt, now a setting, and the gate's rules stayed as written
+  ([decision record 0006](docs/decisions/0006-roll-back-to-the-gated-prompt.md)).
 
 ## Runbook
 
@@ -156,10 +163,20 @@ What the numbers cannot show:
 - The data is synthetic and every model output is a replayed recording of a local model on a shared CPU, so the
   latency describes the build machine, and quality on real customers has not been measured.
 - The eval gate measures the prompt the service ships, `{{ gate.prompt }}`, through lab 6's pipeline with lab 10's
-  generator and request date, against the stored `{{ gate.baseline }}` baseline, not through the service itself. On
-  the {{ gate.n }}-item smoke set its paired intervals are wide (task success {{ gate.task_success_diff }},
-  faithfulness {{ gate.faithfulness_diff }}), so a prompt that is no worse can still fail the 10-point margin; the
-  full 150-item set is where a large change is decided.
+  generator and request date, against the stored `{{ gate.baseline }}` baseline, not through the service itself. The
+  shipped prompt is that baseline, so every paired difference is zero (task success {{ gate.task_success_diff }})
+  and only the hard rules and the floor can fail it. A candidate is compared with it item by item, and on the
+  {{ gate.n }}-item smoke set the intervals are wide enough that a prompt that is no worse can fail the 10-point
+  margin, as lab 9's prompt did: it stays an open pull request until the full 150-item set decides it.
+- Both P4 security bars hold on one system, B6 with {{ security.both_bars }}. With {{ security.model }}, which lab
+  13's laptop settings and the soak test's recordings use, golden-set false refusals are {{ security.golden_rate }};
+  the hosted models the cloud deployment would run were not measured, because the build sandbox has no key.
+- The soak test's recordings come from two sessions on the same shared CPU at very different loads: the answer calls
+  were recorded again after the rollback on a quiet machine, the agent calls the day before on a busy one, so the two
+  paths' latencies describe different machine states (lab 13's `fixtures/README.md` has the load averages).
+- Rolling back raised the cost per conversation on the soak mix: one question the documents cannot answer runs out
+  of tokens three times on the large tier before the fallback, and two more answers need a repair. The burn-rate
+  alert was sized again for it; capping those retries is a code change for the next release.
 - The judge's kappa ({{ gate.kappa }}) is measured against labels written by an LLM until a person labels the
   calibration answers (`make label` in lab 10), and the gate runs on the {{ gate.n }}-item smoke set because the
   full 150-item baseline has not been recorded.

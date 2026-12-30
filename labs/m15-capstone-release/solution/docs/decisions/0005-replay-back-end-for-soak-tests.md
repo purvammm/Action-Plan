@@ -16,9 +16,9 @@ generation checks the live path on its own.
 
 ## Evidence
 
-- Lab 13: at its measured USD 3.20 per 1,000 conversations, 30 minutes against paid models would cost about
-  USD 10.60 (3,600 requests at USD 0.0030 each), more than the course's whole USD 10 budget
-  (labs/m13-ship-it/README.md, 29 December 2026).
+- Lab 13: at its measured USD 5.13 per 1,000 conversations, 30 minutes against paid models would cost about
+  USD 17 (3,600 requests at USD 0.0047 each), more than the course's whole USD 10 budget
+  (labs/m13-ship-it/README.md, 30 December 2026).
 - Lab 13's real-model pass on the build machine's CPU sustained one request every 75 s (5 requests, 0 errors); one
   every 40 s failed 2 of 6, one at the stream cap and one at the deadline.
 - Lab 12b ran its routing variants through the same replay soak: the variants that put answers on the larger tier

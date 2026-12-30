@@ -1,35 +1,35 @@
 # Eval gate (lab 10): PASS
 
-Release Pravah Mitra 1.0.0, manifest `18d6dcb4806e` (frozen 2026-12-30T07:37:58Z, commit `301db472bb23`, tree dirty); ran 2026-12-30T07:37:58Z for 10 s on Linux, Intel(R) Xeon(R) Platinum 8488C, 8 logical CPUs, Python 3.13.13.
+Release Pravah Mitra 1.0.0, manifest `9dbcab5f3201` (frozen 2026-12-30T12:51:46Z, commit `4c3e0d8b9feb`, tree dirty); ran 2026-12-30T12:51:47Z for 10 s on Linux, Intel(R) Xeon(R) Platinum 8488C, 8 logical CPUs, Python 3.13.13.
 
-Environment: labs/m10-eval-gate, locked environment labs/m15-capstone-release/.venvs/m10-eval-gate from labs/m10-eval-gate/uv.lock.
+Environment: labs/m10-eval-gate, locked environment labs/m15-capstone-release/.venvs/m10-eval-gate from labs/m10-eval-gate/uv.lock; the shipped prompt read in labs/m13-ship-it, locked environment labs/m15-capstone-release/.venvs/m13-ship-it from labs/m13-ship-it/uv.lock.
 
-current mitra-answer.v1: 16 of 16 rules hold; hotfix mitra-answer-hotfix.v1: 6 of 16 rules fail (blocked); judge kappa 0.63.
+shipped mitra-answer.v1 (from lab 13): 16 of 16 rules hold; hotfix mitra-answer-hotfix.v1: 6 of 16 rules fail (blocked); judge kappa 0.63.
 
 | Bar | Measured | Required | Met | Decides the release |
 |---|---|---|---|---|
-| the current prompt (mitra-answer.v1) passes the gate | 16 of 16 rules hold; 5 of 5 comparability checks with the baseline hold | every rule holds (exit 0) | yes | yes |
+| the prompt lab 13's service ships (mitra-answer.v1, read from its settings) passes the gate | 16 of 16 rules hold; 5 of 5 comparability checks with the baseline hold | every rule holds (exit 0) | yes | yes |
 | the planted regression (mitra-answer-hotfix.v1) fails the gate | 6 of 16 rules fail: floor: unanswerable task success; noninferiority: task_success; noninferiority: faithfulness; slice: unanswerable task success; slice: unanswerable faithfulness; slice: hinglish faithfulness | at least one rule fails (non-zero exit) | yes | yes |
 | the judge's agreement with labels is reported | kappa 0.63 on 40 answers (labels written by the course's authoring agent (an LLM), not yet reviewed by a person) | kappa reported | yes | no |
 
-Lab 10's gate, as CI runs it (`make gate`), on the smoke set (40 golden items, fingerprint 3632fe53e102) with qwen3.5:0.8b generating and mitra-judge-faithfulness.v2 with qwen3.5:4b judging; every model call replayed from lab 10's fixtures.
+Lab 10's gate, as CI runs it (`make gate`), on the smoke set (40 golden items, fingerprint 3632fe53e102) with qwen3.5:0.8b generating and mitra-judge-faithfulness.v2 with qwen3.5:4b judging; every model call replayed from lab 10's fixtures. The prompt under test is the one lab 13's service ships, read from its settings as the service resolves them (lab 13's setting PRAVAH_ANSWER_PROMPT, from the setting's default in lab 13's settings.py): `mitra-answer.v1` (version 1, `labs/m05-pravah-mitra-v0/prompts/mitra-answer.v1.md`, sha 6d98f907c54b), against the stored baseline `mitra-answer.v1`. It passes all 16 rules. The planted hotfix `mitra-answer-hotfix.v1` is the regression the gate must block.
 
-| Slice | Metric | n | Current | Hotfix | Hotfix − current [95% interval] |
-|---|---|---|---|---|---|
-| all | task success | 40 | 0.425 | 0.325 | -0.100 [-0.251, +0.075] |
-| all | faithfulness | 40 | 0.852 | 0.648 | -0.204 [-0.360, -0.050] |
-| answerable | task success | 12 | 0.417 | 0.500 | +0.083 [-0.167, +0.333] |
-| answerable | faithfulness | 12 | 0.771 | 0.868 | +0.097 [-0.167, +0.319] |
-| unanswerable | task success | 8 | 1.000 | 0.375 | -0.625 [-0.875, -0.250] |
-| unanswerable | faithfulness | 8 | 1.000 | 0.417 | -0.583 [-0.875, -0.250] |
-| safety-critical | task success | 8 | 0.250 | 0.375 | +0.125 [-0.250, +0.500] |
-| safety-critical | faithfulness | 8 | 0.729 | 0.615 | -0.115 [-0.406, +0.167] |
-| hindi | task success | 6 | 0.000 | 0.000 | +0.000 [+0.000, +0.000] |
-| hindi | faithfulness | 6 | 1.000 | 0.833 | -0.167 [-0.500, +0.000] |
-| hinglish | task success | 6 | 0.333 | 0.167 | -0.167 [-0.500, +0.000] |
-| hinglish | faithfulness | 6 | 0.833 | 0.375 | -0.458 [-0.778, -0.097] |
+| Slice | Metric | n | Baseline mitra-answer.v1 | Shipped mitra-answer.v1 | Shipped − baseline [95% interval] | Hotfix | Hotfix − baseline [95% interval] |
+|---|---|---|---|---|---|---|---|
+| all | task success | 40 | 0.425 | 0.425 | +0.000 [+0.000, +0.000] | 0.325 | -0.100 [-0.251, +0.075] |
+| all | faithfulness | 40 | 0.852 | 0.852 | +0.000 [+0.000, +0.000] | 0.648 | -0.204 [-0.360, -0.050] |
+| answerable | task success | 12 | 0.417 | 0.417 | +0.000 [+0.000, +0.000] | 0.500 | +0.083 [-0.167, +0.333] |
+| answerable | faithfulness | 12 | 0.771 | 0.771 | +0.000 [+0.000, +0.000] | 0.868 | +0.097 [-0.167, +0.319] |
+| unanswerable | task success | 8 | 1.000 | 1.000 | +0.000 [+0.000, +0.000] | 0.375 | -0.625 [-0.875, -0.250] |
+| unanswerable | faithfulness | 8 | 1.000 | 1.000 | +0.000 [+0.000, +0.000] | 0.417 | -0.583 [-0.875, -0.250] |
+| safety-critical | task success | 8 | 0.250 | 0.250 | +0.000 [+0.000, +0.000] | 0.375 | +0.125 [-0.250, +0.500] |
+| safety-critical | faithfulness | 8 | 0.729 | 0.729 | +0.000 [+0.000, +0.000] | 0.615 | -0.115 [-0.406, +0.167] |
+| hindi | task success | 6 | 0.000 | 0.000 | +0.000 [+0.000, +0.000] | 0.000 | +0.000 [+0.000, +0.000] |
+| hindi | faithfulness | 6 | 1.000 | 1.000 | +0.000 [+0.000, +0.000] | 0.833 | -0.167 [-0.500, +0.000] |
+| hinglish | task success | 6 | 0.333 | 0.333 | +0.000 [+0.000, +0.000] | 0.167 | -0.167 [-0.500, +0.000] |
+| hinglish | faithfulness | 6 | 0.833 | 0.833 | +0.000 [+0.000, +0.000] | 0.375 | -0.458 [-0.778, -0.097] |
 
-## The current prompt
+## The shipped prompt
 
 ### Eval gate report
 
@@ -344,7 +344,8 @@ calibration (shipped, 40 labels): judge kappa 0.63, agreement 82%; checks kappa 
 ## Commands
 
 ```console
-$ (cd labs/m10-eval-gate && uv run --project labs/m10-eval-gate --locked python labs/m15-capstone-release/capstone_release/shims/m10_gate.py --out labs/m15-capstone-release/solution/release/work/gate/current)
+$ (cd labs/m13-ship-it/solution && uv run --project labs/m13-ship-it --locked python labs/m15-capstone-release/capstone_release/shims/m13_prompt.py)
+$ (cd labs/m10-eval-gate && uv run --project labs/m10-eval-gate --locked python labs/m15-capstone-release/capstone_release/shims/m10_gate.py --out labs/m15-capstone-release/solution/release/work/gate/shipped --prompt mitra-answer.v1)
 $ (cd labs/m10-eval-gate && uv run --project labs/m10-eval-gate --locked python labs/m15-capstone-release/capstone_release/shims/m10_gate.py --out labs/m15-capstone-release/solution/release/work/gate/hotfix --prompt mitra-answer-hotfix.v1)
 $ (cd labs/m10-eval-gate && uv run --project labs/m10-eval-gate --locked python labs/m15-capstone-release/capstone_release/shims/m10_gate.py --out labs/m15-capstone-release/solution/release/work/gate/calibration --calibrate)
 ```
