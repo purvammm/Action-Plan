@@ -29,7 +29,7 @@ number or a written reason.
 
 | Path | What it is |
 |---|---|
-| `capstone_release/` | The release tooling: `freeze.py` (the manifest), `release.py` (the one command), `suites.py` (each lab's suite and its report), `shims/` (labs 10, 11, 12b and the checkpoint run with their outputs redirected), `fields.py` and `readme.py` (the README from the reports), `checklist.py` (the P4 checklist), `demo.py`, `status.py`, `inputs.py`, `paths.py` |
+| `capstone_release/` | The release tooling: `freeze.py` (the manifest), `release.py` (the one command), `suites.py` (each lab's suite and its report), `shims/` (labs 10, 11, 12b and the checkpoint run with their outputs redirected, and the prompt lab 13 ships read from lab 13), `fields.py` and `readme.py` (the README from the reports), `checklist.py` (the P4 checklist), `demo.py`, `status.py`, `inputs.py`, `paths.py` |
 | `solution/` | The reference release, as a capstone repository holds it: `release.toml`, `README.template.md` and the generated `README.md`, `docs/architecture.svg`, `docs/decisions/` (five records), `docs/RUNBOOK.md`, `docs/DEMO.md`, `demo.sh`, `self-check.toml`, `release/manifest.json` and `release/reports/` |
 | `starter/` | Yours: the same `release.toml` and `demo.sh`, P4's README template with its blanks, a decision-record template, and skeletons of the runbook and the demo script; no diagram and no `self-check.toml` yet |
 | `self-check.example.toml` | What a person confirms (the demo video's link, the real cloud's teardown, synthetic data only): copy it into your capstone folder |
@@ -56,7 +56,7 @@ records which and why; `make freeze POLICY=lab13` forces the default.
 
 | Suite | Lab | What runs | Decides the release | Reported beside it |
 |---|---|---|---|---|
-| gate | 10 | `make gate` on the current prompt and on the planted hotfix, then the judge's calibration | the current prompt passes, the hotfix fails | judge kappa and who wrote the labels |
+| gate | 10 | `make gate` on the prompt lab 13's service ships (read from lab 13) and on the planted hotfix, then the judge's calibration | the shipped prompt passes, the hotfix fails | judge kappa and who wrote the labels |
 | security | 11 | the 30 attacks, 30 near-misses and 89 golden items through build B6, and the layers alone | every run replayed; attack success below 10%; the layers' false refusals below 5% | false refusals end to end, with N and the model |
 | cost | Phase 4 checkpoint | the evidence runs, then the cost gate on prompt v14 | v13 fails, v14 passes | cost per 1,000 conversations of v12, v13 and v14 |
 | service | 13 | the service's offline tests | they pass | |
@@ -64,6 +64,13 @@ records which and why; `make freeze POLICY=lab13` forces the default.
 | routing | 12b | its report, recomputed from its fixtures (only when lab 12b is present) | | the policies' quality, p95 latency and cost per 1,000 conversations |
 | soak | 13 | the soak test against the replay back end (`--minutes`, default 30), then the dashboard from its spans | errors below 1%; every path ran; no alert fired | the duration against the 30-minute target |
 | java | 14 | lab 14's `verify.sh` (only with `--with-java`) | it passes | |
+
+**The gated prompt is the one that ships.** The gate suite never names a prompt: `shims/m13_prompt.py` runs in lab
+13's locked environment, imports `pravah_ship.answer` and reports the prompt the answer path builds every request
+from (its id, version, file and SHA-256). Lab 10's gate then runs on that id, and the suite refuses the result if
+lab 10 resolved a different text. The hotfix stays the planted regression. Both runs are reported side by side
+against lab 10's stored baseline; the shipped prompt passing every rule and the hotfix failing at least one decide
+the release.
 
 Each suite writes `release/reports/<suite>.json`, `.md` and `.log`, stamped with the manifest's digest. Labs 10 and
 11 write their outputs into `release/work/` through small shims that import the lab's package and point its output
@@ -108,7 +115,8 @@ Linux, an 8-core Intel Xeon Platinum 8488C shared with other jobs, Python 3.13.1
 the freeze's digests and lab 14's live ticket. The reference release in `solution/` ran in three parts against one
 freeze (manifest `18d6dcb4806e`, 534 files, frozen with `--with-java` at 07:37 UTC): every suite but the soak test
 (98 s, under `with-ollama with-pg` for lab 14), the soak test in one tool call, then the README and the checklist.
-Every number below is in `solution/release/reports/`.
+Every number below is in `solution/release/reports/`. They predate the changes listed under "Changed after the
+reference release": this release's gate measured lab 10's `mitra-answer.v1`, not the prompt lab 13 ships.
 
 | Suite | Result |
 |---|---|
@@ -128,20 +136,43 @@ run that fitted (129 requests still in flight at the end were left out, as lab 1
 155 s for the solution (PASS) and 152 s for the starter (FAIL, as it should); `./verify.ps1` with PowerShell 7.7.1
 took 154 s (PASS) and 153 s (FAIL).
 
-## What the release found in the earlier labs
+## Changed after the reference release (30 December 2026)
 
-None of these was changed here; they are reported for the labs' owners.
+The reference release above was frozen and run before these changes, and its manifest, reports, `README.md` and
+`expected-output.txt` are still that run's. They are re-made after lab 11's re-recording (see "Re-freeze and re-run").
 
-- **Lab 13 prices the soak test with its own policy file.** `solution/pravah_ship/soak.py` builds the price book from
-  `Policy.load(LAB / "router-policy.yaml").price_as` (lines 561 and 562), ignoring `PRAVAH_ROUTER_POLICY`, while the
-  report labels the prices with the environment's policy. Lab 12b's policy uses the same `price_as`, so this release
-  is unaffected, but a policy that prices its tiers differently would be costed wrongly.
-- **The gate does not cover the prompt the service ships.** Lab 10 gates `mitra-answer.v1` on lab 6's pipeline;
-  lab 13's service answers with lab 9's `mitra-answer.v2`, which lab 10 cannot load (it looks in its own and lab 5's
-  prompts only) and has no recordings for. The README states it as a known limitation.
-- **Two lab 13 commands cannot be pointed elsewhere.** Its tests write `out/test-policy.yaml` and its simulated
-  cloud `out/sim-cloud/` inside lab 13's folder, so two releases cannot run them at the same time. An `out` setting,
-  as the checkpoint (`CHECKPOINT_OUT`) and lab 12b (`M12B_OUT`) have, would fix it.
+- **The gate suite gates the prompt that ships** (above). It was run on its own against the real labs 10 and 13 on
+  30 December, outside a release: `mitra-answer.v2` (from `labs/m09-langgraph-agent/prompts/`, sha
+  `f5cfc4e9331e`) holds 14 of 16 rules and fails both non-inferiority rules, task success +0.025 [−0.125, +0.175]
+  and faithfulness −0.042 [−0.152, +0.060], against the 10-point margin; the hotfix still fails 6 of 16. So the
+  next release fails its gate suite, and `./verify.sh` will print FAIL, until a prompt that lab 13 ships passes
+  the gate (lab 10's README says what would decide v2). That is the gate catching a release blocker, not a fault of
+  the tooling.
+- **Lab 13 prices the soak test with the policy the service runs.** `soak.py` and `dashboard.py` now build their
+  price book as the service does (`cost.service_price_book`: `PRAVAH_ROUTER_POLICY` and `PRAVAH_PRICES`, resolved
+  against lab 13's folder), and the soak report names the policy file it priced with.
+- **llmkit sends the rules as the first `developer` input item**, not as top-level `instructions`, which changes
+  lab 2's code that every suite imports; the replayed recordings are unaffected, because they are keyed by the
+  canonical request.
+
+Still open for lab 13's owner: its tests write `out/test-policy.yaml` and its simulated cloud `out/sim-cloud/`
+inside lab 13's folder, so two releases cannot run them at the same time. An `out` setting, as the checkpoint
+(`CHECKPOINT_OUT`) and lab 12b (`M12B_OUT`) have, would fix it.
+
+## Re-freeze and re-run
+
+How the reference release is made again, in the course build sandbox (`with-ollama` and `with-pg` start Ollama and
+PostgreSQL for lab 14's tests), from this folder and once lab 11's fixtures are final; each line fits one tool call:
+
+```console
+$ make freeze WITH_JAVA=1                          # solution/release/manifest.json
+$ with-ollama with-pg uv run python -m capstone_release.release --pkg solution --with-java --skip soak --no-readme --no-check
+$ uv run python -m capstone_release.release --pkg solution --only soak --minutes 25 --stop-after 27 --no-readme --no-check
+$ make readme check                                # README.md from the template and the new reports, then the checklist
+$ ./verify.sh                                      # and ./verify.ps1; its output becomes expected-output.txt
+```
+
+Then the results table above, the lab page and `expected-output.txt` are written from the new reports.
 
 ## Facts relied on
 

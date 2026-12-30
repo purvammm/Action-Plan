@@ -397,8 +397,8 @@ def build(cap: Capstone) -> tuple[list[Item], dict[str, Any]]:
     items.append(check_reports(cap, m, reps, ignored))
 
     sec = "P4 acceptance (p4.yaml)"
-    items.append(suite_item("A1", sec, "The CI gate blocks a planted regression and passes the current version",
-                            reps.get("gate"), "gate"))
+    items.append(suite_item("A1", sec, "The CI gate blocks a planted regression and passes the prompt the service "
+                            "ships", reps.get("gate"), "gate"))
     rt = reps.get("routing")
     b = bar_of(rt, "three-policies")
     items.append(Item("A2", sec, "p95 latency and cost per 1,000 conversations reported for three routing policies, "

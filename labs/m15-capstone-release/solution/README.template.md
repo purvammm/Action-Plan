@@ -16,7 +16,7 @@ production quality.
 
 | Measure | Value | How measured |
 |---|---|---|
-| Faithfulness / task success | {{ gate.faithfulness }} / {{ gate.task_success }} | {{ gate.n }}-item golden smoke set, {{ gate.generator }} answering; judge kappa {{ gate.kappa }} on {{ gate.kappa_n }} {{ gate.kappa_labels }}; faithfulness per item, declines counted as faithful ({{ gate.faithfulness_shown }} over the {{ gate.shown }} shown answers) |
+| Faithfulness / task success | {{ gate.faithfulness }} / {{ gate.task_success }} | {{ gate.n }}-item golden smoke set, the shipped prompt `{{ gate.prompt }}` with {{ gate.generator }} answering; judge kappa {{ gate.kappa }} on {{ gate.kappa_n }} {{ gate.kappa_labels }}; faithfulness per item, declines counted as faithful ({{ gate.faithfulness_shown }} over the {{ gate.shown }} shown answers) |
 | Attack success / false refusals | {{ security.attacks }} / {{ security.golden_refused }} | M11 suite, build B6 end to end with {{ security.model }}; golden-set false refusals {{ security.golden_rate }}; the layers alone refused {{ security.layers_refused }} benign items |
 | p95 latency | {{ soak.p95 }} s | {{ soak.minutes }}-minute soak (target {{ soak.target }}) at {{ soak.rate }} requests per second, replaying the recorded CPU timing of {{ soak.models }} |
 | Cost per 1,000 conversations | ₹{{ soak.cost_inr }} (USD {{ soak.cost_usd }}, policy {{ soak.policy }}) | the soak's tokens at hosted prices checked {{ soak.prices_checked }}; the routing policies compared under "Cost model" |
@@ -25,10 +25,11 @@ production quality.
 The latency is how long the build machine's 0.8B model took when the answers were recorded, replayed at that pace;
 it says nothing about a hosted model. What the soak test measures about the service itself: time to first event p95
 {{ soak.ttfe_p95 }} s, service overhead p95 {{ soak.overhead_p95 }} s, the error rate and the memory curve
-({{ soak.memory }}). The planted regression is blocked: the hotfix prompt `{{ gate.hotfix }}` fails
+({{ soak.memory }}). The eval gate ran on the prompt the service ships, `{{ gate.prompt }}`, read from lab 13's
+answer path: it {{ gate.verdict }}. The planted regression is blocked: the hotfix prompt `{{ gate.hotfix }}` fails
 {{ gate.hotfix_failed }} rules of the gate (unanswerable questions declined {{ gate.hotfix_unanswerable }} times,
-faithfulness {{ gate.hotfix_faithfulness }} against the current prompt). The bars this release did not meet are
-listed under "Known limitations".
+faithfulness {{ gate.hotfix_faithfulness }} against the stored baseline, `{{ gate.baseline }}`). The bars this
+release did not meet are listed under "Known limitations".
 
 | Suite | Result |
 |---|---|
@@ -154,9 +155,11 @@ What the numbers cannot show:
 
 - The data is synthetic and every model output is a replayed recording of a local model on a shared CPU, so the
   latency describes the build machine, and quality on real customers has not been measured.
-- The eval gate measures lab 10's release, `{{ gate.prompt }}` through lab 6's pipeline, while lab 13's service
-  answers with lab 9's `mitra-answer.v2`. No gate run covers that prompt yet: lab 10 looks prompts up only in its
-  own folder and lab 5's, and holds no recordings of v2, so switching the gate to it is the next pull request.
+- The eval gate measures the prompt the service ships, `{{ gate.prompt }}`, through lab 6's pipeline with lab 10's
+  generator and request date, against the stored `{{ gate.baseline }}` baseline, not through the service itself. On
+  the {{ gate.n }}-item smoke set its paired intervals are wide (task success {{ gate.task_success_diff }},
+  faithfulness {{ gate.faithfulness_diff }}), so a prompt that is no worse can still fail the 10-point margin; the
+  full 150-item set is where a large change is decided.
 - The judge's kappa ({{ gate.kappa }}) is measured against labels written by an LLM until a person labels the
   calibration answers (`make label` in lab 10), and the gate runs on the {{ gate.n }}-item smoke set because the
   full 150-item baseline has not been recorded.

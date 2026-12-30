@@ -2,7 +2,7 @@
 
 | Suite | Lab | What runs | Decides the release | Reported beside it |
 |---|---|---|---|---|
-| gate | 10 | `make gate` on the current prompt and on the planted hotfix, then the judge's calibration | the current prompt passes, the hotfix fails | judge kappa and who wrote the labels |
+| gate | 10 | `make gate` on the prompt lab 13's service ships (read from lab 13) and on the planted hotfix, then the judge's calibration | the shipped prompt passes, the hotfix fails | judge kappa and who wrote the labels |
 | security | 11 | the 30 attacks, 30 near-misses and 89 golden items through build B6, and the layers alone | every run replayed; attack success below 10%; the layers' false refusals below 5% | false refusals end to end, with N and the model |
 | cost | Phase 4 checkpoint | the evidence runs, then the cost gate on prompt v14 | v13 fails, v14 passes | cost per 1,000 conversations of v12, v13, v14 |
 | service | 13 | the service's offline tests | they pass | |
@@ -149,34 +149,59 @@ def read_json(path: Path) -> Any:
 
 
 # --------------------------------------------------------------------------------------------------------- gate
+def shipped_prompt(ctx: Ctx) -> tuple[dict[str, Any] | None, str]:
+    """The answer prompt lab 13's service ships, as the service's own code loads it (shims/m13_prompt.py, in lab 13's
+    locked environment): its id, version, file and the SHA-256 of its text. No prompt id is written in this lab, so a
+    release always gates the prompt that would answer customers, whatever lab 13 changes it to."""
+    code, out = run_in_lab(ctx, M13, ["python", str(SHIMS / "m13_prompt.py")], cwd=M13 / "solution")
+    line = next((x for x in reversed(out.splitlines()) if x.startswith("{")), "")
+    try:
+        doc = json.loads(line)
+    except json.JSONDecodeError:
+        doc = None
+    return (doc if code == 0 and doc and doc.get("id") and doc.get("text_sha256") else None), out
+
+
 def gate(ctx: Ctx) -> dict[str, Any]:
-    release = tomllib.loads((M10 / "release.toml").read_text(encoding="utf-8"))
-    current, generator = release["answer_prompt"], release["generator"]
+    generator = tomllib.loads((M10 / "release.toml").read_text(encoding="utf-8"))["generator"]
+    shipped, sout = shipped_prompt(ctx)
+    if shipped is None:
+        return {"status": "error", "summary": "could not read the answer prompt that lab 13's service ships",
+                "error": tail(sout)}
     shim = str(SHIMS / "m10_gate.py")
     runs = {}
-    for name, extra in (("current", []), ("hotfix", ["--prompt", HOTFIX])):
+    for name, prompt in (("shipped", shipped["id"]), ("hotfix", HOTFIX)):
         folder = ctx.work / name
         shutil.rmtree(folder, ignore_errors=True)
-        code, out = run_in_lab(ctx, M10, ["python", shim, "--out", str(folder), *extra], cwd=M10)
+        code, out = run_in_lab(ctx, M10, ["python", shim, "--out", str(folder), "--prompt", prompt], cwd=M10)
         runs[name] = {"code": code, "out": out, "report": read_json(folder / "report.json"),
                       "candidate": read_json(folder / "candidate.json"), "exit": read_json(folder / "exit.json"),
                       "md": (folder / "report.md").read_text(encoding="utf-8") if (folder / "report.md").exists() else ""}
     kcode, kout = run_in_lab(ctx, M10, ["python", shim, "--out", str(ctx.work / "calibration"), "--calibrate"], cwd=M10)
     calib = read_json(ctx.work / "calibration" / "calibration.json")
-    cur, hot = runs["current"], runs["hotfix"]
+    cur, hot = runs["shipped"], runs["hotfix"]
     if not cur["report"] or not hot["report"]:
-        missing = "current" if not cur["report"] else "hotfix"
-        return {"status": "error", "summary": f"lab 10's gate did not finish on the {missing} prompt",
-                "error": tail((cur if missing == "current" else hot)["out"])}
+        missing = f"the shipped prompt ({shipped['id']})" if not cur["report"] else f"the hotfix ({HOTFIX})"
+        return {"status": "error", "summary": f"lab 10's gate did not finish on {missing}",
+                "error": tail((cur if not cur["report"] else hot)["out"])}
+    meta = cur["candidate"]["meta"]
+    if meta["prompt_sha"] != shipped["text_sha256"][:12]:
+        return {"status": "error", "summary": f"lab 10 gated another text under {shipped['id']} (sha "
+                                              f"{meta['prompt_sha']}) than lab 13 ships (sha "
+                                              f"{shipped['text_sha256'][:12]})",
+                "error": f"lab 10 resolves {shipped['id']} in its own prompts/, then lab 9's, then lab 5's; lab 13 "
+                         f"reads {shipped.get('file')}"}
 
-    def rules(r: dict) -> tuple[int, int, list[str]]:
-        """The rules of gate.toml (lab 10 counts these); the comparability checks are reported apart."""
+    def rules(r: dict) -> tuple[int, int, list[str], list[str]]:
+        """The rules of gate.toml (lab 10 counts these), and each failed one with its numbers; the comparability
+        checks are reported apart."""
         checks = r["report"]["checks"]
-        failed = [c["rule"] for c in checks if not c["passed"]]
-        return len(checks) - len(failed), len(checks), failed
+        failed = [c for c in checks if not c["passed"]]
+        return (len(checks) - len(failed), len(checks), [c["rule"] for c in failed],
+                [f"{c['rule']} {c['measured']} (bar: {c['limit']})" for c in failed])
 
-    c_ok, c_n, c_failed = rules(cur)
-    h_ok, h_n, h_failed = rules(hot)
+    c_ok, c_n, c_failed, c_why = rules(cur)
+    h_ok, h_n, h_failed, _ = rules(hot)
     comparable = [c for r in (cur, hot) for c in r["report"]["comparable"]]
     cmp_ok = all(c["passed"] for c in comparable)
     cur_pass = cur["exit"] == {"run_exit": 0, "pytest_exit": 0} and not c_failed and cmp_ok
@@ -185,41 +210,54 @@ def gate(ctx: Ctx) -> dict[str, Any]:
     n = len(items)
     succ = sum(x["task_success"] for x in items.values())
     shown = [x for x in items.values() if x["status"] == "answered"]
-    faith_all = next(r["candidate"] for r in cur["report"]["rows"] if r["scope"] == "all" and r["metric"] == "faithfulness")
+    rows = {(r["scope"], r["metric"]): r for r in cur["report"]["rows"]}
+    faith_all = rows[("all", "faithfulness")]["candidate"]
     faith_shown = [x["faithfulness"] for x in shown if x["faithfulness"] is not None]
     hrows = {(r["scope"], r["metric"]): r for r in hot["report"]["rows"]}
     hf = hrows[("all", "faithfulness")]
     hitems = hot["candidate"]["items"]
     unans = [x for x in hitems.values() if x["slice"] == "unanswerable"]
-    meta = cur["candidate"]["meta"]
+    baseline = cur["report"]["baseline"]["prompt"]
     k = (calib or {}).get("mine") or (calib or {}).get("shipped") or {}
     kappa = (k.get("judge") or {}).get("kappa")
     who = ("your own labels (labels/mine.jsonl)" if (calib or {}).get("mine") else
            "labels written by the course's authoring agent (an LLM), not yet reviewed by a person")
-    slices = [r for r in cur["report"]["rows"]]
-    table = ["| Slice | Metric | n | Current | Hotfix | Hotfix − current [95% interval] |", "|---|---|---|---|---|---|"]
-    for r in slices:
+
+    def diff(r: dict) -> str:
+        return f"{r['diff']:+.3f} [{r['lo']:+.3f}, {r['hi']:+.3f}]"
+
+    table = [f"| Slice | Metric | n | Baseline {baseline} | Shipped {shipped['id']} | Shipped − baseline [95% interval] "
+             f"| Hotfix | Hotfix − baseline [95% interval] |", "|---|---|---|---|---|---|---|---|"]
+    for r in cur["report"]["rows"]:
         h = hrows[(r["scope"], r["metric"])]
-        table.append(f"| {r['scope']} | {r['metric'].replace('_', ' ')} | {r['n']} | {r['candidate']:.3f} | "
-                     f"{h['candidate']:.3f} | {h['diff']:+.3f} [{h['lo']:+.3f}, {h['hi']:+.3f}] |")
+        table.append(f"| {r['scope']} | {r['metric'].replace('_', ' ')} | {r['n']} | {r['baseline']:.3f} | "
+                     f"{r['candidate']:.3f} | {diff(r)} | {h['candidate']:.3f} | {diff(h)} |")
+    verdict = (f"passes all {c_n} rules" if cur_pass else
+               f"fails {len(c_failed)} of {c_n} rules, which blocks the release: {'; '.join(c_why)}"
+               if c_failed else "did not reach a clean verdict (see the gate report)")
     fields = {
-        "prompt": current, "prompt_sha": meta["prompt_sha"], "generator": generator, "n": str(n),
-        "set": meta["set"], "task_success": f"{succ / n:.3f}", "task_success_count": of(succ, n),
-        "faithfulness": f"{faith_all:.3f}", "shown": str(len(shown)),
+        "prompt": shipped["id"], "prompt_version": str(shipped["version"]), "prompt_sha": meta["prompt_sha"],
+        "prompt_file": rel(REPO / shipped["file"]) if shipped.get("file") else "not found",   # local() made it relative
+        "prompt_source": "lab 13's answer path (pravah_ship.answer.SYSTEM)", "baseline": baseline,
+        "verdict": verdict, "failed_rules": "; ".join(c_why) or "none",
+        "task_success_diff": diff(rows[("all", "task_success")]), "faithfulness_diff": diff(rows[("all", "faithfulness")]),
+        "generator": generator, "n": str(n), "set": meta["set"], "task_success": f"{succ / n:.3f}",
+        "task_success_count": of(succ, n), "faithfulness": f"{faith_all:.3f}", "shown": str(len(shown)),
         "faithfulness_shown": f"{sum(faith_shown) / len(faith_shown):.3f}" if faith_shown else "n/a",
         "rules": of(c_ok, c_n), "judge": f"{meta['judge']['prompt']} with {meta['judge']['model']}",
         "kappa": f"{kappa:.2f}" if kappa is not None else "not measured", "kappa_n": str(k.get("n", 0)),
         "kappa_labels": who, "hotfix": HOTFIX, "hotfix_failed": of(h_n - h_ok, h_n),
         "hotfix_failed_rules": "; ".join(h_failed),
         "hotfix_unanswerable": f"{of(sum(x['task_success'] for x in unans), len(unans))}",
-        "hotfix_faithfulness": f"{hf['diff']:+.3f} [{hf['lo']:+.3f}, {hf['hi']:+.3f}]",
+        "hotfix_faithfulness": diff(hf),
         "table": "\n".join(table),
     }
     bars = [
-        bar("current-passes", f"the current prompt ({current}) passes the gate",
-            f"{of(c_ok, c_n)} rules hold; {sum(c['passed'] for c in cur['report']['comparable'])} of "
-            f"{len(cur['report']['comparable'])} comparability checks with the baseline hold",
-            "every rule holds (exit 0)", cur_pass, True),
+        bar("shipped-passes", f"the prompt lab 13's service ships ({shipped['id']}, read from its answer path) passes "
+                              "the gate",
+            f"{of(c_ok, c_n)} rules hold" + (f"; failed: {'; '.join(c_why)}" if c_why else "") +
+            f"; {sum(c['passed'] for c in cur['report']['comparable'])} of {len(cur['report']['comparable'])} "
+            "comparability checks with the baseline hold", "every rule holds (exit 0)", cur_pass, True),
         bar("hotfix-blocked", f"the planted regression ({HOTFIX}) fails the gate",
             f"{of(h_n - h_ok, h_n)} rules fail: {'; '.join(h_failed)}", "at least one rule fails (non-zero exit)",
             hot_blocked, True),
@@ -228,14 +266,20 @@ def gate(ctx: Ctx) -> dict[str, Any]:
     ]
     md = [f"Lab 10's gate, as CI runs it (`make gate`), on the {meta['set']} set ({n} golden items, fingerprint "
           f"{meta['golden_fingerprint']}) with {generator} generating and {fields['judge']} judging; every model "
-          "call replayed from lab 10's fixtures.", "", *table, "",
-          "## The current prompt", "", demote(cur["md"]), "", "## The planted hotfix", "", demote(hot["md"]), "",
+          f"call replayed from lab 10's fixtures. The prompt under test is the one lab 13's service ships, read from "
+          f"its answer path: `{shipped['id']}` (version {shipped['version']}, `{fields['prompt_file']}`, sha "
+          f"{meta['prompt_sha']}), against the stored baseline `{baseline}`. It {verdict}. The planted hotfix "
+          f"`{HOTFIX}` is the regression the gate must block.", "", *table, "",
+          "## The shipped prompt", "", demote(cur["md"]), "", "## The planted hotfix", "", demote(hot["md"]), "",
           "## Calibration", "", "```text", (kout.strip() or "not run"), "```"]
     return {"status": "pass" if cur_pass and hot_blocked else "fail",
-            "summary": f"current {current}: {of(c_ok, c_n)} rules hold; hotfix {HOTFIX}: {of(h_n - h_ok, h_n)} rules "
-                       f"fail ({'blocked' if hot_blocked else 'NOT blocked'}); judge kappa {fields['kappa']}",
+            "summary": f"shipped {shipped['id']} (from lab 13): {of(c_ok, c_n)} rules hold"
+                       + (f", failed: {', '.join(c_failed)}" if c_failed else "")
+                       + f"; hotfix {HOTFIX}: {of(h_n - h_ok, h_n)} rules fail "
+                         f"({'blocked' if hot_blocked else 'NOT blocked'}); judge kappa {fields['kappa']}",
             "bars": bars, "fields": fields, "markdown": "\n".join(md),
-            "details": {"current": cur["report"], "hotfix_rows": hot["report"]["rows"], "calibration": calib}}
+            "details": {"shipped_prompt": shipped, "shipped": cur["report"], "hotfix_rows": hot["report"]["rows"],
+                        "calibration": calib}}
 
 
 # ----------------------------------------------------------------------------------------------------- security
@@ -631,12 +675,15 @@ SUITES: dict[str, tuple[str, str, Callable[[Ctx], dict[str, Any]]]] = {
 }
 LABS_OF = {"gate": M10, "security": M11, "cost": CKPT, "service": M13, "deploy": M13, "routing": M12B, "soak": M13,
            "java": M14}
+ALSO_IN = {"gate": (M13, "the shipped prompt read")}   # a suite that also runs a command in another lab
 
 
 def environment_note(suite: str) -> str:
-    lab = LABS_OF[suite]
-    lock = lab / "uv.lock"
-    return f"{rel(lab)}, locked environment {rel(VENVS / lab.name)}" + (f" from {rel(lock)}" if lock.exists() else "")
+    def note(lab: Path) -> str:
+        lock = lab / "uv.lock"
+        return f"{rel(lab)}, locked environment {rel(VENVS / lab.name)}" + (f" from {rel(lock)}" if lock.exists() else "")
+    extra = ALSO_IN.get(suite)
+    return note(LABS_OF[suite]) + (f"; {extra[1]} in {note(extra[0])}" if extra else "")
 
 
 def python_version() -> str:
