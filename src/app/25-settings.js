@@ -17,7 +17,7 @@
   function summaryTable(cur, inc) {
     const a = store.summarise(cur), b = store.summarise(inc);
     const row = (k, label) => h('tr', null, h('td', null, label), h('td', { class: 'num' }, String(a[k])), h('td', { class: 'num' }, String(b[k])));
-    return h('div', { class: 'table-wrap' }, h('table', null, h('thead', null, h('tr', null, h('th', null, ''), h('th', null, 'This browser'), h('th', null, 'Backup file'))),
+    return h('div', { class: 'table-wrap' }, h('table', null, h('thead', null, h('tr', null, h('th', null, h('span', { class: 'visually-hidden' }, 'Item')), h('th', null, 'This browser'), h('th', null, 'Backup file'))),
       h('tbody', null, row('lessons', 'Lessons complete'), row('sessions', 'Sessions done'), row('quizzes', 'Quiz attempts'), row('cards', 'Flashcards'), row('notes', 'Notes'), row('minutes', 'Minutes logged'))));
   }
 

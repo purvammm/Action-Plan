@@ -148,7 +148,7 @@
         const row = (label, v) => h('tr', null, h('th', { scope: 'row' }, label), h('td', { class: 'num' }, usd(v)), h('td', { class: 'num' }, inr(v)));
         out.appendChild(h('div', { class: 'table-wrap' }, h('table', { class: 'cc-table' },
           h('caption', { class: 'small muted' }, 'Estimated cost (Standard tier prices; excludes taxes, retries and long-context surcharges)'),
-          h('thead', null, h('tr', null, h('th', { scope: 'col' }, ''), h('th', { scope: 'col' }, 'USD'), h('th', { scope: 'col' }, 'Rupees'))),
+          h('thead', null, h('tr', null, h('th', { scope: 'col' }, h('span', { class: 'visually-hidden' }, 'Cost item')), h('th', { scope: 'col' }, 'USD'), h('th', { scope: 'col' }, 'Rupees'))),
           h('tbody', null, row('Per request', t.perRequest), row('Per 1,000 requests', t.per1000), row('Per day', t.perDay), row(`Per month (${st.days} days)`, t.perMonth)))));
         const pr = (m) => `${m.name}: input ${ctx.fmt.usd(m.price.input)}, cached ${m.price.cached_input == null ? 'n/a' : ctx.fmt.usd(m.price.cached_input)}, output ${ctx.fmt.usd(m.price.output)} per 1M tokens; batch ${Math.round(batchDiscount(m) * 100)}% off (checked ${m.checked || '?'})`;
         out.appendChild(h('ul', { class: 'small muted cc-notes' },
