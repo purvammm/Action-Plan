@@ -132,7 +132,8 @@
     }
     return out;
   }
-  const RUBRIC_LINKS = { framing: 'm15', architecture: 'm15', retrieval: 'm06', agents: 'm09', evaluation: 'm10', evals: 'm10', safety: 'm11', cost: 'm12', latency: 'm12', operations: 'm13', communication: 'm15' };
+  const RUBRIC_LINKS = { framing: 'm15', architecture: 'm15', depth: 'm06', retrieval: 'm06', agents: 'm09', evaluation: 'm10', evals: 'm10', safety: 'm11', cost: 'm12', latency: 'm12', operations: 'm13', communication: 'm15' };
+  const rubricLabel = (id) => { const d = (((D.interview || {}).rubric || {}).dimensions || []).find((x) => x.id === id); return d ? String(d.label || d.label_html || id).replace(/<[^>]+>/g, '') : id; };
   function weakest(n) {
     const s = store.state, st = s.qstats || {};
     const lessonMiss = {};
@@ -149,11 +150,20 @@
       const m = GA.idx.module[k];
       return m ? { label: `Module ${m.num}: ${m.title}`, route: `#/learn/${m.id}`, reason: `${v} quiz miss${v === 1 ? '' : 'es'}`, score: v } : null;
     }).filter(Boolean);
-    const lastMock = (s.mocks || []).slice(-1)[0];
-    if (lastMock && lastMock.scores) for (const [dim, v] of Object.entries(lastMock.scores)) if (v <= 2) {
+    // The latest mock of each format saved within a day of the newest one, so both rounds of a loop count; a
+    // dimension weak in both keeps its lower score.
+    const mocks = (s.mocks || []).filter((m) => m && m.scores);
+    const newest = mocks.length ? Date.parse(mocks[mocks.length - 1].at) || 0 : 0;
+    const latestByFormat = {};
+    for (const m of mocks) if (newest - (Date.parse(m.at) || 0) <= 864e5) latestByFormat[m.format] = m;
+    const weakDims = {};
+    for (const m of Object.values(latestByFormat)) for (const [dim, v] of Object.entries(m.scores)) {
+      if (v <= 2 && (!weakDims[dim] || v < weakDims[dim].v)) weakDims[dim] = { v, title: m.title || m.format };
+    }
+    for (const [dim, w] of Object.entries(weakDims)) {
       const key = Object.keys(RUBRIC_LINKS).find((k) => dim.toLowerCase().includes(k));
       const m = key && GA.idx.module[RUBRIC_LINKS[key]];
-      out.push({ label: `Mock interview: ${dim}`, route: m ? `#/learn/${m.id}` : '#/interview/mock', reason: `scored ${v}/4 in your last mock`, score: 3 - v + 2 });
+      out.push({ label: `Mock interview: ${rubricLabel(dim)}`, route: m ? `#/learn/${m.id}` : '#/interview/mock', reason: `scored ${w.v}/4 in your ${w.title} mock`, score: 3 - w.v + 2 });
     }
     return out.sort((a, b) => b.score - a.score).slice(0, n || 5);
   }
