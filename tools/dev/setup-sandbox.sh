@@ -855,7 +855,10 @@ const pw = require('playwright');
   let chromiumOk = false;
   for (const name of ['chromium', 'firefox', 'webkit']) {
     try {
-      const b = await pw[name].launch({ timeout: 60000 });
+      // Firefox's host check reads LD_LIBRARY_PATH, so pass the sysroot with the libraries Amazon Linux lacks.
+      const sysroot = '/root/.cache/sysroot/lib64';
+      const env = name === 'firefox' ? { ...process.env, LD_LIBRARY_PATH: [sysroot, process.env.LD_LIBRARY_PATH].filter(Boolean).join(':') } : process.env;
+      const b = await pw[name].launch({ timeout: 60000, env });
       const p = await b.newPage();
       await p.setContent('<h1>ok</h1>');
       console.log(`  ${name} ${b.version()}: headless launch ok, page text "${await p.textContent('h1')}"`);
