@@ -174,9 +174,12 @@
         const keyRoot = container.closest('.widget-shell') || el;
         keyRoot.addEventListener('keydown', (e) => {
           const t = e.target;
+          // The replay's keys act only on its own controls and on the span list. Everywhere else in the widget (a
+          // summary, a link, another button) Space and Enter keep their usual meaning.
+          const inControls = container.contains(t), inTree = tree.contains(t);
+          if (!inControls && !inTree) return;
           if (/INPUT|TEXTAREA|SELECT/.test(t.tagName)) return;
-          if (tree.contains(t) && (e.key === ' ' || e.key === 'Enter')) return;      // the span list selects
-          if (e.key === ' ' && t.tagName === 'BUTTON' && !container.contains(t)) return;   // Space presses that button
+          if (inTree && (e.key === ' ' || e.key === 'Enter')) return;      // the span list selects
           if (e.key === ' ') { e.preventDefault(); timer ? pause() : play(); }
           else if (e.key === 'ArrowRight') { e.preventDefault(); pause(); step(); }
           else if (e.key === 'r' || e.key === 'R') { e.preventDefault(); reset(); }

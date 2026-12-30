@@ -727,7 +727,7 @@ test('unbuilt widget embeds render nothing and log nothing; built ones mount', a
   return page;
 });
 
-test('simulator keys: Space presses a widget\'s own buttons, the stepper\'s keys act on its controls, reduced motion never auto-plays', async () => {
+test('simulator keys: Space presses a widget\'s own buttons and summaries, the stepper\'s keys act on its controls, reduced motion never auto-plays', async () => {
   const status = (page) => page.locator('.widget-shell .stepper .stepper-status').first().textContent();
   const playLabel = (page) => page.locator('.widget-shell .stepper button').first().textContent();
   const stepperBtn = (page, name) => page.locator('.widget-shell .stepper button', { hasText: name }).first();
@@ -760,6 +760,16 @@ test('simulator keys: Space presses a widget\'s own buttons, the stepper\'s keys
   await page.locator('.rs-strip button').nth(2).focus();
   await page.keyboard.press('Space');
   expect((await status(page)).startsWith('Step 3 of'), `Space on a stage button selects that stage ("${await status(page)}")`);
+  // 2b. the agent trace viewer: Space on a summary opens it and leaves the replay alone
+  await go(page, '/practice/sim/tracer');
+  await page.locator('.tr-seg label', { hasText: /loop/i }).first().click();
+  const trStatus = () => page.locator('.widget-shell .stepper .stepper-status').first().textContent();
+  const before = await trStatus();
+  const summary = page.locator('.tr-fails > summary').first();
+  await summary.focus();
+  await page.keyboard.press('Space');
+  expect(await page.locator('.tr-fails').first().evaluate((d) => d.open), 'Space on the trace viewer\'s "What the checker reported" opens it');
+  expect((await trStatus()) === before, `Space on a summary leaves the trace replay alone ("${before}" became "${await trStatus()}")`);
   // 3. motion allowed: Space on Play starts and stops the timer; the Reduce motion setting turns auto-play off
   const p2 = await newPage({ reducedMotion: 'no-preference' });
   await open(p2, '/practice/sim/tokeniser', onboarded());
