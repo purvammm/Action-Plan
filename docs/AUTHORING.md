@@ -58,7 +58,7 @@ that concern your task.
   `PLAYWRIGHT_BROWSERS_PATH=/root/.cache/ms-playwright` (Chromium works headless).
 - Writable places: the repo (`/projects/sandbox/Action-Plan`), `/root/.cache`, `/tmp` (per call).
   Keep big artefacts (models, venvs, caches) in `/root/.cache`, never in the repo.
-- Today is **27 December 2026**. Facts must be checked against official sources now
+- Today is **29 December 2026**. Facts must be checked against official sources now
   (web_fetch works); do not rely on memory for versions, prices, limits, API shapes or dates.
 
 ---

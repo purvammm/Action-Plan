@@ -13,8 +13,11 @@ pgvector-backed RAG and books slots through the Python MCP server, plus a LangCh
 done when Testcontainers-based JUnit tests pass and both versions return the same JSON for 10 recorded tickets.
 
 Notes:
-- Java 25 and Maven via mise; `source /root/.cache/tools/env.sh` sets the Maven repository under /root/.cache/m2
-  (dependencies the M14 writer downloaded are there). Local models through Ollama ({{model:local.small}}),
+- Java 25 and Maven via mise; `source /root/.cache/tools/env.sh` sets the Maven repository under /root/.cache/m2.
+  The sandbox was reset on 29 December, so that repository starts empty: the network is open and Maven downloads
+  what the M14 lessons' projects and your lab need (Spring Boot 4.2, Spring AI 2.1.x, LangChain4j 1.25.x,
+  Testcontainers); pin the versions from src/content/m14/facts.yaml. If labs/m14-java-service-desk/ or
+  src/content/m14/lab1.yaml exist from an interrupted attempt, review them and continue. Local models through Ollama ({{model:local.small}}),
   PostgreSQL with pgvector via `with-pg` (the sandbox's PostgreSQL has no uuid-ossp: use gen_random_uuid()), lab 8's
   MCP server started inside your test command.
 - No Docker here: write the Testcontainers tests completely (pgvector/pgvector and ollama/ollama images) and give them
