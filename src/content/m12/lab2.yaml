@@ -1,0 +1,288 @@
+id: m12-lab2
+num: Lab 12b
+title: Serve and route
+project: P4
+minutes: 60
+dir: labs/m12-serve-route
+goal: |
+  Lab 12a tuned a small router. Before the festive advertising weekend, Pravah needs three answers about it: how many
+  users one server carries before latency breaks, what each way of routing tickets costs per 1,000 conversations,
+  and what each way does to quality. You serve the tuned router the way a production model server does, load-test
+  it at 1, 4 and 16 concurrent users, then score and price routing policies that send intents to the small model and
+  open questions to a hosted model ([12.5](#/learn/m12/l5), [12.7](#/learn/m12/l7)).
+
+  There are two serving paths. The **laptop path** ran for real in the build: llama.cpp's `llama-server` on a CPU,
+  one slot per user with continuous batching, measured with a closed-loop load generator that streams every reply.
+  The **GPU path** is the syllabus one: vLLM on a free Kaggle T4 with `vllm serve` and `vllm bench serve` at the same
+  three levels, in `gpu/pravah_vllm_t4.ipynb`. It was **not run in the build sandbox (no GPU)**.
+
+  The routing half compares four policies on the same 240 test tickets and on lab 10's golden smoke set: everything
+  to {{model:openai.balanced}}, everything to {{model:openai.low}}, a cascade (the tuned router first, unsure tickets
+  and every answer to the balanced tier) and the tuned router alone. The build had no API keys, so local models
+  **stood in** for the hosted tiers, priced at the hosted rates and labelled "stand-in" everywhere:
+  {{model:local.small}} for the balanced tier and {{model:local.tiny}}, a deliberately weaker model, for the low tier.
+  `--live` runs the real hosted tiers on your key. Last, you write the policy you recommend in lab 13's schema, so
+  lab 13's service runs it unchanged.
+done_when: |
+  The syllabus condition: a report shows **latency percentiles**, **cost per 1,000 conversations for three routing
+  policies** and **the golden-set quality of each**. `./verify.sh` recomputes that report from the recordings in
+  `fixtures/` and prints PASS when every one of its 767 numbers comes out of the code again; `out/report.md` is the
+  report. `./verify.sh --starter` prints PASS once your six functions reproduce it, and `./verify.sh --live` checks the
+  served model and the load test on your own machine.
+
+  The recorded run's answer: one CPU server held p95 latency under 5 seconds up to 4 users and was saturated at 16
+  (30 output tokens a second whatever the queue); the cascade saved USD 0.34 of USD 8.11 per 1,000 conversations
+  against the balanced tier, because answers, not triage, are most of the bill; and the stand-ins put the answer
+  tier, not the router, in charge of quality.
+cost: |
+  Free by default: the replay and the laptop path use recorded runs and local models only.
+
+  - **CPU time (build sandbox):** rebuilding lab 12a's model took 75.5 minutes; the recordings took 202 minutes of
+    model time (triage 129, load tests 15, golden set 52, the Ollama check 6). You do not need to repeat them:
+    `./verify.sh` replays them in about 15 seconds. `./verify.sh --live` takes about 3 minutes.
+  - **Tokens:** the hosted tiers' prompt is 4,843 tokens per ticket, 98.7% of it a stable prefix a prompt cache can
+    serve; the tuned router's is 96. A full `--live` run of both hosted tiers (630 triage calls and 80 golden items)
+    sends about 3.3 million input tokens and costs about USD 0.81 at the dated prices, plus any reasoning tokens.
+    llmkit stops at a daily budget of 4 million tokens and logs every call's cost. Send only synthetic Pravah data.
+  - **GPU path:** one Kaggle session, about 20 to 30 GPU minutes (an estimate: the notebook was not run in the
+    build). Kaggle offers {{fact:kaggle.gpu}}. Stop the session when you finish; an idle session still counts.
+  - **Disk:** about 0.5 GB of saved prompt caches and logs in `~/.cache/pravah-m12b`, outside the repository.
+setup: |
+  You need `uv`, the whole course `labs/` folder (this lab imports labs 2, 5, 6, 10 and 12a and reads
+  `labs/data/pravah`) and, for the live steps, lab 12a's GGUF, Ollama and llama.cpp's server. On Windows, run every
+  command in the Ubuntu (WSL 2) terminal and keep the code in the Linux file system, for example `~/pravah`. The
+  commands are the same on macOS and Linux except the llama.cpp download.
+
+  ```console
+  $ cd ~/pravah/labs/m12-serve-route
+  $ uv sync
+  $ ./verify.sh
+  ```
+
+  For the live steps: lab 12a's `export` writes `~/.cache/pravah-m12a/gguf/pravah-router-Q8_0.gguf` (lab 12a, steps 7
+  and 8). Install the server from the llama.cpp release lab 12a used, build b13368 behind release
+  {{fact:ver.llamacpp}}, and pull the two stand-in models:
+
+  ```console
+  $ curl -L -o /tmp/llama-bin.tar.gz https://github.com/ggml-org/llama.cpp/releases/download/b13368/llama-b13368-bin-ubuntu-x64.tar.gz
+  $ mkdir -p ~/llama.cpp/bin && tar -xzf /tmp/llama-bin.tar.gz -C ~/llama.cpp/bin --strip-components 1
+  $ export LLAMA_SERVER=~/llama.cpp/bin/llama-server
+  $ ollama pull {{model:local.tiny}} && ollama pull {{model:local.small}}
+  ```
+
+  On macOS download `llama-b13368-bin-macos-arm64.tar.gz` instead (Metal), or `brew install llama.cpp`. Copy
+  `.env.example` to `.env` only if you change a default (threads, ports, paths); keys never go in it.
+steps:
+  - title: Replay the recorded measurement
+    body: |
+      ```console
+      $ ./verify.sh
+      $ cat out/report.md
+      ```
+
+      The tests run first, then the replay recomputes every number from the recordings: the load tests from every
+      streamed request, each policy's triage scores from every recorded reply, the golden grades from lab 10's checks
+      and recorded judge verdicts, the costs from the dated price table. Before writing code, find three numbers in
+      the report: the cascade's coverage on test, the share of the bill that answers take, and the golden gap between
+      the two answer tiers.
+  - title: "Steps 1 and 2: percentiles and one request's timings"
+    body: |
+      In `starter/pravah_serve/metrics.py`, write `percentiles(values, qs)`: p50, p95 and p99 by linear interpolation
+      between order statistics, NaN for an empty list. Then `request_metrics(rec)`: from the client's timestamps of
+      one streamed reply, time to first token (first chunk minus send time; queueing, prefill and the first decode
+      step are all inside it), the gaps between chunks (inter-token latency) and time per output token,
+      `(end-to-end - TTFT) / (tokens - 1)` with the server's token count. These are the definitions `vllm bench
+      serve` uses, so the laptop and the T4 rows compare.
+  - title: "Steps 3 and 4: the router's confidence and the cascade's threshold"
+    body: |
+      In `cascade.py`, write `intent_confidence(tokens, logprobs)`: the product of the probabilities of the tokens
+      that spell the `issue_category` value in the reply, found by character position. It is a probability the model
+      computed, never a number it writes about itself ([3.4](#/learn/m03/l4)). Then `choose_threshold(conf, ok,
+      target)`: the lowest confidence at which the tickets the small model keeps reach the target accuracy. The
+      policy chooses it on the 150 validation tickets and applies it to test once.
+  - title: "Step 5: the price of a call"
+    body: |
+      In `cost.py`, write `call_usd(p, tokens_in, tokens_out, cached_share, write_factor)` and `cacheable(prefix)`.
+      They follow OpenAI's prompt-cache rules for its current models, checked on 30 December 2026: a prefix is cached
+      only from 1,024 tokens and then counted exactly; in the default implicit mode the rest of a prompt that long is
+      written to the cache at 1.25 times the input price ({{fact:openai.cache}}). Then:
+
+      ```console
+      $ ./verify.sh --starter
+      ```
+
+      PASS means your six functions reproduce all 767 recorded numbers.
+  - title: Serve the router and load-test it
+    body: |
+      ```console
+      $ cd starter
+      $ uv run python -m pravah_serve.server --print
+      $ uv run python -m pravah_serve.bench --levels 1 4 16 --out ../out/bench
+      ```
+
+      `--print` shows the server command: lab 12a's GGUF, `-np N` slots of 1,024 tokens (a routing request needs
+      about 96 prompt and 29 output tokens), one thread per physical core, `--api-key` and `--host 127.0.0.1`,
+      `--metrics`. The load test starts a fresh server per level with one slot per user, discards two warm-up
+      requests, and sends each user's next request when the last one finishes, every one a ticket never sent before
+      (a repeat would hit the prompt cache and look faster than traffic). The full run takes about 15 minutes on a
+      4-core CPU; `--levels 4 --requests 60` gives a quick look. The build's run:
+
+      | Users | Requests | TTFT p50 / p95 (ms) | Output tokens/s | Latency p50 / p95 / p99 (s) |
+      |---|---|---|---|---|
+      | 1 | 120 | 489 / 764 | 19.4 | 1.48 / 1.78 / 1.85 |
+      | 4 | 240 | 822 / 1,407 | 27.2 | 4.19 / 4.99 / 5.36 |
+      | 16 | 480 | 1,497 / 3,526 | 29.9 | 15.28 / 18.76 / 21.95 |
+
+      Throughput stops growing after 4 users while latency keeps climbing: the server is saturated, and each extra
+      user waits longer. Note your CPU and its load average beside your numbers; the build's CPU was shared (load
+      about 4), and a spot check on a newer CPU ran about twice as fast.
+  - title: Record the triage of each tier
+    body: |
+      ```console
+      $ uv run python -m pravah_serve.triage --split validation --out ../out/triage/validation-tuned.jsonl
+      $ uv run python -m pravah_serve.hosted --tier low --split test --limit 40 --out ../out/triage/test-low.jsonl
+      ```
+
+      The tuned router answers with the log-probability of every token, which step 3 turns into confidence. A hosted
+      tier gets `router-hosted.v1` (lab 12a's few-shot prompt, about 4,843 tokens) as the **first developer
+      message**, the ticket as the user message and a strict JSON Schema. Where the stable text goes decides the bill:
+      sent as top-level `instructions`, which {{modelname:openai.balanced}} bills uncached on every call, the balanced
+      tier's triage would cost USD 10.11 instead of 1.06 per 1,000 tickets. The stand-in recorder runs the stand-in's
+      GGUF in llama-server, which reuses the stable prefix from ticket to ticket; every recorder resumes where it
+      stopped.
+  - title: Score and price the policies
+    body: |
+      ```console
+      $ uv run python -m pravah_serve.policies
+      $ uv run python -m pravah_serve.golden show
+      ```
+
+      `routing/policies.toml` holds the tiers, the conversation mix (7 of 12 intents get an answer, 2 a booking, 3 an
+      adviser), the token profiles measured in labs 5 and 7, an illustrative T4 price and the policies. The build's
+      result, with stand-ins for the hosted tiers:
+
+      | Policy | Intent accuracy | Golden task success | Triage latency p95 (s) | USD per 1,000 conversations |
+      |---|---|---|---|---|
+      | `all-balanced` | 0.817 | 30/40 | 15.60 | 8.11 |
+      | `all-low` | 0.642 | 17/40 | 34.90 | 0.43 |
+      | `cascade` | 0.775 | 30/40 | 16.04 | 7.77 |
+      | `small-low` | 0.637 | 17/40 | 1.78 | 0.68 |
+
+      Stand-in latencies are CPU seconds, not what a hosted API would answer in; the low stand-in ran at a load
+      average of 10. The cascade's threshold (0.78, chosen on validation where it kept 56% of tickets at 0.929
+      accuracy) kept 62.5% of test tickets at only 0.787: test's template families never appear in training.
+  - title: Read the money
+    body: |
+      Answers and bookings are USD 7.05 of the balanced policy's 8.11 per 1,000 conversations; triage is 1.06. So the
+      cascade can never save more than the triage line minus the GPU, USD 0.74, and it saved USD 0.34 while misrouting
+      42 more tickets per 1,000: it pays only if fixing a misrouted ticket costs an adviser less than about USD 0.008.
+      The answer tier decides the bill, and with these stand-ins it also decides quality (13 more golden items of 40
+      failed on the low tier, 95% interval 8 to 19 items). Which part of this would change with the real hosted
+      models, and which would not?
+  - title: Hand the policy to lab 13
+    body: |
+      Lab 13's service routes a turn to a path (`answer` or `agent`) by a classifier's intent and probability. The
+      report scores every triage system on that decision: the tuned router at its best validation threshold put
+      92.0% of validation and 80.8% of test tickets on the right path, lab 13's TF-IDF classifier 70.0% and 81.2%.
+      `routing/router-policy.yaml` is the recommendation in lab 13's schema: keep the TF-IDF classifier and lab 13's
+      tier rule until the hosted tiers are measured. Run lab 13 with it:
+
+      ```console
+      $ cd ../../m13-ship-it/solution
+      $ PRAVAH_ROUTER_POLICY=../m12-serve-route/routing/router-policy.yaml uv run uvicorn pravah_ship.service:app --port 8080
+      ```
+
+      Lab 13 resolves the path from its own folder, `labs/m13-ship-it`. In the build, lab 13's replay soak ran it with 0 errors at USD 3.35 per 1,000 conversations. Putting every
+      answer on the large tier, which the stand-ins favour, raised that to USD 5.80 and fired lab 13's burn-rate
+      alert: change the tier and the alert together, after `--live`.
+  - title: Serve it on a T4 with vLLM (the GPU path)
+    body: |
+      ```console
+      $ cd ../../m12-serve-route/starter
+      $ uv run python -m pravah_serve.kit
+      ```
+
+      Upload `out/pravah-m12b-kit.zip` and lab 12a's `~/.cache/pravah-m12a/merged` folder to Kaggle as two private
+      datasets, import `gpu/pravah_vllm_t4.ipynb` (Settings: Accelerator GPU T4 x2, Internet on) and run all cells.
+      It installs vLLM {{fact:ver.vllm}} ({{fact:vllm.rootpath_fix}}; it pins its own packages: {{fact:vllm.pins}}),
+      renders the same 482 requests with the model's chat template, and for each level starts `vllm serve` with
+      `--dtype half` (the T4 has no BF16: {{fact:m12.t4.specs}}), `--max-model-len 1024`, `--max-num-seqs` set to
+      the number of users, `--enable-prefix-caching`, `--api-key` and `--host 127.0.0.1`, then runs `vllm bench
+      serve --max-concurrency N` over 120, 240 and 480 requests. It checks that the T4 routes 40 test tickets as the
+      CPU did and prints both side by side. Not run in the build sandbox (no GPU); `gpu/README.md` has the fallback
+      if vLLM refuses the checkpoint.
+expected_output: |
+  Lab 12b verification, step 1 of 2: tests on solution/ (no model, no GPU)
+  ..........................                                               [100%]
+  26 passed in 0.22s
+
+  Lab 12b verification, step 2 of 2: the recorded run replayed through solution/
+  Serving (llama-server, tuned router, CPU):
+     1 users, 120 requests: TTFT p50 489 ms, p95 764 ms; ITL p50 35 ms; 19.4 output tokens/s; latency p50 1.48 s, p95 1.78 s, p99 1.85 s (load 4.0)
+     4 users, 240 requests: TTFT p50 822 ms, p95 1,407 ms; ITL p50 72 ms; 27.2 output tokens/s; latency p50 4.19 s, p95 4.99 s, p99 5.36 s (load 4.4)
+    16 users, 480 requests: TTFT p50 1,497 ms, p95 3,526 ms; ITL p50 323 ms; 29.9 output tokens/s; latency p50 15.28 s, p95 18.76 s, p99 21.95 s (load 4.2)
+  Routing policies (hosted tiers by local stand-ins, priced at the hosted rates):
+    policy         macro-F1 accuracy  fields   golden faithful  triage p50/p95/p99 s  USD/1,000  INR/1,000
+    all-balanced      0.818    0.817   0.877   30/40     0.892   12.36/15.60/16.17       8.11        753
+    all-low           0.641    0.642   0.729   17/40     0.852    5.89/34.90/46.47       0.43         40
+    cascade           0.768    0.775   0.843   30/40     0.892    1.61/16.04/17.44       7.77        721
+    small-low         0.628    0.637   0.772   17/40     0.852    1.46/1.78/1.98       0.68         63
+  Cascade: threshold 0.78 from validation; on test it keeps 62.5% of tickets at 0.787 accuracy
+    all-low minus all-balanced: accuracy -0.175 [-0.237, -0.113], golden -0.325, saves USD 7.68 per 1,000
+    cascade minus all-balanced: accuracy -0.042 [-0.083, +0.000], golden +0.000, saves USD 0.34 per 1,000
+    small-low minus all-balanced: accuracy -0.179 [-0.246, -0.117], golden -0.325, saves USD 7.43 per 1,000
+  Lab 13's path decision on test: tuned router 80.8% (threshold 0.5), TF-IDF 81.2% (0.35); recommended policy: lab12b-2026-12-30 (tfidf)
+  Lab 13 replay soak: recommended USD 3.35 per 1,000, alerts none; answer-large USD 5.80 per 1,000, alerts burn_rate; all-large USD 8.17 per 1,000, alerts burn_rate
+  Rebuilt model: same reply as lab 12a's recorded Ollama run on 192/240 test tickets, same intent on 210/240
+
+  replay: all 767 recorded values reproduced by solution/ from fixtures/ (report: out/report.md); routing/router-policy.yaml passes lab 13's checks
+  PASS
+verify: |
+  `./verify.sh` (macOS, Linux, WSL) or `./verify.ps1` (PowerShell, with `uv` installed) runs in two stages. First
+  the offline tests: the five step tests in order (the first failure names the step to work on), then the prompt
+  (the hosted tiers' prompt renders completely and the course's prompt library has the same text), the routing
+  schema, the recommended policy (it passes lab 13's own start-up checks) and the recordings (complete, and made with
+  today's prompts, schema and model file). Then the replay through your package: every number in
+  `fixtures/results.json` must come out again, and `out/report.md` is written. Add `--starter` (`-Starter`) for your
+  own package.
+
+  `--live` (`-Live`) runs the tests, then starts `llama-server` with lab 12a's GGUF: the router answers the first 40
+  test tickets (the replies should match the recording; a different CPU may round a few differently), a short load
+  test runs at 1, 4 and 16 users and prints your numbers beside the recorded ones, and the low tier's stand-in in
+  Ollama routes 5 tickets under the JSON Schema. It passes when nothing fails and at least 36 of the 40 intents
+  match. In the build, on a different CPU from the recording, 38 of 40 replies and 39 of 40 intents matched. The
+  hosted tiers run with each recorder's own `--live` and your key (README, "Run the hosted tiers").
+troubleshooting:
+  - problem: The load test stalls, or 16 users time out
+    fix: |
+      The server shares the CPU with everything else on the machine. Use about one thread per physical core
+      (`M12B_THREADS`, 4 by default), stop other model servers (Ollama keeps a model loaded for minutes after its
+      last request), and compare your numbers only with the load average beside them. On a laptop, start with
+      `--levels 1 4 --requests 40`.
+  - problem: A stand-in recording takes minutes per ticket
+    fix: |
+      The few-shot prompt is 4,843 tokens. The default recorder runs the stand-in's GGUF in `llama-server`, which
+      reuses the 4,782-token prefix from one ticket to the next and saves it between sessions; through Ollama
+      (`--backend ollama`) the build re-read the whole prompt for every ticket. Keep the default, record a sample
+      with `--limit`, or replay the recordings.
+  - problem: verify says a recording "has changed since the recording"
+    fix: |
+      A prompt, the routing schema or the GGUF differs from the one the fixtures were recorded with: every
+      `.meta.json` carries their fingerprints. Undo the change, or record again into `out/` and compare there; only
+      maintainers overwrite `fixtures/results.json` (`replay --write`).
+cleanup: |
+  Remove the lab's outputs and environment with `rm -rf out .venv`, and server logs and saved prompt caches with
+  `rm -rf ~/.cache/pravah-m12b` (about 0.5 GB, or 2.3 GB with the packed vLLM copy). Stop any `llama-server` you
+  started. On Kaggle, download the results, stop the session so the GPU quota is not used while it sits idle, and
+  delete the two uploaded datasets when you no longer need them. A `--live` run is billed by its provider per token:
+  check `out/costs.jsonl`, and use a project key with a monthly limit.
+reflection: The cascade saved 4% of the bill and cost 4 points of routing accuracy, while the answer tier moved the bill nineteenfold and golden task success from 17 to 30 of 40 with stand-ins; what would you measure with the real hosted tiers before you changed which tier answers Pravah's customers on the festive weekend?
+checklist:
+  - "`./verify.sh` printed the report and PASS, and I can name the three numbers that decide the policy"
+  - "`./verify.sh --starter` prints PASS with my six functions"
+  - I load-tested the router at 1, 4 and 16 users with hundreds of requests at 16, and I wrote my CPU and load average beside the numbers
+  - I can explain TTFT, ITL, TPOT and throughput, and why p95 climbs once throughput stops growing
+  - The cascade's threshold was chosen on validation and applied to test once, and I can say why it did not transfer
+  - I priced the policies from measured tokens and dated prices, and I know why the prompt goes in a developer message
+  - Every hosted-tier number I quote is labelled as a stand-in, or comes from my own --live run
+  - Lab 13 runs with routing/router-policy.yaml, and I can say what would make me change its tier

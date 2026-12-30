@@ -1,0 +1,109 @@
+# Lab 12b's routing policies and the cost model's inputs. The code reads this file; change it here, not in code.
+# Prices are not here: they come from the dated table ../m02-llmkit/prices.json (USD per 1M tokens).
+
+# ------------------------------------------------------------------------------------------------ hosted tiers
+# Each hosted tier is priced at its own rates. In the build sandbox (no keys) local models stood in for them; every
+# number measured on a stand-in is labelled "stand-in" in the report. `--live` sends the same requests to `hosted`
+# (or to M12B_ROUTE_BALANCED / M12B_ROUTE_LOW, for example a free key's model).
+# stand_in: the model that triages for the tier. answers_stand_in: the generator of the tier's golden-set answers
+# (lab 10's harness, Ollama tags). The balanced tier stands in as the course's local.small, which labs 5 and 6 answer
+# with; the low tier as local.tiny, the smallest course model, whose 40 smoke-set answers lab 10 recorded already. A
+# smaller stand-in for the cheaper tier shows how the policies trade quality for cost; how large the real gap is
+# between the two hosted models only a --live run can say.
+[tiers.balanced]
+key = "openai.balanced"                 # the course matrix key
+hosted = "openai:gpt-6.2-sol"           # llmkit route for --live; also the price row
+stand_in = "ollama:qwen3.5:4b"          # the course's local.small
+stand_in_key = "local.small"
+answers_stand_in = "qwen3.5:4b"         # the course's local.small
+answers_stand_in_key = "local.small"
+effort = "minimal"                      # --live: the lowest reasoning effort this model accepts (llmkit's table)
+instructions_uncached = true            # GPT-6.2 and later bill top-level instructions uncached (cost.py)
+
+[tiers.low]
+key = "openai.low"
+hosted = "openai:gpt-6-luna"
+stand_in = "ollama:qwen3.5:0.8b"        # the course's local.tiny
+stand_in_key = "local.tiny"
+answers_stand_in = "qwen3.5:0.8b"
+answers_stand_in_key = "local.tiny"
+effort = "none"
+
+# ------------------------------------------------------------------------------------------------ the small model
+# Lab 12a's tuned router (GGUF Q8_0), self-hosted. Its cost is a GPU rented by the hour whether busy or idle, so it
+# is priced per conversation at a stated daily volume, as lesson 12.7 does. The hourly price is illustrative.
+[small]
+name = "pravah-router"
+gpu = "one NVIDIA T4"
+gpu_usd_per_hour = 0.53                 # illustrative, as in lesson 12.7: use your own quote
+conversations_per_day = 40000           # the festive-weekend volume of lesson 12.7
+
+# ------------------------------------------------------------------------------------------------ the prompt cache
+# How the hosted tiers bill cached prompts (both are GPT-5.6 or later): a prefix of at least 1,024 tokens is read at
+# the cached-input price; in the default implicit mode the rest of a prompt that long is written at 1.25 times the
+# input price (30-minute lifetime). cost.py has the details.
+[cache]
+min_tokens = 1024
+write_factor = 1.25
+source = "https://developers.openai.com/api/docs/guides/prompt-caching (checked 30 December 2026; course fact openai.cache)"
+
+[fx]
+usd_inr = 92.8311                       # rupees per US dollar
+source = "FBIL reference rate on the RBI website for 24 December 2026 (the course fact fx.usd_inr, checked 25 December 2026)"
+
+# ------------------------------------------------------------------------------------------------ a conversation
+# Every conversation is triaged once. Then, by intent, it gets a grounded answer (lab 5's loop), the booking agent
+# (lab 7's loop) or goes to an adviser with the routing fields filled in (no further model call). The shares come
+# from the 240 test tickets, which hold 20 tickets per intent: 7 of 12 intents are answered, 2 booked, 3 handed over.
+[branches]
+answer = ["general_enquiry", "warranty", "charging_problem", "battery_range", "software_app", "vehicle_fault", "water_ingress"]
+booking = ["book_service", "manage_booking"]
+adviser = ["roadside_assistance", "complaint", "billing_payment"]
+
+# Measured token profiles (local tokeniser counts, as Ollama reported them). `cached_share` is the share of input
+# tokens a provider's prefix cache can serve. The triage profile is measured in this lab (fixtures/triage/): the
+# stable prefix the server reused from ticket to ticket, sent as the first developer message.
+[profiles.answer]
+input = 2627
+output = 190
+cached_share = 0.0
+source = "lab 5 README: 212,784 input and 15,373 output tokens over 81 runs (96 calls)"
+why_cached = "the only stable part before the retrieved chunks is the 241-token system turn, below OpenAI's 1,024-token minimum for caching"
+
+[profiles.booking]
+input = 12286
+output = 257
+cached_share = 0.699
+source = "lab 7 fixtures/model-calls.jsonl: 245,718 input and 5,143 output tokens over 20 conversations (72 calls)"
+why_cached = "52 of the 72 calls resend the previous call's prompt unchanged (171,782 tokens); the shared system and tool prefix of each first call is not counted"
+
+# ------------------------------------------------------------------------------------------------ the policies
+# triage: "balanced", "low" or "small". escalate: the tier that gets a ticket the small model is unsure of.
+# threshold: "validation" chooses it on the 150 validation tickets (the lowest confidence whose selective accuracy
+# reaches the escalation tier's accuracy there); a number fixes it. answers: the tier for answers and bookings.
+[[policy]]
+id = "all-balanced"
+title = "Everything to the balanced tier"
+triage = "balanced"
+answers = "balanced"
+
+[[policy]]
+id = "all-low"
+title = "Everything to the low-cost tier"
+triage = "low"
+answers = "low"
+
+[[policy]]
+id = "cascade"
+title = "Cascade: the tuned small model triages, unsure tickets and open questions go to the balanced tier"
+triage = "small"
+escalate = "balanced"
+threshold = "validation"
+target = "escalation-tier"              # keep a ticket only where the small model is at least as accurate
+answers = "balanced"
+
+[[policy]]
+id = "small-low"
+title = "The tuned small model triages alone, the low-cost tier answers"
+triage = "small"
+answers = "low"
