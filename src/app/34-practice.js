@@ -46,7 +46,17 @@
     if (!live) { live = h('div', { class: 'visually-hidden', 'aria-live': 'polite', role: 'status' }); document.body.appendChild(live); }
     live.textContent = ''; setTimeout(() => { live.textContent = text; }, 30);
   }
-  function stepper(container, { total, onStep, onReset, label } = {}) {
+  // Elements whose own keys win inside a stepper region: Space presses or toggles them, arrows move inside them.
+  const OWN_SPACE = /^(BUTTON|A|SUMMARY|AUDIO|VIDEO)$/;
+  const OWN_SPACE_ROLE = /^(button|link|checkbox|radio|switch|tab|menuitem|menuitemcheckbox|menuitemradio|option|treeitem|gridcell)$/;
+  const OWN_ARROW_ROLE = /^(radio|tab|slider|spinbutton|menuitem|menuitemcheckbox|menuitemradio|option|treeitem|gridcell|scrollbar)$/;
+  /** B5 step-through controls: Play (Pause), Step, Reset, Speed and a live status line.
+   *  Keys: Space plays or pauses, the right arrow steps, R resets. They act only while focus is on these controls or
+   *  inside the stepper's region: `container` plus opts.region (an element or a list of them: the part of the widget
+   *  the steps drive). Elsewhere in a widget, and on a button, link or form field inside the region, Space and the
+   *  arrows keep their usual job. Under reduced motion (the setting or the system's) Play never runs a timer: it shows
+   *  the last step at once, and every step is drawn instantly. */
+  function stepper(container, { total, onStep, onReset, label, region } = {}) {
     let i = -1, timer = null, speed = 1;
     const status = h('span', { class: 'stepper-status muted small', 'aria-live': 'polite' });
     const btn = (lbl, icon, fn, extra) => { const b = h('button', Object.assign({ type: 'button', class: 'btn small' }, extra || {}), GA.iconEl(icon, { size: 16 }), lbl); b.addEventListener('click', fn); return b; };
@@ -55,32 +65,61 @@
     const resetB = btn('Reset', 'reset', () => reset());
     const speedSel = h('select', { 'aria-label': 'Speed', class: 'speed', style: 'width:auto;min-height:32px;padding:2px 8px' }, h('option', { value: '0.5' }, '0.5×'), h('option', { value: '1', selected: true }, '1×'), h('option', { value: '2' }, '2×'));
     speedSel.addEventListener('change', () => { speed = Number(speedSel.value); if (timer) { pause(); play(); } });
-    const bar = h('div', { class: 'stepper', role: 'group', 'aria-label': 'Simulator controls' }, playB, stepB, resetB, speedSel, status);
+    const bar = h('div', { class: 'stepper', role: 'group', 'aria-label': 'Simulator controls', 'aria-keyshortcuts': 'Space ArrowRight R' }, playB, stepB, resetB, speedSel, status);
     container.appendChild(bar);
-    const draw = () => { status.textContent = i < 0 ? `Ready · ${total} steps` : `Step ${i + 1} of ${total}${label ? ': ' + label(i) : ''}`; playB.lastChild.textContent = timer ? "Pause" : "Play"; stepB.disabled = i >= total - 1; };
-    function step() { if (i >= total - 1) { pause(); return; } i++; try { onStep && onStep(i); } catch (e) { console.error(e); } draw(); if (label) announce(`Step ${i + 1}: ${label(i)}`); }
-    function play() { if (i >= total - 1) reset(); timer = setInterval(step, 1400 / speed); draw(); }
+    const draw = () => {
+      status.textContent = i < 0 ? `Ready · ${total} steps` : `Step ${i + 1} of ${total}${label ? ': ' + label(i) : ''}`;
+      playB.lastChild.textContent = timer ? 'Pause' : 'Play';
+      const end = i >= total - 1;
+      if (end && document.activeElement === stepB) resetB.focus();   // a disabled button would drop keyboard focus
+      stepB.disabled = end;
+    };
+    const say = () => { if (label && i >= 0) announce(`Step ${i + 1}: ${label(i)}`); };
+    const advance = () => { i++; try { onStep && onStep(i); } catch (e) { console.error(e); } };
+    function step() { if (i >= total - 1) { pause(); return; } advance(); draw(); say(); }
+    /** Show step n (0-based) at once: every step up to it runs in order, without a timer, and only the last is announced. */
+    function go(n) { reset(true); const last = Math.min(n, total - 1); while (i < last) advance(); draw(); say(); }
+    function play() {
+      if (GA.reducedMotion()) { go(total - 1); return; }      // reduced motion: no auto-play, the last step at once
+      if (i >= total - 1) reset();
+      timer = setInterval(step, 1400 / speed); draw();
+    }
     function pause() { clearInterval(timer); timer = null; draw(); }
-    function reset() { pause(); i = -1; try { onReset && onReset(); } catch (e) { console.error(e); } draw(); }
-    const keyRoot = container.closest('.widget-shell') || container;
-    keyRoot.addEventListener('keydown', (e) => {
-      if (/INPUT|TEXTAREA|SELECT/.test(e.target.tagName)) return;
-      if (e.key === ' ') { e.preventDefault(); timer ? pause() : play(); } else if (e.key === 'ArrowRight') { e.preventDefault(); pause(); step(); } else if (e.key === 'r' || e.key === 'R') { e.preventDefault(); reset(); }
-    });
+    function reset(quiet) { clearInterval(timer); timer = null; i = -1; try { onReset && onReset(); } catch (e) { console.error(e); } if (!quiet) draw(); }
+    function onKey(e) {
+      if (e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey) return;      // Ctrl+R still reloads; handled once
+      const space = e.key === ' ' || e.key === 'Spacebar', right = e.key === 'ArrowRight', r = e.key === 'r' || e.key === 'R';
+      if (!space && !right && !r) return;
+      const t = e.target;
+      if (/^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName) || t.isContentEditable) return;   // typing and choosing keep their keys
+      if (!bar.contains(t)) {                                    // the region, outside the stepper's own controls
+        const role = (t.getAttribute && t.getAttribute('role')) || '';
+        if (space && (OWN_SPACE.test(t.tagName) || OWN_SPACE_ROLE.test(role))) return;
+        if (right && OWN_ARROW_ROLE.test(role)) return;
+      }
+      e.preventDefault();
+      if (space) { if (timer) pause(); else play(); } else if (right) { pause(); step(); } else reset();
+    }
+    const extra = !region ? [] : region.nodeType ? [region] : Array.from(region);
+    const roots = [container].concat(extra).filter((x, k, a) => x && x.addEventListener && a.indexOf(x) === k);
+    roots.forEach((el) => el.addEventListener('keydown', onKey));
     draw();
-    return { step, play, pause, reset, go(n) { reset(); while (i < n) step(); }, get index() { return i; } };
+    return { step, play, pause, reset: () => reset(), go, get index() { return i; } };
   }
   GA.widgets = {
     register(id, def) { registry[id] = def; },
     list() { return Object.entries(registry).map(([id, d]) => Object.assign({ id }, d)); },
     has(id) { return !!registry[id]; },
-    mount(el, id) {
+    /** opts.page: mounted on its own simulator page, so no "Open full screen" link to the page itself. */
+    mount(el, id, opts) {
       const def = registry[id];
       el.innerHTML = '';
       if (!def) { el.appendChild(h('p', { class: 'muted' }, 'This simulator is not available in this build.')); return null; }
+      const own = !!(opts && opts.page);
+      // The title is an h3 and widgets head their parts with h4 and h5: the shell sits under a lesson's h2.
       const shell = h('section', { class: 'widget-shell card', 'aria-label': def.title || id, tabindex: '-1' },
         h('div', { class: 'card-head' }, h('div', null, h('p', { class: 'eyebrow', style: 'margin:0' }, def.simulated ? 'Simulator · Simulated' : 'Interactive'), h('h3', { style: 'margin:.1em 0 0' }, def.title || id),
-          def.summary ? h('p', { class: 'card-sub' }, def.summary) : null), h('a', { class: 'btn small ghost no-print', href: `#/practice/sim/${id}` }, 'Open full screen')));
+          def.summary ? h('p', { class: 'card-sub' }, def.summary) : null), own ? null : h('a', { class: 'btn small ghost no-print', href: `#/practice/sim/${id}` }, 'Open full screen')));
       const body = h('div', { class: 'widget-body' });
       shell.appendChild(body);
       el.appendChild(shell);
@@ -237,10 +276,13 @@
   }
   function renderSim(params, main) {
     const p = page((GA.widgets.list().find((w) => w.id === params.id) || {}).title || 'Simulator', 'Simulator');
+    // The widget's own outline starts at h3 (its title) because in a lesson it sits under the h2 "How it works". Here
+    // it follows the page's h1, so a level-2 section heading keeps the levels consecutive (h1, h2, h3, h4) without
+    // repeating the title on screen.
     const el = h('div');
-    p.appendChild(el);
+    p.appendChild(h('section', { 'aria-labelledby': 'sim-heading' }, h('h2', { id: 'sim-heading', class: 'visually-hidden' }, 'Simulator'), el));
     main.appendChild(p);
-    const cleanup = GA.widgets.mount(el, params.id);
+    const cleanup = GA.widgets.mount(el, params.id, { page: true });
     return typeof cleanup === 'function' ? cleanup : null;
   }
 

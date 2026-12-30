@@ -698,6 +698,14 @@ def check_interview(rep, data, models, strict, qids):
     missing = set(range(1, 37)) - musts
     if missing:
         lvl("interview", f"must-include questions missing: {sorted(missing)}")
+    # mock-interview pools draw from the bank, the design exercises and the coding tasks (36-interview.js poolItem)
+    tasks = {x.get("id") for doc in iv.values() if isinstance(doc, dict)
+             for x in (doc.get("designs") or []) + (doc.get("coding") or []) if isinstance(x, dict)}
+    for name, doc in iv.items():
+        for f in (doc.get("formats") or []) if isinstance(doc, dict) else []:
+            for pid in (f.get("pool") or []) if isinstance(f, dict) else []:
+                if pid not in seen and pid not in tasks:
+                    rep.err(f"interview/{name}.yaml {f.get('id')}", f"pool id {pid!r} is not a question, design or coding task")
 
 
 def run(modules=None, strict=False, data=None):

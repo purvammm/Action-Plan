@@ -54,6 +54,7 @@ step "build to $APP" "$PY" tools/build.py --out "$APP" --quiet
 if [ ! -f "$APP" ]; then echo "build failed: no $APP"; exit 1; fi
 step "diagram renderer unit tests" node tests/unit/diagram.test.mjs
 step "Markdown list rendering unit tests" "$PY" tests/unit/markdown_lists.test.py
+step "lab lock-file packing unit tests" "$PY" tests/unit/labfiles.test.py
 for t in tests/unit/widgets/*.test.mjs; do
   [ -e "$t" ] && step "widget unit test $(basename "$t" .test.mjs)" node "$t"
 done

@@ -33,6 +33,14 @@ const FILE_URL = 'file://' + APP;
 const HTTP_URL = `http://course.localhost/${path.basename(APP)}`;
 const URL0 = ORIGIN === 'file' ? FILE_URL : HTTP_URL;
 
+// Firefox needs GTK 3 and a few other libraries this image lacks. tools/dev/setup-sandbox.sh unpacks them into
+// /root/.cache/sysroot/lib64 (links to missing libraries only) and its launcher shim adds that folder for Firefox, but
+// Playwright first checks the host with ldd from this process ("Host system is missing dependencies"), so the folder
+// must be on this process's library path as well.
+const SYSROOT_LIBS = process.env.SANDBOX_SYSROOT_LIBS || '/root/.cache/sysroot/lib64';
+if (BROWSER === 'firefox' && fs.existsSync(SYSROOT_LIBS) && !(process.env.LD_LIBRARY_PATH || '').split(':').includes(SYSROOT_LIBS)) {
+  process.env.LD_LIBRARY_PATH = SYSROOT_LIBS + (process.env.LD_LIBRARY_PATH ? `:${process.env.LD_LIBRARY_PATH}` : '');
+}
 let pw, axeSource;
 try { pw = require('playwright'); } catch (e) { console.error('playwright not found: run `source /root/.cache/tools/env.sh` first (sets NODE_PATH)'); process.exit(2); }
 try { axeSource = fs.readFileSync(require.resolve('axe-core/axe.min.js'), 'utf8'); } catch (e) { axeSource = null; }
@@ -69,7 +77,7 @@ function isProblem(m) {
   return !(BROWSER === 'firefox' && /microtasks on this page was reordered to avoid unsafe execution/.test(m.text()));
 }
 async function newPage(o = {}) {
-  const context = await browser.newContext({ viewport: o.viewport || { width: 1440, height: 900 }, acceptDownloads: true, reducedMotion: 'reduce', locale: 'en-GB', timezoneId: 'Asia/Kolkata' });
+  const context = await browser.newContext({ viewport: o.viewport || { width: 1440, height: 900 }, acceptDownloads: true, reducedMotion: o.reducedMotion || 'reduce', locale: 'en-GB', timezoneId: 'Asia/Kolkata' });
   const page = await context.newPage();
   const problems = [];
   page.on('console', (m) => { if (isProblem(m)) problems.push(`console.${m.type()}: ${m.text()}`); });
@@ -644,6 +652,55 @@ async function answerQuestion(page, mode, tabTo) {
   await page.keyboard.press('Enter');
 }
 
+/** Files of a ZIP written by GA.zip (stored entries only): {name: Buffer}. */
+function readStoredZip(buf) {
+  const out = {};
+  for (let at = 0; at + 30 <= buf.length && buf.readUInt32LE(at) === 0x04034b50;) {
+    const method = buf.readUInt16LE(at + 8), size = buf.readUInt32LE(at + 18), nameLen = buf.readUInt16LE(at + 26), extra = buf.readUInt16LE(at + 28);
+    expect(method === 0, `zip entry at ${at} is compressed (method ${method}); GA.zip stores files`);
+    const name = buf.subarray(at + 30, at + 30 + nameLen).toString('utf8');
+    out[name] = buf.subarray(at + 30 + nameLen + extra, at + 30 + nameLen + extra + size);
+    at += 30 + nameLen + extra + size;
+  }
+  return out;
+}
+const REPO = path.resolve(path.dirname(new URL(import.meta.url).pathname), '../..');
+const isLab = (id) => MODULES.some((m) => (m.labs || []).some((l) => l.id === id));
+
+test('lab downloads rebuild each uv.lock byte for byte (lab page zip and single file, checkpoint session zip)', async () => {
+  const packed = (id) => ((DATA.labfiles || {})[id] || []).some((f) => f.lock);
+  const labId = Object.keys(DATA.labfiles || {}).find((id) => isLab(id) && packed(id));
+  const cp = MODULES.map((m) => m.checkpoint && m.checkpoint.id).find((id) => id && packed(id));
+  expect(labId && cp && (DATA.lockblocks || []).length, 'the build stores lock files as shared blocks (a lab and a checkpoint with a packed uv.lock)');
+  const page = await newPage();
+  const fromRepo = (p) => fs.readFileSync(path.join(REPO, 'labs', p));
+  async function zipOf(button) {
+    const [dl] = await Promise.all([page.waitForEvent('download'), button.click()]);
+    return readStoredZip(fs.readFileSync(await dl.path()));
+  }
+  for (const [route, id] of [[`/practice/lab/${labId}`, labId], [`/session/${cp}`, cp]]) {
+    if (route === `/practice/lab/${labId}`) await open(page, route, onboarded()); else await go(page, route);
+    const files = DATA.labfiles[id];
+    const zip = await zipOf(page.getByRole('button', { name: /^Download all as \.zip/ }).first());
+    expect(Object.keys(zip).length === files.length, `${id}: the zip holds ${Object.keys(zip).length} of ${files.length} files`);
+    for (const f of files) {
+      const got = zip[f.path];
+      expect(got, `${id}: ${f.path} is missing from the zip`);
+      if (f.lock) expect(got.equals(fromRepo(f.path)), `${id}: ${f.path} in the zip differs from labs/${f.path} (${got.length} against ${fromRepo(f.path).length} bytes)`);
+      else if (f.text != null) expect(got.equals(Buffer.from(f.text, 'utf8')), `${id}: ${f.path} in the zip differs from the build's copy`);
+    }
+    if (id === labId) {   // the single-file download in the file list
+      const lock = files.find((f) => f.lock);
+      await page.getByText(/^Individual files \(/).first().click();
+      const [dl] = await Promise.all([page.waitForEvent('download'), page.getByRole('button', { name: lock.path, exact: true }).click()]);
+      const one = fs.readFileSync(await dl.path());
+      expect(dl.suggestedFilename() === 'uv.lock' && one.equals(fromRepo(lock.path)), `the single ${lock.path} download is byte-identical to labs/${lock.path}`);
+      const shown = await page.locator('.file-list li', { hasText: lock.path }).textContent();
+      expect(new RegExp(`${(fromRepo(lock.path).length / 1024).toFixed(1)} KB`).test(shown), `the file list shows the rebuilt size: "${shown.trim()}"`);
+    }
+  }
+  return page;
+});
 test('unbuilt widget embeds render nothing and log nothing; built ones mount', async () => {
   const page = await newPage();
   await open(page, '/today', onboarded());
@@ -670,9 +727,58 @@ test('unbuilt widget embeds render nothing and log nothing; built ones mount', a
   return page;
 });
 
-test('every route renders at 1440×900 and 390×844 (and key screens at 320, 768, 1024, 1920): no errors, no sideways scroll, diagram text 12 px or more', async () => {
+test('simulator keys: Space presses a widget\'s own buttons, the stepper\'s keys act on its controls, reduced motion never auto-plays', async () => {
+  const status = (page) => page.locator('.widget-shell .stepper .stepper-status').first().textContent();
+  const playLabel = (page) => page.locator('.widget-shell .stepper button').first().textContent();
+  const stepperBtn = (page, name) => page.locator('.widget-shell .stepper button', { hasText: name }).first();
+  // 1. reduced motion (the system setting): Play shows the last step at once; keys work on the stepper's controls
+  const page = await newPage();
+  await open(page, '/practice/sim/tokeniser', onboarded());
+  const total = Number(((await status(page)).match(/(\d+) steps/) || [])[1]);
+  expect(total > 1, `the tokeniser's stepper is ready ("${await status(page)}")`);
+  await page.locator('.widget-shell input[type=number]').first().fill('12');
+  await page.locator('.widget-shell button', { hasText: 'Commit prediction' }).focus();
+  await page.keyboard.press('Space');
+  await page.getByText(/o200k_base uses \d+ tokens/).first().waitFor({ timeout: 3000 })
+    .catch(() => { throw new Error('Space on the widget\'s own "Commit prediction" button presses it'); });
+  expect(/^Ready/.test(await status(page)), `Space on another button leaves the stepper alone ("${await status(page)}")`);
+  await stepperBtn(page, 'Play').focus();
+  await page.keyboard.press('Space');
+  expect((await status(page)).startsWith(`Step ${total} of ${total}`) && (await playLabel(page)).trim() === 'Play', `with reduced motion, Space on Play shows step ${total} at once without a timer ("${await status(page)}", button "${(await playLabel(page)).trim()}")`);
+  await page.keyboard.press('r');
+  expect(/^Ready/.test(await status(page)), 'R on the stepper resets');
+  await stepperBtn(page, 'Step').focus();
+  await page.keyboard.press('ArrowRight');
+  await page.keyboard.press('ArrowRight');
+  expect((await status(page)).startsWith(`Step 2 of ${total}`), `the right arrow steps ("${await status(page)}")`);
+  await page.locator('.widget-shell input[type=range]').first().focus();
+  await page.keyboard.press('r');
+  await page.keyboard.press('Space');
+  expect((await status(page)).startsWith(`Step 2 of ${total}`), `keys outside the stepper's controls do not drive it ("${await status(page)}")`);
+  // 2. a widget's stage buttons keep Space (RAG step-through)
+  await go(page, '/practice/sim/ragstep');
+  await page.locator('.rs-strip button').nth(2).focus();
+  await page.keyboard.press('Space');
+  expect((await status(page)).startsWith('Step 3 of'), `Space on a stage button selects that stage ("${await status(page)}")`);
+  // 3. motion allowed: Space on Play starts and stops the timer; the Reduce motion setting turns auto-play off
+  const p2 = await newPage({ reducedMotion: 'no-preference' });
+  await open(p2, '/practice/sim/tokeniser', onboarded());
+  await stepperBtn(p2, 'Play').focus();
+  await p2.keyboard.press('Space');
+  expect((await playLabel(p2)).trim() === 'Pause', 'without reduced motion, Space on Play starts playing');
+  await p2.keyboard.press('Space');
+  expect((await playLabel(p2)).trim() === 'Play', 'Space again pauses');
+  await p2.evaluate(() => window.GA.store.update((s) => { s.settings.reducedMotion = true; }));
+  await p2.keyboard.press('Space');
+  expect((await status(p2)).startsWith(`Step ${total} of ${total}`) && (await playLabel(p2)).trim() === 'Play', `with the Reduce motion setting on, Play shows the last step at once ("${await status(p2)}")`);
+  page._problems.push(...p2._problems);
+  await p2._context.close();
+  return page;
+});
+
+test('every route renders at 1440×900, 390×844 and 320×640 (and key screens at 768, 1024, 1920): no errors, no sideways scroll, diagram text 12 px or more', async () => {
   const routes = allRoutes();
-  const sizes = [[1440, 900, routes], [390, 844, routes], [320, 640, KEY_SCREENS], [768, 1024, KEY_SCREENS], [1024, 768, KEY_SCREENS], [1920, 1080, KEY_SCREENS]];
+  const sizes = [[1440, 900, routes], [390, 844, routes], [320, 640, routes], [768, 1024, KEY_SCREENS], [1024, 768, KEY_SCREENS], [1920, 1080, KEY_SCREENS]];
   const problems = [];
   let pages = 0;
   for (const [w, hh, list] of (QUICK ? sizes.slice(0, 2).map(([a, b]) => [a, b, KEY_SCREENS]) : sizes)) {
@@ -728,7 +834,7 @@ function allRoutes() {
   return Array.from(new Set(R));
 }
 
-test('axe-core: no serious or critical issues on the main screens, light and dark', async () => {
+test('axe-core: no serious or critical issues on the main screens and the simulators, light and dark (simulators: heading order too)', async () => {
   expect(axeSource, 'axe-core not found on NODE_PATH');
   const screens = ['/welcome', ...KEY_SCREENS, '/reference/cheatsheet/' + ((MODULES[0].cheatsheets || [])[0] || {}).id, '/reference/changed', '/interview/q/' + (((DATA.interview || {}).questions || [])[0] || {}).id];
   const found = [];
@@ -739,14 +845,16 @@ test('axe-core: no serious or critical issues on the main screens, light and dar
       // a reviewed lesson so flashcards and progress show real content
       await open(page, '/today', onboarded({ settings: { theme } }));
       await page.evaluate((id) => { window.GA.learn.markLesson(id, true); window.GA.router.resolve(); }, L1.id);
-      for (const r of (w === 390 ? ['/today', '/learn/m01/l1', '/practice/cards', '/settings'] : screens)) {
+      // every simulator page: the widget's outline (h3 title, h4 parts) must follow the page's h1 without a skipped level
+      const sims = w === 390 ? [] : await page.evaluate(() => window.GA.widgets.list().map((x) => `/practice/sim/${x.id}`));
+      for (const r of (w === 390 ? ['/today', '/learn/m01/l1', '/practice/cards', '/settings'] : screens.concat(sims))) {
         if (r === '/welcome') await page.evaluate(() => { window.GA.store.state.profile.onboarded = false; });
         await page.evaluate((x) => { location.hash = x; }, r);
         await at(page, r);
         await sleep(150);
         if (r === '/welcome') await page.evaluate(() => { window.GA.store.state.profile.onboarded = true; });
         if (w === 390 && r === '/today') { await page.locator('.tabbar button', { hasText: 'More' }).click(); await sleep(100); }
-        const v = await axeScan(page);
+        const v = await axeScan(page, r.startsWith('/practice/sim/') ? ['heading-order'] : []);
         scans++;
         for (const x of v) found.push(`${theme} ${w}px ${r}: [${x.impact}] ${x.id} — ${x.help} (${x.nodes.slice(0, 3).map((n) => n.target.join(' ')).join(' | ')})`);
         if (w === 390 && r === '/today') await page.keyboard.press('Escape');
@@ -757,13 +865,14 @@ test('axe-core: no serious or critical issues on the main screens, light and dar
   console.log(`      ${scans} axe scans`);
   expect(!found.length, found.slice(0, 20).join('\n'));
 });
-async function axeScan(page) {
+/** Serious and critical axe violations, plus violations of any impact for the rule ids in `alsoRules`. */
+async function axeScan(page, alsoRules = []) {
   const has = await page.evaluate(() => !!window.axe);
   if (!has) await page.evaluate(axeSource);
-  const res = await page.evaluate(async () => {
+  const res = await page.evaluate(async (also) => {
     const r = await window.axe.run(document, { resultTypes: ['violations'] });
-    return r.violations.filter((v) => v.impact === 'serious' || v.impact === 'critical').map((v) => ({ id: v.id, impact: v.impact, help: v.help, nodes: v.nodes.map((n) => ({ target: n.target })) }));
-  });
+    return r.violations.filter((v) => v.impact === 'serious' || v.impact === 'critical' || also.includes(v.id)).map((v) => ({ id: v.id, impact: v.impact, help: v.help, nodes: v.nodes.map((n) => ({ target: n.target })) }));
+  }, alsoRules);
   return res;
 }
 

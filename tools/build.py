@@ -33,7 +33,11 @@ Data shape embedded as <script type="application/json" id="ga-data"> (read into 
   projects:   [...];  prompts: [...]
   outputs:    {"<lesson>--<tab>": {ran, env{}, stdout, stderr?, rc, seconds, deterministic, model_id?, params?, kind}}
   recordings: {<widget>: data | {<part>: data}}
-  labfiles:   {<lab-id>: [{path, text} | {path, b64}]}, plus "dataset": [...]
+  labfiles:   {<lab-id>: [{path, text} | {path, b64} | {path, lock: {head, blocks: [int]}}]}, plus "dataset": [...]
+              A uv.lock is stored as its head plus indices into `lockblocks`: text = head + "\n".join(lockblocks[i]
+              for i in blocks). src/app/01-labfiles.js rebuilds `text` on first read; the build asserts that every
+              rebuilt file is byte-identical to the file in labs/ (pack_lockfiles).
+  lockblocks: [str]  one shared, deduplicated list of uv.lock [[package]] blocks (they repeat across labs)
   labfiles_omitted: {<lab-id>: [{path, kb}]}  (too large for the download; in the repository)
   search:     [{k: kind, t: title, s: text, r: route}]
   sources:    [{group, title, url, checked, status, note}]
@@ -66,8 +70,8 @@ TEXT_EXT = {".py", ".md", ".txt", ".toml", ".yaml", ".yml", ".json", ".jsonl", "
             ".js", ".mjs", ".ts", ".html", ".css", ".ipynb", ".http", ".gradle", ".kts", ".dockerignore"}
 TEXT_NAMES = {"Dockerfile", "Makefile", ".env.example", ".gitignore", "compose.yaml", "verify.sh", "verify.ps1",
               "mvnw", "README", ".dockerignore"}
-SKIP_DIRS = {"solution", ".cache", ".venv", "venv", "__pycache__", "node_modules", "target", ".pytest_cache", ".ruff_cache",
-             "build", "dist", ".mypy_cache", ".git", ".idea", "out"}
+SKIP_DIRS = {"solution", ".cache", ".venv", ".venvs", "venv", "__pycache__", "node_modules", "target", ".pytest_cache",
+             ".ruff_cache", "build", "dist", ".mypy_cache", ".git", ".idea", "out"}
 CALLOUTS = {"TIP": "Tip", "WATCH": "Watch out", "INTERVIEW": "Interview", "PROD": "In production", "NOTE": "Note",
             "SIMPLIFIED": "Simplified"}
 
@@ -772,13 +776,63 @@ def collect_dir(d: Path, base: Path, max_file=200_000, max_total=800_000):
             omitted.append({"path": rel.replace(os.sep, "/"), "kb": round(size / 1024)})
             continue
         try:
-            text = p.read_text(encoding="utf-8")
+            text = p.read_bytes().decode("utf-8")      # the exact bytes: no newline translation
         except UnicodeDecodeError:
             continue
-        files.append({"path": rel.replace(os.sep, "/"), "text": text})
+        files.append({"path": rel.replace(os.sep, "/"), "text": text, "_file": p})   # _file: dropped before output
         total += size
     files.sort(key=lambda f: f["path"])
     return files, total, omitted
+
+
+LOCK_BLOCK_RE = re.compile(r"(?m)^(?=\[\[package\]\]$)")
+
+
+def lock_text(lock: dict, blocks: list[str]) -> str:
+    """The text of a packed uv.lock: the same rule as GA.lockfiles.rebuild in src/app/01-labfiles.js."""
+    return lock["head"] + "\n".join(blocks[i] for i in lock["blocks"])
+
+
+def pack_lockfiles(labfiles: dict) -> tuple[list[str], dict]:
+    """Store every uv.lock as its head plus indices into one shared, deduplicated list of [[package]] blocks.
+
+    uv writes one [[package]] table per locked package, separated by a blank line, and a package at the same version
+    gives the same table in every lab, so the labs' lock files repeat most of their blocks (and gzip's 32 KB window
+    cannot see repeats that far apart). A block is the text from one "[[package]]" line to the next, without the line
+    break before the next one, so it reads the same whether or not it ends its file, and head + "\\n".join(blocks)
+    rebuilds any input exactly. A lock file whose rebuilt text is not byte-identical to its file in labs/ stops the
+    build. Returns (blocks, stats)."""
+    blocks: list[str] = []
+    index: dict[str, int] = {}
+    stats = {"files": 0, "raw": 0, "refs": 0}
+    for files in labfiles.values():
+        for f in files:
+            if not f["path"].endswith("uv.lock") or "text" not in f:
+                continue
+            parts = LOCK_BLOCK_RE.split(f["text"])
+            if len(parts) < 2:
+                continue
+            body, ids = parts[1:], []
+            for k, b in enumerate(body):
+                if k < len(body) - 1:
+                    b = b[:-1]                          # the "\n" that ends the line before the next [[package]]
+                if b not in index:
+                    index[b] = len(blocks)
+                    blocks.append(b)
+                ids.append(index[b])
+            lock = {"head": parts[0], "blocks": ids}
+            original = f["_file"].read_bytes() if f.get("_file") else f["text"].encode("utf-8")
+            if lock_text(lock, blocks).encode("utf-8") != original:
+                raise SystemExit(f"ERROR: {f['path']}: the uv.lock rebuilt from the shared blocks is not byte-identical "
+                                 "to the file in labs/")
+            del f["text"]
+            f["lock"] = lock
+            stats["files"] += 1
+            stats["raw"] += len(original)
+            stats["refs"] += len(ids)
+    stats["blocks"] = len(blocks)
+    stats["unique"] = sum(len(b.encode("utf-8")) for b in blocks)
+    return blocks, stats
 
 
 def load_labfiles(modules):
@@ -888,12 +942,17 @@ def main():
 
     plan = build_plan(course, modules)
     labfiles, lab_bytes, labfiles_omitted = load_labfiles(modules)
+    lockblocks, lock_stats = pack_lockfiles(labfiles)
+    for files in labfiles.values():
+        for f in files:
+            f.pop("_file", None)
     payload = {
         "build": {"date": dt.date.today().isoformat(), "commit": git_commit(), "version": course.get("version", "1.0.0"),
                   "validation": {"errors": len(rep.errors), "warnings": len(rep.warnings)}},
         "course": course, "matrix": matrix, "facts": facts, "changed": changed_out, "modules": modules, "plan": plan,
         "interview": iv, "reference": ref, "projects": projects, "prompts": prompts,
-        "outputs": load_outputs(), "recordings": load_recordings(), "labfiles": labfiles, "labfiles_omitted": labfiles_omitted,
+        "outputs": load_outputs(), "recordings": load_recordings(), "labfiles": labfiles, "lockblocks": lockblocks,
+        "labfiles_omitted": labfiles_omitted,
         "search": build_search(modules, iv, ref), "sources": build_sources(data, modules),
     }
     if ctx.missing:
@@ -931,6 +990,10 @@ def main():
     print(f"wrote {Path(args.out).name}: {size / 1e6:.2f} MB (data {parts['data'] / 1e6:.2f} MB gzip+base64 of "
           f"{parts['raw'] / 1e6:.2f} MB JSON incl. lab files {lab_bytes / 1e6:.2f} MB; js {parts['js'] / 1e3:.0f} KB, "
           f"css {parts['css'] / 1e3:.0f} KB); {len(modules)} modules, {len(plan)} sessions")
+    if lock_stats["files"] and not args.quiet:
+        print(f"lock files: {lock_stats['files']} uv.lock ({lock_stats['raw'] / 1e6:.2f} MB) stored as {lock_stats['refs']} "
+              f"references to {lock_stats['blocks']} shared [[package]] blocks ({lock_stats['unique'] / 1e6:.2f} MB); "
+              "every rebuilt file is byte-identical")
     if size > 8_000_000:
         print("ERROR: file exceeds 8 MB")
         sys.exit(1)

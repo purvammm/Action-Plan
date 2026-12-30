@@ -80,9 +80,10 @@
     const q = IV.questions.find((x) => x.id === id);
     if (q) return { title: strip(q.q_html || q.q), html: q.q_html, answer: q.answer_html, route: `#/interview/q/${q.id}` };
     const d = (IV.designs || []).find((x) => x.id === id);
-    if (d) return { title: d.title, html: d.prompt_html || GA.esc(d.title), answer: d.architecture_html, route: `#/interview/designs?d=${d.id}` };
+    // the designs page opens that exercise (d= or c=) and the router scrolls to it (h=)
+    if (d) return { title: d.title, html: d.prompt_html || GA.esc(d.title), answer: d.architecture_html, route: `#/interview/designs?d=${d.id}&h=iv-${d.id}` };
     const c = (IV.coding || []).find((x) => x.id === id);
-    if (c) return { title: c.title, html: c.prompt_html || GA.esc(c.title), answer: c.explain_html, route: `#/interview/designs?c=${c.id}` };
+    if (c) return { title: c.title, html: c.prompt_html || GA.esc(c.title), answer: c.explain_html, route: `#/interview/designs?c=${c.id}&h=iv-${c.id}` };
     return { title: String(id), html: GA.esc(String(id)) };
   }
   function renderMockList(params, main) {
@@ -161,22 +162,22 @@
     p.appendChild(h('h2', null, 'System design exercises'));
     if (!designs.length) p.appendChild(GA.ui.empty('System-design exercises are not in this build yet.', { href: '#/interview', label: 'Practise with the question bank meanwhile' }));
     for (const d of designs) {
-      p.appendChild(GA.ui.accordion({ title: `${d.title} (${d.minutes || 45} min)`, open: query && query.d === d.id, render: (el) => {
+      p.appendChild(Object.assign(GA.ui.accordion({ title: `${d.title} (${d.minutes || 45} min)`, open: query && query.d === d.id, render: (el) => {
         if (d.prompt_html) el.appendChild(h('div', { class: 'prose', html: d.prompt_html }));
         if (d.clarify) { el.appendChild(h('h4', null, 'Clarify first')); el.appendChild(h('ul', null, d.clarify.map((c) => h('li', { html: c })))); }
         for (const [k, label] of [['estimates_html', 'Estimates'], ['architecture_html', 'Architecture'], ['deep_dive_html', 'Deep dive'], ['safety_cost_ops_html', 'Safety, cost and operations'], ['rubric_notes_html', 'What interviewers look for']]) if (d[k]) { el.appendChild(h('h4', null, label)); el.appendChild(h('div', { class: 'prose', html: d[k] })); }
         if (d.diagram && GA.renderDiagram) { const slot = h('div', { class: 'ga-diagram' }); el.appendChild(slot); GA.renderDiagram(slot, d.diagram); }
         (d.followups || []).forEach((f, i) => el.appendChild(h('p', null, h('strong', null, `Follow-up ${i + 1}: `), h('span', { html: f.q_html || '' }), h('br'), h('span', { class: 'muted', html: f.a_html || '' }))));
         GA.ui.enhance(el);
-      } }));
+      } }), { id: `iv-${d.id}` }));
     }
     p.appendChild(h('h2', null, 'Coding tasks'));
     if (!coding.length) p.appendChild(GA.ui.empty('Coding tasks are not in this build yet.'));
     for (const c of coding) {
-      p.appendChild(GA.ui.accordion({ title: `${c.title} (${c.minutes || 30} min)`, open: query && query.c === c.id, render: (el) => {
+      p.appendChild(Object.assign(GA.ui.accordion({ title: `${c.title} (${c.minutes || 30} min)`, open: query && query.c === c.id, render: (el) => {
         const task = { id: c.id, type: 'python', prompt_html: c.prompt_html || '', starter: c.starter || '', tests: c.tests || '', solution: c.solution || '', file: `${String(c.id).replace(/\W+/g, '_')}.py`, reveal_html: c.explain_html || '' };
         el.appendChild(GA.tryit.render({ id: 'coding' }, task));
-      } }));
+      } }), { id: `iv-${c.id}` }));
     }
     main.appendChild(p);
   }
