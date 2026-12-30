@@ -3,8 +3,10 @@
  * citation check and lab 6's judge. Variants switch one stage at a time (no rewrite, vectors only, no reranker,
  * k = 3 or 10, and for the trap question no date filter). Everything shown was recorded by
  * research/scripts/record_ragstep.py from lab 6's code and fixtures; nothing is generated in the browser.
- * The pure helpers (context from scores, recall, the shown answer, differences between variants) are exposed as
- * GA.ragstep for tests/unit/widgets/ragstep.test.mjs. */
+ * Every variant carries its answer and both judge verdicts; a recording that does not (a damaged build) shows one
+ * message instead of a partial pipeline. The pure helpers (the recording check, context from scores, recall, the
+ * shown answer, differences between variants and the stages they change) are exposed as GA.ragstep for
+ * tests/unit/widgets/ragstep.test.mjs. */
 (function () {
   'use strict';
   const GA = window.GA;
@@ -54,51 +56,103 @@
     if (a.status === 'not_in_documents' && d) return { status: a.status, text: d.answer.trim(), citations: [] };
     return { status: a.status, text: rec.fallback, citations: [] };
   }
-  /** One row of the comparison table. */
+  /** What is wrong with a recording, in words; empty when every variant can be drawn (stages, prompt chunks,
+   *  reranker scores, the answer with its attempts, and the verdicts). The widget refuses a damaged recording. */
+  function problems(rec) {
+    const isObj = (x) => !!x && typeof x === 'object' && !Array.isArray(x);
+    if (!isObj(rec)) return ['the recording is missing'];
+    const out = [];
+    for (const k of ['questions', 'variants', 'chunks', 'docs']) if (!Array.isArray(rec[k]) || !rec[k].length) out.push(`no ${k}`);
+    for (const k of ['answers', 'verdicts', 'models', 'index']) if (!isObj(rec[k])) out.push(`no ${k}`);
+    if (out.length) return out;
+    const known = new Set(rec.variants.map((v) => v.id));
+    const chunkOk = (c) => Number.isInteger(c) && c >= 0 && c < rec.chunks.length && Array.isArray(rec.chunks[c]) && !!rec.docs[rec.chunks[c][1]];
+    for (const q of rec.questions) {
+      if (!isObj(q) || !isObj(q.variants) || !isObj(q.stages) || !Array.isArray(q.must)) { out.push(`${(q && q.id) || 'a question'}: malformed`); continue; }
+      if (!q.variants.full) out.push(`${q.id}: no full pipeline`);
+      for (const [vid, v] of Object.entries(q.variants)) {
+        const at = `${q.id} ${vid}`, st = q.stages[v.stage], a = rec.answers[v.answer], j = rec.verdicts[v.answer];
+        if (!known.has(vid)) out.push(`${at}: unknown variant`);
+        if (!st || !isObj(st.plan) || !Array.isArray(st.fused) || !Array.isArray(st.legs) || !st.fused.every((r) => chunkOk(r[0]))) out.push(`${at}: retrieval stages missing`);
+        if (!Array.isArray(v.context) || v.context.length !== v.k || !v.context.every(chunkOk)) out.push(`${at}: prompt chunks missing`);
+        if (v.rerank && !(isObj(q.reranks) && q.reranks[v.rerank] && Array.isArray(q.reranks[v.rerank].scores))) out.push(`${at}: reranker scores missing`);
+        if (!a || !Array.isArray(a.attempts) || !a.attempts.length || !a.attempts.every((x) => typeof x.raw === 'string' && Array.isArray(x.checks))) out.push(`${at}: answer missing`);
+        if (!j || !Array.isArray(j.claims) || typeof j.verdict !== 'string') out.push(`${at}: judge verdict missing`);
+      }
+    }
+    return out;
+  }
+  /** One row of the comparison table. The quotes are the final reply's (after any repair turn); `cited` is what the
+   *  customer sees cited, so it is empty for a decline or a hand-over. */
   function summary(rec, q, vid) {
     const v = q.variants[vid];
     const ids = v.context.map((c) => chunkId(rec, c));
-    const a = v.answer ? rec.answers[v.answer] : null;
-    const j = v.answer ? rec.verdicts[v.answer] : null;
-    const shown = a ? shownAnswer(rec, a) : null;
+    const a = rec.answers[v.answer], j = rec.verdicts[v.answer];
+    const shown = shownAnswer(rec, a);
+    const checks = a.attempts[a.attempts.length - 1].checks || [];
     const rr = v.rerank ? q.reranks[v.rerank] : null;
-    const checks = a ? a.attempts.reduce((n, at) => n + (at.checks || []).length, 0) : 0;
-    const passed = a ? a.attempts.reduce((n, at) => n + (at.checks || []).filter(Boolean).length, 0) : 0;
     return {
       vid, k: v.k, ids, recall: recallAt(ids, q.must, v.k), mrr: reciprocalRank(ids, q.must, v.k),
-      rerankS: rr ? rr.s20 : 0, promptTokens: a ? a.attempts[0].in : null, outTokens: a ? a.attempts.reduce((n, at) => n + at.out, 0) : null,
-      answerMs: a ? a.attempts.reduce((n, at) => n + at.ms, 0) : null, attempts: a ? a.attempts.length : 0,
-      status: a ? a.status : null, quotes: checks, verified: passed, shown,
-      faith: j ? j.faith : null, verdict: j ? j.verdict : null, correct: j ? j.correct : null, answerId: v.answer || null,
+      rerankS: rr ? rr.s20 : 0, promptTokens: a.attempts[0].in, outTokens: a.attempts.reduce((n, at) => n + at.out, 0),
+      answerMs: a.attempts.reduce((n, at) => n + at.ms, 0), attempts: a.attempts.length, repairs: a.repairs || 0,
+      status: a.status, quotes: checks.length, verified: checks.filter(Boolean).length,
+      cited: [...new Set(shown.citations.map((c) => c.chunk))], shown,
+      faith: j.faith, verdict: j.verdict, correct: j.correct, answerId: v.answer,
     };
   }
-  /** The ways a variant differs from the full pipeline on this question, in words. */
+  /** The status as the comparison names it: a repair turn that rescued an answer or a decline is part of it. */
+  const statusText = (s) => (STATUS[s.status] || s.status) + (s.repairs && s.status !== 'unsupported' ? ' after a repair' : '');
+  const and = (xs) => (xs.length > 1 ? `${xs.slice(0, -1).join(', ')} and ${xs[xs.length - 1]}` : xs[0]);
+  /** How the cited chunks of two shown answers differ, in words, or null when they cite the same chunks. */
+  function citeChange(base, other) {
+    const added = other.filter((c) => !base.includes(c)), dropped = base.filter((c) => !other.includes(c));
+    if (!added.length && !dropped.length) return null;
+    if (!dropped.length) return `also cites ${and(added)}`;
+    if (!added.length) return `no longer cites ${and(dropped)}`;
+    return `cites ${and(added)} instead of ${and(dropped)}`;
+  }
+  /** The ways a variant differs from the full pipeline on this question, in words: recall, the status the citation
+   *  check decided, the chunks a shown answer cites, faithfulness and the judge's verdict. */
   function differences(rec, q, vid, base = 'full') {
     if (vid === base) return [];
     const a = summary(rec, q, base), b = summary(rec, q, vid), out = [];
-    if (a.ids.join() === b.ids.join() && a.k === b.k) {
-      out.push(a.answerId && a.answerId === b.answerId ? 'same prompt, same answer' : 'same chunks');
-      return out;
-    }
+    if (a.answerId === b.answerId) return ['same prompt, same answer'];
     if (a.recall !== b.recall) out.push(`recall ${fmt2(a.recall)} → ${fmt2(b.recall)}`);
-    if (!b.answerId) { out.push('other chunks; answer not recorded'); return out; }
-    if (a.status !== b.status) out.push(`${STATUS[a.status] || a.status} → ${STATUS[b.status] || b.status}`);
-    if (allVerified(a) !== allVerified(b)) out.push(`quotes verified ${a.verified}/${a.quotes} → ${b.verified}/${b.quotes}`);
+    if (statusText(a) !== statusText(b)) out.push(`${statusText(a)} → ${statusText(b)}`);
+    if (a.status === 'answered' && b.status === 'answered') { const c = citeChange(a.cited, b.cited); if (c) out.push(c); }
     if (a.faith !== b.faith) out.push(`faithfulness ${fmtF(a.faith)} → ${fmtF(b.faith)}`);
     if (a.verdict !== b.verdict) out.push(`judge ${a.verdict} → ${b.verdict}`);
-    if (!out.length) out.push('other chunks, same scores');
+    if (!out.length) out.push('other chunks, same outcome');
     return out;
   }
-  const allVerified = (s) => s.quotes > 0 && s.verified === s.quotes;
+  /** For each of the eight stages, whether its result on this question differs from the full pipeline's: where a
+   *  variant changes the ranking, the prompt, the citations or the verdict. */
+  function stageChanges(rec, q, vid, base = 'full') {
+    if (vid === base) return STAGE_NAMES.map(() => false);
+    const v = q.variants[vid], f = q.variants[base], sv = q.stages[v.stage], sf = q.stages[f.stage];
+    const same = (x, y) => JSON.stringify(x) === JSON.stringify(y);
+    const a = summary(rec, q, base), b = summary(rec, q, vid);
+    return [
+      !same(sv.plan, sf.plan),
+      sv.readable !== sf.readable || !same(sv.dense, sf.dense) || !same(sv.lexical, sf.lexical),
+      !same(sv.fused, sf.fused),
+      (v.rerank || null) !== (f.rerank || null),
+      v.k !== f.k || !same(v.context, f.context),
+      v.answer !== f.answer,
+      statusText(a) !== statusText(b) || a.verified !== b.verified || a.quotes !== b.quotes || !same(a.cited, b.cited),
+      a.faith !== b.faith || a.verdict !== b.verdict,
+    ];
+  }
   const fmt2 = (x) => (x == null ? '–' : x.toFixed(2));
   const fmtF = (x) => (x == null ? 'not judged' : x.toFixed(2));
   const STATUS = { answered: 'answered', not_in_documents: 'declined', unsupported: 'hand-over' };
+  const STAGE_NAMES = ['Rewrite the query', 'Two retrieval legs', 'Fuse the rankings', 'Rerank the top 20', 'Assemble the prompt', 'Generate the answer', 'Check the citations', 'Judge the answer'];
 
-  GA.ragstep = { sectionOf, recallAt, reciprocalRank, rerankOrder, contextOf, parseAnswer, shownAnswer, summary, differences };
+  GA.ragstep = { sectionOf, recallAt, reciprocalRank, rerankOrder, contextOf, parseAnswer, shownAnswer, problems, summary, statusText, citeChange, differences, stageChanges };
   if (!GA.widgets) return;
 
   // ------------------------------------------------------------------ widget
-  const STAGES = ['Rewrite the query', 'Two retrieval legs', 'Fuse the rankings', 'Rerank the top 20', 'Assemble the prompt', 'Generate the answer', 'Check the citations', 'Judge the answer'];
+  const STAGES = STAGE_NAMES;
   const SHORT = { 'RQ-001': 'Exact error code', 'RQ-016': 'Price-table row', 'RQ-023': 'Follow-up', 'RQ-044': 'Hindi question', 'RQ-012': 'Superseded warranty' };
 
   GA.widgets.register('ragstep', {
@@ -107,7 +161,11 @@
     lesson: 'm06-l1',
     mount(el, ctx) {
       const h = ctx.h, d = ctx.data;
-      if (!d || !d.questions) { el.appendChild(h('p', { class: 'muted' }, 'Recording missing from this build.')); return; }
+      const bad = GA.ragstep.problems(d);
+      if (bad.length) {
+        el.appendChild(h('p', { class: 'muted', role: 'status' }, `This build\u2019s recording for the step-through is damaged (${bad[0]}${bad.length > 1 ? `, and ${bad.length - 1} more problem${bad.length > 2 ? 's' : ''}` : ''}), so nothing is shown rather than part of a pipeline. Rebuild it with research/scripts/record_ragstep.py.`));
+        return;
+      }
       const saved = ctx.state.get() || {};
       let qi = Math.min(Math.max(0, saved.q | 0), d.questions.length - 1);
       let vid = saved.v && d.questions[qi].variants[saved.v] ? saved.v : 'full';
@@ -120,11 +178,14 @@
       const pct = (x) => (x == null ? '–' : x.toFixed(2));
       const secs = (ms) => (ms >= 90000 ? `${Math.floor(ms / 60000)} min ${String(Math.round((ms % 60000) / 1000)).padStart(2, '0')} s` : `${(ms / 1000).toFixed(ms < 10000 ? 1 : 0)} s`);
       const src = (s) => ({ lab6: 'lab 6\u2019s fixtures', lab5: 'lab 5\u2019s fixtures', here: 'recorded for this widget' }[s] || s);
-      const dates = (list) => [...new Set(list)].sort().map((x) => GA.fmt && GA.fmt.date ? GA.fmt.date(x) : x).join(', ');
+      const day = (x) => (GA.fmt && GA.fmt.date ? GA.fmt.date(x) : x);
+      const dates = (list) => [...new Set(list)].sort().map(day).join(', ');
+      const callDates = [...Object.values(d.answers).flatMap((a) => a.attempts.map((x) => x.recorded)),
+        ...Object.values(d.verdicts).flatMap((j) => (j.jcalls || []).map((c) => c.recorded))].filter(Boolean).sort();
 
       // provenance line, from the recording only
       const prov = h('p', { class: 'small muted rs-prov' },
-        `Recorded from lab 6\u2019s code and fixtures (${d.lab}). Generator and judge: ${M.generator.model} through Ollama (temperature ${M.generator.params.temperature}, seed ${M.generator.params.seed}, thinking off, ${M.generator.params.num_ctx}-token context); reranker ${M.reranker.model} (${M.reranker.dtype}, CPU); embeddings ${M.embedder.model}. Requests dated ${d.today}; this recording assembled ${d.recorded}. Nothing runs in your browser.`);
+        `Recorded from lab 6\u2019s code and fixtures (${d.lab}). Generator and judge: ${M.generator.model} through Ollama (temperature ${M.generator.params.temperature}, seed ${M.generator.params.seed}, thinking off, ${M.generator.params.num_ctx}-token context); reranker ${M.reranker.model} (${M.reranker.dtype}, CPU); embeddings ${M.embedder.model}. The prompts say today is ${day(d.today)}; the model calls were recorded between ${day(callDates[0])} and ${day(callDates[callDates.length - 1])}. Nothing runs in your browser.`);
 
       // question picker
       const qGroup = h('div', { class: 'rs-seg', role: 'radiogroup', 'aria-label': 'Question' });
@@ -139,7 +200,7 @@
       const vNote = h('p', { class: 'small rs-vnote', 'aria-live': 'polite' });
       const controls = h('div', { class: 'rs-controls' });
       const strip = h('ol', { class: 'rs-strip', 'aria-label': 'Pipeline stages' });
-      const panel = h('div', { class: 'rs-panel', id: `rs-panel-${uid}`, tabindex: '-1' });
+      const panel = h('div', { class: 'rs-panel', id: `rs-panel-${uid}` });
       const table = h('div', { class: 'rs-compare' });
 
       el.appendChild(h('div', { class: 'rs' }, prov,
@@ -147,33 +208,37 @@
         h('div', { class: 'field cc-field' }, h('span', { class: 'label' }, 'Variant: one change from the full pipeline'), vGroup, vNote),
         controls, strip, panel, h('h4', null, 'What each variant changes on this question'), table));
 
+      // The stage list is built once and updated in place, so a stage button keeps keyboard focus while the stepper
+      // moves. Activating a stage shows it (Enter or Space: the button's own job); the stepper's keys also act on the
+      // list, its `region`: the right arrow steps on, R resets. When the focused button is the current stage, focus
+      // moves on with the step.
+      const stageBtns = STAGES.map((name, i) => {
+        const head = h('span', { class: 'rs-shead small' });
+        const tag = h('span', { class: 'rs-tag', hidden: true }, 'changed', h('span', { class: 'visually-hidden' }, ' from the full pipeline'));
+        const b = h('button', { type: 'button', class: 'rs-stage', 'aria-controls': panel.id },
+          h('span', { class: 'rs-n' }, String(i + 1)), h('span', { class: 'rs-sname' }, name), head, tag);
+        b.addEventListener('click', () => ctrl.go(i));
+        strip.appendChild(h('li', null, b));
+        return { b, head, tag };
+      });
+      let drawnStep = -1;
+
+      // Reduced motion (the setting or the system's) is the stepper's job: Play then shows the last stage at once.
       const ctrl = ctx.ui.stepper(controls, {
         total: STAGES.length,
         onStep: (i) => { step = i; drawStage(); },
         onReset: () => { step = -1; drawStage(); },
-        label: (i) => `${STAGES[i]}: ${headline(i)}`,
+        label: (i) => `${STAGES[i]}: ${headline(vid, i)}`,
+        region: strip,
       });
-      // Reduced motion: Play and Space show every stage at once instead of advancing on a timer.
-      const playBtn = controls.querySelector('button');
-      controls.addEventListener('click', (e) => { if (ctx.reducedMotion && playBtn && playBtn.contains(e.target)) { e.stopPropagation(); ctrl.go(STAGES.length - 1); } }, true);
-      // Keys reach the shared stepper on the widget shell. Listening there in the capture phase runs first, also
-      // when the shell itself has focus: Space presses this widget's own buttons, and under reduced motion Space
-      // shows every stage at once instead of starting the timer.
-      const shell = el.closest('.widget-shell') || el;
-      shell.addEventListener('keydown', (e) => {
-        const t = e.target;
-        if (/INPUT|TEXTAREA|SELECT/.test(t.tagName) || e.key !== ' ') return;
-        if (t.tagName === 'BUTTON' && el.contains(t) && !controls.contains(t)) { e.stopImmediatePropagation(); return; }
-        if (ctx.reducedMotion) { e.preventDefault(); e.stopImmediatePropagation(); ctrl.go(STAGES.length - 1); }
-      }, true);
 
       function save() { ctx.state.set({ q: qi, v: vid }); }
       const Q = () => d.questions[qi];
       const V = () => Q().variants[vid];
       const ST = () => Q().stages[V().stage];
       const RR = () => (V().rerank ? Q().reranks[V().rerank] : null);
-      const ANS = () => (V().answer ? d.answers[V().answer] : null);
-      const JDG = () => (V().answer ? d.verdicts[V().answer] : null);
+      const ANS = () => d.answers[V().answer];
+      const JDG = () => d.verdicts[V().answer];
       const isMust = (c) => Q().must.includes(GA.ragstep.sectionOf(c.id));
 
       function chunkLabel(c, opts = {}) {
@@ -191,9 +256,13 @@
           qBox.appendChild(h('p', { class: 'small muted rs-turns-label' }, 'Earlier turns'));
           qBox.appendChild(h('ul', { class: 'rs-turns' }, q.history.map((t) => h('li', null, h('strong', null, t.role === 'user' ? 'Customer: ' : 'Pravah Mitra: '), t.content))));
         }
-        qBox.appendChild(h('p', { class: 'rs-q', lang: q.lang === 'hi' ? 'hi' : null }, h('strong', null, `${q.id} · Customer: `), q.q));
-        if (q.lesson) qBox.appendChild(h('p', { class: 'small rs-lesson' }, h('strong', null, 'Why this question: '), q.lesson));
-        qBox.appendChild(h('p', { class: 'small muted' }, `Labelled must-cite: ${q.must.join(', ')}. Reference answer: ${q.reference}`));
+        qBox.appendChild(h('p', { class: 'rs-q' }, h('strong', null, `${q.id} · Customer: `), h('span', { lang: q.lang === 'hi' ? 'hi' : null }, q.q)));
+        if (q.lesson) qBox.appendChild(h('p', { class: 'small rs-lesson' }, h('strong', null, 'Why this question: '), mixed(q.lesson)));
+        qBox.appendChild(h('p', { class: 'small muted' }, `Labelled must-cite: ${q.must.join(', ')}. Reference answer: `, mixed(q.reference)));
+      }
+      /** English text with Hindi phrases in it: each run of Devanagari gets lang="hi", so a screen reader switches voice. */
+      function mixed(text) {
+        return text.split(/([\u0900-\u097F]+(?:[\s,.?!\u0964]+[\u0900-\u097F]+)*)/).map((part, i) => (i % 2 ? h('span', { lang: 'hi' }, part) : part)).filter((x) => x !== '');
       }
 
       function drawVariants() {
@@ -205,41 +274,50 @@
           const inp = h('input', { type: 'radio', name: `rs-v-${uid}`, id, value: v.id, checked: v.id === vid });
           inp.addEventListener('change', () => { vid = v.id; save(); drawAll(); ctx.announce(`${v.label}: ${GA.ragstep.differences(d, Q(), vid).join('; ') || 'the full pipeline'}`); });
           const same = v.id !== 'full' && GA.ragstep.differences(d, q, v.id)[0] === 'same prompt, same answer';
-          const partial = !q.variants[v.id].answer;
-          vGroup.appendChild(h('label', { for: id }, inp, h('span', null, v.label, same ? h('span', { class: 'rs-same' }, ' (same prompt here)') : null, partial ? h('span', { class: 'rs-same' }, ' (retrieval only)') : null)));
+          vGroup.appendChild(h('label', { for: id }, inp, h('span', null, v.label, same ? h('span', { class: 'rs-same' }, ' (same prompt here)') : null)));
         });
         if (hadFocus) { const inp = vGroup.querySelector(`input[value="${vid}"]`); if (inp) inp.focus(); }
         const diff = GA.ragstep.differences(d, q, vid);
         vNote.textContent = '';
         vNote.appendChild(h('span', null, variantInfo[vid].note + ' '));
-        if (vid !== 'full') vNote.appendChild(h('strong', null, `Compared with the full pipeline: ${diff.join('; ')}.`));
-        if (!q.variants[vid].answer) vNote.appendChild(h('span', null, ' Stages 6 to 8 were not recorded for this variant; see stage 6.'));
+        if (vid !== 'full') {
+          const at = GA.ragstep.stageChanges(d, q, vid).map((x, i) => (x ? i + 1 : 0)).filter(Boolean);
+          vNote.appendChild(h('strong', null, `Compared with the full pipeline: ${diff.join('; ')}.`));
+          if (at.length) vNote.appendChild(h('span', null, ` Stage${at.length > 1 ? 's' : ''} whose result differs: ${and(at.map(String))} (marked \u201cchanged\u201d in the list below).`));
+        }
       }
 
       // ---------------------------------------------------------------- stage headlines (stepper status, strip)
-      function headline(i) {
-        const q = Q(), v = V(), st = ST(), s = GA.ragstep.summary(d, q, vid);
+      /** One line per stage for a variant of the current question: the strip, the stepper's status and the
+       *  comparison with the full pipeline use it. */
+      function headline(id, i) {
+        const q = Q(), v = q.variants[id], st = q.stages[v.stage], rr = v.rerank ? q.reranks[v.rerank] : null;
+        const s = GA.ragstep.summary(d, q, id), full = q.stages[q.variants.full.stage].plan;
+        const quotes = `${s.verified} of ${s.quotes} quote${s.quotes === 1 ? '' : 's'} verified`;
         switch (i) {
-          case 0: return st.plan.condensed ? 'follow-up condensed' : st.plan.english ? 'translated for BM25' : (Q().stages[Q().variants.full.stage].plan.condensed || Q().stages[Q().variants.full.stage].plan.english) ? 'switched off' : 'no trigger';
+          case 0: return st.plan.condensed ? 'follow-up condensed' : st.plan.english ? 'translated for BM25' : (full.condensed || full.english) ? 'switched off' : 'no trigger';
           case 1: return st.lexical ? `vectors and BM25 over ${st.readable} chunks` : `vectors only, ${st.readable} chunks`;
           case 2: return st.lexical ? 'weighted fusion 0.8 / 0.2' : 'no fusion';
-          case 3: return RR() ? `cross-encoder, ${RR().s20.toFixed(1)} s` : 'switched off';
+          case 3: return rr ? `cross-encoder, ${rr.s20.toFixed(1)} s` : 'switched off';
           case 4: return `k = ${v.k}, recall@${v.k} ${pct(s.recall)}`;
-          case 5: return s.attempts ? `${s.attempts} call${s.attempts > 1 ? 's' : ''}, ${s.promptTokens.toLocaleString('en-IN')} tokens in` : 'not recorded';
-          case 6: return s.status ? `${STATUS[s.status]} (${s.verified} of ${s.quotes} quotes verified)` : 'not recorded';
-          case 7: return s.verdict ? `faithfulness ${fmtF(s.faith)}, ${s.verdict}` : 'not recorded';
+          case 5: return `${s.attempts} call${s.attempts > 1 ? 's' : ''}, ${s.promptTokens.toLocaleString('en-IN')} tokens in`;
+          case 6: return s.status === 'answered' ? `${GA.ragstep.statusText(s)}, ${quotes}` : s.status === 'not_in_documents' ? `${GA.ragstep.statusText(s)}, nothing cited` : `hand-over, ${quotes}${s.repairs ? ' after a repair' : ''}`;
+          case 7: return `faithfulness ${fmtF(s.faith)}, ${s.verdict}`;
           default: return '';
         }
       }
 
       function drawStrip() {
-        strip.textContent = '';
-        STAGES.forEach((name, i) => {
-          const b = h('button', { type: 'button', class: 'rs-stage' + (i === step ? ' current' : i < step ? ' done' : ''), 'aria-current': i === step ? 'step' : null, 'aria-controls': panel.id },
-            h('span', { class: 'rs-n' }, String(i + 1)), h('span', { class: 'rs-sname' }, name), h('span', { class: 'rs-shead small' }, i <= step ? headline(i) : 'not yet'));
-          b.addEventListener('click', () => { ctrl.go(i); panel.focus({ preventScroll: true }); });
-          strip.appendChild(h('li', null, b));
+        const changed = GA.ragstep.stageChanges(d, Q(), vid);
+        const focused = stageBtns.findIndex((x) => x.b === document.activeElement);
+        stageBtns.forEach(({ b, head, tag }, i) => {
+          b.className = 'rs-stage' + (i === step ? ' current' : i < step ? ' done' : '');
+          if (i === step) b.setAttribute('aria-current', 'step'); else b.removeAttribute('aria-current');
+          head.textContent = i <= step ? headline(vid, i) : 'not yet';
+          tag.hidden = !changed[i];
         });
+        if (focused >= 0 && focused === drawnStep && step >= 0 && step !== focused) stageBtns[step].b.focus();
+        drawnStep = step;
       }
 
       // ---------------------------------------------------------------- stage panels
@@ -254,10 +332,6 @@
       function mustRank(list) {
         const i = list.findIndex((r) => isMust(chunk(r[0])));
         return i < 0 ? null : i + 1;
-      }
-
-      function gap() {
-        return [para(h('strong', null, 'Not recorded. '), (d.gaps && d.gaps.reason) || 'This variant\u2019s answer is not in the recording.', ' The recall above is real; faithfulness and the verdict are unknown for this variant.')];
       }
 
       function stageRewrite() {
@@ -345,7 +419,6 @@
 
       function stageAnswer() {
         const a = ANS(), out = [];
-        if (!a) return gap();
         const s = GA.ragstep.summary(d, Q(), vid);
         out.push(para(`${M.generator.model} replied evidence first, under a JSON Schema whose chunk_id must be one of the ${V().k} ids in the prompt: ${s.attempts} call${s.attempts > 1 ? 's' : ''}, ${s.promptTokens.toLocaleString('en-IN')} tokens in for the first, ${s.outTokens} out in all, ${secs(s.answerMs)} on a shared CPU as recorded (${dates(a.attempts.map((x) => x.recorded))}; ${[...new Set(a.attempts.map((x) => src(x.src)))].join(', ')}).` +
           (a.repairs ? ` Its first reply failed the citation check, so the app sent lab 5\u2019s repair turn (${M.generator.repair}) once.` : '')));
@@ -358,14 +431,13 @@
 
       function stageCheck() {
         const a = ANS(), out = [];
-        if (!a) return gap();
         const sh = GA.ragstep.shownAnswer(d, a);
         const last = a.attempts[a.attempts.length - 1];
         const parsed = GA.ragstep.parseAnswer(last.raw);
         out.push(para('Code checks every quote: after list markers, emphasis and table pipes are flattened, it must appear in the chunk it cites. The status is decided in code, never by the model. ' +
-          (sh.status === 'answered' ? 'Every quote verified, so the answer is shown with its citations.'
+          (sh.status === 'answered' ? (a.repairs ? 'A quote in the first reply failed; after the repair turn every quote verified, so the second reply is shown with its citations.' : 'Every quote verified, so the answer is shown with its citations.')
             : sh.status === 'not_in_documents' ? `The reply begins with \u201c${d.decline}\u201d: a decline, shown as written.`
-              : `A quote failed ${a.repairs ? 'again after the repair turn' : ''}, so the customer gets the hand-over message instead of an unchecked answer.`)));
+              : `A quote failed${a.repairs ? ' again after the repair turn' : ''}, so the customer gets the hand-over message instead of an unchecked answer.`)));
         if (parsed && parsed.citations.length) {
           out.push(h('ul', { class: 'rs-cites' }, parsed.citations.map((c, i) => h('li', null,
             h('span', { class: `badge ${last.checks[i] ? 'ok' : 'danger'}` }, last.checks[i] ? 'quote found' : 'quote not found'), ' ', h('code', null, c.chunk_id),
@@ -377,7 +449,6 @@
 
       function stageJudge() {
         const j = JDG(), out = [];
-        if (!j) return gap();
         const calls = j.jcalls || [];
         out.push(para(`Lab 6\u2019s judge v2 (${M.judge.model}, temperature ${M.judge.params.temperature}): faithfulness sentence by sentence against the cited chunks only, then correctness against the reference answer. ` +
           (calls.length ? `${calls.length} call${calls.length > 1 ? 's' : ''}, ${secs(calls.reduce((n, c) => n + c.ms, 0))} as recorded (${[...new Set(calls.map((c) => src(c.src)))].join(', ')}).` : 'No judge call: declines and hand-overs are scored in code.')));
@@ -398,37 +469,71 @@
         drawStrip();
         panel.textContent = '';
         if (step < 0) {
-          panel.appendChild(h('p', { class: 'muted' }, 'Press Play, Step or a stage above to follow this question through the pipeline. Space plays or pauses, the right arrow steps, R resets.'));
+          panel.appendChild(h('p', { class: 'muted' }, 'Press Play, Step or one of the stages above to follow this question through the pipeline. With focus on the controls or the stages, the right arrow steps on and R resets; Space plays or pauses on the controls and shows a stage on its button.'));
           return;
         }
         panel.appendChild(h('h4', null, `${step + 1}. ${STAGES[step]}`));
+        if (vid !== 'full' && GA.ragstep.stageChanges(d, Q(), vid)[step]) {
+          panel.appendChild(h('p', { class: 'small rs-vsfull' }, h('strong', null, 'Changed from the full pipeline. '), compareText(step)));
+        }
         for (const node of RENDER[step]()) panel.appendChild(node);
+      }
+
+      /** What differs at stage i between this variant and the full pipeline, in sentences. */
+      function compareText(i) {
+        const q = Q(), v = V(), f = q.variants.full, sv = ST(), sf = q.stages[f.stage];
+        const top = (rows, n) => (rows || []).slice(0, n).map((r) => r[0]);
+        const shared = (x, y) => x.filter((c) => y.includes(c)).length;
+        const cap = (s) => s.charAt(0).toUpperCase() + s.slice(1);
+        const hv = headline(vid, i), hf = headline('full', i), out = [];
+        if (hv !== hf) out.push(`Here: ${hv}. Full pipeline: ${hf}.`);
+        if (i === 1) {
+          const legs = [['vectors', sv.dense, sf.dense], ['BM25', sv.lexical, sf.lexical]]
+            .filter(([, x, y]) => x && y && top(x, 8).join() !== top(y, 8).join())
+            .map(([name, x, y]) => `${shared(top(x, 8), top(y, 8))} by ${name}`);
+          if (legs.length) out.push(`Chunks shared with the full pipeline\u2019s top 8: ${and(legs)}.`);
+        }
+        if ((i === 2 || i === 3) && top(sv.fused, 20).join() !== top(sf.fused, 20).join()) {
+          out.push(`${i === 2 ? 'The top 20 after fusion share' : 'The 20 candidates it reads share'} ${shared(top(sv.fused, 20), top(sf.fused, 20))} of 20 chunks with the full pipeline\u2019s.`);
+        }
+        if (i === 4 && v.context.join() !== f.context.join()) {
+          const n = shared(v.context, f.context);
+          out.push(`${n === v.k ? `All ${n}` : `${n} of the ${v.k}`} chunks in this prompt are also in the full pipeline\u2019s ${f.k}.`);
+        }
+        if (i === 5 && hv === hf) out.push('Another prompt, so another reply.');
+        if (i === 6) {
+          const a = GA.ragstep.summary(d, q, 'full'), b = GA.ragstep.summary(d, q, vid);
+          const c = a.status === 'answered' && b.status === 'answered' ? GA.ragstep.citeChange(a.cited, b.cited) : null;
+          if (c) out.push(`${cap(c)}.`);
+        }
+        return out.length ? out.join(' ') : 'The details differ from the full pipeline\u2019s; compare the lists below.';
       }
 
       function drawTable() {
         const q = Q();
         table.textContent = '';
-        const rows = d.variants.filter((v) => q.variants[v.id]).map((v) => ({ v, s: GA.ragstep.summary(d, q, v.id), diff: GA.ragstep.differences(d, q, v.id) }));
+        const rows = d.variants.filter((v) => q.variants[v.id]).map((v) => ({ v, s: GA.ragstep.summary(d, q, v.id) }));
         const base = rows.find((r) => r.v.id === 'full').s;
-        const cell = (val, changed, text) => h('td', { class: 'num' + (changed ? ' rs-changed' : '') }, text, changed ? h('span', { class: 'visually-hidden' }, ' (changed)') : null, changed ? h('span', { class: 'rs-dot', 'aria-hidden': 'true' }, '\u2022') : null);
-        table.appendChild(h('p', { class: 'small muted' }, 'A dot marks a value that differs from the full pipeline. Reranker seconds are as recorded on a busy shared CPU on different days; compare prompt tokens for cost. Choose a row to step through that variant.'));
+        const cell = (changed, text) => h('td', { class: 'num' + (changed ? ' rs-changed' : '') }, text, changed ? h('span', { class: 'visually-hidden' }, ' (changed)') : null, changed ? h('span', { class: 'rs-dot', 'aria-hidden': 'true' }, '\u2022') : null);
+        const cites = (s) => (s.status === 'not_in_documents' ? 'none' : `${s.verified} of ${s.quotes} verified`);
+        table.appendChild(h('p', { class: 'small muted' }, 'A dot marks a value that differs from the full pipeline; under Citations it also marks other chunks cited. Citations count the quotes in the final reply, after any repair turn; a decline cites nothing. Reranker seconds are as recorded on a busy shared CPU on different days; compare prompt tokens for cost. Choose a row to step through that variant.'));
         table.appendChild(h('div', { class: 'table-wrap' }, h('table', { class: 'rs-table rs-cmp' },
           h('caption', { class: 'visually-hidden' }, `Variants of ${q.id} compared with the full pipeline`),
-          h('thead', null, h('tr', null, ['Variant', 'Recall@k', 'First hit', 'Reranker', 'Prompt tokens', 'Status', 'Quotes verified', 'Faithfulness', 'Judge'].map((x) => h('th', { scope: 'col' }, x)))),
+          h('thead', null, h('tr', null, ['Variant', 'Recall@k', 'First hit', 'Reranker', 'Prompt tokens', 'Status', 'Citations', 'Faithfulness', 'Judge'].map((x) => h('th', { scope: 'col' }, x)))),
           h('tbody', null, rows.map(({ v, s }) => {
             const b = h('button', { type: 'button', class: 'btn small ghost' + (v.id === vid ? ' active' : ''), 'aria-pressed': String(v.id === vid) }, v.label);
             b.addEventListener('click', () => { vid = v.id; save(); drawAll(); const inp = vGroup.querySelector(`input[value="${v.id}"]`); if (inp) inp.focus(); });
             const isBase = v.id === 'full';
             return h('tr', { class: v.id === vid ? 'rs-sel' : null },
               h('th', { scope: 'row' }, b),
-              cell(s.recall, !isBase && s.recall !== base.recall, `${pct(s.recall)} @${s.k}`),
-              cell(s.mrr, !isBase && s.mrr !== base.mrr, s.mrr ? `#${Math.round(1 / s.mrr)}` : 'none'),
-              cell(s.rerankS, !isBase && !!s.rerankS !== !!base.rerankS, s.rerankS ? `${s.rerankS.toFixed(1)} s` : 'off'),
-              cell(s.promptTokens, !isBase && !!s.promptTokens && s.promptTokens !== base.promptTokens, s.promptTokens ? s.promptTokens.toLocaleString('en-IN') : '–'),
-              cell(s.status, !isBase && !!s.status && s.status !== base.status, s.status ? STATUS[s.status] : 'retrieval only'),
-              cell(s.verified, !isBase && !!s.status && allVerified(s) !== allVerified(base), s.quotes ? `${s.verified} of ${s.quotes}` : '–'),
-              cell(s.faith, !isBase && !!s.status && s.faith !== base.faith, s.status ? fmtF(s.faith) : '–'),
-              cell(s.verdict, !isBase && !!s.status && s.verdict !== base.verdict, s.verdict || '–'));
+              cell(!isBase && s.recall !== base.recall, `${pct(s.recall)} @${s.k}`),
+              cell(!isBase && s.mrr !== base.mrr, s.mrr ? `#${Math.round(1 / s.mrr)}` : 'none'),
+              cell(!isBase && !!s.rerankS !== !!base.rerankS, s.rerankS ? `${s.rerankS.toFixed(1)} s` : 'off'),
+              cell(!isBase && s.promptTokens !== base.promptTokens, s.promptTokens.toLocaleString('en-IN')),
+              cell(!isBase && GA.ragstep.statusText(s) !== GA.ragstep.statusText(base), GA.ragstep.statusText(s)),
+              cell(!isBase && (cites(s) !== cites(base) || s.cited.join() !== base.cited.join()), cites(s)),
+              cell(!isBase && s.faith !== base.faith, fmtF(s.faith)),
+              cell(!isBase && s.verdict !== base.verdict, s.verdict));
           })))));
       }
 

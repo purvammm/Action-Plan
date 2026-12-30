@@ -21,10 +21,12 @@ thinking off) when --live is given, and cached in /root/.cache/ragstep/. Cross-e
 fixtures/rerank.jsonl when the candidates are the same, and are computed on the CPU otherwise. The recording keeps
 every call it made with its key, fingerprint and reply, so a later run replays from the recording itself.
 
-The variants in UNRECORDED have complete retrieval stages but no answer: the shared machine was too slow on
-29 December 2026 to record them within the budget of about two hours of model time (GAP_REASON says so in the
-widget). `--live --max-minutes 25`, repeated, records them; then take them out of UNRECORDED. `--only Q:V,...`
-limits the live calls to some variants, so that two workers can share one Ollama server with two slots.
+Every variant is complete. This script's own generator and judge calls were made on 29 and 30 December 2026 over
+several resumable sessions: `--live --max-minutes N` stops starting calls in time to finish inside the session, and
+the next run resumes from the cache. `--only Q:V,...` limits the live calls to some variants, so that two workers
+(RAGSTEP_WORKER=a, b, ...: each appends to its own calls file) can share one private Ollama server with two slots,
+and `--no-write` records calls without assembling the recording. A replay without --live makes no model call and
+writes the same file byte for byte: the recording's date is that of its newest call, not the day it was assembled.
 
 The first stage needs PostgreSQL with pgvector (lab 6's retriever): the script runs that part in a subprocess under
 /root/.cache/tools/bin/with-pg for a few seconds, so the shared database is never held during model calls.
@@ -423,7 +425,9 @@ def main() -> None:
     ap.add_argument("--live", action="store_true", help="make the model calls that are not recorded (needs Ollama)")
     ap.add_argument("--max-minutes", type=float, default=25, help="stop starting new model calls after this long")
     ap.add_argument("--first-stage", action="store_true", help=argparse.SUPPRESS)
-    ap.add_argument("--partial", action="store_true", help="write the recording even if some variants are missing")
+    ap.add_argument("--partial", action="store_true",
+                    help="with variants missing, write a work copy to the cache instead of failing "
+                         "(never the recording)")
     ap.add_argument("--only", help="comma-separated question:variant pairs to record live (parallel workers)")
     ap.add_argument("--no-write", action="store_true", help="record calls only; do not write the recording")
     a = ap.parse_args()
@@ -483,24 +487,24 @@ def main() -> None:
     if rr.live_calls:
         diff = rr.check_against_lab6(by_id)
         print(f"cross-encoder here vs lab 6's recorded scores, largest difference: {diff:.2e}")
-    gaps = sorted(f"{q}:{v}" for q, v, _ in missing if f"{q}:{v}" in UNRECORDED)
-    unexpected = [(q, v, e) for q, v, e in missing if f"{q}:{v}" not in UNRECORDED]
-    if gaps:
-        print(f"{len(gaps)} variants are retrieval only (UNRECORDED): {', '.join(gaps)}")
-    if unexpected:
-        print(f"\n{len(unexpected)} variants still need model calls (run with --live):")
-        for q, v, e in unexpected:
+    if missing:
+        print(f"\n{len(missing)} variants still need model calls (run with --live):")
+        for q, v, e in missing:
             print(f"  {q} {v}: {e}")
-        if not a.partial:
+        if a.no_write or not a.partial:
             sys.exit(1)
     if a.no_write:
         return
+    if missing:                                   # --partial: a work file for checking a run, never the recording
+        part = CACHE / "ragstep.partial.json"
+        part.write_text(json.dumps(assemble(first, questions, results, by_id, rr, mine, previous),
+                                   ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+        print(f"wrote {part} (partial); {OUT.relative_to(ROOT)} is unchanged")
+        return
     rec = assemble(first, questions, results, by_id, rr, mine, previous)
-    rec["gaps"] = {"reason": GAP_REASON, "variants": gaps}
-    if not unexpected:
-        check_lessons(rec)
+    check_lessons(rec, by_id)
     OUT.write_text(json.dumps(rec, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
-    print(f"wrote {OUT.relative_to(ROOT)} ({OUT.stat().st_size / 1024:.0f} KB)" + (" (partial)" if unexpected else ""))
+    print(f"wrote {OUT.relative_to(ROOT)} ({OUT.stat().st_size / 1024:.0f} KB)")
 
 
 # ----------------------------------------------------------------------------------------------- the recording
@@ -593,8 +597,13 @@ def assemble(first: dict, questions: dict, results: dict, by_id: dict, rr: Reran
     for cid in in_prompt:
         chunks[chunk_ix[cid]][3] = by_id[cid].text
     gen = {k: v for k, v in A.GEN.items() if k != "options"}
+    # The recording's date is that of the newest call or reranking in it, so a replay on a later day writes the same
+    # bytes.
+    dates = [at["recorded"] for a in answers.values() for at in a["attempts"]]
+    dates += [c["recorded"] for v in verdicts.values() for c in v["jcalls"]]
+    dates += [r["recorded"] for q in out_q for r in q["reranks"].values()]
     return {
-        "recorded": dt.date.today().isoformat(), "source": "research/scripts/record_ragstep.py",
+        "recorded": max(dates), "source": "research/scripts/record_ragstep.py",
         "lab": "labs/m06-pravah-mitra-v1", "today": C.TODAY, "role": ROLE,
         "models": {
             "generator": {"model": C.CHAT_MODEL, "key": "local.small", "prompt": A.SYSTEM.id, "repair": A.REPAIR.id,
@@ -628,9 +637,15 @@ FACTS = [  # what the widget relies on, with where and when it was checked
     {"fact": "every retrieval number, rewrite, answer and verdict comes from lab 6's code and fixtures or from calls "
              "made by this script with lab 6's model, prompts and parameters",
      "source": "labs/m06-pravah-mitra-v1 (fixtures/README.md)", "checked": "2026-12-29", "status": "sandbox"},
-    {"fact": "during this recording the shared build machine decoded qwen3.5:4b at 0.4 to 2 tokens a second; one "
-             "answer call took up to 17 minutes", "source": "Ollama 0.40.25 server log, private port",
+    {"fact": "on 29 December 2026 the shared build machine decoded qwen3.5:4b at 0.4 to 2 tokens a second during "
+             "this recording; one answer call took up to 17 minutes",
+     "source": "Ollama 0.40.25 server log, private port",
      "checked": "2026-12-29", "status": "sandbox"},
+    {"fact": "on 30 December 2026 the 28 calls that completed the last 11 variants took 16 s to 15 minutes each, up "
+             "to two requests at a time on a private Ollama server, while other jobs raised the 8-core machine's load "
+             "average to 20; 43 minutes of wall-clock time in three sessions",
+     "source": "this script's call log (/root/.cache/ragstep/calls-*.jsonl) and uptime", "checked": "2026-12-30",
+     "status": "sandbox"},
 ]
 
 
@@ -661,8 +676,10 @@ LESSONS: dict[str, dict] = {
         "cross-encoder prefers the two manuals' accessory sections, which mention a floor mat but say prices are "
         "in the price list. At k = 3 the price piece falls out and the model declines. At k = 5 it is fourth, and "
         "the model quotes the table header and the ACC-08 row as one passage, which the chunk does not contain as "
-        "written; after the repair turn the customer gets the hand-over message instead of the right ₹449. Without "
-        "the reranker the quote verifies. Section-level recall is 1.00 in every k = 5 variant."),
+        "written; after the repair turn the customer gets the hand-over message instead of the right ₹449. At k = 10 "
+        "all three pieces of the table are in a 5,031-token prompt and the same misquote survives the repair: more "
+        "context did not help. Without the reranker the model quotes the row alone and it verifies. Section-level "
+        "recall is 1.00 in every variant except k = 3."),
         "needs": {"text": "| ACC-08 | Floor mat |",
                   "label": "the floor-mat row ACC-08, in piece 3 of the price table"}},
     "RQ-023": {"lesson": (
@@ -671,15 +688,22 @@ LESSONS: dict[str, dict] = {
         "at #2 after fusion; searched as typed, the section is not in the top 20 at all. The cross-encoder then "
         "pushes it to #7, below the E-17 bulletin and the error-code entry, which say much the same: recall@5 is 0, "
         "yet the answer is faithful and close to the reference. The correctness judge calls it incorrect for adding "
-        "the warranty's floorboard condition, which the reference leaves out but does not contradict: read verdicts, "
-        "do not only count them.")},
+        "the warranty's floorboard condition, which the reference leaves out but does not contradict. The verdict "
+        "does not follow recall: searched as typed and at k = 3, both with recall 0, the answers are judged correct, "
+        "while lab 6's v1, with recall 1.00, is only partial. Read verdicts, do not only count them.")},
     "RQ-044": {"lesson": (
         "A Hindi question over English documents. Translated for BM25, it finds the roadside guide's flooded-scooter "
         "section at #2 after fusion; as typed, neither labelled section is in the top 10. The translation also "
         "dropped \u201cabove\u201d (\u090a\u092a\u0930) from \u201csubmerged above the floorboard\u201d, which costs "
         "nothing here because "
-        "generation reads the customer's own words. Better recall did not give a better answer: lab 6's v1, with the "
-        "roadside section in the prompt, wrote a garbled Hindi step that the judge scored 0.0 for faithfulness.")},
+        "generation reads the customer's own words. Searched as typed, and with vectors only (the same five chunks), "
+        "the Hindi warranty summary comes first and the answer turns it round: \u201c\u0939\u093e\u0901, "
+        "\u0935\u093e\u0930\u0902\u091f\u0940 \u092e\u093f\u0932\u0947\u0917\u0940\u201d (yes, the warranty applies) "
+        "to a scooter submerged above the floorboard, though the line it quotes says \u201c\u0921\u0942\u092c\u093e "
+        "\u0928 \u0939\u094b\u201d (not submerged). Both quotes verify and the faithfulness judge supports both "
+        "sentences; only the correctness judge, which reads the reference answer, catches it. The faithfulness judge "
+        "also marks the right \u201cno\u201d unsupported in all four variants that give it. In Hindi, read the "
+        "claims, not the score.")},
     "RQ-012": {"lesson": (
         "The superseded-warranty trap: version 1 ended the warranty when the scooter was sold; version 2 passes it on "
         "if the transfer is registered within 30 days. Without the date filter, version 1's cover table is back in "
@@ -687,20 +711,12 @@ LESSONS: dict[str, dict] = {
         "followed prompt rule 4 and answered from version 2, but only the filter in SQL guarantees that. The "
         "reranker also moves the labelled transfer section from #1 to #15, #16 or #17 in every reranked variant, "
         "and no shown "
-        "answer says the one thing the buyer must still do: register the transfer with Pravah within 30 days.")},
+        "answer says the one thing the buyer must still do: register the transfer with Pravah within 30 days. At "
+        "k = 10 a misquoted row of the cover table survives the repair turn, so the customer gets the hand-over.")},
 }
 
-# Variants whose answers the recording budget did not cover (see GAP_REASON): the widget shows their retrieval
-# stages, which are complete, and labels them "retrieval only". `--live` records them; then remove them here.
-UNRECORDED = {"RQ-016:k10", "RQ-023:no-rewrite", "RQ-023:vectors-only", "RQ-023:k3", "RQ-023:k10",
-              "RQ-044:no-rewrite", "RQ-044:vectors-only", "RQ-044:k3", "RQ-044:k10", "RQ-012:k3", "RQ-012:k10"}
-GAP_REASON = ("The generator and the judge were not run for this variant. On 29 December 2026 the shared build "
-              "machine decoded at 0.4 to 2 tokens a second, a single answer took up to 17 minutes, and the "
-              "recording's budget of about two hours of model time ran out after the other variants. Its retrieval "
-              "stages come from lab 6's code and are complete.")
 
-
-def check_lessons(rec: dict) -> None:
+def check_lessons(rec: dict, by_id: dict) -> None:
     """The facts the lesson texts rely on; a re-recording that changes one fails here instead of shipping a stale
     sentence."""
     ids = [c[0] for c in rec["chunks"]]
@@ -733,21 +749,53 @@ def check_lessons(rec: dict) -> None:
     assert top[0] == (e35, top[0][1]) and round(top[0][1], 3) == 0.971 and round(top[1][1], 3) == 0.315
     assert [answer("RQ-001", v)["attempts"][0]["in"] for v in ("k10", "full", "k3")] == [3285, 1209, 831]
     assert all(verdict("RQ-001", v)["verdict"] == "correct" for v in Q["RQ-001"]["variants"])
+
+    def cites(a, n=-1):                       # an attempt's citations with the check's result for each
+        at = a["attempts"][n]
+        return [(c["chunk_id"], c["quote"], ok) for c, ok in zip(json.loads(at["raw"])["citations"], at["checks"],
+                                                                  strict=True)]
+
+    def header_and_row(a):                    # every attempt quotes the price table's header and row ACC-08 as one
+        return all([(c, "| Code |" in q and "ACC-08" in q, ok) for c, q, ok in cites(a, n)]
+                   == [("price-list-2026#price-table/3", True, False)] for n in range(len(a["attempts"])))
+
     assert answer("RQ-016", "k3")["status"] == "not_in_documents"
-    assert answer("RQ-016", "full")["status"] == "unsupported"
-    assert answer("RQ-016", "full")["repairs"] == 1 and answer("RQ-016", "no-reranker")["status"] == "answered"
+    for v in ("full", "k10"):
+        assert answer("RQ-016", v)["status"] == "unsupported" and answer("RQ-016", v)["repairs"] == 1, v
+        assert header_and_row(answer("RQ-016", v)), v
+    pieces = {c for c in by_id if c.startswith("price-list-2026#price-table/")}
+    assert len(pieces) == 3 and pieces <= {ids[c] for c in var("RQ-016", "k10")["context"]}
+    assert answer("RQ-016", "k10")["attempts"][0]["in"] == 5031
+    row = cites(answer("RQ-016", "no-reranker"))
+    assert answer("RQ-016", "no-reranker")["status"] == "answered" and len(row) == 1
+    assert row[0][1].strip("| ").startswith("ACC-08") and "| Code |" not in row[0][1]
     assert [c for c, _ in reranked("RQ-016", "full")].index("price-list-2026#price-table/3") == 3
-    assert all(var("RQ-016", v)["metrics"]["recall"] == 1
-               for v in ("full", "no-rewrite", "vectors-only", "no-reranker"))
+    assert all((x["metrics"]["recall"] == 1) == (v != "k3") for v, x in Q["RQ-016"]["variants"].items())
     assert fused_rank("RQ-023", "full", "manual-swift-pro#monsoon-care") == 2
     assert fused_rank("RQ-023", "no-rewrite", "manual-swift-pro#monsoon-care") is None
     assert [c for c, _ in reranked("RQ-023", "full")].index("manual-swift-pro#monsoon-care") == 6
     assert verdict("RQ-023", "full")["faith"] == 1 and verdict("RQ-023", "full")["verdict"] == "incorrect"
+    rv = {v: (x["metrics"]["recall"], verdict("RQ-023", v)["verdict"]) for v, x in Q["RQ-023"]["variants"].items()}
+    assert rv["no-rewrite"] == rv["k3"] == (0, "correct") and rv["no-reranker"] == (1, "partial"), rv
     assert fused_rank("RQ-044", "full", "roadside-assistance#flooded-scooter") == 2
     assert all(fused_rank("RQ-044", "no-rewrite", c, 10) is None for c in Q["RQ-044"]["must"])
     english = stage("RQ-044", "full")["plan"]["english"]
     assert "floorboard" in english and "above" not in english
-    assert var("RQ-044", "no-reranker")["metrics"]["recall"] == 0.5 and verdict("RQ-044", "no-reranker")["faith"] == 0
+    typed, vec = var("RQ-044", "no-rewrite"), var("RQ-044", "vectors-only")
+    assert typed["context"] == vec["context"] and typed["answer"] == vec["answer"]
+    assert ids[typed["context"][0]] == "warranty-v2.hi#summary"
+    yes, no_ = "\u0939\u093e\u0901, \u0935\u093e\u0930\u0902\u091f\u0940 \u092e\u093f\u0932\u0947\u0917\u0940", \
+        "\u0935\u093e\u0930\u0902\u091f\u0940 \u0928\u0939\u0940\u0902"      # "yes, warranty applies", "warranty not"
+    above, was_under, not_under = "\u090a\u092a\u0930", "\u0921\u0942\u092c\u093e \u0925\u093e", \
+        "\u0921\u0942\u092c\u093e \u0928 \u0939\u094b"                            # above, was submerged, not submerged
+    turned = shown_text(answer("RQ-044", "no-rewrite"))
+    assert turned.startswith(yes) and above in turned and was_under in turned
+    quoted = cites(answer("RQ-044", "no-rewrite"))
+    assert all(ok for _, _, ok in quoted)
+    assert any(c == "warranty-v2.hi#summary" and not_under in q for c, q, _ in quoted)
+    assert verdict("RQ-044", "no-rewrite")["faith"] == 1 and verdict("RQ-044", "no-rewrite")["verdict"] == "incorrect"
+    no = [v for v in Q["RQ-044"]["variants"] if shown_text(answer("RQ-044", v)).startswith(no_)]
+    assert len(no) == 4 and all(not verdict("RQ-044", v)["claims"][0]["ok"] for v in no), no
     nd = reranked("RQ-012", "no-date-filter")
     assert nd[0][0] == "warranty-v1#coverage-periods" and round(nd[0][1], 3) == 0.747 and round(nd[1][1], 3) == 0.538
     assert "version 2" in shown_text(answer("RQ-012", "no-date-filter"))
@@ -755,9 +803,11 @@ def check_lessons(rec: dict) -> None:
     for v, x in Q["RQ-012"]["variants"].items():
         if x.get("rerank"):
             assert [c for c, _ in reranked("RQ-012", v)].index("warranty-v2#transfer") + 1 in (15, 16, 17), v
-    for v, x in Q["RQ-012"]["variants"].items():
-        if "answer" in x and answer("RQ-012", v)["status"] == "answered":
+        if answer("RQ-012", v)["status"] == "answered":
             assert "Pravah" not in shown_text(answer("RQ-012", v)), v
+    k10 = answer("RQ-012", "k10")
+    assert k10["status"] == "unsupported" and k10["repairs"] == 1
+    assert all([c for c, _, ok in cites(k10, n) if not ok] == ["warranty-v2#coverage-periods"] for n in (0, 1))
     print("lesson checks: every fact in the lesson texts holds")
 
 
