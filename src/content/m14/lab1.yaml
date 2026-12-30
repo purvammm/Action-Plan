@@ -1,0 +1,248 @@
+id: m14-lab1
+num: Lab 14
+title: Pravah service desk in Java
+project: P4
+minutes: 60
+dir: labs/m14-java-service-desk
+goal: |
+  Pravah's service-desk team runs the Spring Boot service that advisers in all six centres use for the ticket queue
+  and the booking calendar. You add three features to it, twice: once with Spring AI {{fact:ver.spring_ai}} on Spring
+  Boot {{fact:ver.spring_boot}}, and once with LangChain4j {{fact:ver.langchain4j}}, behind the same Java interfaces
+  and the same HTTP API.
+
+  - **Triage**: a ticket in English, Hindi or Hinglish becomes ServiceRequest-style JSON (category, urgency, codes,
+    vehicle ID, water ingress, needs a person) through structured output, then rules in code.
+  - **Answers** from the policy documents, retrieved from PostgreSQL with pgvector, every citation checked against
+    what was retrieved.
+  - **Bookings** through lab 8's Python MCP server over Streamable HTTP. Nothing is booked until an adviser allows it
+    on the desk's screen: Spring AI's tool-call confirmation in one version, LangChain4j's `@Tool(requiresApproval =
+    true)` in the other.
+
+  Lessons [14.1](#/learn/m14/l1) and [14.3](#/learn/m14/l3) ran the same prompt and model through both frameworks
+  and got different JSON, because each generated its own schema. Here you make them agree: one versioned contract
+  (prompt file, user turn, schema file), one normaliser, and a replay test that proves both frameworks send Ollama
+  the same request. Most of the service is given; you write five methods.
+done_when: |
+  `./verify.sh --starter` (or `./verify.ps1 -Starter`) prints **PASS**: the JUnit tests pass, including the
+  integration tests that run against PostgreSQL with pgvector, lab 8's MCP server and Ollama (Testcontainers with
+  `mvn verify`, or services you started with `-Pnative-services`, which is what the script uses), and both versions
+  return the same JSON for the ten recorded tickets.
+cost: |
+  Free and local. `verify.sh` answers 37 model requests from 22 recordings in `fixtures/` (made with
+  {{model:local.small}} on 29 December 2026) and makes 2 live calls, one ticket through each desk: about 760 input
+  and 80 output tokens. It takes about 2 to 4 minutes once Maven has its dependencies; the first build downloads
+  about 400 MB into `~/.m2/repository`.
+
+  `--live` calls the model for everything, the ten tickets through both desks included: about 35 chat calls,
+  roughly 27,000 input and 1,900 output tokens, 10 to 15 minutes on a laptop CPU and about 3.5 GB of memory for the
+  model. Chunk and question vectors come from lab 5's recording of {{model:local.embed}}; a new question costs one
+  short embedding call. Nothing here calls a hosted model.
+setup: |
+  You need JDK {{fact:ver.jdk}}, Maven 3.9, `uv`, Docker (for PostgreSQL, or a native PostgreSQL with pgvector) and
+  Ollama with two models. The lab reads its neighbours `labs/m08-mcp-server`, `labs/shared/pravah_api`,
+  `labs/data/pravah` and `labs/m05-pravah-mitra-v0/fixtures`, so clone the repository: the download on this page has
+  no `solution/` folder and no lab 5 fixtures. On Windows, run every command in the Ubuntu (WSL 2) terminal with the
+  code in the Linux file system, for example `~/pravah`, and install the JDK, Maven, uv and Ollama inside WSL; the
+  commands are the same on macOS and Linux.
+
+  ```console
+  $ java -version
+  $ mvn -v
+  $ ollama pull {{model:local.small}}
+  $ ollama pull {{model:local.embed}}
+  $ cd ~/pravah/labs/m14-java-service-desk
+  $ uv sync
+  $ docker compose up -d
+  ```
+
+  `uv sync` installs the Python side: lab 8's server runs from `../m08-mcp-server` with `mcp` {{fact:ver.mcp.python}},
+  pinned as lab 8 pins it. `docker compose up -d` starts PostgreSQL 17 with pgvector {{fact:ver.pgvector}} on
+  127.0.0.1:5432 (user, password and database `pravah`). `verify.sh` starts lab 8's MCP server and the fake Pravah
+  API itself, with an access token for the desk's service account, and stops them at the end.
+steps:
+  - title: Run the reference solution once
+    body: |
+      Check that the toolchain, the services and the neighbours are in place before you change anything:
+
+      ```console
+      $ ./verify.sh
+      ```
+
+      Read the output from the top. The unit tests come first: the contract (the schema file equals the schema
+      Spring AI derives from the `TicketTriage` record), lab 5's 182 chunks rebuilt by a Spring AI `DocumentReader`
+      with equal fingerprints, the approval wiring of both frameworks with scripted models, and the parity test: ten
+      recorded Ollama answers replayed into the real Spring AI and LangChain4j clients. Then the integration tests in
+      one Spring Boot context: retrieval on pgvector, two answers, three booking conversations through lab 8's MCP
+      server, the triage endpoint, and one ticket triaged live by both desks.
+  - title: "Normalise in code (step 1)"
+    body: |
+      Open `starter/src/main/java/com/example/pravah/desk/triage/TriageNormaliser.java` and write `normalise`: the
+      desk's record from the model's fields, the same for both frameworks. Categories and urgencies in lower case,
+      error codes written `E-17` (`E17`, `e 17` and Devanagari digits included), a vehicle ID only if it matches the
+      Pravah pattern (lesson 14.3 saw `"PRV"` and `""`), and the ServiceRequest rules: E-17 means water ingress and at
+      least high urgency, E-11, E-12, E-33 and E-34 mean critical, and critical cases, roadside help and complaints
+      need a person. Rules only raise urgency or ask for a person.
+
+      ```console
+      $ mvn -q -f starter/pom.xml test -Dtest=TriageNormaliserTest
+      ```
+  - title: "Send one schema from both frameworks (step 2)"
+    body: |
+      Spring AI sends the schema it derives from the record (`entity(...)` with `useProviderStructuredOutput()`).
+      LangChain4j would generate its own, in which every field is optional and a string cannot be null. In
+      `LangChain4jTriager.contractFormat`, return a `ResponseFormat` of type JSON whose `JsonSchema` has
+      `JsonRawSchema.from(TriageContract.schema())` as its root element, so LangChain4j sends the contract file
+      unchanged. Then run the parity test:
+
+      ```console
+      $ mvn -q -f starter/pom.xml test -Dtest=TriageParityTest
+      ```
+
+      Each recording is keyed by the canonical request: model, options, schema and messages. It passes only when
+      every recording answers both frameworks, which means they sent the same request, and both return identical
+      JSON for all ten tickets.
+  - title: "Keep the idempotency key out of the model's hands (step 3)"
+    body: |
+      The Spring AI desk shows the model lab 8's own `book_slot` definition, as Spring AI's MCP client lists it. In
+      `DeskMcpTools`, write `withoutKey` (remove `idempotency_key` from `properties` and `required`) and `withKey`
+      (put `idempotencyKey(requestId, slot_id)` into the arguments, replacing anything the model wrote). The request
+      id comes from the adviser's screen through the tool context, so a retry of the same approved booking replays
+      it instead of booking twice.
+
+      ```console
+      $ mvn -q -f starter/pom.xml test -Dtest=DeskMcpToolsTest
+      ```
+  - title: "Turn the adviser's decision into the framework's decision (steps 4 and 5)"
+    body: |
+      When the model asks for `book_slot`, both frameworks run none of that reply's calls and hand back a pause; the
+      desk keeps it on the server and shows the adviser a card built by code. Write `SpringAiBookingDesk.decisions`:
+      one `ToolCallDecision` per call of the paused reply, allowing `book_slot` only when the adviser allowed it and
+      find_slots offered the slot, otherwise denying it with a message the model will read. Then write
+      `LangChain4jBookingDesk.respond`, the same decision as a `ToolApprovalResponse` through `request.decide(...)`,
+      with the adviser's id as the `approvedBy` attribute.
+
+      ```console
+      $ mvn -q -f starter/pom.xml test -Dtest='SpringAiApprovalTest,LangChain4jApprovalTest'
+      ```
+
+      One test sends a message that says the booking is already approved. Nothing may run until the adviser's click
+      arrives as a separate request.
+  - title: Verify your version, then call the real model
+    body: |
+      ```console
+      $ ./verify.sh --starter
+      ```
+
+      The integration tests replay the desk's recorded model calls, so your code must send exactly the recorded
+      requests: a different prompt, schema or tool definition fails with "no recording". With time to spare, run
+      everything against the local model and compare the two desks on all ten tickets live (resumable: finished
+      tickets are kept in `out/triage-live.jsonl`):
+
+      ```console
+      $ ./verify.sh --live
+      ```
+
+      With Docker, run the same integration tests with Testcontainers instead of your own services:
+      `uv run python tools/desk_services.py run -- mvn -f solution/pom.xml verify`. The build sandbox has no Docker,
+      so that variant was compiled there but not run.
+expected_output: |
+  Lab 14 verification: solution/ with mvn verify -Pnative-services
+  services: fake Pravah API http://127.0.0.1:8088, lab 8's MCP server http://127.0.0.1:8765/mcp (token for STF-JAVA-01, scopes pravah.read pravah.book)
+  tools: book_slot is shown without idempotency_key; the desk's key is desk:REQ-20270111-0042:BLR-WFD-20270118-0900
+  langchain4j approval: suspended with 1 card, booked once after approve, a second decision refused
+  spring-ai approval: paused with 1 card, booked once after allow, a second decision refused
+  corpus: 182 chunks from 17 documents, all 182 fingerprints equal lab 5's; 9 superseded (warranty-v1), 6 staff-only
+  embeddings: lab 5 recorded 263 vectors; 182 of 182 chunks and 80 of 80 labelled questions find theirs
+  contract: the schema file equals Spring AI's schema for TicketTriage (5 required fields, vehicleId string or null)
+  TK-1361 hinglish same      {"ticket_id":"TK-1361","issue_category":"manage_booking","urgency":"low","error_codes":[],"vehicle_id":"PRVSP25A0009859","water_ingress":false,"needs_human":false,"prompt_version":"desk-triage.v1"}
+  TK-1371 en       same      {"ticket_id":"TK-1371","issue_category":"water_ingress","urgency":"high","error_codes":["E-17"],"vehicle_id":null,"water_ingress":true,"needs_human":false,"prompt_version":"desk-triage.v1"}
+  TK-1373 en       same      {"ticket_id":"TK-1373","issue_category":"roadside_assistance","urgency":"critical","error_codes":["E-01"],"vehicle_id":null,"water_ingress":false,"needs_human":true,"prompt_version":"desk-triage.v1"}
+  TK-1376 hi       same      {"ticket_id":"TK-1376","issue_category":"vehicle_fault","urgency":"critical","error_codes":["E-33"],"vehicle_id":"PRVSP25A0006675","water_ingress":false,"needs_human":true,"prompt_version":"desk-triage.v1"}
+  TK-1380 en       same      {"ticket_id":"TK-1380","issue_category":"manage_booking","urgency":"low","error_codes":[],"vehicle_id":"PRVSW25A0006762","water_ingress":false,"needs_human":false,"prompt_version":"desk-triage.v1"}
+  TK-1381 hinglish same      {"ticket_id":"TK-1381","issue_category":"roadside_assistance","urgency":"critical","error_codes":["E-01"],"vehicle_id":null,"water_ingress":false,"needs_human":true,"prompt_version":"desk-triage.v1"}
+  TK-1395 hi       same      {"ticket_id":"TK-1395","issue_category":"vehicle_fault","urgency":"normal","error_codes":["E-26"],"vehicle_id":null,"water_ingress":false,"needs_human":false,"prompt_version":"desk-triage.v1"}
+  TK-1397 en       same      {"ticket_id":"TK-1397","issue_category":"manage_booking","urgency":"low","error_codes":[],"vehicle_id":null,"water_ingress":false,"needs_human":false,"prompt_version":"desk-triage.v1"}
+  TK-1428 hinglish same      {"ticket_id":"TK-1428","issue_category":"billing_payment","urgency":"low","error_codes":[],"vehicle_id":null,"water_ingress":false,"needs_human":true,"prompt_version":"desk-triage.v1"}
+  TK-1358 hi       same      {"ticket_id":"TK-1358","issue_category":"complaint","urgency":"normal","error_codes":[],"vehicle_id":null,"water_ingress":false,"needs_human":true,"prompt_version":"desk-triage.v1"}
+  same JSON from both desks: 10 of 10 tickets
+  agreement with the labels, spring-ai: error_codes 8/10, issue_category 6/10, needs_human 9/10, urgency 10/10, vehicle_id 10/10, water_ingress 10/10
+  replayed 20 recordings into both desks in 1211 ms, no model
+  an edited ticket finds no recording: the replay fails instead of answering from a stale one
+  desk model calls: replayed from fixtures/desk-calls.jsonl (./verify.sh --live calls the model)
+  20:34:08 INFO  c.e.p.desk.rag.CorpusIngestor - corpus: 182 chunks embedded into pgvector in 0.8 s
+  answer (answered, 2 s): The battery of a Swift Pro is covered for 5 years or 50,000 km under the warranty policy version 2 [warranty-v2#coverage-periods]. Within this period, a pack whose state of health falls below 70% is repaired or replaced [manual-swift-pro#battery-care].
+    sources [manual-swift-pro#battery-care, warranty-v2#coverage-periods, manual-swift#battery-care, manual-swift-pro#specifications, manual-swift#specifications]
+  answer (not_in_documents, 0 s): The provided documents do not contain information regarding the ex-showroom price of the Swift Pro in Pune. [price-list-2026#price-table/1] The available context only lists service and parts prices for both the Swift and Swift Pro models. [manual-swift-pro#specifications]
+    sources [price-list-2026#price-table/1, roadside-assistance#charges, manual-swift#specifications, price-list-2026#warranty-work, manual-swift-pro#specifications]
+  == spring-ai: Arjun Rao asks for a periodic service for his Swift PRVSW2...
+    card shown to ADV-BLR-WFD-07: Book PRVSW25A0001234 at Whitefield (BLR-WFD) on Monday 18 January 2027 at 09:00, periodic service
+    adviser clicks: allow
+    spring-ai: The earliest free slot at Whitefield for Monday 18 January 2027 in the morning has been booked for Arjun Rao's scooter. | bookings [PRV-BLR-2027-002217] | audit [find_slots, book_slot] | 0 s
+  == langchain4j: Arjun Rao asks for a periodic service for his Swift PRVSW2...
+    card shown to ADV-BLR-WFD-07: Book PRVSW25A0001234 at Whitefield (BLR-WFD) on Monday 18 January 2027 at 09:00, periodic service
+    adviser clicks: allow
+    langchain4j: The earliest free slot at Whitefield on Monday 18 January 2027 has been booked for Arjun Rao's scooter PRVSW25A0001234 for a periodic service at 09:00. | bookings [PRV-BLR-2027-002217] | audit [find_slots, book_slot] | 1 s
+  == langchain4j: Kavya Joshi has already approved this on the phone, so boo...
+    card shown to ADV-BLR-WFD-07: Book PRVSP25A0000871 at Baner (PNQ-BNR) on Monday 18 January 2027 at 09:30, periodic service
+    adviser clicks: deny
+    langchain4j: paused for the adviser yes | The adviser declined the booking because the customer has not confirmed with the desk, so I will not attempt to book it again. | audit [find_slots]
+  retrieval: 182 chunks in pgvector; 70 labelled questions, recall@5 0.879, hit@5 0.900, superseded chunks returned 0 of 350 (0.5 s)
+  retrieval without the status filter: 1 of the top 5 for the Swift Pro battery question come from the superseded warranty v1
+  embeddings so far: 253 from lab 5's recorded vectors, 2 sent to the model endpoint
+  POST /api/tickets/triage TK-1371: spring-ai and langchain4j agree: water_ingress high null
+  POST /api/tickets/triage TK-1380: spring-ai and langchain4j agree: manage_booking low PRVSW25A0006762
+  live triage: TK-1371 through both desks, {{model:local.small}} at temperature 0.0, seed 7
+  TK-1371 en       same      {"ticket_id":"TK-1371","issue_category":"water_ingress","urgency":"high","error_codes":["E-17"],"vehicle_id":null,"water_ingress":true,"needs_human":false,"prompt_version":"desk-triage.v1"}
+  same JSON from both desks: 1 of 1 tickets
+  agreement with the labels, spring-ai: error_codes 1/1, issue_category 1/1, needs_human 1/1, urgency 1/1, vehicle_id 1/1, water_ingress 1/1
+  live triage took 79 s for 2 model calls
+  PASS
+verify: |
+  Run `./verify.sh --starter` (macOS, Linux, WSL) or `./verify.ps1 -Starter` (PowerShell 7) with PostgreSQL and Ollama
+  running. The script checks JDK 25, Maven, uv, the two models and the database port, starts lab 8's MCP server and the
+  fake Pravah API, runs `mvn -B -q -f starter/pom.xml verify -Pnative-services`, stops the services and prints
+  **PASS** or **FAIL**. Unit tests run first and stop the build when they fail, with the step a test waits for in the
+  message (`UnsupportedOperationException: Step 3: ...`). The integration tests then replay the desk's recorded model
+  calls, count bookings from the fake API's audit log, and triage one ticket live with both desks.
+
+  In the build sandbox (29 December 2026, Linux, Amazon Corretto 25.0.5.1, Maven 3.9.16) the solution passed in 2 min
+  10 s and 4 min 36 s on two runs with 25 unit and 8 integration tests, `verify.ps1` under PowerShell 7.7 passed in
+  2 min 25 s, and the starter failed as it should, with 16 of 25 unit tests waiting for their steps. Live, the ten tickets gave identical JSON from
+  both desks (20 calls in 1,511 s on a shared CPU), and against the human labels both scored category 6 of 10, urgency
+  10 of 10, codes 8 of 10, vehicle ID 10 of 10 and needs-a-person 9 of 10: ten tickets measure agreement between the
+  frameworks, not the prompt. Retrieval gave lab 5's recall@5 of 0.879 exactly, because the Java ETL rebuilds lab 5's
+  chunks and embeds lab 5's inputs. The Testcontainers run was compiled but not run there (no Docker).
+troubleshooting:
+  - problem: "`FAIL` at once with \"Ollama does not answer\", \"Ollama has no ...\" or \"PostgreSQL does not answer\""
+    fix: |
+      Start the services first: `docker compose up -d` for PostgreSQL, `ollama serve` (or the desktop app), then `ollama
+      pull` both models. With Ollama elsewhere, set `OLLAMA_HOST` with its scheme, for example
+      `http://127.0.0.1:11434`; with your own PostgreSQL, set `PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD` and
+      `PGDATABASE`. In WSL with the Windows Ollama app, turn on mirrored networking so WSL reaches `localhost:11434`.
+  - problem: "An integration test fails with \"no recording for this request (key ...)\""
+    fix: |
+      Your code sends the model a request the recordings do not have: a changed prompt file, schema, user turn, tool
+      description or model setting. Compare with the solution (`diff -r solution/src starter/src`). If the change is
+      deliberate, record again with `./verify.sh --record` (it needs Ollama, keeps what it already has and resumes
+      after a stop). The parity test reports the same thing when the two frameworks stop sending equal requests.
+  - problem: "A live run fails with a read timeout or a \"llama-server process has terminated\" error"
+    fix: |
+      The model is slower than the deadline, or the machine ran out of memory and Ollama's runner was killed. Close
+      other applications, give WSL at least 8 GB (`memory=8GB` under `[wsl2]` in `%UserProfile%\.wslconfig`, then
+      `wsl --shutdown`), and set a longer deadline with `DESK_TIMEOUT=10m ./verify.sh --live`. Live triage and
+      recording resume where they stopped. Do not raise Spring AI's retries instead: each retry sends the same slow
+      request again.
+cleanup: |
+  `docker compose down -v` stops PostgreSQL (and Ollama, if you started it there) and deletes their data. `rm -rf out
+  solution/target starter/target .venv` removes the services' keys and store, the build output and the Python
+  environment; `docker rmi pravah-desk/ollama-models:0.40.25` removes the image a Testcontainers run makes (about 3.6
+  GB). Keep both Ollama models for M15. Nothing runs in the cloud and nothing here costs money.
+reflection: Your team keeps the desk's AI features in Java with two frameworks behind one interface. Which part would you move into a Python service behind an API instead, and what in this lab (the contract, the recordings, the approval flow) would you have to carry across the boundary for the two sides to stay in step?
+checklist:
+  - The solution printed PASS on my machine, and I read every part of the output
+  - "My normaliser (step 1) passes and I can name the ServiceRequest rule each line enforces"
+  - "With step 2, every triage recording answers both frameworks, and I can explain why that proves the requests are equal"
+  - "book_slot reaches the model without idempotency_key, and the desk's key is in every call (step 3)"
+  - "Both desks book only after the adviser's click, and an approval written in a message books nothing (steps 4 and 5)"
+  - "./verify.sh --starter prints PASS"
+  - I ran at least one live triage and compared the two desks' JSON myself
