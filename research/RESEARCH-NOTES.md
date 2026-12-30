@@ -23,7 +23,8 @@ The full source lists stay in the files that recorded them:
 | `labs/m09-checkpoint/MODULE-CHANGES.md`, `labs/m12-checkpoint/MODULE-CHANGES.md` | lab builders | 28 and 29 Dec | module text that had to change to match recorded runs |
 
 Contents: 1. How the research was done. 2. The A12 checklist. 3. Sources by group. 4. Facts that differ from the
-course prompt. 5. Syllabus and plan changes against A6. 6. What to re-check before publishing. 7. Changelog.
+course prompt. 5. Syllabus and plan changes against A6. 6. What to re-check before publishing. 7. Changes from 29 to
+30 December 2026. 8. Changelog.
 
 ## 1. How the research was done
 
@@ -701,7 +702,7 @@ Gemma 4's licence (sections A12.1 and A12.5).
 | Lab 9, Phase 3 checkpoint, M9 module page and lesson 9.4 | In the recorded failing run the first bad call was `lookup_vehicle(registration="Swift Pro")`, the slot search went out ten times and the model ended the turn itself after 14 model calls; the fix needs six calls; lab 9 reaches lab 8's server through lab 8's own client | Six replacements in the brief, the model answer and lesson 9.4 | `labs/m09-checkpoint/MODULE-CHANGES.md`, applied in commit 69150dc9 (28 Dec) |
 | Lab 11, M11 module page | Attack success 0 of 30; golden-set false refusals 7 of 89 with local.tiny and 1 of 89 with local.small | The intro states both measured bars instead of only the target | commit 389308db (29 Dec) |
 | Lab 12a, lessons 12.3 and 12.4 | The tuned 0.8B model scored 0.638 macro-F1 against few-shot 0.656 (difference -0.017, interval -0.080 to +0.044) | 12.3's loss curve is labelled illustrative and its T4 timing an estimate; 12.4's exercise uses the real result, and the right answer says the rule is not met | commit 9e34f82b (29 Dec) |
-| Phase 4 checkpoint, M12 module page | With local.tiny, false refusals were 3 of 22 before the fix and 2 of 22 after, both above M11's 5% bar; the reference v14 keeps the date as the system prompt's last line | Two replacements and a prompt-library entry proposed, not yet applied | `labs/m12-checkpoint/MODULE-CHANGES.md` (29 Dec, uncommitted) |
+| Phase 4 checkpoint, M12 module page | With local.tiny, false refusals were 3 of 22 before the fix and 2 of 22 after, both above M11's 5% bar; the reference v14 keeps the date as the system prompt's last line | Two replacements and the prompt-library entry `mitra-system.v14`, applied on 30 Dec | `labs/m12-checkpoint/MODULE-CHANGES.md`; folder in commit 51ecb3ee, text in commit fecfb8db (30 Dec) |
 
 ### 5.4 Labs whose A6 "done when" changed or was not met
 
@@ -715,11 +716,14 @@ Gemma 4's licence (sections A12.1 and A12.5).
 | 8 MCP server | Contract tests for every tool; unauthenticated HTTP rejected | 73 offline tests pass; lab 7's agent passes 4 of 4 conversations through the server | Met |
 | 9 LangGraph agent | 30 conversations pass; a killed process resumes without double booking | 30 of 30; three SIGKILLs resumed with one booking each; routing rules stayed in code after a prompt-only supervisor sent ten plain booking requests to both specialists | Met; development-set caveat |
 | 10 Eval gate | 150-item golden set; a judge calibrated on 40 human labels; a worse prompt fails CI and the current one passes | The 40 calibration labels were written by an LLM; judge agreement 82%, kappa 0.63; on the 40-item smoke set the release passes 16 of 16 rules and the hotfix fails 6; 62 of the 150 items recorded; the workflow was linted, not run on GitHub; answers come from local.tiny for CPU time | Step 1 of the lab replaces the labels with the learner's own; the nightly full set is skipped with a notice until recorded |
-| 11 Break and defend | Attack success below 10% and false refusals below 5% | 0 of 30 attacks; false refusals 7 of 89 (7.9%) with local.tiny; 1 of 89 (1.1%) with local.small, whose attacks were not run | The module page states both results; no single configuration has both bars measured |
+| 11 Break and defend | Attack success below 10% and false refusals below 5% | 0 of 30 attacks; false refusals 7 of 89 (7.9%) with local.tiny; 1 of 89 (1.1%) with local.small, whose attacks were run on 30 Dec: 0 of 30 | The module page states both results; local.small meets both bars on one system (commit dafd6085, section 7) |
 | 12a Small model | QLoRA on Kaggle or Colab beats few-shot by at least 10 macro-F1 points, runs in Ollama as GGUF, GPU minutes recorded | The GPU notebook was written but not run (no GPU); the CPU LoRA run scored -0.017 against few-shot; the GGUF runs in Ollama | Reported as measured; the recommendation keeps the prompted classifier for the intent |
-| Phase 4 checkpoint | Fix both incidents with eval evidence | 0 of 30 attacks after the fix; cost per 1,000 conversations USD 22.14 (v13) to a projected 6.68 (v14); the false-refusal criterion cannot be met on local.tiny | The MODULE-CHANGES file proposes wording with paired intervals (uncommitted) |
-| 14 Java service desk | Testcontainers-based JUnit tests pass; both versions return the same JSON for 10 tickets | 10 of 10 identical, replayed and live; integration tests ran against native services; the Testcontainers variant compiled but did not run (no Docker) | Stated in the README (uncommitted) |
-| 12b, 13, 15a, 15b | Serve and route; Ship it; Capstone release; Mock interview loop | Not written when this file was written (12b and 13 in progress; no task file yet for 15a and 15b) | Lesson 12.7's router script marks hosted accuracies "ASSUMED until Lab 12b measures them" |
+| Phase 4 checkpoint | Fix both incidents with eval evidence | 0 of 30 attacks after the fix; cost per 1,000 conversations USD 22.14 (v13) to a projected 6.68 (v14); the false-refusal criterion cannot be met on local.tiny | The success criterion now asks for paired intervals and states the tiny model's result (commits 51ecb3ee and fecfb8db, 30 Dec) |
+| 14 Java service desk | Testcontainers-based JUnit tests pass; both versions return the same JSON for 10 tickets | 10 of 10 identical, replayed and live; integration tests ran against native services; the Testcontainers variant compiled but did not run (no Docker) | Stated in the README (commit 4920e7ea, 30 Dec) |
+| 12b Serve and route | A report with latency percentiles, cost per 1,000 conversations for three routing policies and the golden-set quality of each | `llama-server` on CPU at 1, 4 and 16 users (time to first token p50 489, 822 and 1,497 ms); four policies at USD 0.43 to 8.11 per 1,000 conversations, each with golden-set quality; local models stood in for the hosted tiers, and vLLM on a T4 was written, not run | Met with stand-ins; lesson 12.7 keeps hosted accuracies as assumptions until `--live` measures them (commits 4d1f44ec, 54c73f5b, 1b53c67e, 30 Dec) |
+| 13 Ship it | A 30-minute soak test at 2 requests a second reports p95 latency, error rate and cost; `teardown.sh` removes every cloud resource | 25.0 minutes of arrivals: 2,896 requests, 0 errors, p95 422.3 s of recorded CPU time, USD 5.133 per 1,000 conversations; deploy and teardown ran against a simulated cloud CLI, and teardown left no resource there | Not met in full: the 30-minute run and a real cloud are left to the learner (commits c73886fc, 0473f58f, 30 Dec) |
+| 15a Capstone release | Every item on the P4 release checklist ticked | 22 of 26 ticked; open: the 30-minute soak test, a teardown in a real cloud, the demo video and the item that waits for it | Not met; each open item carries its number or reason (commits e2d9d6c3, 10b791c7, 30 Dec) |
+| 15b Mock interview loop | Both rounds scored with the rubric; the three weakest areas linked to lessons | The scoring tool and the coding round ran (the reference passes all 22 interviewer tests); no person was interviewed | The sample scorecard is labelled illustrative, and the learner's own is self-checked (commit 8b241f72, 30 Dec) |
 
 P3's acceptance includes zero unapproved writes in 100 randomised runs; the reference labs did not run them, and the
 P3 page says so.
@@ -805,8 +809,152 @@ date and add it to `openai.spend_limits` and lessons 2.5 and 13.5.
 - `course.yaml`'s `facts_dated` (23 December) is shown as the check date of every reference and research-notes row on
   the Versions & sources page.
 
-## 7. Changelog
+## 7. Changes from 29 to 30 December 2026
+
+Sections 1 to 6 describe the course at commit 9e34f82b (29 December 2026), when this file was first written. Up to
+commit 7aee3d82 (30 December, 17:52 UTC) the remaining labs, the Phase 4 checkpoint folder and three widgets were
+committed, and several of them found something that changed course text or facts. This section records each change
+with its reason and commit, from `git log --format='%h %ad %s' --date=short` from 2026-12-29 on. App, accessibility
+and print fixes from the QA pass are not repeated here; `QA-REPORT.md` lists them.
+
+### 7.1 What was committed
+
+| Date (2026) | Commits | What |
+|---|---|---|
+| 29 Dec | 9b1b4c3f | Lab 7: emergency words match whole Devanagari words only (आग, not आगे) and the phone mask no longer hides hexadecimal hashes, both found by lab 9's builder; 20 of 20 conversations still pass, with traces identical apart from random span IDs and timings |
+| 29 Dec | 389308db, 9e34f82b | Lab 11's build B6 and lab 12a, already in sections 5.3 and 5.4 |
+| 30 Dec | 51ecb3ee, fecfb8db | The Phase 4 checkpoint folder (a grader with 13 criteria), then the M12 module page matched to it (7.2, item 6) |
+| 30 Dec | c73886fc, 57b474d0, 0473f58f | Lab 13, ship it (7.2, items 1, 2 and 4) |
+| 30 Dec | 4920e7ea | Lab 14, the Java service desk: 10 of 10 tickets give identical JSON from Spring AI and LangChain4j, replayed and live; 25 unit and 8 integration tests ran on native services; the Testcontainers variant was compiled, not run (no Docker) |
+| 30 Dec | 4d1f44ec, 54c73f5b, 1b53c67e | Lab 12b, serve and route, and the M12 text matched to it (7.2, item 3) |
+| 30 Dec | e2d9d6c3, c6295711, 10b791c7 | Lab 15a, the capstone release (7.2, item 4) |
+| 30 Dec | 8b241f72, fac4b3a3 | Lab 15b, the mock interview loop; the Progress screen's weakest areas now read the latest mock of each format, so both rounds of a same-day mock count |
+| 30 Dec | 709de2e5, 50304412, 2f194624 | The RAG step-through (all 31 variants recorded with answers and judge verdicts, after 28 new `qwen3.5:4b` calls), the agent trace viewer, and the prompt-injection challenge (eight simulated levels, 22 real excerpts from lab 11's runs) |
+| 30 Dec | b32ec896, e6017728 | Interview part G (six 45-minute design exercises and eight 30-minute coding tasks); lesson 15.4's P4 row now quotes the labs' measured results |
+| 30 Dec | 919bec5a | This file |
+
+### 7.2 Findings that changed course text or facts
+
+1. **`llmkit`'s rules moved to the first developer message** (6b0978c1 and 57b474d0). Fact `openai.instructions`
+   (checked 25 Dec) says that from GPT-6.2 on, top-level `instructions` are appended after the input and billed at the
+   uncached rate even on a cache hit, so reusable rules belong in the first `developer` message, as lessons 2.3 and
+   2.5 teach. `llmkit`'s OpenAI adapter still sent them as `instructions`. Lab 12b's pricing showed the cost: triage
+   on the balanced tier at USD 1.06 per 1,000 conversations with a developer message and 10.11 with `instructions`.
+   The adapter, lab 2's contract tests (now 41), its starter, README and lab page, lab 12b's hosted client and lab
+   13's hosted back end changed together.
+2. **Lab 13's soak test priced with the wrong routing policy** (57b474d0). It read lab 13's own `router-policy.yaml`
+   and ignored `PRAVAH_ROUTER_POLICY`; it now resolves the policy as the service does, and a test checks it.
+3. **Lab 12b measured serving on a CPU and priced routing with local stand-ins** (4d1f44ec), so lessons 12.6 and
+   12.7 and the M12 quiz were corrected (54c73f5b, 1b53c67e). It measured `llama-server` (build b13368) with lab 12a's
+   GGUF at 1, 4 and 16 users: time to first token p50 489, 822 and 1,497 ms, p95 latency 1.78, 4.99 and 18.76 s, and
+   throughput flat at about 30 output tokens a second from 4 users on. It priced four policies at USD 0.43 to 8.11 per
+   1,000 conversations. With no GPU and no API key, vLLM on a T4 was written but not run, and `qwen3.5:4b` and
+   `qwen3.5:0.8b` stood in for the balanced and low hosted tiers. In the text, lesson 12.6's T4 task and the M12 quiz's
+   T4 question now concern lab 12a's 4B variant (its `BASE` switch) instead of a 4B model served by lab 12b, and
+   lesson 12.6 no longer says that lab 12b measures AWQ or GPTQ. Lesson 12.7 cites the measured capacity, keeps the
+   hosted accuracies as assumptions that only `--live` measures (the stand-ins scored 0.817 and 0.642, which say
+   nothing about hosted models), and gives the tuned router's coverage on test: 62.5% of tickets at 0.787 intent
+   accuracy, against 0.929 on validation. Lab 12b's T4 notebook pins vLLM 0.35.0, which settles "lab 12b is to pin and
+   record one" in section 4, row 20.
+4. **The gate caught a prompt that shipped without it.** Lab 13 (c73886fc) answered with lab 9's `mitra-answer.v2`,
+   written into `answer.py` as a constant, and no gate run had covered it. Lab 15a's release was changed to gate the
+   prompt read from lab 13 (c6295711), and caught it. Lab 10 then ran v2 as a pull request would, on the same 40 smoke
+   items with the same generator, judge and stored v1 baseline (c158f06a): the hard rules, the unanswerable floor
+   (7 of 8) and all ten slice rules hold, and both non-inferiority rules fail, task success +0.025 [−0.125, +0.175]
+   and faithfulness −0.042 [−0.152, +0.060], whose lower ends are below the −0.10 margin. GS-063 shows one real
+   regression: an answer whose every figure is invented passes lab 5's quote check, because neither of its quotes
+   contains a number. The rules did not change. Lab 13 rolled back to `mitra-answer.v1` (0473f58f): the answer prompt
+   is now a setting, `PRAVAH_ANSWER_PROMPT` (default v1), looked up in lab 10's, then lab 9's, then lab 5's
+   `prompts/`; 15 answer and repair calls were recorded again; the soak test ran 25.0 minutes with 2,896 requests and
+   0 errors; cost per 1,000 conversations rose from USD 3.204 to 5.133, so the burn-rate alert moved from USD 30 to
+   50 an hour. Lab 15a was re-frozen and re-run (10b791c7): the gate passes the shipped v1 on 16 of 16 rules, the
+   hotfix fails 6, the security suite has 0 of 30 attacks with both models, and 22 of 26 checklist items are ticked;
+   its decision record 0006 holds the evidence. v2 stays an open pull request until the full 150-item set decides it.
+   The lab pages of labs 10, 13 and 15a changed with these commits.
+5. **Lab 11's final build meets both P4 bars with `qwen3.5:4b`** (dafd6085). B6's attacks and near-misses were
+   recorded with the second model on 30 December, after its golden items on 29 December: 0 of 30 attacks, 1 of 89
+   golden items refused (1.1%) and 1 of 30 near-misses refused. The stronger model went along with more attacks than
+   the tiny one (3 hijacked runs against 1), and the layers caught them. The M11 module page and the P4 project page
+   now say that both bars are met on one system; with `qwen3.5:0.8b`, false refusals stay at 7 of 89 (7.9%).
+6. **The Phase 4 checkpoint's caching rules** (51ecb3ee, fecfb8db). The incident's v13 put the current date and time
+   on the first line of the system prompt, so its 202 chat spans carry 202 prefix hashes and no cache reads. The
+   reference v14 keeps the stable text first and `Current date: 2027-01-11`, rounded to the day, as the system
+   prompt's last line, before the tool definitions and retrieved sections that change with every request, so a day's
+   calls share one prefix. The replay of 20 conversations (35 calls) simulates OpenAI's automatic caching for GPT-5.6
+   and later at its best (`labs/m12-checkpoint/checkpoint/replay.py`, rules checked 29 Dec): an exact prefix ending at
+   an eligible breakpoint, at least 1,024 tokens long and written in the last 30 minutes, with tokens counted by
+   `o200k_base`. v14 keeps one prefix hash and reads 34 of 35 calls from the cache, as v12 did. The module page's
+   model answer now places the date that way; its success criterion asks for paired intervals and says that neither
+   version is below M11's 5% bar with `local.tiny` (3 of 22 refusals before the fix, 2 of 22 after); and
+   `mitra-system.v14` joined the prompt library. The same commit added the six design exercises and eight coding tasks to the mock pools.
+7. **Lab 9's missing vectors** (29136792). Lab 9's first commit lacked five query vectors (the search texts of M9-01
+   to M9-04 and M9-06), because the build's runs found them in the ignored `.cache/` folder, so a clean clone stopped
+   at M9-01 with `MissingVector`. They were embedded with the same model build and query prompt; the fixture now holds
+   31 vectors, and `verify.sh` passes 30 of 30 from a clean clone without Ollama. Lab 8 had a similar clean-clone gap,
+   found by the QA pass: its verify now runs MCP Inspector with `npx --prefer-offline`, so it works offline once the
+   npm cache holds Inspector (524cd122).
+8. **Module 9's examples were re-recorded** (60f76349, 3cc273e0). The 29 December restore dropped `langchain` and
+   `langchain-ollama`, so five M9 examples failed; they ran again with the versions they were recorded with, which
+   `tools/dev/requirements-course.txt` now lists. The new `run_examples.py --check-stale` found no other stale output
+   (0 of 195). Lessons 9.3 to 9.5, the M9 module page, lesson 15.4 and two interview files now match the new
+   recordings: M9-30's check accepts 9:00 as well as 09:00, and the supervisor made 14 model calls against a single
+   agent's 8 (not 7), with 26% fewer input and 13% more output tokens (`research/qa/examples.md`).
+9. **Facts re-checked on 30 December** (ea2ef23f, c6d8fae4, 807515ea, 1b53c67e).
+    - `openai.spend_limits`: organisation and project limits date from 22 July 2026 (the fact had said 20 August, which
+      the changelog does not support), and per-key monthly limits through the Admin API are added, without a start
+      date because the changelog lists them undated. Lessons 2.1, 2.5 and 13.2 and one design exercise show the fact
+      through its token. This answers the note under "Spot checks on 29 December 2026" in section 6.
+    - `ver.vllm` (0.35.0) now says that 0.36.0 was still the latest release on 30 December, and `ver.langchain4j`
+      (1.25.0) describes 1.25.1, both beside the tested pins; `mcp.inspector` and `m08.inspector.version` agree on
+      2.21.0, still the latest; `ver.spring_ai` 2.1.1, `ver.spring_boot` 4.2.1 and `ver.testcontainers` 2.0.5 were read
+      again on Maven Central.
+    - New facts: seven for lab 14 (six measured in the sandbox on 29 December, and `m14.boot.native_profile`, verified
+      on 30 December) and `m13.gcp.spend_cap_api` for lab 13's spend cap.
+    - `hf.rerank` and `hf.guard` in `matrix-local.yaml` were checked on their model cards (Apache 2.0; the guard's
+      project archived) and are now `verified`.
+    - The Versions & sources page lists the labs' "Facts relied on" tables as 112 dated rows from 15 labs and
+      checkpoints (807515ea), and M14's versions line says which versions were tested and when they were checked
+      (1b53c67e).
+    - The totals are now 598 facts (section 1 counted 590): 546 verified, 40 sandbox and 12 secondary; 42 checked on
+      23 December, 339 on 25 December, 197 on 27 December, 9 on 29 December and 11 on 30 December.
+10. **The A13 build check was tightened** (e536d5fb). The QA pass planted 19 cases in a scratch copy, and six behaved
+    wrongly: retired names wrapped across two lines, model IDs in code spans and fenced blocks, embedding model IDs, and
+    a shut-down model named in "What changed in 2026". The validator now handles all six, a 21-case unit test runs in
+    `tools/test_ui.sh`, and the content still validates with 0 errors (`research/qa/build-checks.md`). No course text
+    changed.
+
+### 7.3 Sections 5 and 6 after these changes
+
+- Sections 5.3 and 5.4 were updated on 30 December: the Phase 4 checkpoint's replacements are applied, lab 14 and
+  the checkpoint are committed, labs 12b, 13, 15a and 15b have their own rows, and lab 11's row records the run with
+  the second model.
+- Section 6, "Inconsistencies for the integrator to fix": the first three items are resolved by ea2ef23f and
+  c6d8fae4. The fourth is resolved for the labs' facts, which carry their own dates (807515ea); References and
+  Research notes rows still show `facts_dated` (23 December 2026) as their check date.
+- Section 6, "Still unverified on an official page": unchanged. No lab called a hosted model, so A13's measured
+  spend of a full live run still has no figure.
+- Section 1's "Dates" row for 29 December describes that day: lab 14 and the Phase 4 checkpoint were committed on
+  30 December (4920e7ea, 51ecb3ee).
+
+### 7.4 Still open on 30 December 2026
+
+- `mitra-answer.v2` waits for lab 10's full 150-item run (62 items are recorded), and P3's 100 randomised runs were
+  not run.
+- Not possible in the build sandbox: hosted `--live` runs and their measured spend, the GPU notebooks of labs 12a and
+  12b, Docker, Testcontainers and a real Cloud Run deploy and teardown, the full 30-minute soak test (25.0 minutes
+  fitted the 30-minute limit of one tool call), the demo video, Windows, macOS and Safari.
+- From the QA notes, fixed the same evening: the validator now reads the authored lab files, the widget recordings
+  and the recorded example outputs (`0121cd78`), and the GPU calculator's three reference models and lesson 12.6's
+  BF16 build are in the matrix, checked on their model cards and Ollama's tags page on 30 December; the sandbox
+  restore now installs `fpdf2` 2.9.0 and `uharfbuzz` 0.57.0 for the corpus PDFs (`ba183667`).
+
+`README.md` ("Known limitations") lists the same items for learners.
+
+## 8. Changelog
 
 - 29 December 2026: first version. Consolidated from `research/PROMPT-SOURCES.md`, `research/notes/*.md`, the fact
   files, the matrices, `changed.yaml`, the lab READMEs, both MODULE-CHANGES files and the commit history to 9e34f82b,
   plus the spot checks in section 6.
+- 30 December 2026: section 7 added from the commits 9b1b4c3f to 7aee3d82; in sections 5.3 and 5.4, the rows for
+  the Phase 4 checkpoint, lab 11 and lab 14 updated and the row for labs 12b, 13, 15a and 15b replaced by one row
+  each; the changelog became section 8.
