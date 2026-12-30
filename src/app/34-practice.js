@@ -3,6 +3,8 @@
 (function () {
   'use strict';
   const GA = window.GA, h = GA.h, D = GA.data, store = GA.store;
+  // Tile titles follow the page's h1, so they are h2 elements (axe heading-order) drawn at the h3 size of styles.css.
+  const TILE_TITLE = 'font-size:1.17rem;';
 
   // ------------------------------------------------------------------ ZIP (store method, CRC32, UTF-8 names)
   const CRC = (() => { const t = new Uint32Array(256); for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1; t[n] = c >>> 0; } return t; })();
@@ -155,7 +157,7 @@
       ['timer', 'Scenario drills', `${((D.interview && D.interview.drills) || []).length} timed troubleshooting drills`, '#/practice/drills'],
       ['sim', 'Simulators', `${GA.widgets.list().length} interactive simulators`, '#/practice/sims'],
     ];
-    p.appendChild(h('div', { class: 'grid three' }, tiles.map(([ic, t, sub, href]) => h('a', { class: 'card hub-tile', href }, GA.iconEl(ic, { size: 26 }), h('h3', { style: 'margin:.4em 0 .1em' }, t), h('p', { class: 'muted small', style: 'margin:0' }, sub)))));
+    p.appendChild(h('div', { class: 'grid three' }, tiles.map(([ic, t, sub, href]) => h('a', { class: 'card hub-tile', href }, GA.iconEl(ic, { size: 26 }), h('h2', { style: TILE_TITLE + 'margin:.4em 0 .1em' }, t), h('p', { class: 'muted small', style: 'margin:0' }, sub)))));
     main.appendChild(p);
   }
 
@@ -270,7 +272,7 @@
     const p = page('Simulators', 'Simulators', 'Interactive simulators built on real recordings and real maths. Each one also appears inside its lesson.');
     const list = GA.widgets.list();
     if (!list.length) p.appendChild(GA.ui.empty('No simulators in this build.'));
-    p.appendChild(h('div', { class: 'grid two' }, list.map((w) => h('a', { class: 'card hub-tile', href: `#/practice/sim/${w.id}` }, GA.iconEl('sim', { size: 24 }), h('h3', { style: 'margin:.4em 0 .1em' }, w.title || w.id),
+    p.appendChild(h('div', { class: 'grid two' }, list.map((w) => h('a', { class: 'card hub-tile', href: `#/practice/sim/${w.id}` }, GA.iconEl('sim', { size: 24 }), h('h2', { style: TILE_TITLE + 'margin:.4em 0 .1em' }, w.title || w.id),
       h('p', { class: 'muted small', style: 'margin:0' }, w.summary || ''), w.lesson && GA.idx.lesson[w.lesson] ? h('p', { class: 'small', style: 'margin:.4em 0 0' }, `Lesson ${GA.idx.lesson[w.lesson].num}`) : null))));
     main.appendChild(p);
   }

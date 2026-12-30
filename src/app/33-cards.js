@@ -106,7 +106,8 @@
     return h('form', { class: 'card', on: { submit: (e) => { e.preventDefault(); if (!f.value.trim() || !b.value.trim()) { GA.ui.toast('Write both sides of the card.'); return; }
       add([{ id: `u-${Date.now().toString(36)}`, front_html: GA.esc(f.value.trim()), back_html: GA.esc(b.value.trim()).replace(/\n/g, '<br>') }], 'learner', true);
       f.value = ''; b.value = ''; GA.ui.toast('Card added (due today).', { tone: 'ok' }); if (onAdd) onAdd(); } } },
-      h('h3', { style: 'margin-top:0' }, 'Add your own card'),
+      // h2: the form follows the Flashcards page's h1 (axe heading-order); drawn at the h3 size of styles.css as before
+      h('h2', { style: 'font-size:1.17rem;margin-top:0' }, 'Add your own card'),
       h('div', { class: 'field' }, h('label', { for: 'nc-front' }, 'Front'), f), h('div', { class: 'field' }, h('label', { for: 'nc-back' }, 'Back'), b),
       h('button', { type: 'submit', class: 'btn' }, 'Add card'));
   }

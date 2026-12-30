@@ -22,7 +22,8 @@
     const grid = h('div', { class: 'grid two' });
     for (const p of projects()) {
       const n = (p.acceptance || []).length, done = GA.ui.checkCount(accKey(p));
-      grid.appendChild(h('a', { class: 'card hub-tile', href: `#/projects/${p.id}` }, h('p', { class: 'eyebrow', style: 'margin:0' }, p.id), h('h3', { style: 'margin:.1em 0 .4em' }, p.title || p.id),
+      // h2 at the h3 size of styles.css: the tiles follow the page's h1 (axe heading-order) and look as before
+      grid.appendChild(h('a', { class: 'card hub-tile', href: `#/projects/${p.id}` }, h('p', { class: 'eyebrow', style: 'margin:0' }, p.id), h('h2', { style: 'font-size:1.17rem;margin:.1em 0 .4em' }, p.title || p.id),
         h('div', { class: 'muted small', html: (p.problem_html || '').replace(/<[^>]+>/g, ' ').slice(0, 220) + '…' }),
         h('div', { style: 'margin-top:10px' }, GA.ui.progressBar(n ? done / n : 0, `Acceptance ${done}/${n}`))));
     }

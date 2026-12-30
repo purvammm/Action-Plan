@@ -5,6 +5,8 @@
   const R = D.reference || {};
   const sheets = () => D.modules.flatMap((m) => (m.cheatsheets || []).map((c) => Object.assign({ moduleNum: m.num, moduleTitle: m.title }, c)));
   const strip = (s) => String(s || '').replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim();
+  // Tile titles follow the page's h1, so they are h2 elements (axe heading-order) drawn at the h3 size of styles.css.
+  const TILE_TITLE = 'font-size:1.17rem;';
 
   function page(title, crumb, lead) {
     const p = h('div', { class: 'page' });
@@ -26,7 +28,7 @@
       ['notes', 'Prompt library', `${(D.prompts || []).length} versioned prompts`, '#/reference/prompts'],
       ['check', 'Checklists', (R.checklists || []).length ? 'Design review and launch' : 'Not in this build yet', '#/reference/checklists'],
     ];
-    p.appendChild(h('div', { class: 'grid three' }, tiles.map(([ic, t, sub, href]) => h('a', { class: 'card hub-tile', href }, GA.iconEl(ic, { size: 26 }), h('h3', { style: 'margin:.4em 0 .1em' }, t), h('p', { class: 'muted small', style: 'margin:0' }, sub)))));
+    p.appendChild(h('div', { class: 'grid three' }, tiles.map(([ic, t, sub, href]) => h('a', { class: 'card hub-tile', href }, GA.iconEl(ic, { size: 26 }), h('h2', { style: TILE_TITLE + 'margin:.4em 0 .1em' }, t), h('p', { class: 'muted small', style: 'margin:0' }, sub)))));
     main.appendChild(p);
   }
 
@@ -34,7 +36,7 @@
     const p = page('Cheat sheets', 'Cheat sheets', 'One per topic, written to be printed. Open one, then print it, or print them all from here.');
     const all = sheets();
     if (!all.length) p.appendChild(GA.ui.empty('No cheat sheets in this build.'));
-    p.appendChild(h('div', { class: 'grid two' }, all.map((c) => h('a', { class: 'card hub-tile', href: `#/reference/cheatsheet/${c.id}` }, h('p', { class: 'eyebrow', style: 'margin:0' }, `Module ${c.moduleNum}`), h('h3', { style: 'margin:.2em 0 0' }, c.title)))));
+    p.appendChild(h('div', { class: 'grid two' }, all.map((c) => h('a', { class: 'card hub-tile', href: `#/reference/cheatsheet/${c.id}` }, h('p', { class: 'eyebrow', style: 'margin:0' }, `Module ${c.moduleNum}`), h('h2', { style: TILE_TITLE + 'margin:.2em 0 0' }, c.title)))));
     const printAll = h('div', { class: 'print-only' });
     for (const c of all) { printAll.appendChild(h('section', { class: 'print-break' }, h('h2', null, c.title), h('div', { class: 'prose', html: c.body_html }))); }
     p.appendChild(printAll);
@@ -122,7 +124,7 @@
     const entries = (C.entries || []).slice().sort((a, b) => (String(a.date) < String(b.date) ? 1 : -1));
     if (!entries.length) p.appendChild(GA.ui.empty('No entries in this build.'));
     for (const e of entries) p.appendChild(h('div', { class: ['card', 'tight', query && query.id === e.id && 'hl'], id: `chg-${e.id}` },
-      h('div', { class: 'card-head' }, h('div', null, h('p', { class: 'eyebrow', style: 'margin:0' }, `${e.provider || ''} · ${GA.fmt.date(e.date)}`), h('h3', { style: 'margin:.1em 0 0' }, e.title)), GA.ui.badge(e.status || '', e.status === 'verified' ? 'ok' : 'warn')),
+      h('div', { class: 'card-head' }, h('div', null, h('p', { class: 'eyebrow', style: 'margin:0' }, `${e.provider || ''} · ${GA.fmt.date(e.date)}`), h('h2', { style: 'margin:.1em 0 0' }, e.title)), GA.ui.badge(e.status || '', e.status === 'verified' ? 'ok' : 'warn')),
       h('div', { class: 'prose', html: e.summary_html || '' }), e.replacement ? h('p', { class: 'small' }, h('strong', null, 'Use instead: '), e.replacement) : null,
       e.source ? h('p', { class: 'small muted' }, h('a', { href: e.source, target: '_blank', rel: 'noopener noreferrer' }, 'Source'), ` · checked ${e.checked || ''}`) : null));
     main.appendChild(p);

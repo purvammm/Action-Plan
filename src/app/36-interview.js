@@ -22,7 +22,8 @@
     const card = h('article', { class: 'card iq' });
     card.appendChild(h('div', { class: 'iq-meta' }, GA.ui.badge(CAT[q.category] || q.category, 'muted'), GA.ui.badge(q.type || '', 'muted'), GA.ui.badge(['', 'Easy', 'Medium', 'Hard'][q.difficulty] || '', 'muted'),
       q.frequency ? GA.ui.badge(`Asked: ${q.frequency}`, FREQ_TONE[q.frequency]) : null, q.must ? GA.ui.badge(`Must-know #${q.must}`, 'warn') : null, seen ? GA.ui.badge('Practised', 'ok') : null));
-    card.appendChild(h('h3', { class: 'iq-q', html: q.q_html || GA.esc(q.q || '') }));
+    // h2: a question card follows the page's h1 (bank and permalink pages); .iq-q sets its size and margins
+    card.appendChild(h('h2', { class: 'iq-q', html: q.q_html || GA.esc(q.q || '') }));
     const ans = GA.ui.accordion({ title: 'Model answer, why it works and follow-ups', open: !!(opts && opts.open), render: (el) => {
       el.appendChild(h('div', { class: 'prose', html: q.answer_html || '' }));
       if (q.why_html) el.appendChild(GA.ui.callout('interview', `<p><strong>Why this works:</strong> ${q.why_html.replace(/^<p>|<\/p>$/g, '')}</p>`));
