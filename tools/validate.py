@@ -38,15 +38,18 @@ IQ_FREQ = {"very common", "common", "sometimes", "rare"}
 
 PLACEHOLDER_RE = re.compile(r"\b(TODO|TBD|FIXME|XXX)\b|lorem ipsum|coming soon|\[insert|placeholder text",
                             re.IGNORECASE)
+# Shut-down models and retired services (A13). Words are joined by \s+ so a name that wraps onto the next line of a
+# YAML block ("GitHub" at the end of one line, "Models" at the start of the next) is still found.
 RETIRED_RE = re.compile(
-    r"gpt-4o(-mini)?\b|gpt-4\.1\b|\bAssistants API\b|\bGitHub Models\b|\bAgent Builder\b|"
-    r"\bOpenAI Evals\b|\bEvals API\b|\bprompt objects\b|self-serve fine-tuning", re.IGNORECASE)
-# Strings that look like a concrete model ID.
+    r"gpt-4o(-mini)?\b|gpt-4\.1\b|\bAssistants\s+API\b|\bGitHub\s+Models\b|\bAgent\s+Builder\b|"
+    r"\bOpenAI\s+Evals\b|\bEvals\s+API\b|\bprompt\s+objects\b|self-serve\s+fine-tuning", re.IGNORECASE)
+# Strings that look like a concrete model ID. An Ollama tag starts with a letter or digit, so a placeholder such as
+# "qwen3.5:..." in an error message is not an ID.
 MODEL_ID_RE = re.compile(
     r"\b(gpt-\d[\w.\-]*|o[1-9](?:-mini|-pro)?\b|claude-(?:opus|sonnet|haiku)[\w.\-]*|claude-\d[\w.\-]*|"
-    r"gemini-\d[\w.\-]*|gemini-(?:helium|carbon|argon|flash|pro)[\w.\-]*|"
+    r"gemini-\d[\w.\-]*|gemini-(?:helium|carbon|argon|flash|pro|embedding)[\w.\-]*|text-embedding-[\w.\-]+|"
     r"(?:qwen|gemma|llama|mistral|ministral|granite|phi|deepseek|gpt-oss|smollm|embeddinggemma|"
-    r"nomic-embed-text|qwen3-embedding|mxbai-embed-large|all-minilm)[\w.\-]*:[\w.\-]+|"
+    r"nomic-embed-text|qwen3-embedding|mxbai-embed-large|all-minilm)[\w.\-]*:\w[\w.\-]*|"
     r"(?:Qwen|google|meta-llama|mistralai|microsoft|BAAI|intfloat|sentence-transformers|cross-encoder|"
     r"HuggingFaceTB|openai|deepseek-ai|ibm-granite|nomic-ai|jinaai|Alibaba-NLP|unsloth|meta|protectai|"
     r"mixedbread-ai|Snowflake|nvidia|ProsusAI|lakera|deepset)/(?!v\d+\b)[\w.\-]+)")
@@ -91,6 +94,19 @@ def strip_code(md: str) -> str:
     md = TOKEN_RE.sub(" ", md)
     md = re.sub(r"\]\([^)]*\)", "]", md)  # link targets
     return md
+
+
+def code_parts(md: str) -> list[str]:
+    """The fenced blocks and inline code spans of a Markdown field: what strip_code removes."""
+    fenced = re.findall(r"```.*?```", md, flags=re.S)
+    return fenced + re.findall(r"`[^`\n]*`", re.sub(r"```.*?```", " ", md, flags=re.S))
+
+
+def unlisted_model_ids(text: str, models) -> list[str]:
+    """Model IDs in code that are not in the dated matrix (tokens are resolved first, so they never count)."""
+    known = {str(m.get("id")) for m in models.values()}
+    ids = (m.group(0).rstrip(".") for m in MODEL_ID_RE.finditer(TOKEN_RE.sub(" ", text)))
+    return [i for i in ids if i not in known]
 
 
 def check_fences(rep, where, text):
@@ -331,20 +347,31 @@ def check_tokens(rep, where, text, data, models, allow_retired=False):
     if not allow_retired:
         clean = TOKEN_RE.sub(" ", text)
         for m in RETIRED_RE.finditer(clean):
-            rep.err(where, f"retired name {m.group(0)!r} outside changed.yaml (use {{{{changed:<id>}}}})")
+            name = " ".join(m.group(0).split())
+            rep.err(where, f"retired name {name!r} outside changed.yaml (use {{{{changed:<id>}}}})")
 
 
-def check_prose(rep, where, text, models, is_code=False, spelling=True):
-    """Model IDs, rate limits, token prices and US spellings in prose."""
+def check_prose(rep, where, text, models, is_code=False, spelling=True, allow_retired=False):
+    """Model IDs, rate limits, token prices and US spellings in prose.
+
+    Code fields, and the code spans and fenced blocks inside prose, may name only model IDs that are in the matrix;
+    prose outside code must use tokens. With allow_retired (changed.yaml, "What changed in 2026"), prose may name the
+    shut-down models themselves (gpt-4o) and code spans may name any past model ID."""
     if is_code:
-        model_ids = {str(m.get("id")) for m in models.values()}
-        for m in MODEL_ID_RE.finditer(TOKEN_RE.sub(" ", text)):
-            if m.group(0) not in model_ids:
-                rep.err(where, f"model ID {m.group(0)!r} in code is not in the model matrix (use {{{{model:<key>}}}})")
+        for mid in unlisted_model_ids(text, models):
+            rep.err(where, f"model ID {mid!r} in code is not in the model matrix (use {{{{model:<key>}}}})")
         return
+    if not allow_retired:
+        for part in code_parts(text):
+            for mid in unlisted_model_ids(part, models):
+                rep.err(where, f"model ID {mid!r} in a code span or block is not in the model matrix "
+                               f"(use {{{{model:<key>}}}})")
     prose = strip_code(text)
     for m in MODEL_ID_RE.finditer(prose):
-        rep.err(where, f"hard-coded model ID {m.group(0)!r} in prose (use {{{{model:<key>}}}})")
+        mid = m.group(0).rstrip(".")                    # a full stop after the ID ends the sentence
+        if allow_retired and RETIRED_RE.match(mid):
+            continue
+        rep.err(where, f"hard-coded model ID {mid!r} in prose (use {{{{model:<key>}}}})")
     for m in RATE_RE.finditer(prose):
         rep.err(where, f"hard-coded rate limit {m.group(0)!r} (use a {{{{fact:...}}}} token)")
     for m in TOKEN_PRICE_RE.finditer(prose):
@@ -376,7 +403,8 @@ def walk_text(rep, where, obj, data, models, allow_retired=False):
         # keep the model-ID/price/placeholder checks but skip the British-spelling advice.
         is_ref_title = last == "title" and ("refs" in parts or "references" in parts)
         # Glossary aliases carry US spellings on purpose (they make search find "tokenizer").
-        check_prose(rep, loc, s, models, is_code=is_code, spelling=not is_ref_title and last != "aliases")
+        check_prose(rep, loc, s, models, is_code=is_code, spelling=not is_ref_title and last != "aliases",
+                    allow_retired=allow_retired)
 
 
 def check_lesson(rep, path, L, mid, all_lessons, data, models, strict, qids):
