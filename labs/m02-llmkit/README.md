@@ -46,6 +46,11 @@ h.result.usage
 client.complete_json("...", MyPydanticModel).data                       # validated object or SchemaError
 ```
 
+`system` carries the rules, and each adapter puts them where that API keeps reusable rules: the first `developer`
+input item at OpenAI (never top-level `instructions`, which GPT-6.2 and later append after the input and bill
+uncached even on a cache hit), `system` at Anthropic, `systemInstruction` at Gemini and one leading `system` message
+at Ollama. Developer messages in `messages` follow the rules item at OpenAI and join the rules elsewhere.
+
 `Result.stop` is one of `complete`, `truncated`, `refused`, `tool_call`, `error`; `Result.usage` counts `input`
 (including cached and cache-write tokens), `cached_input`, `cache_write`, `output` (including reasoning) and
 `reasoning`. Parameters a model rejects or ignores are never sent: by default they are dropped with a warning on

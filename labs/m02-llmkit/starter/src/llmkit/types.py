@@ -19,7 +19,8 @@ class LLMRequest(BaseModel):
     """What the application wants, independent of provider. `model` is routed as "provider:model"."""
 
     messages: list[Message]
-    system: str | None = None                 # rules; sent as instructions/system/systemInstruction
+    system: str | None = None                 # rules: OpenAI's first developer item, Anthropic's system, Gemini's
+                                              # systemInstruction, Ollama's leading system message
     max_output_tokens: int = 512
     temperature: float | None = None          # sent only to models that accept it (see capabilities.py)
     top_p: float | None = None

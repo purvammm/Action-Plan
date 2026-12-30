@@ -43,11 +43,12 @@ def client(route: str):
 
 
 def request(text: str, route: str, effort: str | None = None):
-    """The triage request. The few-shot prompt is the first developer message, not llmkit's `system` (which becomes
-    the Responses API's top-level `instructions`): GPT-6.2 and later bill instructions uncached on every call, while a
-    leading developer message is the boundary the prompt cache reuses (cost.py). llmkit turns it into a system
-    message for Ollama, Anthropic and Gemini. A hosted reasoning model also bills its reasoning tokens as output, so a
-    live run asks for the lowest effort the tier's model accepts (policies.toml `effort`)."""
+    """The triage request. The few-shot prompt is the first developer message, never the Responses API's top-level
+    `instructions` (llmkit's OpenAI adapter puts its `system` rules in that same first developer item): GPT-6.2 and
+    later bill instructions uncached on every call, while a leading developer message is the boundary the prompt
+    cache reuses (cost.py). llmkit turns it into a system message for Ollama, Anthropic and Gemini. A hosted
+    reasoning model also bills its reasoning tokens as output, so a live run asks for the lowest effort the tier's
+    model accepts (policies.toml `effort`)."""
     from llmkit import LLMRequest, Message
 
     local = route.startswith("ollama:")

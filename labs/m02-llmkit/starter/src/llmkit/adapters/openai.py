@@ -21,14 +21,18 @@ class OpenAIAdapter(Adapter):
         return {"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"}
 
     def body(self, req: LLMRequest, model: str, stream: bool, params: dict[str, Any]) -> dict[str, Any]:
-        # Responses keeps developer messages as input items; `instructions` carries the system rules.
-        body: dict[str, Any] = {
-            "model": model, "store": False, "max_output_tokens": req.max_output_tokens,
-            "input": [{"role": m.role, "content": m.content} for m in req.messages if m.role != "system"],
-        }
+        # The system rules go first, as one `developer` input item, and the request's own developer messages follow
+        # it. Not as top-level `instructions`: from GPT-6.2 on those are appended after `input` and billed at the
+        # uncached rate even on a cache hit (course fact openai.instructions), so reusable rules belong in the first
+        # developer message, where they start the cacheable prefix. Ollama's compatible /v1 endpoints drop developer
+        # messages (fact m02.ollama.developer_role): local models take the `ollama:` route, never `openai:`.
+        items: list[dict[str, Any]] = []
         rules = self.system_text(req, roles=("system",))
         if rules:
-            body["instructions"] = rules
+            items.append({"role": "developer", "content": rules})
+        items += [{"role": m.role, "content": m.content} for m in req.messages if m.role != "system"]
+        body: dict[str, Any] = {"model": model, "store": False, "max_output_tokens": req.max_output_tokens,
+                                "input": items}
         for k in ("temperature", "top_p"):
             if k in params:
                 body[k] = params[k]

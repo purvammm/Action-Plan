@@ -74,11 +74,32 @@ def test_openai_responses_request_shape():
     client.complete(REQ.model_copy(update={"json_schema": {"type": "object", "properties": {}}, "schema_name": "faq"}))
     body = rec.body()
     assert rec.requests[0].url.path == "/v1/responses"
-    assert body["instructions"] == "You are Pravah Mitra."
-    assert [i["role"] for i in body["input"]] == ["developer", "user"]
+    assert "instructions" not in body          # appended after input and billed uncached from GPT-6.2 on (lesson 2.5)
+    assert body["input"] == [{"role": "developer", "content": "You are Pravah Mitra."},
+                             {"role": "developer", "content": "Answer in English."},
+                             {"role": "user", "content": "What does E-17 mean?"}]
     assert body["store"] is False and body["max_output_tokens"] == 200 and body["reasoning"] == {"effort": "low"}
     assert body["text"]["format"]["strict"] is True and body["text"]["format"]["name"] == "faq"
     assert "seed" not in body and body["temperature"] == 0.2
+
+
+def test_openai_rules_are_the_first_developer_message():
+    """System rules (the `system` field and any system-role messages) become one leading developer item, so the
+    reusable part of the prompt starts the cacheable prefix; a request without rules adds no item."""
+    from llmkit.adapters import OpenAIAdapter
+    adapter = OpenAIAdapter("https://api.openai.com/v1", "test-openai")
+    req = LLMRequest(system="You are Pravah Mitra.",
+                     messages=[Message(role="system", content="Today is 2027-01-11."),
+                               Message(role="user", content="Book Baner on Monday"),
+                               Message(role="assistant", content="Which time suits you?"),
+                               Message(role="developer", content="Offer the earliest slot first."),
+                               Message(role="user", content="Morning")])
+    body = adapter.body(req, "gpt-6.2-sol", False, {})
+    assert "instructions" not in body
+    assert body["input"][0] == {"role": "developer", "content": "You are Pravah Mitra.\n\nToday is 2027-01-11."}
+    assert [i["role"] for i in body["input"]] == ["developer", "user", "assistant", "developer", "user"]
+    bare = adapter.body(LLMRequest(messages=[Message(role="user", content="Hi")]), "gpt-6.2-sol", False, {})
+    assert bare["input"] == [{"role": "user", "content": "Hi"}] and "instructions" not in bare
 
 
 def test_openai_astra_drops_temperature():
