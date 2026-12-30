@@ -649,6 +649,82 @@ def build_search(modules, interview, reference):
     return idx
 
 
+MONTHS = {"Jan": 1, "Feb": 2, "Mar": 3, "Apr": 4, "May": 5, "Jun": 6, "Jul": 7, "Aug": 8, "Sep": 9, "Oct": 10,
+          "Nov": 11, "Dec": 12}
+
+
+def iso_dates(text):
+    """Every date in a check note, as ISO strings: 2026-12-29, 29 Dec 2026, 25 and 27 December 2026."""
+    out = set(re.findall(r"\b(\d{4}-\d{2}-\d{2})\b", text or ""))
+    for m in re.finditer(r"\b(\d{1,2})((?:(?:, | and )\d{1,2})*) (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]* (\d{4})\b",
+                         text or ""):
+        for d in [m.group(1)] + re.findall(r"\d{1,2}", m.group(2) or ""):
+            out.add(f"{m.group(4)}-{MONTHS[m.group(3)]:02d}-{int(d):02d}")
+    return sorted(out)
+
+
+def md_plain(md):
+    s = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", md or "")
+    return re.sub(r"\s+", " ", s.replace("**", "").replace("`", "")).strip()
+
+
+def lab_readmes(modules):
+    """(label, README path) for every lab and checkpoint folder, in course order."""
+    out = []
+    for m in modules:
+        for lab in m["labs"]:
+            if lab.get("dir"):
+                out.append((str(lab.get("num") or lab["id"]), ROOT / str(lab["dir"]) / "README.md"))
+        lab_dir = ((m.get("checkpoint") or {}).get("practical") or {}).get("lab_dir")
+        if lab_dir:
+            out.append((f"Phase {m['phase']} checkpoint", ROOT / lab_dir / "README.md"))
+    return [(label, p) for label, p in out if p.is_file()]
+
+
+def lab_fact_rows(readme, label):
+    """The rows of a lab README's "Facts relied on" table for the Versions & sources page. The check date comes from
+    the table's Checked column, else from its heading, else from the README's last commit."""
+    text = readme.read_text(encoding="utf-8")
+    head = re.search(r"^## Facts relied on[^\n]*\n", text, re.M)
+    if not head:
+        return []
+    body = text[head.end():]
+    nxt = re.search(r"^## ", body, re.M)
+    lines = [ln for ln in (body[:nxt.start()] if nxt else body).splitlines() if ln.startswith("|")]
+    cells = lambda ln: [c.strip() for c in re.split(r"(?<!\\)\|", ln.strip().strip("|"))]
+    if len(lines) < 3:
+        return []
+    cols = [c.lower() for c in cells(lines[0])]
+    col = lambda name: cols.index(name) if name in cols else None
+    i_fact, i_src, i_chk, i_st = col("fact"), col("source"), col("checked"), col("status")
+    if i_fact is None or i_src is None:
+        return []
+    fallback = iso_dates(head.group(0))
+    if not fallback:
+        try:
+            fallback = [subprocess.check_output(["git", "-C", str(ROOT), "log", "-1", "--format=%ad", "--date=short", "--",
+                                                 str(readme)], text=True).strip()]
+        except Exception:  # noqa: BLE001
+            fallback = []
+    rows = []
+    for ln in lines[2:]:
+        c = cells(ln)
+        if len(c) <= max(i for i in (i_fact, i_src, i_chk, i_st) if i is not None):
+            continue
+        src_cell = c[i_src]
+        url = next(iter(re.findall(r"https?://[^\s|)>`\],]+", src_cell)), None)
+        url = url.rstrip(".;:") if url else None
+        chk_text = c[i_chk] if i_chk is not None else ""
+        dates = iso_dates(chk_text) or fallback
+        status_text = (c[i_st] if i_st is not None else chk_text).lower()
+        status = next((w for w in ("verified", "secondary", "sandbox") if w in status_text), None) or \
+            ("verified" if url else "sandbox")
+        rest = md_plain(re.sub(r"https?://\S+", "", src_cell)).strip(" ,;")
+        rows.append({"group": f"Lab facts · {label}", "title": md_plain(c[i_fact]), "value": rest, "url": url,
+                     "checked": dates[-1] if dates else "", "status": status})
+    return rows
+
+
 def build_sources(data, modules):
     src = []
     for key, f in sorted(data["facts"].items()):
@@ -660,6 +736,8 @@ def build_sources(data, modules):
     for c in ((data["changed"] or {}).get("entries") or []):
         src.append({"group": "What changed in 2026", "key": c.get("id"), "title": c.get("title"), "url": c.get("source"),
                     "checked": c.get("checked"), "status": c.get("status")})
+    for label, readme in lab_readmes(modules):
+        src.extend(lab_fact_rows(readme, label))
     checked = (data["course"] or {}).get("facts_dated", "")
     seen = set()
     for m in modules:
