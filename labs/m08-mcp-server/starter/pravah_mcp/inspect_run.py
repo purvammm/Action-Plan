@@ -44,7 +44,7 @@ def npx() -> str | None:
 class Inspector:
     def __init__(self, show: bool) -> None:
         self.show, self.failures = show, []
-        self.base = [npx(), "-y", INSPECTOR, "--cli", "--format", "json", "--quiet"]
+        self.base = [npx(), "--prefer-offline", "-y", INSPECTOR, "--cli", "--format", "json", "--quiet"]
 
     def run(self, label: str, args: list[str], want_exit: int = 0) -> dict[str, Any]:
         p = subprocess.run(self.base + args, capture_output=True, text=True, timeout=300, encoding="utf-8")
