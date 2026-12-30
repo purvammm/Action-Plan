@@ -63,9 +63,9 @@ SRC = ROOT / "src"
 OUT_NAME = "genai-llm-engineering-course.html"
 TEXT_EXT = {".py", ".md", ".txt", ".toml", ".yaml", ".yml", ".json", ".jsonl", ".sh", ".ps1", ".sql", ".java",
             ".xml", ".properties", ".env", ".example", ".cfg", ".ini", ".csv", ".lock", ".dockerfile", ".gitignore",
-            ".js", ".mjs", ".ts", ".html", ".css", ".ipynb", ".http", ".gradle", ".kts"}
+            ".js", ".mjs", ".ts", ".html", ".css", ".ipynb", ".http", ".gradle", ".kts", ".dockerignore"}
 TEXT_NAMES = {"Dockerfile", "Makefile", ".env.example", ".gitignore", "compose.yaml", "verify.sh", "verify.ps1",
-              "mvnw", "README"}
+              "mvnw", "README", ".dockerignore"}
 SKIP_DIRS = {"solution", ".cache", ".venv", "venv", "__pycache__", "node_modules", "target", ".pytest_cache", ".ruff_cache",
              "build", "dist", ".mypy_cache", ".git", ".idea", "out"}
 CALLOUTS = {"TIP": "Tip", "WATCH": "Watch out", "INTERVIEW": "Interview", "PROD": "In production", "NOTE": "Note",
@@ -480,6 +480,15 @@ def token_plain(ctx, s):
     return TOKEN_RE.sub(lambda m: token_text(ctx, m.group(1), m.group(2).strip()), str(s or ""))
 
 
+def plain_tree(ctx, obj):
+    """Resolve tokens to plain text in every string of a nested structure, keeping its shape (diagram specs)."""
+    if isinstance(obj, dict):
+        return {k: plain_tree(ctx, v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [plain_tree(ctx, x) for x in obj]
+    return token_plain(ctx, obj) if isinstance(obj, str) else obj
+
+
 def lab_out(ctx, mid, lab, matrix):
     r = {"id": lab["id"], "module": mid}
     for k, v in lab.items():
@@ -566,6 +575,8 @@ def rich_any(ctx, obj, scope=""):
             out[k] = substitute_code_tokens(v, ctx.data["matrix"] or {"models": []}, ctx.facts)
         elif isinstance(v, str) and k not in PLAIN_KEYS:
             out[k + "_html"] = render_md(ctx, v, inline=len(v) < 200 and "\n" not in v.strip(), scope=scope)
+        elif k in ("diagram", "diagrams") and isinstance(v, (dict, list)):
+            out[k] = plain_tree(ctx, v)          # diagram specs go to GA.renderDiagram as they are (lessons do the same)
         elif isinstance(v, (dict, list)):
             if k in ("items", "points", "tasks", "success", "clarify", "features", "acceptance", "stretch",
                      "publish", "stack", "resume_bullets", "checklist", "hints", "objectives", "questions") and \
