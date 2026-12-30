@@ -170,6 +170,9 @@ def run_job(kind, lid, tab, matrix, timeout_default=180, facts=None):
         env = os.environ.copy()
         env["PYTHONHASHSEED"] = "0"
         env["PRAVAH_DATA"] = str(data_dir)
+        # Hugging Face models load from the local cache (tools/dev/setup-sandbox.sh's hf step fills it), so a run makes
+        # no requests to the Hub; HF_HUB_OFFLINE=0 in the environment allows downloads.
+        env.setdefault("HF_HUB_OFFLINE", "1")
         env.setdefault("OLLAMA_HOST", "http://127.0.0.1:11434")
         code = job_code(kind, tab, matrix, facts)
         if kind == "tryit":
