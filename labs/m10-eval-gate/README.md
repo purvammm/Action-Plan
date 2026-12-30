@@ -10,8 +10,9 @@ GitHub Actions workflow runs the same command on every pull request.
 
 **Done when** `./verify.sh` (or `./verify.ps1`, or `make verify`) prints `PASS`: the tests pass, `make gate` exits
 0 for the release's prompt and non-zero for the deliberately worse hotfix prompt on the same 40 golden items, the
-gate reaches a verdict on `mitra-answer.v2` (the prompt lab 13's service ships), and the JUnit report and
-`out/report.md` are written. For your own `starter/`, `./verify.sh --starter`.
+gate reaches a verdict on `mitra-answer.v2` (the open pull request: lab 13's service shipped it without a gate run
+until lab 15a's release caught it), and the JUnit report and `out/report.md` are written. For your own `starter/`,
+`./verify.sh --starter`.
 
 ## Layout
 
@@ -22,7 +23,7 @@ gate reaches a verdict on `mitra-answer.v2` (the prompt lab 13's service ships),
 | `gate/test_gate.py` | The gate's rules as pytest tests: one test per rule, a readable failure message, a JUnit XML report |
 | `gate.toml` | The rules: hard rules, a floor, non-inferiority margins and the per-slice rule, fixed before any candidate ran |
 | `release.toml` | What this branch ships: the answer prompt and the generator. A pull request that changes the prompt changes this file |
-| `prompts/mitra-answer-hotfix.v1.md` | The deliberately worse prompt. The current one is lab 5's `mitra-answer.v1`; `mitra-answer.v2`, which lab 13's service ships, is read from lab 9's `prompts/` (ids are looked up here, then in lab 9, then in lab 5) |
+| `prompts/mitra-answer-hotfix.v1.md` | The deliberately worse prompt. The current one is lab 5's `mitra-answer.v1`, which lab 13's service ships again; `mitra-answer.v2`, the open pull request that lab 13 had shipped without the gate, is read from lab 9's `prompts/` (ids are looked up here, then in lab 9, then in lab 5, and lab 13 uses the same order) |
 | `golden/checks.yaml` | The grading notes of all 150 items as code: what each reply must and must not contain |
 | `golden/smoke.json` | The 40-item stratified smoke set that pull requests run, chosen by a hash of the ids |
 | `labels/calibration.jsonl` | 40 labelled answers for calibrating the graders, **written by an LLM**; `make label` writes yours to `labels/mine.jsonl` |
@@ -48,7 +49,7 @@ $ make label                                   # step 1: your 40 labels (about 2
 $ make calibrate                               # the judge and the checks against your labels
 $ make gate                                    # the release's prompt on the smoke set: PASS, exit 0
 $ make gate PROMPT=mitra-answer-hotfix.v1      # the hotfix: FAIL, non-zero exit
-$ make gate PROMPT=mitra-answer.v2             # the prompt lab 13 ships: FAIL on two rules, non-zero exit
+$ make gate PROMPT=mitra-answer.v2             # the open pull request: FAIL on two rules, non-zero exit
 $ make verify PKG=starter                      # your version: FAIL until steps 2 to 5 are written
 ```
 
@@ -126,7 +127,7 @@ Linux, Python 3.13.13, Ollama 0.40.25, 8 logical CPUs shared with other jobs: an
 December (the release and the hotfix), an Intel Xeon Platinum 8488C on 30 December (`mitra-answer.v2`). Each
 difference is candidate − release over the same items, with its paired 95% interval.
 
-| On the 40-item smoke set | Release `mitra-answer.v1` | Hotfix `mitra-answer-hotfix.v1` | Shipped by lab 13: `mitra-answer.v2` |
+| On the 40-item smoke set | Release `mitra-answer.v1` | Hotfix `mitra-answer-hotfix.v1` | Pull request `mitra-answer.v2` |
 |---|---|---|---|
 | Replies shown / declined / hand-over message | 18 / 7 / 15 | 28 / 0 / 12 | 18 / 8 / 14 |
 | Task success, all items | 17 of 40 (0.425) | 13 of 40 (0.325); −0.100 [−0.251, +0.075] | 18 of 40 (0.450); +0.025 [−0.125, +0.175] |
@@ -142,9 +143,11 @@ rules (unanswerable task success and faithfulness, Hinglish faithfulness). The s
 the labs with `release.toml` pointing at the hotfix, as the workflow would on a pull request, exit 2; with the
 release's prompt, 0.
 
-**The prompt lab 13 ships is blocked.** Lab 13's service answers with lab 9's `mitra-answer.v2` (lab 5's v1 plus the
-script rule, whole table rows and stated totals), so the gate ran it as a pull request that names it in
-`release.toml` would: the same 40 items, generator, judge and parameters, against the stored v1 baseline. It fails
+**The prompt lab 13 shipped without the gate is blocked.** Lab 13's service answered with lab 9's `mitra-answer.v2`
+(lab 5's v1 plus the script rule, whole table rows and stated totals), and no gate run had covered it: lab 15a's
+capstone release caught that when its gate suite read the prompt from lab 13. The gate ran v2 as a pull request that
+names it in `release.toml` would: the same 40 items, generator, judge and parameters, against the stored v1
+baseline. It fails
 both non-inferiority rules, task success +0.025 [−0.125, +0.175] and faithfulness −0.042 [−0.152, +0.060], whose
 lower ends are below −0.10; the three hard rules, the unanswerable floor (7 of 8) and all ten slice rules hold.
 Neither estimate is a large drop. Twelve of the 40 items changed, in both directions (task success 5 better and 4
@@ -152,8 +155,10 @@ worse, faithfulness 7 and 7), and 40 items cannot show that a change of that siz
 change is a real regression: GS-063, a comparison with the Ather 450X that v1 withheld, now gets an answer whose
 every figure is invented (faithfulness 0.00). Its two quotes are real, so lab 5's citation check passes, but
 neither quote contains a number. In a fresh copy of the labs with `release.toml` naming v2, `make plan` found no
-missing call and `make gate` exited 2. Neither the prompt nor lab 13 was changed: a blocked release is the gate
-doing its job; what would let v2 ship is under "What the numbers do and do not show".
+missing call and `make gate` exited 2. The rules and the prompt did not change; the service did: lab 13 went back to
+`mitra-answer.v1`, the release's prompt, which it now reads from a setting (`PRAVAH_ANSWER_PROMPT`), and v2 is the
+open pull request. A blocked candidate is the gate doing its job; what would let v2 ship is under "What the numbers
+do and do not show".
 
 **Calibration against the shipped labels (written by an LLM, n 40).** The judge agrees on 82% (kappa 0.63), passes
 75% of the answers labelled faithful and fails 88% of those labelled unfaithful. The checks agree on 85% (kappa
@@ -181,8 +186,9 @@ Your labels replace these numbers in step 1.
   −0.10). That is a rough scaling by √(40/150), not a measurement. Second, the faithfulness loss, because GS-063
   shows a hole no wording closes reliably: lab 5's loop checks that each quote is in its chunk, not that the
   answer's facts are in the quotes. A code check that every figure of a shown answer appears in one of its verified
-  quotes would have withheld that reply. Until a version passes, lab 13 ships a prompt the gate has not passed,
-  which lab 15a's release reports as a blocker.
+  quotes would have withheld that reply. Until a version passes, v2 stays an open pull request and lab 13 ships v1,
+  the last prompt the gate passed; lab 15a's release gates whatever lab 13's setting names, so a prompt that
+  skipped the gate blocks the release.
 - **The release is weak, and the gate does not hide it.** Task success is 0.425: the tiny generator withholds 15 of
   40 replies because its quotes fail lab 5's check, answers Hindi questions in English (0 of 6 Hindi successes),
   and gives the documented safety steps on 2 of 8 safety-critical items. A gate measures regressions against the

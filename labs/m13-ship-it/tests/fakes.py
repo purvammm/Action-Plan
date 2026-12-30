@@ -30,7 +30,9 @@ class FakeModel(Backend):
 
     async def stream(self, call):
         from pravah_ship.backends import ModelError
-        self.calls.append({"purpose": call.purpose, "tier": call.tier, "model": call.body["model"]})
+        system = next((m["content"] for m in call.body.get("messages", []) if m["role"] == "system"), None)
+        self.calls.append({"purpose": call.purpose, "tier": call.tier, "model": call.body["model"],
+                           "prompt": call.prompt, "system": system})
         if self.fail:
             raise ModelError(self.fail, "scripted failure")
         if call.purpose in ("answer", "repair"):

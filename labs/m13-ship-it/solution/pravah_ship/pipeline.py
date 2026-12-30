@@ -52,6 +52,7 @@ class State:
     conversations: Conversations
     book: Any                                       # cost.PriceBook
     seed_store: Store                               # read-only: who the customer is, for the output layer
+    prompt: Any                                     # the answer prompt PRAVAH_ANSWER_PROMPT names (lab 5's Prompt)
 
 
 def sentences(text: str) -> list[str]:
@@ -157,8 +158,8 @@ async def answer_turn(state: State, turn: Turn, conv: Conversation, text: str, r
     allowed = allowed_for(state, conv, text)
     span = turn.span("pravah.output_guard")
     try:
-        out = await grounded_answer(turn, text, history, chunks, s.today, route.tier, s.model_for(route.tier),
-                                    output_layer(allowed), s.num_ctx)
+        out = await grounded_answer(turn, state.prompt, text, history, chunks, s.today, route.tier,
+                                    s.model_for(route.tier), output_layer(allowed), s.num_ctx)
         span.set_attributes({"pravah.guard.changes": len(out.findings),
                              "pravah.guard.kinds": sorted(set(out.findings))})
     finally:

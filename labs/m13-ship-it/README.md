@@ -16,7 +16,7 @@ every path, the preflight checks pass, and deploy plus teardown against the simu
 
 | Part | Status here |
 |---|---|
-| The service, its 46 offline tests, the soak tests, the dashboards and alert rules | ran (Python 3.13.13) |
+| The service, its 50 offline tests, the soak tests, the dashboards and alert rules | ran (Python 3.13.13) |
 | Arize Phoenix 23.3.0 (`tools/dev/setup.d/20-phoenix.sh`), receiving every soak test's spans over OTLP | ran |
 | Real generation with `qwen3.5:0.8b` and `embeddinggemma:300m` through Ollama 0.40.25 on CPU | ran |
 | The hosted back end: llmkit's Responses adapter, tools, streaming, retries, budget | ran against a scripted transport (tests) and Ollama's OpenAI-compatible endpoint (`index.py`); **no hosted key here** |
@@ -31,7 +31,7 @@ every path, the preflight checks pass, and deploy plus teardown against the simu
 | `starter/pravah_ship/` | The same package with five functions to write (`raise NotImplementedError("Step N: ...")`); `tools/make_starter.py` builds it |
 | `router-policy.yaml`, `alerts.yaml` | The routing policy and the alert rules, read at start-up; neither is in code |
 | `soak-mix.yaml`, `real-pass-mix.yaml` | The 13 conversations the soak test sends, round robin by weight, and the 5 of them the real-model pass sends |
-| `fixtures/` | 23 recorded model calls with their streaming timing, and 4 vectors ([fixtures/README.md](fixtures/README.md)) |
+| `fixtures/` | 25 recorded model calls with their streaming timing, and 4 vectors ([fixtures/README.md](fixtures/README.md)) |
 | `tests/` | Offline tests, step tests first; `fakes.py` is the scripted model |
 | `Dockerfile`, `Dockerfile.dockerignore`, `compose.yaml` | The image (build context `labs/`, an allow-list) and the local stack: the API, Phoenix, PostgreSQL with pgvector, Ollama |
 | `deploy.sh`, `teardown.sh` | Cloud Run in Mumbai with the guardrails, rollback and teardown |
@@ -43,15 +43,15 @@ every path, the preflight checks pass, and deploy plus teardown against the simu
 
 The service imports the earlier labs instead of copying them: llmkit and the fake API are uv path dependencies, and
 `solution/pravah_ship/deps.py` puts the other labs' package folders on the import path (their `solution/` in a
-clone, or your own `starter/`). Keep this folder next to `data/`, `shared/` and labs 2, 5, 6, 7, 9, 11 and 12a.
+clone, or your own `starter/`). Keep this folder next to `data/`, `shared/` and labs 2, 5, 6, 7, 11 and 12a.
 
 | Lab | Used for |
 |---|---|
 | 2 `llmkit` | the dated price table, the daily token budget, the OpenAI adapter and error classes of the hosted back end |
-| 5 `mitra` | the chunker, the embedding contract and recorded chunk vectors, the grounded-answer schema, the quote check, the repair prompt |
+| 5 `mitra` | the chunker, the embedding contract and recorded chunk vectors, the grounded-answer schema, the quote check, the answer prompt `mitra-answer.v1` (the default of `PRAVAH_ANSWER_PROMPT`) and the repair prompt |
 | 6 `mitra_v1` | the v1 retrieval: BM25 and vectors fused at 0.8, condensed follow-ups, Hindi and Hinglish translated for BM25 |
 | 7 `booking_agent` | the agent loop's pieces (through lab 11), the emergency rule and texts |
-| 9 | the `mitra-answer.v2` prompt |
+| 9, 10 | nothing by default: their `prompts/` folders are where an answer prompt's id is also looked up (lab 9 holds `mitra-answer.v2`, the open pull request below) |
 | 11 `mitra_shield` | build B6: the agent with all five defence layers and identity from the session, SB-2026-014 ingested clean, the output layer |
 | 12a `pravah_router` | the 12 intents, the training tickets and the router prompts |
 
@@ -140,60 +140,112 @@ SSE events: meta (request ID, AI disclosure) -> progress -> token -> sources | a
   masked), a health line every 30 s (worst event-loop lag, garbage-collection pauses, streams, conversations,
   threads), `/healthz` with no dependencies and `/readyz` naming the failed check.
 
-## Results in the build sandbox (29 December 2026)
+## The answer prompt: what the gate passed, and only that
 
-Linux, an 8-core Intel Xeon Platinum 8488C shared with other jobs, Python 3.13.13. The soak tests ran in the course
-environment (FastAPI 0.168.4); `verify.sh` ran in this lab's locked one (FastAPI 0.169.1, uvicorn 0.58.0,
-OpenTelemetry SDK 1.46.2).
+Until 30 December this service answered with lab 9's `mitra-answer.v2`, written into `answer.py` as a constant, and
+no run of lab 10's gate had covered it. Lab 15a's capstone release caught it: its gate suite reads the prompt from
+this lab and ran v2 the way a pull request that names it would. On the 40-item smoke set v2 holds the hard rules, the
+unanswerable floor and all ten slice rules, and fails both non-inferiority rules: task success +0.025 [−0.125,
++0.175] and faithfulness −0.042 [−0.152, +0.060], whose lower ends are below the −0.10 margin. The gate's rules do
+not change to let a candidate pass, so the service went back to lab 5's `mitra-answer.v1`, the last prompt the gate
+passed:
 
-**The soak test** (replay back end, recorded timing, 2 requests per second, Phoenix ingesting the spans):
+- **The prompt is a setting**, `PRAVAH_ANSWER_PROMPT`, whose default is `mitra-answer.v1`; it is never a constant in
+  code. The id is looked up in lab 10's `prompts/`, then lab 9's, then lab 5's, the order lab 10's gate uses, so the
+  id the gate passed names the same text here. A file whose front matter declares another id is refused, and an id
+  that is not found stops the start-up. Every answer and repair span records the prompt as `gen_ai.prompt.name` and
+  `gen_ai.prompt.version`, and the start-up log line names it.
+- **The image holds only the gated prompt**: `Dockerfile.dockerignore` no longer lets lab 9's v2 in.
+- **The recordings follow the prompt**: the 13 answer and repair calls recorded with v2 were replaced by 15 recorded
+  with v1; the agent and translation calls were kept ([fixtures/README.md](fixtures/README.md)).
+- **The rollback costs more on this soak mix** (USD 5.13 per 1,000 conversations against 3.20, "Results" below), so
+  the burn-rate rule in `alerts.yaml` was sized again in the same change: USD 50 an hour instead of 30, the same
+  headroom over the measured spend. With the old ceiling it would have paged in 20 of the soak test's 25 minutes.
+
+v2 stays an open pull request. Before it can ship, the full golden set has to decide it, in lab 10:
+
+```console
+$ cd ../m10-eval-gate
+$ make baseline SET=full                          # v1's results on all 150 items, stored as the baseline
+$ make record PROMPT=mitra-answer.v2 SET=full     # v2's answers and verdicts on the same items (hours on a CPU)
+$ make gate PROMPT=mitra-answer.v2 SET=full       # the verdict: exit 0, or the rules v2 fails
+```
+
+Lab 10's README expects 150 items to roughly halve the intervals, which would let task success clear the margin and
+leave faithfulness on it, so the hole that its item GS-063 shows (a shown answer whose figures appear in none of its
+verified quotes) needs a code check as well. If v2 passes, the change that ships it sets `PRAVAH_ANSWER_PROMPT` (or
+the default), adds the file to `Dockerfile.dockerignore`, records the answer calls again and runs lab 15a's release,
+whose gate suite gates the prompt the settings name and whose soak suite checks it on the spans.
+
+## Results in the build sandbox (30 December 2026)
+
+Linux, an 8-core Intel Xeon Platinum 8488C shared with other jobs, Python 3.13.13, this lab's locked environment
+(FastAPI 0.169.1, uvicorn 0.58.0, OpenTelemetry SDK 1.46.2), the answer prompt `mitra-answer.v1`.
+
+**The soak test** (replay back end, recorded timing, 2 requests per second, Phoenix 23.3.0 ingesting the spans):
 
 | Measure | Result |
 |---|---|
-| Duration | **22.5 minutes of arrivals** (the 30-minute target does not fit: tool calls end at 30 minutes, and the longest recorded turns take 7 minutes to finish), then 2.5 minutes for requests in flight; 25 minutes in all |
-| Requests | **2,595** finished, in 2,390 conversations; 105 still in flight at the end were left out (not counted as errors or latencies) |
-| Error rate | **0 of 2,595 (0.00%)** |
-| Latency p50 / p95 / p99 | **90.7 s / 422.3 s / 422.3 s** (the 2,156 requests that started before the first cut-off one: 126.8 s / 422.3 s / 422.3 s) |
-| Time to first event p50 / p95 / p99 | **0.012 s / 0.020 s / 0.037 s** |
-| Time to first token p50 / p95 | 65.8 s / 422.3 s |
-| Service overhead (latency minus model time) p50 / p95 / p99 | 0.022 s / 0.084 s / 0.105 s |
-| By path, p95 | answer 282.6 s (1,730), agent 422.3 s (535), approval 14.5 s (205), hand-over 0.02 s (125) |
-| Cost at hosted prices | **USD 3.204 per 1,000 conversations** (USD 7.66 in all, 4,063 replayed calls, 12.9 million input and 0.59 million output tokens; small tier priced as gpt-6-luna, large as gpt-6.2-sol, openai.low and openai.balanced in the course matrix, prices checked 25 December 2026) |
-| Memory (service RSS) | 223 MB after warm-up, 560 MB at the end; in the last 9 minutes of arrivals, with 846 conversations held and 300 streams in flight both flat, **496 to 558 MB, about 60 MB per 10 minutes**, in a saw-tooth that drops at each full garbage collection |
-| Concurrency | about 300 streams in flight, 183 threads, 315 file descriptors at most; event loop never more than 206 ms late |
-| Traces | 13,423 spans written; Phoenix had stored 13,284 when read back; both dashboards give the same 2,595 requests and USD 3.204 |
-| Alerts | none fired over the run's minutes |
+| Duration | **25.0 minutes of arrivals** (the 30-minute target does not fit: tool calls end at 30 minutes, and the longest recorded turns take 7 minutes to finish), then 2.0 minutes for requests in flight; 27.0 minutes in all |
+| Requests | **2,896** finished, in 2,664 conversations; 104 still in flight at the end were left out (not counted as errors or latencies) |
+| Error rate | **0 of 2,896 (0.00%)** |
+| Latency p50 / p95 / p99 | **14.5 s / 422.3 s / 422.3 s** (the 2,398 requests that started before the first cut-off one: 16.3 s / 422.3 s / 422.3 s) |
+| Time to first event p50 / p95 / p99 | **0.007 s / 0.009 s / 0.014 s** |
+| Time to first token p50 / p95 | 14.5 s / 422.2 s |
+| Service overhead (latency minus model time) p50 / p95 / p99 | 0.013 s / 0.037 s / 0.044 s |
+| By path, p95 | answer 85.6 s (1,936), agent 422.3 s (589), approval 14.5 s (232), hand-over 0.008 s (139) |
+| Outcomes | answer path: 968 answered and 968 ended with lab 5's fallback message, which offers an adviser (5 of the 9 questions; 4 of 9 with v2); agent path: 335 answered and 254 approval cards, then 232 approvals booked; 139 hand-overs |
+| Cost at hosted prices | **USD 5.133 per 1,000 conversations** (USD 13.68 in all, 5,091 replayed calls, 15.1 million input and 1.07 million output tokens; small tier priced as gpt-6-luna, large as gpt-6.2-sol, openai.low and openai.balanced in the course matrix, prices checked 25 December 2026) |
+| Memory (service RSS) | 221 MB after warm-up, 499 MB at the end; from minute 13, with about 740 conversations held and 190 streams in flight both flat, **484 to 552 MB, about 34 MB per 10 minutes**, in a saw-tooth that drops at each full garbage collection |
+| Concurrency | about 190 streams in flight (197 at most), 183 threads, 208 file descriptors; the event loop never more than 51 ms late; 4 full garbage collections, the longest 291 ms |
+| Traces | 15,449 spans written, and Phoenix stored all 15,449; both dashboards give the same 2,896 requests and USD 5.133 |
+| Alerts | none fired. With the burn-rate ceiling of USD 30 an hour that was sized for v2, the rule would have fired in 20 of the 25 minutes (USD 34.5 an hour at the median, 37.4 at most) |
 
-Read the latency with care: the replay reproduces a 0.8B model on a busy shared CPU (grounded answers took 87 s,
-agent calls 132 s at the median when recorded), so the p95 says how long the build machine took, not what a
-customer would wait with a hosted model. What the soak test measures about the service itself is the error rate,
-the time to the first event, the overhead, memory and the cost per conversation from real token counts.
+Read the latency with care: the replay reproduces a 0.8B model on a shared CPU at two loads (the answer calls were
+recorded on a quiet machine, 10.6 s at the median; the agent calls on a busy one, 132 s), so the p95 says how long
+the build machine took, not what a customer would wait with a hosted model. What the soak test measures about the
+service itself is the error rate, the time to the first event, the overhead, memory and the cost per conversation
+from real token counts.
 
-**What the six soak runs found.** The first two showed the event loop stalling for up to 26 seconds while the heap
+**Against the 29 December run with v2** (22.5 minutes, 2,595 requests, 0 errors): p50 latency fell from 90.7 s to
+14.5 s because the answer recordings are faster, not the service, and fewer streams were in flight (about 190
+against 300). Cost per 1,000 conversations rose from USD 3.204 to USD 5.133 because of the answers themselves:
+RQ-026, which the documents cannot answer, now runs out of tokens three times on the large tier before the fallback
+(USD 0.034 per conversation against 0.010), and RQ-006 and RQ-058 need a repair turn. First event, overhead and
+memory stayed where they were.
+
+**What the seven soak runs found.** The first two showed the event loop stalling for up to 26 seconds while the heap
 grew in the first minutes (time to first event p95 32.6 s, then 13.6 s): full garbage collections were walking the
 start-up state, the classifier's n-gram vocabulary above all. `gc.freeze()` after start-up removed them (run 3:
 first event p95 7.75 s, then 0.016 to 0.020 s). Run 3 also failed one approval with 404: the conversation had been
 dropped while its card was still valid, because the idle limit counted from the start of a long turn; it now counts
 from the end, and a waiting card keeps its conversation. Runs 4 to 6 show memory still rising slowly with flat
 load; breaking a reference cycle (conversation, agent state, approval callback) and `MALLOC_ARENA_MAX=2` did not
-remove it. Its saw-tooth suggests garbage that only full collections free, but 25 minutes cannot tell that from a
-slow leak: run the soak test for hours before a launch.
+remove it. Run 7, with v1 on 30 December, rose more slowly (about 34 MB per 10 minutes against 60) in the same
+saw-tooth. Garbage that only full collections free fits that shape, but 25 minutes cannot tell it from a slow leak:
+run the soak test for hours before a launch.
 
-**The real-model pass** (`qwen3.5:0.8b` and `embeddinggemma:300m` through Ollama, `OLLAMA_NUM_PARALLEL=2`):
-5 requests at one every 75 s, 0 errors; answers p50 36.1 s, the agent turn 105.3 s, the hand-over 0.014 s; time to
-first token p50 34.0 s; three grounded answers came back word for word as recorded (temperature 0, seed 7), while
-the agent's first call chose differently and took another path. A first attempt at one request every 40 s fell
-behind: 2 of 6 failed (one 503 at the stream cap of 4, one past a 1,200-second deadline), which is this CPU's limit.
-`./verify.sh --live` ran the same pass again at a lower load (3.4 to 6.2): 5 requests, 0 errors, answers p95
-34.5 s, the agent turn 98.6 s, the whole script PASS in 6 minutes.
+**The real-model pass** (`qwen3.5:0.8b` and `embeddinggemma:300m` through Ollama, `OLLAMA_NUM_PARALLEL=2`, load
+average up to 5.7): 5 requests at one every 75 s, 0 errors; answers p50 10.5 s and p95 15.8 s, the agent turn 24.2 s,
+the hand-over 0.008 s; time to first token p50 8.9 s. Every answer call came back word for word as recorded
+(RQ-002, RQ-006 with its repair, RQ-013; temperature 0, seed 7), so RQ-006 failed its quote check live too and showed
+the fallback. The agent's first call chose the same tool with the same arguments; only the call id that Ollama
+generates differed, and because the next two prompts carry that id they went past the recordings. `./verify.sh
+--live` then ran the same pass on the same Ollama server: 5 requests, 0 errors, answers p95 13.7 s, the agent turn
+4.9 s (Ollama reused the cached prompt prefixes), the whole script PASS in 5.5 minutes. On 29 December, a first
+attempt at one request every 40 s fell behind: 2 of 6 failed (one 503 at the stream cap of 4, one past a
+1,200-second deadline), which is this CPU's limit under load.
 
-**The rest.** 46 offline tests pass (44 when the runs above were made; on 30 December two were added for the soak
-test's price book, and the hosted back end's request test now expects the rules as the first developer item). `preflight.py`: 22 of 22 checks, plus the build context (212 files, 4.3 MB)
-starting the service; a rushed change (ten instances, a public endpoint, a key pasted into the flags) fails 3.
-The simulated cloud: `deploy.sh` ran 37 commands and created 2 budgets (the USD 1 alert and the USD 1 spend cap),
-1 repository with its image, 3 secrets, 1 service account and 1 Cloud Run service; `teardown.sh` left 0 of each,
-and no secret value appeared on any command line. `index.py` through Ollama's OpenAI-compatible `/v1/embeddings`
-gave the recorded vectors back for all 187 chunks (cosine 1.0000).
+**The rest.** 50 offline tests pass (46 before the rollback; the four new ones check that the answer prompt is a
+setting whose default is lab 5's v1, that ids resolve in lab 10's order, and that every answer and repair call sends
+and traces the configured prompt). `preflight.py`: 23 of 23 checks, the last one rebuilding the image's build context
+(211 files, 4.3 MB) and starting the service from it with `mitra-answer.v1`; a rushed change (ten instances, a
+public endpoint, a key pasted into the flags) fails 3. The simulated cloud: `deploy.sh` ran 37 commands and created
+2 budgets (the USD 1 alert and the USD 1 spend cap), 1 repository with its image, 3 secrets, 1 service account and 1
+Cloud Run service; `teardown.sh` left 0 of each, and no secret value appeared on any command line. `./verify.sh` took
+98 s (PASS) and 81 s with `--starter` (FAIL: 29 of the 50 tests wait for the five steps, and every soak request gets
+500); `./verify.ps1` with PowerShell 7.7.1 took 98 s (PASS) and 82 s (FAIL). On 29 December, `index.py` through
+Ollama's OpenAI-compatible `/v1/embeddings` gave the recorded vectors back for all 187 chunks (cosine 1.0000).
 
 ## Deploy to Cloud Run (not run in the build sandbox)
 
@@ -211,15 +263,18 @@ $ ./teardown.sh                                 # everything deploy.sh made, the
 The guardrails: Mumbai (`asia-south1`), `--min=0` and `--max=1`, no GPU, the IAM invoker check on, the three keys in
 Secret Manager readable only by the service's own account, content capture off, a USD 1 budget alert at 50%, 90% and
 100%, a USD 1 spend cap on Cloud Run through the Budget API (gcloud has no flag for it). The soak test uses about
-1% of the free vCPU-seconds of a month (lesson 13.5), but the model behind it is not free: at the measured USD 3.20
-per 1,000 conversations, a 30-minute soak against paid models would cost about USD 10.60 (3,600 requests at
-USD 0.0030 each), more than the whole course budget of USD 10. That is why the soak test replays.
+1% of the free vCPU-seconds of a month (lesson 13.5), but the model behind it is not free: at the measured USD 5.13
+per 1,000 conversations, a 30-minute soak against paid models would cost about USD 17 (3,600 requests at
+USD 0.0047 each), more than the whole course budget of USD 10. That is why the soak test replays.
 
 ## Troubleshooting
 
-- **`no recording for this answer call`** in the soak test: a prompt, model, `num_ctx` or conversation changed, so
-  the request no longer matches `fixtures/model-calls.jsonl`. The error names the nearest recording; record again
-  (fixtures/README.md) or undo the change.
+- **`no recording for this answer call`** in the soak test: the answer prompt (`PRAVAH_ANSWER_PROMPT`), a model,
+  `num_ctx` or a conversation changed, so the request no longer matches `fixtures/model-calls.jsonl`. The error names
+  the nearest recording; record again (fixtures/README.md) or undo the change.
+- **The service stops at start-up with `answer prompt ... is not in ...`**: `PRAVAH_ANSWER_PROMPT` names an id that
+  none of lab 10's, lab 9's or lab 5's `prompts/` folders has (the image has lab 5's only). Set the id the gate passed,
+  or unset it for the default.
 - **The service is not ready after start-up** (`/readyz` 503): with `ollama`, a model in the settings is not pulled
   (`ollama pull qwen3.5:0.8b`, `ollama pull embeddinggemma:300m`); with `hosted`, the key or `index/` is missing.
 - **Every answer ends with `deadline_exceeded` on a laptop**: a CPU model needs minutes; raise `PRAVAH_DEADLINE_S`

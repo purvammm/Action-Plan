@@ -56,6 +56,9 @@ class Settings(BaseSettings):
     customer_ref_key: SecretStr = SecretStr("dev-only-customer-ref-key")   # HMAC key for customer refs in spans
 
     # ------------------------------------------------------------------ the assistant
+    answer_prompt: str = "mitra-answer.v1"            # the grounded-answer prompt, by id (answer.load_answer_prompt):
+                                                      # lab 5's v1, the last one lab 10's gate passed; a candidate
+                                                      # ships only after the gate passes it (README, "The prompt")
     today: str = "2027-01-11"                         # the request date; the fake API's fixed clock in the labs
     now: str = "2027-01-11T10:00:00+05:30"
     router_policy: str = "router-policy.yaml"

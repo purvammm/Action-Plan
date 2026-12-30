@@ -28,10 +28,9 @@ if (-not (Test-Path "$pkg/pravah_ship")) {
     Stop-Fail "$pkg/pravah_ship is missing (the course app's download has no solution/: use -Starter, or clone the repository)"
 }
 foreach ($dep in @("../shared/pravah_api", "../data/pravah", "../m02-llmkit/solution", "../m05-pravah-mitra-v0",
-                   "../m06-pravah-mitra-v1", "../m07-booking-agent", "../m09-langgraph-agent/prompts",
-                   "../m11-break-and-defend", "../m12-small-model")) {
+                   "../m06-pravah-mitra-v1", "../m07-booking-agent", "../m11-break-and-defend", "../m12-small-model")) {
     if (-not (Test-Path $dep)) {
-        Stop-Fail "$dep is missing: keep labs 2, 5, 6, 7, 9, 11 and 12a, shared/ and data/ next to this lab, as in the repository"
+        Stop-Fail "$dep is missing: keep labs 2, 5, 6, 7, 11 and 12a, shared/ and data/ next to this lab, as in the repository"
     }
 }
 foreach ($f in @("fixtures/model-calls.jsonl", "fixtures/vectors.npz", "Dockerfile.dockerignore")) {

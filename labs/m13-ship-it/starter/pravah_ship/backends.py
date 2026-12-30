@@ -59,7 +59,7 @@ class ModelCall:
     body: dict[str, Any]                 # Ollama's /api/chat request, without "stream"
     tier: str = "small"
     purpose: str = "answer"              # answer | repair | rewrite | agent | router
-    prompt: str | None = None            # "mitra-answer.v2", for gen_ai.prompt.name and .version
+    prompt: str | None = None            # the prompt id, e.g. "mitra-answer.v1": gen_ai.prompt.name and .version
 
 
 @dataclass

@@ -27,9 +27,9 @@ if [ ! -d "$PKG/pravah_ship" ]; then
   echo "FAIL"; exit 1
 fi
 for dep in ../shared/pravah_api ../data/pravah ../m02-llmkit/solution ../m05-pravah-mitra-v0 ../m06-pravah-mitra-v1 \
-           ../m07-booking-agent ../m09-langgraph-agent/prompts ../m11-break-and-defend ../m12-small-model; do
+           ../m07-booking-agent ../m11-break-and-defend ../m12-small-model; do
   if [ ! -d "$dep" ]; then
-    echo "$dep is missing: keep labs 2, 5, 6, 7, 9, 11 and 12a, shared/ and data/ next to this lab, as in the repository"
+    echo "$dep is missing: keep labs 2, 5, 6, 7, 11 and 12a, shared/ and data/ next to this lab, as in the repository"
     echo "FAIL"; exit 1
   fi
 done

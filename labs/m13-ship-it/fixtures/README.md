@@ -2,28 +2,41 @@
 
 | File | What it is |
 |---|---|
-| `model-calls.jsonl` | 23 real model calls: every call the conversations of `../soak-mix.yaml` make, one JSON line each |
+| `model-calls.jsonl` | 25 real model calls: every call the conversations of `../soak-mix.yaml` make with the answer prompt the service ships (`mitra-answer.v1`), one JSON line each |
 | `vectors.npz`, `vectors.json` | 4 embedding vectors for search texts that labs 5, 6 and 11 had not recorded (lab 5's format) |
 
 ## How they were made
 
-On 29 December 2026 in the build sandbox: Linux, an 8-core Intel Xeon Platinum 8488C shared with other jobs (load
-average 12.5 to 22.4 while these calls ran), Ollama 0.40.25 on CPU with `OLLAMA_NUM_PARALLEL=1`, the course's
-local.tiny (`qwen3.5:0.8b`, digest `de63045f2975`) for both tiers and local.embed (`embeddinggemma:300m`) for
-vectors. Every call used temperature 0, seed 7, `num_ctx` 16,384, `draft_num_predict` 0 and thinking off. The
-service itself made them, over HTTP, with the Ollama back end in recording mode:
+The service itself made every call, over HTTP, with the Ollama back end in recording mode, in the build sandbox:
+Linux, an 8-core Intel Xeon Platinum 8488C shared with other jobs, Ollama 0.40.25 on CPU with
+`OLLAMA_NUM_PARALLEL=1`, the course's local.tiny (`qwen3.5:0.8b`, digest `de63045f2975`) for both tiers and
+local.embed (`embeddinggemma:300m`) for vectors. Every call used temperature 0, seed 7, `num_ctx` 16,384,
+`draft_num_predict` 0 and thinking off.
 
 ```console
 $ cd solution
 $ uv run python -m pravah_ship.soak --backend ollama --record fixtures/model-calls.jsonl --once --concurrency 1 \
-    --max-minutes 22 --deadline 1500 --max-streams 4 --out ../out/record
+    --max-minutes 21 --deadline 1500 --max-streams 4 --out ../out/record-v1
 ```
 
 Recording is resumable: a call already in the file is replayed at once and anything else is called live and
-appended, so three sessions (22, 23 and 6 minutes) filled the file. One recording was made again: the first take
-of RQ-058 ran while the machine's load average was 28.7 and took 665 s for 189 tokens; it was removed and recorded
-a second time (63 s at a load of about 14), because the replay is meant to reproduce how this model behaves on
-this machine, not one contention spike. Nothing else was edited.
+appended. The file holds two sessions:
+
+| Calls | Prompt | Recorded | Load average while they ran |
+|---|---|---|---|
+| 8 agent calls (AG-01, AG-02, AG-04) and 2 translations for BM25 (RQ-008, RQ-051) | `mitra-app.v1`, `mitra-translate.v2` | 29 December 2026, three sessions of 22, 23 and 6 minutes | 12.5 to 22.4 |
+| 15 answer and repair calls (the nine RQ conversations) | `mitra-answer.v1`, lab 5's | 30 December 2026, one session of 3 minutes | 1.6 to 4.0 |
+
+On 29 December the answer and repair calls were recorded with lab 9's `mitra-answer.v2`, the prompt the service then
+shipped although no run of lab 10's gate had covered it. Lab 15a's capstone release caught that, and the service went
+back to `mitra-answer.v1` (README, "The answer prompt"). Changing the prompt changes the system message of every answer
+call and so its fingerprint, and a repair call repeats the answer it repairs, so exactly those 13 recordings stopped
+matching. They were removed and the nine answer conversations recorded again with v1, on the same model build with the
+same parameters; the agent and translation calls do not contain the answer prompt and were kept byte for byte. With
+v1 the nine questions made 15 calls instead of 13: RQ-026, which the documents cannot answer, ran out of tokens three
+times (400, 800 and 1,600 output tokens) before the fallback, and RQ-006, RQ-051, RQ-055 and RQ-058 needed a repair
+turn. One take of RQ-058 from the first session was also removed earlier, because it ran at a load average of 28.7;
+nothing else was edited.
 
 ## What a line holds
 
@@ -41,15 +54,18 @@ calls take as long as they took. A request whose fingerprint is not in the file 
 
 ## What the recorded timing means
 
-These are a 0.8B model's timings on a busy shared CPU: grounded answers took a median of 87 s (up to 237 s) and an
-agent call 132 s (up to 302 s, most of it the prefill of about 5,200 prompt tokens). A hosted model answers in a
-few seconds. So a soak test on these recordings measures the service under long-lived streams (about 300 in flight
-at 2 requests per second), its error rate, memory and the time to its first event, not the latency a customer would
-see in production. The token counts are the local tokeniser's; cost.py prices them at the hosted tiers' prices as
-an estimate.
+These are a 0.8B model's timings on a shared CPU, at two very different loads. The agent calls were recorded on a busy
+machine: 132 s at the median (up to 302 s, most of it the prefill of about 5,200 prompt tokens). The answer calls
+were recorded on a quiet one: 10.6 s at the median (up to 47 s) for prompts of about 1,800 tokens, where v2's answer
+calls had taken 87 s at the median on the busy machine the day before. So the two paths' latencies describe
+different machine states and cannot be compared with each other. A hosted model answers in a few seconds. A soak
+test on these recordings measures the service under long-lived streams (about 190 in flight at 2 requests per
+second), its error rate, memory and the time to its first event, not the latency a customer would see in production.
+The token counts are the local tokeniser's; cost.py prices them at the hosted tiers' prices as an estimate.
 
 ## Recording your own
 
-Change a prompt, the model, `num_ctx` or a conversation in `soak-mix.yaml`, and the affected requests no longer
-match: the replay says which call is missing. Record again with the command above (delete the file to start from
-nothing); expect 30 to 60 minutes on a laptop CPU, less on an idle one.
+Change the answer prompt (`PRAVAH_ANSWER_PROMPT`), the model, `num_ctx` or a conversation in `soak-mix.yaml`, and the
+affected requests no longer match: the replay says which call is missing. Remove the recordings that changed (or
+delete the file to start from nothing) and record again with the command above; expect a few minutes for the
+answers on an idle laptop CPU, and 30 to 60 minutes for everything on a busy one.

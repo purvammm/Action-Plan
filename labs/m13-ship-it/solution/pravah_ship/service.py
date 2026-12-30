@@ -31,6 +31,7 @@ from . import deps  # noqa: F401
 from . import pipeline as P
 from . import telemetry
 from .agent import Agent, Conversations
+from .answer import load_answer_prompt
 from .backends import build
 from .cost import PriceBook
 from .limits import LagProbe, StreamSlots, TokenBucket
@@ -50,6 +51,7 @@ BUILD_BACKENDS = build                               # tests put a scripted mode
 
 def make_state(s: Settings) -> P.State:
     """Everything that is built once per process (the slow parts run in a thread from the lifespan)."""
+    prompt = load_answer_prompt(s.answer_prompt)          # first: a prompt that cannot be found stops the start-up
     backends = BUILD_BACKENDS(s)
     kind = "hosted" if s.backend == "hosted" else "ollama"
     writable = None if s.backend == "replay" else backends.vectors if s.record else None
@@ -62,7 +64,7 @@ def make_state(s: Settings) -> P.State:
     router = Router(policy, s.model_for)
     return P.State(settings=s, backends=backends, library=library, router=router, agent=Agent(library, s.now),
                    conversations=Conversations(s.max_conversations, s.conversation_ttl_s, s.approval_ttl_s),
-                   book=PriceBook(backends.prices, policy.price_as), seed_store=Store.memory())
+                   book=PriceBook(backends.prices, policy.price_as), seed_store=Store.memory(), prompt=prompt)
 
 
 @asynccontextmanager
@@ -88,7 +90,7 @@ async def lifespan(app: FastAPI):
     core = app.state.core
     event("service started", backend=settings.backend, small=settings.model_for("small"),
           large=settings.model_for("large"), max_streams=settings.max_streams, deadline_s=settings.deadline_s,
-          clients=len(settings.keys()), policy=core.router.policy.version,
+          clients=len(settings.keys()), policy=core.router.policy.version, answer_prompt=core.prompt.id,
           router_fit_s=round(getattr(core.router.tfidf, "fit_seconds", 0.0), 1), chunks=len(core.library.chunks),
           start_s=round(time.perf_counter() - t0, 1), **core.backends.notes)
     try:

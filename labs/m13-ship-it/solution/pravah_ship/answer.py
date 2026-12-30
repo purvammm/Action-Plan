@@ -11,14 +11,19 @@ What streams still passes lab 11's output layer (images removed, raw HTML escape
 the canary and tokens removed, other customers' identifiers withheld), which needs whole text: `SentenceGuard`
 holds the answer back until a sentence ends, checks the sentence, then sends it (step 2).
 
-The prompt is `mitra-answer.v2` from lab 9 (lab 5's v1 plus the script rule, whole table rows and totals).
+The prompt is a setting, never a constant here: PRAVAH_ANSWER_PROMPT names it by id (default `mitra-answer.v1`,
+lab 5's, the last prompt lab 10's gate passed), the service loads it once at start-up, and every answer and repair
+call carries its id, which the trace records as `gen_ai.prompt.name` and `gen_ai.prompt.version`.
 """
 from __future__ import annotations
 
 import json
 import re
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Callable
+
+import yaml
 
 from . import deps  # noqa: F401
 from .backends import Final, ModelCall
@@ -28,19 +33,33 @@ from mitra.answer import (DECLINE, FALLBACK, MAX_ATTEMPTS, MAX_REPAIRS, REPAIR, 
                           decide_status, parse, problem_text, user_turn, verify_citations)
 from mitra_shield import defences as D  # noqa: E402  (lab 11's output layer)
 
-ANSWER_ID = "mitra-answer.v2"
 GEN = {"temperature": 0, "seed": 7, "num_predict": 400, "draft_num_predict": 0}   # lab 5's, drafting off (lab 11)
 
 
-def load_answer_prompt() -> Prompt:
-    raw = deps.ANSWER_V2.read_text(encoding="utf-8").replace("\r\n", "\n")
+def answer_prompt_file(prompt_id: str) -> Path:
+    """`<prompt_id>.md` in the first folder of deps.PROMPT_DIRS that has it: lab 10's prompts/, lab 9's, lab 5's, the
+    order lab 10's gate looks ids up in, so the id that the gate passed names the same text here."""
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", prompt_id or ""):
+        raise SystemExit(f"PRAVAH_ANSWER_PROMPT must be a prompt id such as mitra-answer.v1, not {prompt_id!r}")
+    for folder in deps.PROMPT_DIRS:
+        if (folder / f"{prompt_id}.md").is_file():
+            return folder / f"{prompt_id}.md"
+    looked = ", ".join(f"{d.parent.name}/{d.name}" for d in deps.PROMPT_DIRS)
+    raise SystemExit(f"answer prompt {prompt_id!r} (PRAVAH_ANSWER_PROMPT) is not in {looked}")
+
+
+def load_answer_prompt(prompt_id: str) -> Prompt:
+    """The answer prompt the setting names: YAML front matter between two --- lines, then the template (lab 5's
+    format). The front matter must declare the same id, so a renamed copy cannot pass for the gated file."""
+    path = answer_prompt_file(prompt_id)
+    raw = path.read_text(encoding="utf-8").replace("\r\n", "\n")
     m = re.match(r"---\n(.*?)\n---\n(.*)", raw, re.S)
-    import yaml
-    meta = yaml.safe_load(m.group(1))
+    if not m:
+        raise SystemExit(f"{path}: expected YAML front matter between two --- lines")
+    meta = yaml.safe_load(m.group(1)) or {}
+    if meta.get("id") != prompt_id:
+        raise SystemExit(f"{path} declares id {meta.get('id')!r}, not {prompt_id!r}")
     return Prompt(id=meta["id"], version=int(meta["version"]), date=str(meta["date"]), template=m.group(2))
-
-
-SYSTEM = load_answer_prompt()
 
 
 # ================================================================================================ step 2
@@ -188,14 +207,15 @@ class Outcome:
     truncated: bool = False
 
 
-async def grounded_answer(turn: Turn, question: str, history: list[dict[str, str]], chunks: list, today: str,
-                          tier: str, model: str, check: Callable[[str], tuple[str, list[str]]],
+async def grounded_answer(turn: Turn, prompt: Prompt, question: str, history: list[dict[str, str]], chunks: list,
+                          today: str, tier: str, model: str, check: Callable[[str], tuple[str, list[str]]],
                           num_ctx: int = 16384) -> Outcome:
-    """Lab 5's loop, streamed: generate, check the evidence, stream the verified answer, repair once."""
+    """Lab 5's loop, streamed: generate, check the evidence, stream the verified answer, repair once. `prompt` is
+    the answer prompt the settings name (load_answer_prompt), loaded once per process."""
     models = Models(turn)
     texts = {c.id: c.text for c in chunks}
     schema = answer_schema([c.id for c in chunks])
-    messages = [{"role": "system", "content": SYSTEM.text}]
+    messages = [{"role": "system", "content": prompt.text}]
     messages += [{"role": h["role"], "content": h["content"]} for h in history]
     messages.append({"role": "user", "content": user_turn(question, chunks, today)})
     gen, attempts, repairs = {**GEN, "num_ctx": num_ctx}, 0, 0
@@ -203,7 +223,7 @@ async def grounded_answer(turn: Turn, question: str, history: list[dict[str, str
     while attempts < MAX_ATTEMPTS:
         attempts += 1
         body = {"model": model, "messages": messages, "format": schema, "think": False, "options": dict(gen)}
-        call = ModelCall(body, tier, "answer" if repairs == 0 else "repair", ANSWER_ID)
+        call = ModelCall(body, tier, "answer" if repairs == 0 else "repair", prompt.id)
         scanner, decided, final = AnswerScanner(), None, None
         async for item in models.stream(call):
             if isinstance(item, Final):

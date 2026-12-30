@@ -137,7 +137,7 @@ def context_check(ignore: list[str]) -> tuple[bool, str]:
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(p, dest)
         code = ("import asyncio, pravah_ship.service as s; st = s.make_state(s.settings); "
-                "print(len(st.library.chunks), 'chunks,', st.router.policy.version)")
+                "print(len(st.library.chunks), 'chunks,', st.router.policy.version + ', answer prompt', st.prompt.id)")
         env = {k: v for k, v in os.environ.items() if not k.startswith(("PRAVAH_", "MITRA_", "PYTHONPATH"))}
         env.update({"PRAVAH_BACKEND": "ollama", "PYTHONDONTWRITEBYTECODE": "1"})
         r = subprocess.run([sys.executable, "-c", code], cwd=root / "m13-ship-it" / "solution", env=env,
