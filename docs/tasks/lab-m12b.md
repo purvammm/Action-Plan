@@ -50,3 +50,29 @@ Notes:
 Validate with `tools/validate.py --module m12 --strict` (must pass now that both lab pages exist). Final report ≤ 250
 words with measured numbers (TTFT, throughput and p95 at 1, 4, 16; cost per 1,000 conversations and quality per
 policy; CPU minutes; load average).
+
+## Continuation (30 December 2026)
+
+A first attempt was interrupted at about 00:55 UTC on 30 December. Review what exists, keep what is sound and finish
+the rest; do not repeat measurements that are already recorded unless they are wrong.
+
+What exists in labs/m12-serve-route/: `solution/pravah_serve/` (config, common, prompts, server, hosted, golden,
+metrics, bench, cascade, triage, cost, policies, report), `routing/policies.toml`, `prompts/router-hosted.v1.md`,
+`tests/test_step1..5`, `tools/make_starter.py`, `tools/rebuild_m12a.py`, and fixtures:
+- `rebuild/`: the recreated GGUF against lab 12a's recorded Ollama predictions (same prompt tokens 240 of 240, same
+  reply 192, same intent 211): training is not bit-reproducible, so use the recreated model consistently and say so;
+- `triage/`: tuned, balanced stand-in and low stand-in on the 240 test tickets; balanced and tuned on the 150
+  validation tickets;
+- `bench/`: llama-server closed-loop runs at 1, 4 and 16 users (120, 240 and 480 requests);
+- `golden/`: 43 answers and 3 judge verdicts so far.
+The recreated lab 12a artefacts are in /root/.cache/pravah-m12a (adapters, merged model, GGUF Q8_0); logs and helper
+scripts in /root/.cache/pravah-m12b and /root/.cache/m12b-scratch.
+
+Missing: the rest of the golden-set measurements, the report, `pyproject.toml` and `uv.lock`, `README.md`, `starter/`
+(generated), `verify.sh`, `verify.ps1`, `expected-output.txt`, `.env.example`, `.gitignore` (keep `out/` out of git),
+the GPU-path notebook or script, `src/content/m12/lab2.yaml` and `src/content/prompts/m12b.yaml`.
+
+Lab 13 (labs/m13-ship-it, committed; do not edit it) reads its routing policy from `labs/m13-ship-it/router-policy.yaml`.
+Write the policy you recommend in that same schema as `labs/m12-serve-route/routing/router-policy.yaml`, so it drops
+into lab 13 unchanged (`PRAVAH_ROUTER_POLICY=...`), and say in the README how to use it. Lab 15a, built in parallel,
+picks that file up when it exists.
