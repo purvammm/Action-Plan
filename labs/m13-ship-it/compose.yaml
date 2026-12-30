@@ -1,0 +1,73 @@
+# The local stack for lab 13, reachable from this machine only (every port on 127.0.0.1). Not run in the build
+# sandbox (no Docker); preflight.py checks its ports, secrets and image tags.
+#   docker compose up -d --build            the API, Phoenix and PostgreSQL with pgvector
+#   docker compose --profile ollama up -d   also Ollama, if you do not run it natively
+#   docker compose down -v                  stop everything and delete the data
+# Secrets stay in .env (never committed): compose reads POSTGRES_PASSWORD from it, and the API gets the rest.
+services:
+  api:
+    build:
+      context: ..                           # labs/: the service imports the earlier labs (see Dockerfile)
+      dockerfile: m13-ship-it/Dockerfile
+    image: pravah-mitra-api:dev
+    env_file: .env
+    environment:
+      PRAVAH_BACKEND: ollama
+      PRAVAH_OLLAMA_URL: http://host.docker.internal:11434      # a native Ollama; http://ollama:11434 with the profile
+      OTEL_SERVICE_NAME: pravah-mitra
+      OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: http://phoenix:6006/v1/traces
+      OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT: NO_CONTENT
+      MALLOC_ARENA_MAX: "2"                                       # see the Dockerfile
+    extra_hosts:
+      - "host.docker.internal:host-gateway"                       # Docker Engine on Linux and WSL; Desktop has it built in
+    ports:
+      - "127.0.0.1:8080:8080"
+    depends_on:
+      phoenix:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8080/healthz', timeout=2)"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 60s                     # the router's classifier is fitted at start-up
+
+  phoenix:
+    image: arizephoenix/phoenix:version-23.3.0
+    environment:
+      PHOENIX_ENABLE_AUTH: "false"          # the image binds to all interfaces; the host port below is loopback only
+      PHOENIX_TELEMETRY_ENABLED: "false"
+      PHOENIX_SQL_DATABASE_URL: postgresql://pravah:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/pravah
+    ports:
+      - "127.0.0.1:6006:6006"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  postgres:                                 # Phoenix's store, so traces survive restarts; lab 6's pgvector index fits too
+    image: pgvector/pgvector:1.0.0-pg17
+    environment:
+      POSTGRES_USER: pravah
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: pravah
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U pravah -d pravah"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  ollama:
+    profiles: ["ollama"]
+    image: ollama/ollama:0.40.26
+    ports:
+      - "127.0.0.1:11434:11434"
+    volumes:
+      - ollama:/root/.ollama
+
+volumes:
+  pgdata:
+  ollama:
