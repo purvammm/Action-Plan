@@ -31,7 +31,7 @@
     const mins = GA.log.totalMinutes();
     page.appendChild(h('div', { class: 'page-head' }, h('div', null, h('p', { class: 'eyebrow' }, 'Progress'), h('h1', null, 'Your progress'))));
     page.appendChild(h('div', { class: 'grid four' },
-      h('div', { class: 'stat', style: 'display:flex;gap:14px;align-items:center' }, GA.ui.ring(sessions.length ? done.length / sessions.length : 0, { label: 'Sessions done' }),
+      h('div', { class: 'stat', style: 'display:flex;flex-wrap:wrap;gap:14px;align-items:center' }, GA.ui.ring(sessions.length ? done.length / sessions.length : 0, { label: 'Sessions done' }),
         h('div', null, h('div', { class: 'v' }, `${done.length}/${sessions.length}`), h('div', { class: 'k' }, 'sessions'))),
       h('div', { class: 'stat' }, h('div', { class: 'v' }, `${lessonsDone.length}/${lessonsAll.length}`), h('div', { class: 'k' }, 'lessons complete')),
       h('div', { class: 'stat' }, h('div', { class: 'v' }, `${labsDone.length}/${labs.length}`), h('div', { class: 'k' }, 'labs complete')),

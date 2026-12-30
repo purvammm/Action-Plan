@@ -36,7 +36,7 @@
     const p = page('Cheat sheets', 'Cheat sheets', 'One per topic, written to be printed. Open one, then print it, or print them all from here.');
     const all = sheets();
     if (!all.length) p.appendChild(GA.ui.empty('No cheat sheets in this build.'));
-    p.appendChild(h('div', { class: 'grid two' }, all.map((c) => h('a', { class: 'card hub-tile', href: `#/reference/cheatsheet/${c.id}` }, h('p', { class: 'eyebrow', style: 'margin:0' }, `Module ${c.moduleNum}`), h('h2', { style: TILE_TITLE + 'margin:.2em 0 0' }, c.title)))));
+    p.appendChild(h('div', { class: 'grid two no-print' }, all.map((c) => h('a', { class: 'card hub-tile', href: `#/reference/cheatsheet/${c.id}` }, h('p', { class: 'eyebrow', style: 'margin:0' }, `Module ${c.moduleNum}`), h('h2', { style: TILE_TITLE + 'margin:.2em 0 0' }, c.title)))));
     const printAll = h('div', { class: 'print-only' });
     for (const c of all) { printAll.appendChild(h('section', { class: 'print-break' }, h('h2', null, c.title), h('div', { class: 'prose', html: c.body_html }))); }
     p.appendChild(printAll);
@@ -55,20 +55,22 @@
     const p = page('Glossary', 'Glossary', 'British spelling in definitions; US spellings and abbreviations are search aliases.');
     const terms = R.glossary || [];
     const q = h('input', { type: 'search', placeholder: 'Search terms (for example: tokenizer, KV cache, RRF)', 'aria-label': 'Search the glossary', value: (query && query.term) || '' });
-    const list = h('dl', { class: 'glossary' });
+    const list = h('div', { class: 'glossary' });
     p.append(q, list);
     const draw = () => {
       const t = GA.match.norm(q.value);
       list.innerHTML = '';
       const shown = terms.filter((x) => !t || GA.match.norm(x.term).includes(t) || (x.aliases || []).some((a) => GA.match.norm(a).includes(t)) || GA.match.norm(strip(x.def_html)).includes(t));
       if (!shown.length) { list.appendChild(h('p', { class: 'muted' }, terms.length ? 'No terms match.' : 'The glossary is not in this build.')); return; }
-      let letter = '';
+      // one <dl> per letter: a <dl> may hold only dt and dd groups, so the letter headings sit between the lists
+      let letter = '', dl = null;
       for (const x of shown) {
         const L = (x.term || '?')[0].toUpperCase();
-        if (L !== letter && !t) { letter = L; list.appendChild(h('div', { class: 'gl-letter', 'aria-hidden': 'true' }, letter)); }
+        if (L !== letter && !t) { letter = L; list.appendChild(h('div', { class: 'gl-letter', 'aria-hidden': 'true' }, letter)); dl = null; }
+        if (!dl) { dl = h('dl'); list.appendChild(dl); }
         const lesson = x.lesson && GA.idx.lesson[x.lesson];
-        list.appendChild(h('dt', { id: `term-${GA.match.norm(x.term).replace(/\W+/g, '-')}` }, x.term, (x.aliases || []).length ? h('span', { class: 'muted small' }, ` (${x.aliases.join(', ')})`) : null));
-        list.appendChild(h('dd', null, h('span', { html: x.def_html || '' }), lesson ? h('a', { class: 'small', href: GA.lessonRoute(lesson) }, ` Lesson ${lesson.num} ›`) : null));
+        dl.appendChild(h('dt', { id: `term-${GA.match.norm(x.term).replace(/\W+/g, '-')}` }, x.term, (x.aliases || []).length ? h('span', { class: 'muted small' }, ` (${x.aliases.join(', ')})`) : null));
+        dl.appendChild(h('dd', null, h('span', { html: x.def_html || '' }), lesson ? h('a', { class: 'small', href: GA.lessonRoute(lesson) }, ` Lesson ${lesson.num} ›`) : null));
       }
     };
     q.addEventListener('input', draw);

@@ -113,10 +113,35 @@
     }
   }
 
+  /** The printed plan (B7): every session by module, one page per module, whichever tab is open. Built when the
+   *  browser prepares to print, so the screen never carries the extra 110 rows. */
+  const STATUS = { done: 'Done', partial: 'Partly done', skipped: 'Skipped' };
+  function printView(el, sessions) {
+    el.innerHTML = '';
+    for (const ph of D.course.phases || []) {
+      for (const mid of ph.modules) {
+        const m = GA.idx.module[mid];
+        const ms = sessions.filter((x) => x.module === mid);
+        if (!m || !ms.length) continue;
+        el.appendChild(h('section', { class: 'print-break plan-print-module' },
+          h('p', { class: 'eyebrow' }, `Phase ${ph.num} · ${ph.title}`),
+          h('h2', null, `M${m.num} · ${m.title}`),
+          h('p', { class: 'muted small' }, `${ms.filter((x) => x.status === 'done').length} of ${ms.length} sessions done · ${GA.fmt.day(ms[0].date)} → ${GA.fmt.day(ms[ms.length - 1].date)}`),
+          h('table', { class: 'plan-print-table' },
+            h('thead', null, h('tr', null, h('th', null, '#'), h('th', null, 'Session'), h('th', null, 'Kind'), h('th', null, 'Date'), h('th', null, 'Status'))),
+            h('tbody', null, ms.map((e) => h('tr', null, h('td', { class: 'num' }, String(e.n)), h('td', null, e.title), h('td', null, GA.sessionLabel(e)),
+              h('td', null, `${e.status === 'done' ? '' : 'planned '}${GA.fmt.day(e.date)}`), h('td', null, STATUS[e.status] || 'To do')))))));
+      }
+    }
+  }
+
   function renderPlan(params, main) {
     const s = store.state;
     const page = h('div', { class: 'page' });
     main.appendChild(page);
+    let printBox = null;
+    const beforePrint = () => { if (printBox && !printBox.firstChild) printView(printBox, GA.plan.sessions()); };
+    window.addEventListener('beforeprint', beforePrint);
     const draw = () => {
       page.innerHTML = '';
       const sessions = GA.plan.sessions();
@@ -131,10 +156,14 @@
         h('div', { class: 'stat' }, h('div', { class: 'v', style: 'font-size:1.15rem' }, s.profile.targetDate ? GA.fmt.date(s.profile.targetDate) : '—'),
           h('div', { class: 'k' }, s.profile.targetDate ? (finish <= s.profile.targetDate ? 'target date: on track' : `target date: about ${Math.ceil(GA.dates.diff(s.profile.targetDate, finish) / 7)} week(s) behind`) : 'no target date set')));
       page.appendChild(stats);
-      page.appendChild(GA.ui.card({ title: 'Pace', sub: 'Changing the pace recalculates every projected date immediately.', body: paceEditor(draw) }));
-      page.appendChild(h('div', { style: 'margin-top:16px' }, GA.tilesStrip(sessions)));
-      const tabsBox = h('div', { class: 'card', style: 'margin-top:16px' });
+      const paceCard = GA.ui.card({ title: 'Pace', sub: 'Changing the pace recalculates every projected date immediately.', body: paceEditor(draw) });
+      paceCard.classList.add('no-print');
+      page.appendChild(paceCard);
+      page.appendChild(h('div', { class: 'no-print', style: 'margin-top:16px' }, GA.tilesStrip(sessions)));
+      const tabsBox = h('div', { class: 'card no-print', style: 'margin-top:16px' });
       page.appendChild(tabsBox);
+      printBox = h('div', { class: 'print-only plan-print' });
+      page.appendChild(printBox);
       const now = new Date();
       const calState = { y: now.getFullYear(), m: now.getMonth() };
       const wide = window.innerWidth > 640;
@@ -145,6 +174,7 @@
       ], { key: wide ? 'plan-wide' : 'plan-narrow' });
     };
     draw();
+    return () => window.removeEventListener('beforeprint', beforePrint);
   }
 
   GA.router.register('/plan', renderPlan, { title: 'Plan' });

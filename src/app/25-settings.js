@@ -101,12 +101,13 @@
     appearance.appendChild(toggle('Revision mode ⚡', s.settings.revision, (v) => { store.update((st) => { st.settings.revision = v; }); GA.applySettings(); }, 'Hides long explanations; shows interview answers, traps, key tables, quick recalls and cheat sheets.'));
     page.appendChild(GA.ui.card({ title: 'Appearance and reading', body: appearance }));
 
-    const fileInput = h('input', { type: 'file', accept: 'application/json,.json', class: 'visually-hidden', id: 'import-file', on: { change: () => { if (fileInput.files[0]) importFlow(fileInput.files[0]); fileInput.value = ''; } } });
+    // the file picker is opened by the Import button; the input itself is not a second, invisible Tab stop
+    const fileInput = h('input', { type: 'file', accept: 'application/json,.json', class: 'visually-hidden', id: 'import-file', tabindex: '-1', 'aria-hidden': 'true', on: { change: () => { if (fileInput.files[0]) importFlow(fileInput.files[0]); fileInput.value = ''; } } });
     const backup = h('div', null,
       h('p', { class: 'muted small', style: 'margin-top:0' }, `Progress lives only in this browser under the key "${D.course.storage_key}" (${(store.sizeBytes() / 1024).toFixed(1)} KB, ${store.mode === 'local' ? 'saved automatically' : 'NOT saved: storage is blocked'}). Export a backup every week.`),
       h('div', { class: 'btn-row' },
         h('button', { type: 'button', class: 'btn primary', on: { click: () => store.downloadBackup() } }, GA.iconEl('download', { size: 18 }), 'Export progress (.json)'),
-        h('label', { class: 'btn', for: 'import-file', tabindex: '0', role: 'button', on: { keydown: (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); fileInput.click(); } } } }, GA.iconEl('upload', { size: 18 }), 'Import progress'), fileInput,
+        h('button', { type: 'button', class: 'btn', on: { click: () => fileInput.click() } }, GA.iconEl('upload', { size: 18 }), 'Import progress'), fileInput,
         store.canUndo() ? h('button', { type: 'button', class: 'btn ghost', on: { click: () => { store.undo(); GA.applySettings(); GA.layout.buildSidebar(); GA.ui.toast('Undone.'); GA.router.resolve(); } } }, `Undo last ${s._undo.kind}`) : null));
     page.appendChild(GA.ui.card({ title: 'Backup and restore', body: backup }));
 
@@ -133,6 +134,17 @@
     page.appendChild(q);
     const box = h('div');
     page.appendChild(box);
+    // About 1,100 rows: each group's rows are built as one HTML string (the same markup GA.h would make) and parsed
+    // once, which keeps opening the page and each filter step under 100 ms (one element at a time took 115 ms).
+    const esc = GA.esc;
+    const badges = {};
+    const badge = (st) => (badges[st] = badges[st] || GA.ui.badge(st || '', st === 'verified' ? 'ok' : st === 'secondary' ? 'warn' : st === 'sandbox' ? 'info' : 'muted').outerHTML);
+    const rowHtml = (r) => {
+      const item = r.key && r.group === 'Facts' ? `<code class="key">${esc(r.key).replace(/\./g, '.<wbr>')}</code>` : esc(r.title || '');
+      const value = r.group === 'Facts' && D.facts[r.key] && D.facts[r.key].value_html ? D.facts[r.key].value_html : r.value != null ? esc(r.value) : (r.group === 'Facts' ? '' : esc(r.key || ''));
+      const src = r.url && /^https?:/.test(r.url) ? `<a href="${esc(r.url)}" target="_blank" rel="noopener noreferrer" title="${esc(r.url)}">${esc(shortUrl(r.url))}</a>` : esc(r.url || '');
+      return `<tr${r.key ? ` id="src-${esc(r.key)}"` : ''}><td>${item}</td><td>${value}</td><td class="num" data-label="Checked">${esc(r.checked || '')}</td><td data-label="Status">${badge(r.status || '')}</td><td data-label="Source">${src}</td></tr>`;
+    };
     const draw = () => {
       box.innerHTML = '';
       const term = q.value.trim().toLowerCase();
@@ -145,14 +157,14 @@
       const names = Object.keys(groups);
       if (!names.length) { box.appendChild(GA.ui.empty('No sources match.')); return; }
       for (const g of names) {
-        const rows = groups[g].map((r) => h('tr', { id: r.key ? `src-${r.key}` : null },
-          h('td', null, r.key && r.group === 'Facts' ? h('code', { class: 'key', html: GA.esc(r.key).replace(/\./g, '.<wbr>') }) : (r.title || '')),
-          h('td', { html: r.group === 'Facts' && D.facts[r.key] && D.facts[r.key].value_html ? D.facts[r.key].value_html : r.value != null ? GA.esc(r.value) : (r.group === 'Facts' ? '' : GA.esc(r.key || '')) }),
-          h('td', { class: 'num', 'data-label': 'Checked' }, r.checked || ''),
-          h('td', { 'data-label': 'Status' }, GA.ui.badge(r.status || '', r.status === 'verified' ? 'ok' : r.status === 'secondary' ? 'warn' : r.status === 'sandbox' ? 'info' : 'muted')),
-          h('td', { 'data-label': 'Source' }, r.url && /^https?:/.test(r.url) ? h('a', { href: r.url, target: '_blank', rel: 'noopener noreferrer', title: r.url }, shortUrl(r.url)) : (r.url || ''))));
         box.appendChild(h('h2', null, `${g} `, h('span', { class: 'muted small' }, `(${groups[g].length})`)));
-        box.appendChild(h('div', { class: 'table-wrap' }, h('table', { class: 'sources stack-sm' }, h('thead', null, h('tr', null, h('th', null, 'Item'), h('th', null, 'Value'), h('th', null, 'Checked'), h('th', null, 'Status'), h('th', null, 'Source'))), h('tbody', null, rows))));
+        // tables of at most 60 rows: the browser lays out only the parts near the screen (.sources-part has
+        // content-visibility: auto), which keeps the 598 facts from costing 70 ms of layout before the first paint
+        for (let i = 0; i < groups[g].length; i += 60) {
+          const tbody = h('tbody');
+          tbody.innerHTML = groups[g].slice(i, i + 60).map(rowHtml).join('');
+          box.appendChild(h('div', { class: 'table-wrap sources-part' }, h('table', { class: 'sources stack-sm' }, h('thead', null, h('tr', null, h('th', null, 'Item'), h('th', null, 'Value'), h('th', null, 'Checked'), h('th', null, 'Status'), h('th', null, 'Source'))), tbody)));
+        }
       }
     };
     // host and the last part of the path: enough to recognise the page, short enough for the column
