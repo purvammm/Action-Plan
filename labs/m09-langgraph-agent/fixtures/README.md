@@ -71,8 +71,11 @@ recordings do not set it.
 
 ## `query-embeddings.npz`
 
-Unit vectors (float16) for the 26 search texts of the manual expert that labs 5 and 6 had not recorded: the
+Unit vectors (float16) for the 31 search texts of the manual expert that labs 5 and 6 had not recorded: the
 supervisor's tasks and lab 6's translations of the M9 questions. They are keyed by lab 5's `mitra.embed.key()`, which
 hashes the embedding model's digest, the query prompt and the text, and were made with `embeddinggemma:300m` (digest
-`85462619ee72…`, 768 dimensions) through Ollama on 28 December 2026; `query-embeddings.json` says the same. The 182
+`85462619ee72…`, 768 dimensions) through Ollama on 28 December 2026; `query-embeddings.json` says the same. Five of them (the search texts of M9-01
+to M9-04 and M9-06) were added on 30 December 2026: the first commit lacked them, because the build's runs found them
+in the ignored `.cache/` folder, so a clean clone stopped at M9-01 with `MissingVector`. They were embedded with the
+same model build and query prompt, which the key includes, and every conversation replays as before. The 182
 chunk vectors come from lab 5's own fixtures.

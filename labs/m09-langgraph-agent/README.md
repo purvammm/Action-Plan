@@ -23,7 +23,7 @@ Postgres checkpoint with exactly one booking.
 | `prompts/` | `supervisor.v1.md`, `booking-agent.v2.md` (lab 7's v1, ported), `mitra-answer.v2.md` (lab 5's v1 plus three rules); the course's prompt library shows the same text |
 | `mcp-tools.lock.json` | The reviewed definitions of the booking agent's nine MCP tools (lab 8's six and this lab's three), pinned by SHA-256 |
 | `tests/` | 69 offline tests, step tests first; no model, no Ollama, no Postgres (a scripted model drives the real graph, MCP server and fake API) |
-| `fixtures/` | `model-calls.jsonl` (155 recorded model calls), `query-embeddings.npz` (26 search vectors) and `README.md`, which says how, when and where they were recorded |
+| `fixtures/` | `model-calls.jsonl` (155 recorded model calls), `query-embeddings.npz` (31 search vectors) and `README.md`, which says how, when and where they were recorded |
 | `compose.yaml` | PostgreSQL 17 for the checkpoints (and Ollama, optional) on 127.0.0.1 |
 | `verify.sh`, `verify.ps1`, `expected-output.txt` | The tests, then the 30 conversations; end with `PASS` or `FAIL`; a real passing run from the build sandbox |
 | `pyproject.toml`, `uv.lock`, `.env.example` | Locked dependencies (LangGraph and its savers pinned exactly, lab 8's MCP SDK, the shared API and llmkit as path dependencies) and optional settings |
