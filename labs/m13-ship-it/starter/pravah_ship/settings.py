@@ -78,6 +78,11 @@ class Settings(BaseSettings):
         p = Path(value).expanduser()
         return p if p.is_absolute() else LAB / p
 
+    def router_policy_path(self) -> Path:
+        """The routing policy the service runs: PRAVAH_ROUTER_POLICY (environment or .env), else router-policy.yaml.
+        The soak test and the dashboard price with the same file (cost.service_price_book)."""
+        return self.path(self.router_policy)
+
     def model_for(self, tier: Tier) -> str:
         """The model a tier runs on, for the configured back end (replay uses the recorded local names)."""
         if self.backend == "hosted":

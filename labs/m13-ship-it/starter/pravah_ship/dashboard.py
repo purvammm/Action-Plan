@@ -22,7 +22,7 @@ from typing import Any
 
 import yaml
 
-from .deps import LAB, LABS
+from .deps import LAB
 
 # A request the client abandoned ("cancelled") is not a service error; it is counted on its own.
 ERROR_STATUSES = frozenset({"error", "internal_error", "model_unavailable", "not_recorded", "deadline_exceeded",
@@ -182,11 +182,8 @@ def render_html(total: dict[str, Any], rows: list[dict[str, Any]], alerts: list[
 
 
 def build(spans: list[dict[str, Any]], out: Path, source: str) -> dict[str, Any]:
-    from llmkit import PriceTable
-    from .cost import PriceBook
-    from .router import Policy
-    book = PriceBook(PriceTable.load(LABS / "m02-llmkit" / "prices.json"),
-                     Policy.load(LAB / "router-policy.yaml").price_as)
+    from .cost import service_price_book
+    book = service_price_book()                      # the service's prices and its routing policy's price_as
     requests = requests_from_spans(spans, book)
     rules = load_rules()
     rows = minute_rows(requests, 60.0 * float(rules.get("window_minutes", 1)))

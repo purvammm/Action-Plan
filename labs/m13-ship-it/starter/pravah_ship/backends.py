@@ -32,7 +32,7 @@ import httpx
 import numpy as np
 
 from . import deps  # noqa: F401
-from llmkit import Budget, LLMRequest, Message, PriceTable  # noqa: E402  (lab 2)
+from llmkit import Budget, LLMRequest, PriceTable  # noqa: E402  (lab 2)
 from llmkit.adapters.base import allowed_params, raise_for_status  # noqa: E402
 from llmkit.adapters.openai import OpenAIAdapter  # noqa: E402
 from llmkit.budget import estimate_tokens  # noqa: E402
@@ -381,18 +381,20 @@ class HostedBackend(Backend):
         return f"{self.provider} responses"
 
     def body(self, call: ModelCall) -> dict[str, Any]:
-        """Ollama's chat shape as a Responses request: llmkit builds the base (instructions, input, output cap,
-        sampling settings the model accepts, strict JSON Schema), then function tools and their results are added."""
+        """Ollama's chat shape as a Responses request: llmkit builds the base (the system messages as the first
+        `developer` input item, the output cap, the sampling settings the model accepts, the strict JSON Schema), then
+        the conversation, the function tools and their results are added after that item. The rules stay at the
+        front because the provider's prompt cache matches the prefix (lesson 2.5)."""
         b, opts = call.body, call.body.get("options") or {}
         system = "\n\n".join(m["content"] for m in b["messages"] if m["role"] == "system")
-        req = LLMRequest(system=system or None, messages=[Message(role="user", content="")],
+        req = LLMRequest(system=system or None, messages=[],
                          max_output_tokens=int(opts.get("num_predict") or 512),
                          temperature=opts.get("temperature"), top_p=opts.get("top_p"), seed=opts.get("seed"),
                          json_schema=b.get("format"))
         warnings: list[str] = []
         params = allowed_params(req, CAPABILITIES.lookup(self.provider, b["model"]), "drop", warnings)
         body = self.adapter.body(req, b["model"], True, params)
-        items: list[dict[str, Any]] = []
+        items: list[dict[str, Any]] = list(body["input"])  # the rules item, when there are rules
         pending: list[str] = []                           # call ids waiting for their tool results, in order
         for n, m in enumerate(x for x in b["messages"] if x["role"] != "system"):
             if m["role"] == "tool":

@@ -16,7 +16,7 @@ every path, the preflight checks pass, and deploy plus teardown against the simu
 
 | Part | Status here |
 |---|---|
-| The service, its 44 offline tests, the soak tests, the dashboards and alert rules | ran (Python 3.13.13) |
+| The service, its 46 offline tests, the soak tests, the dashboards and alert rules | ran (Python 3.13.13) |
 | Arize Phoenix 23.3.0 (`tools/dev/setup.d/20-phoenix.sh`), receiving every soak test's spans over OTLP | ran |
 | Real generation with `qwen3.5:0.8b` and `embeddinggemma:300m` through Ollama 0.40.25 on CPU | ran |
 | The hosted back end: llmkit's Responses adapter, tools, streaming, retries, budget | ran against a scripted transport (tests) and Ollama's OpenAI-compatible endpoint (`index.py`); **no hosted key here** |
@@ -124,9 +124,14 @@ SSE events: meta (request ID, AI disclosure) -> progress -> token -> sources | a
   intent, the tiers and the hosted price of each tier. Rules come first (smoke or fire to a hand-over, a booking or
   vehicle ID to the agent). The default classifier is lesson 12.7's TF-IDF stand-in for lab 12a's tuned model,
   fitted at start-up on lab 12a's tickets (about 8 s); `classifier.kind: model` uses the tuned model through the
-  back end, with the intent's probability from its logprobs. Lab 12b's chosen policy replaces this file.
+  back end, with the intent's probability from its logprobs. Lab 12b's chosen policy replaces this file, or
+  `PRAVAH_ROUTER_POLICY` names another one; the soak test and the dashboard price each tier with the `price_as` of
+  the policy the service runs (`cost.service_price_book`, resolved like every file setting), never with this
+  file's when another one is set.
 - **Three back ends.** `ollama`, `hosted` (an OpenAI-compatible Responses API through llmkit's adapter, with a daily
-  token budget) and `replay` (real recorded answers, released at their recorded offsets).
+  token budget; the system rules go first as one `developer` input item, not as top-level `instructions`, which
+  GPT-6.2 and later bill uncached even on a cache hit) and `replay` (real recorded answers, released at their
+  recorded offsets).
 - **Traces.** One trace per request: an `invoke_agent` root, then `retrieval`, `embeddings`, one `chat` span per
   model call with provider, model, tokens, finish reason and time to first chunk, `execute_tool` per API call and
   the output guard. An allow-list exporter drops anything else before export and masks what it keeps; content capture
@@ -182,7 +187,8 @@ behind: 2 of 6 failed (one 503 at the stream cap of 4, one past a 1,200-second d
 `./verify.sh --live` ran the same pass again at a lower load (3.4 to 6.2): 5 requests, 0 errors, answers p95
 34.5 s, the agent turn 98.6 s, the whole script PASS in 6 minutes.
 
-**The rest.** 44 offline tests pass. `preflight.py`: 22 of 22 checks, plus the build context (212 files, 4.3 MB)
+**The rest.** 46 offline tests pass (44 when the runs above were made; on 30 December two were added for the soak
+test's price book, and the hosted back end's request test now expects the rules as the first developer item). `preflight.py`: 22 of 22 checks, plus the build context (212 files, 4.3 MB)
 starting the service; a rushed change (ten instances, a public endpoint, a key pasted into the flags) fails 3.
 The simulated cloud: `deploy.sh` ran 37 commands and created 2 budgets (the USD 1 alert and the USD 1 spend cap),
 1 repository with its image, 3 secrets, 1 service account and 1 Cloud Run service; `teardown.sh` left 0 of each,

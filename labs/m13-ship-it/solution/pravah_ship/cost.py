@@ -40,6 +40,16 @@ class PriceBook:
         return self.table.cost(route, Usage(input=int(input_tokens), cached_input=int(cached), output=int(output)))
 
 
+def service_price_book(settings: Any = None) -> PriceBook:
+    """The price book the service prices with: its price table (PRAVAH_PRICES) and the `price_as` of the routing
+    policy it runs (PRAVAH_ROUTER_POLICY), both resolved by the settings exactly as service.make_state resolves them.
+    The soak test and the dashboard use it too, so a policy that prices its tiers differently is costed as it ran."""
+    from .router import Policy
+    from .settings import Settings
+    s = settings or Settings()
+    return PriceBook(PriceTable.load(s.path(s.prices)), Policy.load(s.router_policy_path()).price_as)
+
+
 def usage_cost(usage: Iterable[dict[str, Any]], book: PriceBook) -> float:
     """USD for the model calls of one turn, from the `done` event's usage list."""
     return sum(book.cost(u["provider"], u["model"], u["tier"], u["input"], u.get("cached", 0), u["output"]) or 0.0

@@ -58,7 +58,7 @@ def make_state(s: Settings) -> P.State:
         writable = VectorFile(deps.LAB / ".cache" / "vectors.npz")
     vectors = Vectors(kind, writable, s.hosted_embed, s.path(s.index_dir))
     library = Library(vectors, s.today, "small", s.model_for("small"), s.num_ctx)
-    policy = Policy.load(s.path(s.router_policy))
+    policy = Policy.load(s.router_policy_path())
     router = Router(policy, s.model_for)
     return P.State(settings=s, backends=backends, library=library, router=router, agent=Agent(library, s.now),
                    conversations=Conversations(s.max_conversations, s.conversation_ttl_s, s.approval_ttl_s),

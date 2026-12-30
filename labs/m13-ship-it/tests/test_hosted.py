@@ -28,10 +28,13 @@ AGENT_BODY = {"model": "gpt-6-luna", "think": False, "options": {"temperature": 
 
 def test_ollamas_shape_becomes_a_responses_request_with_tools_and_results():
     body = hosted(lambda r: httpx.Response(500)).body(ModelCall(AGENT_BODY, "small", "agent"))
-    assert body["instructions"].startswith("You are Pravah Mitra.") and "CUS-0001" in body["instructions"]
+    assert "instructions" not in body                 # billed uncached from GPT-6.2 on: the rules lead the input
+    rules = body["input"][0]
+    assert rules["role"] == "developer" and rules["content"].startswith("You are Pravah Mitra.")
+    assert "CUS-0001" in rules["content"]
     kinds = [i.get("type", i.get("role")) for i in body["input"]]
-    assert kinds == ["user", "function_call", "function_call_output"]
-    call, result = body["input"][1], body["input"][2]
+    assert kinds == ["developer", "user", "function_call", "function_call_output"]
+    call, result = body["input"][2], body["input"][3]
     assert call["call_id"] == result["call_id"] and json.loads(call["arguments"]) == {"centre": "PNQ-BNR"}
     assert body["tools"][0] == {"type": "function", "name": "find_slots", "description": "Find slots.",
                                 "parameters": {"type": "object", "properties": {}}, "strict": False}

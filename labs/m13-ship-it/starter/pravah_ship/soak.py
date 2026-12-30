@@ -339,11 +339,26 @@ async def sample_memory(pid: int, out: Path, every: float = 10.0, other: int | N
 
 
 # ================================================================================================ the report
+def shown_path(path: Path) -> str:
+    """A file as the report names it: relative to this lab's folder when it is under labs/, else as it is."""
+    p = Path(path).resolve()
+    return os.path.relpath(p, LAB) if p.is_relative_to(LABS.resolve()) else str(p)
+
+
+def price_book():
+    """The service's price book and the policy file it comes from, resolved exactly as the service resolves them
+    (cost.service_price_book: PRAVAH_ROUTER_POLICY and PRAVAH_PRICES from the environment or .env, else the lab's
+    router-policy.yaml and lab 2's prices.json), so every turn is priced with the policy the service routed it by.
+    The service started here inherits this environment; with --url the service runs elsewhere, so set the same
+    variables to the files it runs with."""
+    from .cost import service_price_book
+    from .settings import Settings
+    s = Settings()
+    return service_price_book(s), s.router_policy_path()
+
+
 def summarise(out: Path, meta: dict[str, Any]) -> dict[str, Any]:
-    from .cost import PriceBook
     from .dashboard import evaluate_alerts, load_rules, minute_rows
-    from .router import Policy
-    from llmkit import PriceTable
 
     rows_all = [json.loads(line) for line in (out / "requests.jsonl").read_text(encoding="utf-8").splitlines()
                 if line.strip()]
@@ -374,9 +389,7 @@ def summarise(out: Path, meta: dict[str, Any]) -> dict[str, Any]:
     drift = memory_drift(mem, steady_from=longest + float(meta.get("conversation_ttl_s") or 0) + 60,
                          steady_to=meta.get("window_s"))
     late = sorted(r.get("send_late_s", 0.0) for r in results)
-    policy_file = Path(os.environ.get("PRAVAH_ROUTER_POLICY") or "router-policy.yaml").expanduser()
-    policy = Policy.load(policy_file if policy_file.is_absolute() else LAB / policy_file)   # as settings.path
-    book = PriceBook(PriceTable.load(LABS / "m02-llmkit" / "prices.json"), policy.price_as)
+    book, policy_file = price_book()
     todo = []
     try:
         rows = minute_rows([{"start_s": r["t_start"], "latency_s": r["latency_s"], "error": bool(r["error"]),
@@ -401,7 +414,8 @@ def summarise(out: Path, meta: dict[str, Any]) -> dict[str, Any]:
                    "output": sum(u["output"] for r in results for u in r["usage"]),
                    "model_calls": sum(len(r["usage"]) for r in results)},
         "cost_usd": round(cost, 6), "cost_per_1000_conversations_usd": round(cost / max(1, len(conversations)) * 1000, 4),
-        "prices": {"checked": book.checked, "price_as": policy.price_as}, "memory": drift,
+        "prices": {"checked": book.checked, "price_as": book.price_as, "policy_file": shown_path(policy_file)},
+        "memory": drift,
         "send_late_s": {**pct(late, (50, 99)), "max": late[-1] if late else None},
         "minutes": rows, "alerts": alerts, "not_written": todo}
     (out / "report.json").write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
@@ -555,11 +569,10 @@ def main(argv: list[str] | None = None) -> int:
             "deadline_s": args.deadline, "max_streams": args.max_streams, "once": args.once,
             "replay_speed": args.replay_speed, "conversation_ttl_s": args.conversation_ttl,
             "started": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "machine": machine()}
-    from .cost import PriceBook
-    from .router import Policy
-    from llmkit import PriceTable
-    book = PriceBook(PriceTable.load(LABS / "m02-llmkit" / "prices.json"),
-                     Policy.load(LAB / "router-policy.yaml").price_as)
+    book, policy_file = price_book()
+    tiers = ", ".join(f"{tier} tier as {route}" for tier, route in book.price_as.items())
+    print(f"priced as the service prices: {shown_path(policy_file)} ({tiers}; prices checked {book.checked})",
+          flush=True)
     soak = Soak(url, key, out, args.rate, args.minutes, args.deadline + 30, scripts, args.once, args.concurrency,
                 args.max_minutes, args.stop_after * 60)
 
