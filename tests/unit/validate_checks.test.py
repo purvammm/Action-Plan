@@ -58,8 +58,24 @@ CASES = [
 ]
 
 
+# unlisted_model_ids on lab files, recordings and outputs (check_outside_content): (name, text, IDs it must report)
+ID_CASES = [
+    ("a model ID that is not in the matrix", 'MODEL = "claude-sonnet-4-5"', ["claude-sonnet-4-5"]),
+    ("a model ID in the matrix", 'route = "ollama:qwen3.5:4b"', []),
+    ("a glob pattern over model IDs", '("openai", "gpt-6*astra*", Caps(...))', []),
+    ("a llama.cpp Prometheus metric", "llamacpp:prompt_tokens_total 1024", []),
+    ("a fixture file under a provider folder", 'load("fixtures/openai/stream-cut.sse")', []),
+    ("a Hugging Face repo that is not in the matrix", 'BASE = "Qwen/Qwen2.5-1.5B-Instruct"', ["Qwen/Qwen2.5-1.5B-Instruct"]),
+]
+
+
 def main() -> int:
     failures = 0
+    for name, text, want in ID_CASES:
+        got = V.unlisted_model_ids(text, MODELS)
+        if got != want:
+            failures += 1
+            print(f"FAIL {name}\n  want: {want}\n  got:  {got}")
     for name, allow_retired, obj, want in CASES:
         rep = V.Report()
         V.walk_text(rep, "case", obj, DATA, MODELS, allow_retired=allow_retired)
@@ -69,7 +85,7 @@ def main() -> int:
         if missing or extra or (want and not errs):
             failures += 1
             print(f"FAIL {name}\n  missing: {missing}\n  errors:  {errs}")
-    print(f"validator A13 checks: {len(CASES)} cases, {failures} failure(s)")
+    print(f"validator A13 checks: {len(CASES) + len(ID_CASES)} cases, {failures} failure(s)")
     return 1 if failures else 0
 
 

@@ -24,6 +24,7 @@ KNOWN_MODEL_KEYS = {
     "anthropic.balanced", "anthropic.low", "google.frontier", "google.balanced", "google.low", "openai.embed",
     "local.small", "local.tiny", "local.medium", "local.oss",
     "local.embed", "hf.small", "hf.rerank", "hf.guard",
+    "hf.ref.qwen35-4b", "hf.ref.qwen25-7b", "hf.ref.gpt-oss-20b", "local.tiny-bf16",
 }
 CHANGED_IDS = {"openai-assistants", "openai-evals", "openai-agent-builder", "openai-prompt-objects",
                "openai-finetuning", "openai-gpt4o-shutdown", "github-models", "hf-docker-spaces",

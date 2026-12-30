@@ -102,11 +102,61 @@ def code_parts(md: str) -> list[str]:
     return fenced + re.findall(r"`[^`\n]*`", re.sub(r"```.*?```", " ", md, flags=re.S))
 
 
+# Matches of MODEL_ID_RE that are not model IDs: llama.cpp's Prometheus metrics (llamacpp:prompt_tokens_total) and
+# file names under a provider folder (fixtures/openai/stream-cut.sse).
+NOT_AN_ID_RE = re.compile(r"^llamacpp:|\.(json|jsonl|sse|md|py|txt|ya?ml|toml|csv|npz|log)$", re.IGNORECASE)
+
+
 def unlisted_model_ids(text: str, models) -> list[str]:
-    """Model IDs in code that are not in the dated matrix (tokens are resolved first, so they never count)."""
+    """Model IDs in code that are not in the dated matrix (tokens are resolved first, so they never count). A match
+    followed by "*" is a glob pattern over model IDs (gpt-6*astra*), not an ID."""
     known = {str(m.get("id")) for m in models.values()}
-    ids = (m.group(0).rstrip(".") for m in MODEL_ID_RE.finditer(TOKEN_RE.sub(" ", text)))
-    return [i for i in ids if i not in known]
+    clean = TOKEN_RE.sub(" ", text)
+    out = []
+    for m in MODEL_ID_RE.finditer(clean):
+        mid = m.group(0).rstrip(".")
+        if clean[m.end():m.end() + 1] == "*" or NOT_AN_ID_RE.search(mid):
+            continue
+        if mid not in known:
+            out.append(mid)
+    return out
+
+
+# A13 outside src/content: the files a learner reads or runs in the labs, the widgets' recordings and the recorded
+# example outputs the lessons show. Vendored environments, caches, run outputs and recorded model replies (fixtures)
+# are not authored text, so they are skipped; a fixture's model is checked where the lab names it.
+LAB_SKIP_DIRS = {".venv", ".venvs", "venv", "node_modules", "target", "out", ".cache", "__pycache__", ".pytest_cache",
+                 "fixtures", "dist", "build"}
+LAB_TEXT_EXT = {".py", ".md", ".yaml", ".yml", ".toml", ".java", ".properties", ".sh", ".ps1", ".ipynb", ".txt",
+                ".json", ".st", ".http", ".example"}
+
+
+def authored_files():
+    labs = ROOT / "labs"
+    for p in sorted(labs.rglob("*")) if labs.exists() else []:
+        rel = p.relative_to(ROOT)
+        if p.is_file() and not any(part in LAB_SKIP_DIRS for part in rel.parts) and p.name != "uv.lock" \
+                and p.suffix.lower() in LAB_TEXT_EXT:
+            yield rel, p
+    for sub in ("research/recordings", "research/example-outputs"):
+        d = ROOT / sub
+        for p in sorted(d.glob("*.json")) if d.exists() else []:
+            yield p.relative_to(ROOT), p
+
+
+def check_outside_content(rep, models):
+    """Shut-down models, retired services and model IDs that are not in the matrix, in labs, recordings and outputs."""
+    n = 0
+    for rel, p in authored_files():
+        n += 1
+        text = p.read_text(encoding="utf-8", errors="replace")
+        for m in RETIRED_RE.finditer(text):
+            rep.err(str(rel), f"retired name {' '.join(m.group(0).split())!r} (A13: only \"What changed in 2026\" "
+                              f"may name it)")
+        for mid in sorted(set(unlisted_model_ids(text, models))):
+            rep.err(str(rel), f"model ID {mid!r} is not in the model matrix (add it to src/content/matrix*.yaml or "
+                              f"read it from there)")
+    return n
 
 
 def check_fences(rep, where, text):
@@ -795,6 +845,8 @@ def _course_checks(rep, data, models, strict, qids, total_sessions, total_min):
         for w in sorted(used):
             if not (ROOT / "src" / "widgets" / f"{w}.js").exists():
                 lvl("widgets", f"widget {w!r} is embedded but src/widgets/{w}.js does not exist")
+        # A13 outside src/content: labs, widget recordings and recorded example outputs
+        check_outside_content(rep, models)
 
 
 def main():
