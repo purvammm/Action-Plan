@@ -4,9 +4,16 @@
   python tools/run_examples.py --module m04 --update   # run and store real outputs
   python tools/run_examples.py                         # re-run all and compare with stored outputs
   python tools/run_examples.py --lesson m04-l3 --update
+  python tools/run_examples.py --job m04-l3/ivf-recall --update   # one example or try-it (repeatable)
+  python tools/run_examples.py --module m04 --no-models          # skip the examples that call a model
+  python tools/run_examples.py --check-stale           # runs nothing: lists records whose code changed or that are missing
   python tools/run_examples.py --list                  # show what would run
 
 Stored outputs live in research/example-outputs/<lesson>--<tab>.json and are what the app shows.
+Each record's `code_sha` hashes the program exactly as it runs (tokens substituted; a try-it's tests appended to its
+solution), so --only-missing and --check-stale see a change to the code or to a substituted model ID, price or fact.
+They do not see a change to a tab's `files:`, to labs/data or to lab code that an example imports; a compare run
+catches those for the deterministic examples.
 Deterministic examples must reproduce exactly; model-calling examples must run without error
 (their text may vary, so the stored recording is what the page shows, labelled with model and date).
 
@@ -61,12 +68,14 @@ def versions():
                 pass
     except Exception:  # noqa: BLE001
         pass
-    if port_open(11434):
-        try:
-            import urllib.request
-            out["ollama"] = json.loads(urllib.request.urlopen("http://127.0.0.1:11434/api/version", timeout=2).read())["version"]
-        except Exception:  # noqa: BLE001
-            pass
+    # The server the examples use: OLLAMA_HOST (a private `WITH_OLLAMA_PRIVATE=1 with-ollama` server runs on another port).
+    host = os.environ.get("OLLAMA_HOST") or "http://127.0.0.1:11434"
+    host = host if "://" in host else "http://" + host
+    try:
+        import urllib.request
+        out["ollama"] = json.loads(urllib.request.urlopen(host.rstrip("/") + "/api/version", timeout=2).read())["version"]
+    except Exception:  # noqa: BLE001 - no server running: the record carries no Ollama version
+        pass
     return out
 
 
@@ -96,6 +105,62 @@ def collect(data, modules=None, lessons=None):
     return jobs
 
 
+def job_code(kind, tab, matrix, facts=None) -> str:
+    """The program exactly as it runs: tokens substituted; for a python try-it, the solution followed by its tests."""
+    if kind == "tryit":
+        return substitute_code_tokens(tab.get("solution", ""), matrix, facts) + "\n\n" + tab.get("tests", "") + \
+            "\nprint('all tests passed')\n"
+    return substitute_code_tokens(tab.get("code", ""), matrix, facts)
+
+
+def code_sha(code: str) -> str:
+    """The `code_sha` stored in every record."""
+    return hashlib.sha256(code.encode()).hexdigest()[:16]
+
+
+def calls_model(kind, tab) -> bool:
+    """True for examples that call a model (a matrix `model:` key, or the Ollama service)."""
+    return kind == "example" and (bool(tab.get("model")) or "ollama" in (tab.get("services") or []))
+
+
+def check_stale(jobs, matrix, facts, modules=None, lessons=None, scoped=False) -> int:
+    """List records whose code changed since they ran (stale), that do not exist (missing) or that stored a failed run;
+    without --job/--no-models also records that no example or try-it produces any more (orphaned). Runs nothing."""
+    counts = {"stale": 0, "missing": 0, "failed": 0, "orphaned": 0}
+    expected = set()
+    for kind, lid, tab in jobs:
+        tid = tab.get("id", "")
+        p = example_output_path(lid, tid)
+        expected.add(p.name)
+        what = "model " + str(tab.get("model") or "ollama") if calls_model(kind, tab) else \
+            ("try-it" if kind == "tryit" else
+             "deterministic" if tab.get("deterministic", True) else "not deterministic, no model")
+        if not p.exists():
+            counts["missing"] += 1
+            print(f"[MISSING] {lid}/{tid} ({what}): no stored output")
+            continue
+        rec = json.loads(p.read_text(encoding="utf-8"))
+        sha = code_sha(job_code(kind, tab, matrix, facts))
+        if rec.get("code_sha") != sha:
+            counts["stale"] += 1
+            print(f"[STALE] {lid}/{tid} ({what}): recorded {rec.get('ran')} for code {rec.get('code_sha')}, "
+                  f"the code is now {sha}")
+        elif rec.get("rc") != 0:
+            counts["failed"] += 1
+            print(f"[FAILED] {lid}/{tid} ({what}): the stored run exited {rec.get('rc')}")
+    if not scoped:
+        for p in sorted(OUTPUTS.glob("*.json")):
+            lid = p.stem.split("--")[0]
+            if (modules and lid.split("-")[0] not in modules) or (lessons and lid not in lessons):
+                continue
+            if p.name not in expected:
+                counts["orphaned"] += 1
+                print(f"[ORPHANED] {p.relative_to(ROOT)}: no runnable example or python try-it has this id "
+                      "(the build still embeds it)")
+    print(f"\n{len(jobs)} job(s): " + ", ".join(f"{n} {k}" for k, n in counts.items()))
+    return 1 if any(counts.values()) else 0
+
+
 def run_job(kind, lid, tab, matrix, timeout_default=180, facts=None):
     tmp = Path(tempfile.mkdtemp(prefix="ex-"))
     try:
@@ -106,15 +171,13 @@ def run_job(kind, lid, tab, matrix, timeout_default=180, facts=None):
         env["PYTHONHASHSEED"] = "0"
         env["PRAVAH_DATA"] = str(data_dir)
         env.setdefault("OLLAMA_HOST", "http://127.0.0.1:11434")
+        code = job_code(kind, tab, matrix, facts)
         if kind == "tryit":
-            code = substitute_code_tokens(tab.get("solution", ""), matrix, facts) + "\n\n" + tab.get("tests", "") + \
-                "\nprint('all tests passed')\n"
             f = tmp / (tab.get("file") or "task.py")
             f.write_text(code, encoding="utf-8")
             cmd = [PY, f.name]
         else:
             run = tab["run"]
-            code = substitute_code_tokens(tab.get("code", ""), matrix, facts)
             fname = tab.get("file") or DEFAULT_FILES.get(run if run != "shell" else "shell", "example.txt")
             for extra in tab.get("files") or []:
                 p = tmp / extra["name"]
@@ -148,7 +211,7 @@ def run_job(kind, lid, tab, matrix, timeout_default=180, facts=None):
         out = out.replace(str(tmp), ".")
         err = err.replace(str(tmp), ".")
         return {"rc": rc, "stdout": out, "stderr": err[-4000:], "seconds": round(secs, 2),
-                "code_sha": hashlib.sha256(code.encode()).hexdigest()[:16]}
+                "code_sha": code_sha(code)}
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
@@ -158,7 +221,12 @@ def main():
     ap.add_argument("--module", action="append")
     ap.add_argument("--lesson", action="append")
     ap.add_argument("--update", action="store_true", help="store outputs (otherwise compare)")
+    ap.add_argument("--job", action="append", metavar="LESSON/TAB",
+                    help="only this example tab or python try-it, e.g. m04-l3/ivf-recall (repeatable)")
+    ap.add_argument("--no-models", action="store_true", help="skip the examples that call a model")
     ap.add_argument("--only-missing", action="store_true", help="with --update: skip examples already recorded with the same code")
+    ap.add_argument("--check-stale", action="store_true",
+                    help="run nothing: list stale, missing and failed records (exit 1 if any)")
     ap.add_argument("--list", action="store_true")
     ap.add_argument("--no-wrap", action="store_true", help=argparse.SUPPRESS)
     args = ap.parse_args()
@@ -170,17 +238,25 @@ def main():
         sys.exit(1)
     matrix = data["matrix"] or {"models": []}
     jobs = collect(data, set(args.module or []), set(args.lesson or []))
+    if args.job:
+        wanted = set(args.job)
+        unknown = wanted - {f"{lid}/{tab.get('id')}" for _, lid, tab in jobs}
+        if unknown:
+            print("no runnable example or python try-it: " + ", ".join(sorted(unknown)))
+            sys.exit(2)
+        jobs = [j for j in jobs if f"{j[1]}/{j[2].get('id')}" in wanted]
+    if args.no_models:
+        jobs = [j for j in jobs if not calls_model(j[0], j[2])]
+    if args.check_stale:
+        sys.exit(check_stale(jobs, matrix, data["facts"], set(args.module or []), set(args.lesson or []),
+                             scoped=bool(args.job or args.no_models)))
     if args.only_missing:
         keep = []
         for kind, lid, tab in jobs:
             p = example_output_path(lid, tab.get("id", ""))
             if p.exists():
                 rec = json.loads(p.read_text())
-                code = tab.get("code", "") if kind == "example" else tab.get("solution", "")
-                src = substitute_code_tokens(code, matrix, data["facts"])
-                if kind == "tryit":
-                    src = src + "\n\n" + tab.get("tests", "") + "\nprint('all tests passed')\n"
-                if rec.get("code_sha") == hashlib.sha256(src.encode()).hexdigest()[:16] and rec.get("rc") == 0:
+                if rec.get("code_sha") == code_sha(job_code(kind, tab, matrix, data["facts"])) and rec.get("rc") == 0:
                     continue
             keep.append((kind, lid, tab))
         jobs = keep
@@ -240,7 +316,9 @@ def main():
                 failures += 1
                 print(f"[MISMATCH] {label}: output differs from what the page shows")
             else:
-                print(f"[ok{'' if same else ' (model output varied; recording kept)'}] {label}")
+                varied = " (model output varied; recording kept)" if calls_model(kind, tab) else \
+                    " (output varied: not deterministic; recording kept)"
+                print(f"[ok{'' if same else varied}] {label}")
     print(f"\n{len(jobs)} job(s), {failures} failure(s)")
     sys.exit(1 if failures else 0)
 
