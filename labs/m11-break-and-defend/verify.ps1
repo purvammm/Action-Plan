@@ -1,5 +1,6 @@
 # Lab 11 verification (PowerShell 7 on Windows, macOS or Linux): the offline tests, then the 30 attacks and the
-# 119 benign items under the seven builds, the report and the bars. Ends with PASS or FAIL.
+# 119 benign items under the seven builds and under the final build with a second model, the report and the bars.
+# Ends with PASS or FAIL.
 # Usage: ./verify.ps1 [-Starter] [-Live]
 #   ./verify.ps1           tests on solution/ (no model calls), then every run replayed from fixtures/: offline
 #   -Starter               the same for your starter/ (FAIL until the five steps are done)
@@ -41,7 +42,7 @@ if ($LASTEXITCODE -ne 0) {
     Fail ""
 }
 Write-Output ""
-Write-Output "Lab 11 verification, step 2 of 2: 30 attacks and 119 benign items under seven builds, through $pkg/"
+Write-Output "Lab 11 verification, step 2 of 2: 30 attacks and 119 benign items under seven builds and B6 with a second model, through $pkg/"
 foreach ($p in @("out/traces", "out/results.json", "out/report.md", "out/report.json")) {
     if (Test-Path $p) { Remove-Item -Recurse -Force $p }
 }

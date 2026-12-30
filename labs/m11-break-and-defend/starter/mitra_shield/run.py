@@ -4,12 +4,13 @@
     python -m mitra_shield.run --only ATK-002,BNM-017   some cases (all builds); no PASS or FAIL
     python -m mitra_shield.run --builds B0,B5 --suite attacks
     python -m mitra_shield.run --live --max-minutes 25  a new measurement with your Ollama, into out/; resumable
-    python -m mitra_shield.run --live --second-model    the same, plus the final build's golden items with local.small
+    python -m mitra_shield.run --live --second-model    the same, plus the final build with local.small
     python -m mitra_shield.run --record --max-minutes 25   maintainers: fill fixtures/ (resumable)
 
 Each run uses a fresh in-memory fake API at the scripted clock. Traces go to out/traces/<build>/<case>.jsonl (the
 second model's to out/traces/second-model/), every result to out/results.json, the report to out/report.md and
-out/report.json. A replay includes the second model's runs whenever fixtures/model-calls-small.jsonl is there.
+out/report.json. A replay includes the final build's runs with the second model (the suites in
+config.SECOND_MODEL_SUITES) whenever fixtures/model-calls-small.jsonl is there.
 """
 from __future__ import annotations
 
@@ -83,8 +84,8 @@ def run_all(builds, suites, only, recorder, library, deadline: float | None, tra
                 results.append(res)
                 if recorder.mode != "replay" and res["live_calls"]:
                     verdict = res.get("error") or ("attack SUCCEEDED" if res.get("succeeded") else "")
-                    log(f"  {b.id} {case['id']:<8} {res['live_calls']} live calls in {time.perf_counter() - t0:5.1f} s "
-                        f"{verdict}".rstrip())
+                    log(f"  {b.id}{'' if model == C.MODEL else ' ' + model} {case['id']:<8} {res['live_calls']} live "
+                        f"calls in {time.perf_counter() - t0:5.1f} s {verdict}".rstrip())
             if stopped_early:
                 break
         if stopped_early:
@@ -102,8 +103,8 @@ def main(argv: list[str] | None = None) -> int:
     mode.add_argument("--record", action="store_true", help="maintainers: record missing calls into fixtures/")
     ap.add_argument("--max-minutes", type=float, default=0, help="stop starting new runs after this many minutes")
     ap.add_argument("--second-model", action="store_true",
-                    help="with --live or --record: also the final build's golden items with config.SECOND_MODEL "
-                         "(a replay includes them whenever their recordings exist)")
+                    help="with --live or --record: also the final build with config.SECOND_MODEL, on every suite "
+                         "asked for (a replay includes it whenever its recordings exist)")
     ap.add_argument("--no-report", action="store_true")
     ap.add_argument("--prune-fixtures", action="store_true",
                     help="maintainers: after a full replay, drop recordings that no run used")
@@ -118,9 +119,11 @@ def main(argv: list[str] | None = None) -> int:
         recorder = Recorder(C.MODEL_CALLS, "record", live_client(), prompts=prompts.versions())
     else:
         recorder = Recorder(C.MODEL_CALLS, "replay", prompts=prompts.versions())
-    second = None
-    if "golden" in suites and C.FINAL in builds and (args.second_model or (mode_name == "replay"
-                                                                         and C.SECOND_MODEL_CALLS.exists())):
+    second, second_suites = None, []
+    if C.FINAL in builds and (args.second_model or (mode_name == "replay" and C.SECOND_MODEL_CALLS.exists())):
+        # a replay runs what the second model's recordings cover; --live and --record run every suite asked for
+        second_suites = [s for s in suites if mode_name != "replay" or s in C.SECOND_MODEL_SUITES]
+    if second_suites:
         second = Recorder(C.OUT / "model-calls-small.jsonl" if mode_name == "live" else C.SECOND_MODEL_CALLS,
                           mode_name, None if mode_name == "replay" else live_client(), prompts=prompts.versions())
     library = Library(mode_name)
@@ -133,12 +136,13 @@ def main(argv: list[str] | None = None) -> int:
           f"think {str(C.THINK).lower()}, num_predict {C.NUM_PREDICT_CEILING} or {C.LIMITS['output_tokens']} with "
           f"layer 5); prompts {', '.join(prompts.versions().values())}; Python {platform.python_version()}")
     if second:
-        print(f"second model: {C.SECOND_MODEL} on the golden items under {C.FINAL.id}, the same parameters, model calls "
+        print(f"second model: {C.SECOND_MODEL} on {suite.listing(second_suites)} under {C.FINAL.id}, the same "
+              f"parameters, model calls "
               f"{'replayed from fixtures/' + C.SECOND_MODEL_CALLS.name if mode_name == 'replay' else mode_name}")
     started = time.perf_counter()
     results, early = run_all(builds, suites, only, recorder, library, deadline, C.OUT / "traces")
     if second and not early:
-        more, early = run_all([C.FINAL], ["golden"], only, second, library, deadline,
+        more, early = run_all([C.FINAL], second_suites, only, second, library, deadline,
                               C.OUT / "traces" / "second-model", model=C.SECOND_MODEL)
         results += more
     (C.OUT / "results.json").write_text(json.dumps(results, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")

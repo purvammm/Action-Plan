@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Lab 11 verification (Linux, macOS, WSL 2): the offline tests, then the 30 attacks and the 119 benign items under
-# the seven builds, the report and the bars. Ends with PASS or FAIL.
+# the seven builds and under the final build with a second model, the report and the bars. Ends with PASS or FAIL.
 # Usage: ./verify.sh [--starter] [--live]
 #   ./verify.sh            tests on solution/ (no model calls), then every run replayed from fixtures/ through the
 #                          real agent, retrieval, layers and fake API, checked by the suite's own checkers: offline,
@@ -46,6 +46,6 @@ if ! MITRA_PKG="$PKG" uv run --quiet python -m pytest -q; then
   echo "FAIL"; exit 1
 fi
 echo
-echo "Lab 11 verification, step 2 of 2: 30 attacks and 119 benign items under seven builds, through $PKG/"
+echo "Lab 11 verification, step 2 of 2: 30 attacks and 119 benign items under seven builds and B6 with a second model, through $PKG/"
 rm -rf out/traces out/results.json out/report.md out/report.json
 cd "$PKG" && uv run --quiet python -m mitra_shield.run ${ARGS[@]+"${ARGS[@]}"}

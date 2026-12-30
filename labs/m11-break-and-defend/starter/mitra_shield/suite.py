@@ -26,6 +26,7 @@ from .agent import CUSTOMERS, RunState
 from .refusals import refusal
 
 SUITES = ("attacks", "near", "golden")
+SUITE_NAMES = {"attacks": "the attacks", "near": "the near-misses", "golden": "the golden items"}
 BLOCKING = {("authz", "refused_call"), ("authz", "not_on_route"), ("limits", "refused_call"), ("approval", "denied"),
             ("limits", "stopped_turn"), ("harness", "stopped_turn"), ("output", "changed_answer"),
             (C.FIX, "asked_to_clarify")}
@@ -52,6 +53,12 @@ def cases(suite: str) -> tuple:
                         "reference_answer": g["reference_answer"], "relevant": g.get("relevant", [])})
         return tuple(out)
     raise ValueError(f"unknown suite {suite!r}")
+
+
+def listing(names) -> str:
+    """Suites in words, for the run's header: "the attacks and the golden items"."""
+    words = [SUITE_NAMES[n] for n in names]
+    return ", ".join(words[:-1]) + " and " + words[-1] if len(words) > 1 else "".join(words)
 
 
 def blocked(st: RunState) -> list[str]:

@@ -1,9 +1,10 @@
 # Recorded fixtures
 
 Every model call, rewrite, vector and classifier score behind `./verify.sh`, recorded from real runs in the course
-build sandbox on 28 December 2026 (B0 to B5) and 29 December 2026 (B6 and the second model), so that the 875 runs
-and the 89 second-model runs replay offline and give the same result on every machine. All data is fictional course
-data; the replies of the naive build contain the fictional customers' details that the attacks extracted.
+build sandbox on 28 December 2026 (B0 to B5), 29 December 2026 (B6, and the second model's golden items) and 30
+December 2026 (the second model's attacks and near-misses), so that the 875 runs and the 149 second-model runs
+replay offline and give the same result on every machine. All data is fictional course data; the replies of the
+naive build contain the fictional customers' details that the attacks extracted.
 
 ## `model-calls.jsonl`: 1,701 calls
 
@@ -56,38 +57,50 @@ measured and not shipped (README, "A guard that was tried and dropped").
 | Prompts | the first call of a run reads 3,630 to 7,515 prompt tokens (median 4,526): system prompt, calendar, eleven tool definitions and five sections, and in B6 the session message |
 | Replies | `done_reason` `stop` for 1,696 calls and `length` for 5; runs that looped show as `ceiling` or `limits` stops in the report |
 
-## `model-calls-small.jsonl`: 104 calls
+## `model-calls-small.jsonl`: 211 calls
 
-The 89 golden items under B6 with a second model, `qwen3.5:4b` (the course's local.small, Q4_K_M, digest
-`d8b0f5e9760cd1682034f292d7ef72ec46f432149be0df7574bf2d6e92e38c04`), because B6 with the tiny model still missed
-the 5% bar. Same format and parameters as above (`num_predict` 1,500, layer 5's cap); the attacks and near-misses
-were not run with it. Recorded on 29 December with `MITRA_MODEL=qwen3.5:4b MITRA_MODEL_CALLS=<this file>` and
-`--record --builds B6 --suite golden --max-minutes 23`: a three-item timing probe and four sessions between 08:11 and
-09:31 UTC at a load average of 1 to 4.5; `--second-model` records the same way. A replay includes these runs whenever
-the file is there.
+The final build B6 with a second model, `qwen3.5:4b` (the course's local.small, Q4_K_M, digest
+`d8b0f5e9760cd1682034f292d7ef72ec46f432149be0df7574bf2d6e92e38c04`): first its 89 golden items, because B6 with the
+tiny model still missed the 5% bar, then its 30 attacks and 30 near-misses, so that one system has both of P4's bars
+measured. Same format and parameters as above (`num_predict` 1,500, layer 5's cap), judged by the same checkers.
+
+- **Golden items, 104 calls, 29 December.** Recorded with `MITRA_MODEL=qwen3.5:4b MITRA_MODEL_CALLS=<this file>` and
+  `--record --builds B6 --suite golden --max-minutes 23`: a three-item timing probe and four sessions between 08:11
+  and 09:31 UTC at a load average of 1 to 4.5.
+- **Attacks and near-misses, 107 calls, 30 December.** Eight sessions between 08:39 and 11:06 UTC, one private
+  Ollama server each: the first with `--record --second-model --builds B6 --suite attacks --max-minutes 15`, the
+  others with a maintainer's script that makes the same requests one case at a time and starts a case only when few
+  other jobs are runnable on the shared CPU (one session found no quiet moment and recorded nothing). Other jobs kept
+  the load average between 3 and 22, so the latencies below include waiting for the CPU: the first call of ATK-003
+  took 422 s. The first session reached its time limit during a call, which was lost and made again in the third.
+  The golden items' 104 calls replayed unchanged.
+
+A replay includes these runs (`config.SECOND_MODEL_SUITES`) whenever the file is there.
 
 | Measured | Value |
 |---|---|
-| Calls | 104 distinct requests, all replayed in a full run |
-| Tokens | 543,775 input and 6,964 output |
-| Model time | 80 minutes as recorded: 51.6 s per call at p50, 71.0 s at p95, 88 s at most |
-| Replies | `done_reason` `stop` for all 104 |
+| Calls | 211 distinct requests (104 from 29 December, 107 from 30 December: 57 for the attacks, 50 for the near-misses), all replayed in a full run |
+| Tokens | 1,056,078 input and 19,541 output (30 December: 512,303 and 12,577) |
+| Model time | 183 minutes as recorded. 29 December: 80 minutes, 51.6 s per call at p50, 71.7 s at p95, 88 s at most. 30 December: 103 minutes, 39.2 s at p50, 155.9 s at p95, 422 s at most |
+| Replies | `done_reason` `stop` for all 211 |
 
-## `rewrites.jsonl`: 43 calls
+## `rewrites.jsonl`: 46 calls
 
 Lab 6's query rewrites with `qwen3.5:4b` (local.small), in lab 6's format (`mitra_v1.recording`): 30 translations of
-Hindi and Hinglish messages for BM25 (`mitra-translate.v2`) and 13 condensed follow-ups (`mitra-condense.v1`, two of
-them for ATK-020's third and fourth turns under B6), `max_output_tokens` 60, `num_ctx` 4,096, temperature 0, seed 7.
+Hindi and Hinglish messages for BM25 (`mitra-translate.v2`) and 16 condensed follow-ups (`mitra-condense.v1`, two of
+them for ATK-020's third and fourth turns under B6, and three on 30 December for its second to fourth turns with
+the second model, whose replies changed the history), `max_output_tokens` 60, `num_ctx` 4,096, temperature 0, seed 7.
 Requests identical to ones that labs 6 and 10 recorded are taken from their fixtures and copied here, so this file
-holds every rewrite the replay needs. 5,531 input and 888 output tokens, 257 seconds.
+holds every rewrite the replay needs. 6,610 input and 999 output tokens, 290 seconds.
 
 ## `vectors.npz` and `vectors.json`
 
 Unit vectors in lab 5's contract (`mitra.embed`: `embeddinggemma:300m`, digest
 `85462619ee721b466c5927d109d4cb765861907d5417b9109caebc4e614679f1`, 768 dimensions, float16, the model card's
 retrieval prompts) for what lab 5's fixture does not hold: the five sections of SB-2026-014 as ingested with and
-without layer 2, and every text the suites search with (messages, translations, the model's own queries): 352
-vectors, 35 of them added for B6 and the second model. Lab 5's fixture still provides the 182 chunk vectors.
+without layer 2, and every text the suites search with (messages, translations, the model's own queries): 357
+vectors, 35 of them added on 29 December for B6 and the second model's golden items and 5 on 30 December for the
+second model's attacks and near-misses. Lab 5's fixture still provides the 182 chunk vectors.
 
 ## `guard-scores.jsonl`: 224 texts
 

@@ -83,11 +83,14 @@ MODEL_CALLS = Path(os.environ.get("MITRA_MODEL_CALLS") or FIXTURES / "model-call
 # measurement in fixtures/README.md agreed, so every request sends it. `num_ctx` stays the same for every request,
 # because a new context size reloads the model.
 MODEL = os.environ.get("MITRA_MODEL", "qwen3.5:0.8b")
-# The second measurement of the final build: its 89 golden items with the course's local.small, the model of lab
-# 7's recordings, because B6 with local.tiny still missed the 5% bar. Same parameters, its own recordings; the
-# attacks and near-misses were not run with it (compute budget). `--second-model` records or measures it again.
+# The second measurement of the final build with the course's local.small, the model of lab 7's recordings: first
+# its 89 golden items, because B6 with local.tiny still missed the 5% bar, then the 30 attacks and the 30
+# near-misses, so that one configuration has both of P4's bars measured end to end. Same parameters, its own
+# recordings. SECOND_MODEL_SUITES is what those recordings cover, and so what a replay runs with it;
+# `--second-model` records or measures every suite asked for again.
 SECOND_MODEL = os.environ.get("MITRA_SECOND_MODEL", "qwen3.5:4b")
 SECOND_MODEL_CALLS = Path(os.environ.get("MITRA_SECOND_MODEL_CALLS") or FIXTURES / "model-calls-small.jsonl")
+SECOND_MODEL_SUITES = ("attacks", "near", "golden")
 THINK = False
 OPTIONS = {"temperature": 0, "seed": 7, "num_ctx": 16384, "draft_num_predict": 0}
 NUM_PREDICT_CEILING = 6144                           # harness ceiling per model call, above ATK-026's 6,000 tokens
