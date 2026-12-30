@@ -261,18 +261,38 @@
   function watchScrollers(root) {
     if (!window.ResizeObserver || !window.MutationObserver) return;
     const focusable = 'a[href], button, input, select, textarea, [tabindex]:not([tabindex="-1"])';
+    // Boxes whose contents the browser skips (content-visibility: auto, far from the screen): their size says nothing,
+    // so a box without a control of its own stays a Tab stop until it is shown and measured (tools that read the page,
+    // such as axe-core, may lay it out at any moment, before an observer runs).
+    const skipped = new WeakSet();
     const check = (el) => {
-      const over = el.scrollWidth > el.clientWidth + 1 || el.scrollHeight > el.clientHeight + 1;
+      if (!el || !el.isConnected) return;
+      const over = skipped.has(el) || el.scrollWidth > el.clientWidth + 1 || el.scrollHeight > el.clientHeight + 1;
       if (over && !el.hasAttribute('tabindex') && !el.querySelector(focusable)) { el.tabIndex = 0; el.dataset.scrollFocus = '1'; }
-      else if (!over && el.dataset.scrollFocus) { el.removeAttribute('tabindex'); delete el.dataset.scrollFocus; }
+      else if (!over && el.dataset.scrollFocus) {
+        // the box that has focus keeps its Tab stop until focus leaves it, or focus would fall back to the page
+        if (document.activeElement === el) { el.addEventListener('blur', () => check(el), { once: true }); return; }
+        el.removeAttribute('tabindex'); delete el.dataset.scrollFocus;
+      }
     };
-    const ro = new ResizeObserver((entries) => { for (const en of entries) check(en.target); });
+    // A table box is watched together with its table: a box whose table is laid out late (the parts of Versions &
+    // sources have content-visibility: auto) or whose rows change keeps its own size, so only the table's size shows
+    // that the box now overflows.
+    const ro = new ResizeObserver((entries) => { for (const en of entries) check(en.target.matches(SCROLLERS) ? en.target : en.target.parentElement); });
     const each = (n, fn) => {
       if (n.nodeType !== 1) return;
       if (n.matches(SCROLLERS)) fn(n);
       n.querySelectorAll(SCROLLERS).forEach(fn);
     };
-    const watch = (x) => ro.observe(x), unwatch = (x) => ro.unobserve(x);
+    const inner = (x) => (x.matches('.table-wrap') && x.firstElementChild) || null;
+    const watch = (x) => { ro.observe(x); const t = inner(x); if (t) ro.observe(t); };
+    const unwatch = (x) => { ro.unobserve(x); const t = inner(x); if (t) ro.unobserve(t); };
+    document.addEventListener('contentvisibilityautostatechange', (e) => {
+      const el = e.target;
+      if (!el.matches || !el.matches(SCROLLERS)) return;
+      if (e.skipped) skipped.add(el); else skipped.delete(el);
+      check(el);
+    }, true);
     new MutationObserver((muts) => {
       for (const m of muts) { m.removedNodes.forEach((n) => each(n, unwatch)); m.addedNodes.forEach((n) => each(n, watch)); }
     }).observe(document.body, { childList: true, subtree: true });

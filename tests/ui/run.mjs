@@ -617,6 +617,45 @@ test('keyboard only: skip link, a lesson (complete, try it, quick check) and a f
   return page;
 });
 
+test('scroll boxes: a box whose content overflows is a Tab stop, also when it is laid out late (Versions & sources parts)', async () => {
+  const page = await newPage({ viewport: { width: 390, height: 844 } });
+  await open(page, '/settings/sources', onboarded());
+  const tabStop = (sel) => page.evaluate((s) => { const el = document.querySelector(s); return { over: el.scrollWidth > el.clientWidth + 1 || el.scrollHeight > el.clientHeight + 1, tab: el.getAttribute('tabindex') }; }, sel);
+  // 1. a table box laid out only near the screen (content-visibility: auto), rows of plain text and no control: it
+  //    keeps its own size when its table is laid out, so only the table's size shows that it now overflows
+  await page.evaluate(() => {
+    const rows = Array.from({ length: 80 }, (_, i) => `<tr><td>row ${i + 1}</td><td>plain text, no link</td></tr>`).join('');
+    const box = document.createElement('div');
+    box.className = 'table-wrap';
+    box.id = 'qa-late-box';
+    // the estimate is taller than the box's max-height (70vh), as on Versions & sources, so the box is the same
+    // height before and after its table is laid out
+    box.style.cssText = 'content-visibility: auto; contain-intrinsic-size: auto 3600px; margin-top: 4000px';
+    box.innerHTML = `<table><thead><tr><th>Row</th><th>Text</th></tr></thead><tbody>${rows}</tbody></table>`;
+    document.getElementById('main').appendChild(box);
+  });
+  await sleep(300);
+  await page.evaluate(() => document.getElementById('qa-late-box').scrollIntoView());
+  await sleep(500);
+  let s = await tabStop('#qa-late-box');
+  expect(s.over && s.tab === '0', `a late-laid-out box that overflows is a Tab stop (overflows: ${s.over}, tabindex ${s.tab})`);
+  await page.evaluate(() => { const tb = document.querySelector('#qa-late-box tbody'); while (tb.rows.length > 2) tb.deleteRow(-1); });
+  await sleep(400);
+  s = await tabStop('#qa-late-box');
+  expect(!s.over && s.tab === null, `once everything fits, it is not a Tab stop (overflows: ${s.over}, tabindex ${s.tab})`);
+  await page.evaluate(() => document.getElementById('qa-late-box').remove());
+  // 2. every part of the real page that has no link of its own, checked while it is on screen
+  const parts = await page.evaluate(() => [...document.querySelectorAll('#main .table-wrap')].map((el, i) => (el.querySelector('a[href], button, input, select, textarea') ? -1 : i)).filter((i) => i >= 0));
+  for (const i of parts) {
+    await page.evaluate((k) => document.querySelectorAll('#main .table-wrap')[k].scrollIntoView(), i);
+    await sleep(400);
+    const r = await page.evaluate((k) => { const el = document.querySelectorAll('#main .table-wrap')[k]; return { over: el.scrollWidth > el.clientWidth + 1 || el.scrollHeight > el.clientHeight + 1, tab: el.getAttribute('tabindex') }; }, i);
+    expect(!r.over || r.tab === '0', `Versions & sources: table box ${i + 1} overflows without a control inside and is not a Tab stop`);
+  }
+  console.log(`      ${parts.length} Versions & sources table boxes without a link checked on screen`);
+  await page._context.close();
+});
+
 /** Answer the current quiz question and move on. mode 'mouse' clicks; 'keyboard' uses only Tab, Space, arrows, typing, Enter. */
 async function answerQuestion(page, mode, tabTo) {
   const q = page.locator('.quiz fieldset.q').first();

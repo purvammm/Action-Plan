@@ -556,7 +556,7 @@
     /** An intentional empty state: what is missing and, optionally, where to go meanwhile ({href, label}). */
     empty(msg, link) { return h('div', { class: 'empty' }, h('p', { style: 'margin:0' }, msg), link ? h('p', { style: 'margin:.5em 0 0' }, h('a', { href: link.href }, link.label)) : null); },
     seg(options, value, onChange, label) {
-      const g = h('div', { class: 'seg', role: 'group', 'aria-label': label || '' });
+      const g = h('div', { class: 'seg seg-fill', role: 'group', 'aria-label': label || '' });
       for (const o of options) {
         g.appendChild(h('button', { type: 'button', 'aria-pressed': String(o.value === value), on: { click: () => {
           g.querySelectorAll('button').forEach((b) => b.setAttribute('aria-pressed', 'false'));
